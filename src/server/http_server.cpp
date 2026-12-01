@@ -1390,6 +1390,7 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         items[s].sp = jb.req->sampling;
         items[s].out_emitted = &newly[s];
         items[s].stats = &sts[s];
+        items[s].history = &jb.all_tokens;
     }
 
     const auto round_t0 = std::chrono::steady_clock::now();
@@ -1402,7 +1403,7 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
     const double round_ms = std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
     last_multi_gpu_ms_ = round_ms;
 
-    uint64_t sum_rounds = 0, sum_drafted = 0, sum_accepted = 0, sum_emitted = 0;
+    uint64_t sum_rounds = 0, sum_drafted = 0, sum_accepted = 0, sum_emitted = 0, sum_ng_d = 0, sum_ng_a = 0;
     for (int s = 0; s < n_streams; ++s) {
         ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
         jb.timings.draft_proposed += sts[s].total_drafted;
@@ -1411,6 +1412,8 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         sum_drafted += sts[s].total_drafted;
         sum_accepted += sts[s].total_accepted_drafts;
         sum_emitted += sts[s].total_emitted;
+        sum_ng_d += sts[s].ngram_drafted;
+        sum_ng_a += sts[s].ngram_accepted;
     }
     {
         std::lock_guard<std::mutex> mlk(metrics_mu_);
@@ -1418,6 +1421,8 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         dspark_stats_.total_drafted += sum_drafted;
         dspark_stats_.total_accepted_drafts += sum_accepted;
         dspark_stats_.total_emitted += sum_emitted;
+        dspark_stats_.ngram_drafted += sum_ng_d;
+        dspark_stats_.ngram_accepted += sum_ng_a;
     }
 
     auto commit_emitted = [&](ActiveJob& job, const std::vector<int32_t>& newly_toks,
@@ -2216,6 +2221,8 @@ void HttpServer::handle_api_status(intptr_t sock, bool keep_alive) {
         << ",\"dspark_accepted\":" << m.dspark_stats.total_accepted_drafts
         << ",\"dspark_accept_rate\":" << m.dspark_stats.accept_rate()
         << ",\"dspark_avg_tok_per_round\":" << m.dspark_stats.avg_tokens_per_round()
+        << ",\"dspark_ngram_drafted\":" << m.dspark_stats.ngram_drafted
+        << ",\"dspark_ngram_accepted\":" << m.dspark_stats.ngram_accepted
         << ",\"last_prefill_tps\":" << m.last_prefill_tps
         << ",\"last_decode_tps\":" << m.last_decode_tps
         << ",\"last_total_decode_tps\":" << m.last_decode_tps

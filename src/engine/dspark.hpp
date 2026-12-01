@@ -30,6 +30,11 @@ struct DSparkSeqState {
     uint64_t last_use_tick = 0;
     int adaptive_draft_steps = 4;      // dynamic verify horizon in [3..7] (default starts at 4 -> verify 5)
     float ema_accepted = 2.0f;         // exponential moving average of accepted drafts/round
+    // Fused-path (2-4 way) per-stream draft length. Chain acceptance estimates p = num/den (decayed counts of
+    // accepted drafts and of rejections) for DSpark drafts and for prompt-lookup (n-gram) drafts.
+    float ds_acc_num = 3.0f, ds_acc_den = 4.0f;
+    float ng_acc_num = 1.4f, ng_acc_den = 2.0f;
+    int multi_ns = 3;                  // current fused draft length (1..3)
 };
 
 struct DSparkStats {
@@ -37,6 +42,8 @@ struct DSparkStats {
     uint64_t total_drafted = 0;
     uint64_t total_accepted_drafts = 0;
     uint64_t total_emitted = 0;
+    uint64_t ngram_drafted = 0;        // fused path: drafts that came from prompt lookup
+    uint64_t ngram_accepted = 0;
     double accept_rate() const {
         return total_drafted > 0 ? (static_cast<double>(total_accepted_drafts) / static_cast<double>(total_drafted)) : 0.0;
     }
@@ -185,6 +192,8 @@ public:
         SamplingParams sp{};
         std::vector<int32_t>* out_emitted = nullptr;
         DSparkStats* stats = nullptr;
+        // Optional prompt + generated tokens, ending with `anchor`, for prompt-lookup (n-gram) drafting.
+        const std::vector<int32_t>* history = nullptr;
     };
 
     // N-Way (2 <= num_streams <= 4) Fused Joint Drafting (N x 3 <= 12 draft tokens).
