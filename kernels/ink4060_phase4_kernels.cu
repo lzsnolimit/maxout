@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -5106,6 +5107,26 @@ __global__ void __launch_bounds__(128) moe_nvfp4_m16_kernel(
             if (ok0) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair0) * N + c0) = __floats2bfloat162_rn(acc[0], acc[1]);
             if (ok1) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair1) * N + c0) = __floats2bfloat162_rn(acc[2], acc[3]);
         }
+    }
+}
+
+void report_moe_m16_kernel_attrs() {
+    struct K { const char* name; const void* f; };
+    const K ks[] = {
+        {"moe_nvfp4_m16<4,W13>", reinterpret_cast<const void*>(moe_nvfp4_m16_kernel<4, true>)},
+        {"moe_nvfp4_m16<4,W2>", reinterpret_cast<const void*>(moe_nvfp4_m16_kernel<4, false>)},
+        {"moe_nf3_m16<4,W13>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, true>)},
+        {"moe_nf3_m16<4,W2>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, false>)},
+        {"moe_nf3_m16<8,W13>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<8, true>)},
+        {"moe_nf3_m16<8,W2>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<8, false>)},
+    };
+    for (const K& k : ks) {
+        cudaFuncAttributes a{};
+        cudaFuncGetAttributes(&a, k.f);
+        int blocks = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k.f, 128, 0);
+        std::printf("[MOE-M16-ATTR] %-22s regs=%d local=%zu B smem=%zu B blocks/SM=%d (warps/SM=%d)\n", k.name, a.numRegs,
+                    a.localSizeBytes, a.sharedSizeBytes, blocks, blocks * 4);
     }
 }
 
