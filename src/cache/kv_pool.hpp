@@ -176,6 +176,8 @@ public:
     int acquire_virtual_slot();
     ActiveLocalSlot* pin_virtual_slot(int vslot_id);
     void release_virtual_slot(int vslot_id);
+    // Physical resident slot currently bound to `vslot_id`, or -1 (not bound / invalid).
+    int bound_phys_slot(int vslot_id) const;
 
     // Speculative rewind helpers (snapshot before draft verify, restore on partial rejection)
     void backup_conv_state(int slot_id);

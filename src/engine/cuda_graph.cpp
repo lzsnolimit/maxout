@@ -1,9 +1,20 @@
 #include "engine/cuda_graph.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 namespace ink4060 {
+
+namespace {
+std::atomic<uint64_t> g_graph_captures{0};
+std::atomic<uint64_t> g_graph_capture_us{0};
+}  // namespace
+
+uint64_t DecodeCudaGraph::total_captures() { return g_graph_captures.load(std::memory_order_relaxed); }
+double DecodeCudaGraph::total_capture_ms() {
+    return static_cast<double>(g_graph_capture_us.load(std::memory_order_relaxed)) / 1000.0;
+}
 
 bool L2PersistController::apply(cudaStream_t stream, void* base_ptr, size_t bytes, bool enable, std::string* err) {
     int dev = 0;
@@ -80,6 +91,7 @@ void DecodeCudaGraph::reset() {
 
 bool DecodeCudaGraph::begin_capture(cudaStream_t stream, std::string* err) {
     reset();
+    capture_t0_ = std::chrono::steady_clock::now();
     cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
     if (ce != cudaSuccess) {
         if (err) *err = std::string("cudaStreamBeginCapture failed: ") + cudaGetErrorString(ce);
@@ -106,6 +118,10 @@ bool DecodeCudaGraph::end_capture(cudaStream_t stream, int slot_id, std::string*
         return false;
     }
     captured_slot_id_ = slot_id;
+    g_graph_captures.fetch_add(1, std::memory_order_relaxed);
+    g_graph_capture_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - capture_t0_).count()),
+                                 std::memory_order_relaxed);
     return true;
 }
 

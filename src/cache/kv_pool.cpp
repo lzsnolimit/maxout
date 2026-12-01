@@ -394,6 +394,13 @@ void DynamicKvPool::evict_phys_slot_locked(int phys_slot) {
     ps.current_pos = 0;
 }
 
+int DynamicKvPool::bound_phys_slot(int vslot_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (vslot_id < 0 || static_cast<size_t>(vslot_id) >= virtual_slots_.size()) return -1;
+    const VirtualSlotState& vs = virtual_slots_[static_cast<size_t>(vslot_id)];
+    return vs.in_use ? vs.bound_phys_slot : -1;
+}
+
 ActiveLocalSlot* DynamicKvPool::pin_virtual_slot(int vslot_id) {
     std::lock_guard<std::mutex> lk(mu_);
     if (vslot_id < 0 || static_cast<size_t>(vslot_id) >= virtual_slots_.size()) return nullptr;
