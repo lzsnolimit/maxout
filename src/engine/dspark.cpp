@@ -1364,6 +1364,19 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     const int R = mtp_.markov_rank;
     const int V = cfg_.unpadded_vocab_size;
 
+    {
+        // INK4060_POISON=<byte>: diagnostic. Fill the draft-phase scratch (block buffers, logits, Markov) before
+        // every multi-stream draft so that reads of memory not written in this round change the drafts.
+        static const int poison = [] {
+            const char* e = std::getenv("INK4060_POISON");
+            return e ? std::atoi(e) : -1;
+        }();
+        if (poison >= 0) {
+            auto* b = reinterpret_cast<uint8_t*>(d_blk_resid_);
+            cudaMemsetAsync(b, poison & 0xff, static_cast<size_t>(scratch_slab_ + scratch_bytes_ - b), stream_);
+        }
+    }
+
     int eff_ns[4] = {};
     int row_offs[4] = {};
     int total_ns = 0;

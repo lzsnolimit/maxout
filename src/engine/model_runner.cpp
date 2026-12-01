@@ -1552,10 +1552,20 @@ MultiProf* MultiProf::from_env() {
     auto* p = new MultiProf();
     p->events_.resize(kMaxMarks + 1);
     for (auto& ev : p->events_) cudaEventCreate(&ev);
+    cudaHostAlloc(reinterpret_cast<void**>(&p->h_items_), 64 * sizeof(int32_t), cudaHostAllocDefault);
+    report_moe_m16_kernel_attrs();
     return p;
 }
 
+void MultiProf::note_items(int fmt, const int32_t* d_item_count, cudaStream_t stream) {
+    if (n_items_ >= 64) return;
+    item_fmt_[n_items_] = fmt;
+    cudaMemcpyAsync(h_items_ + n_items_, d_item_count, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    ++n_items_;
+}
+
 void MultiProf::begin(cudaStream_t stream) {
+    n_items_ = 0;
     n_ = 0;
     cudaEventRecord(events_[0], stream);
 }
@@ -1578,6 +1588,9 @@ void MultiProf::end_round(cudaStream_t stream) {
         round_ms += ms;
     }
     total_ms_ += round_ms;
+    // bytes per distinct expert: NVFP4 W13+W2 codes + E4M3 scales; NF3_G32 3.25 bpw
+    const double per_expert[2] = {4478976.0, 3234816.0};
+    for (int i = 0; i < n_items_; ++i) moe_bytes_[item_fmt_[i]] += h_items_[i] * per_expert[item_fmt_[i]];
     ++rounds_;
     if (rounds_ % 32 == 0) print();
 }
@@ -1588,13 +1601,21 @@ void MultiProf::print() const {
         "per-stream k/v copy+sconv", "local KV write (fused)", "per-stream rel table",
         "per-stream KV write+attention", "per-stream attn-out copy+sconv", "pre-MLP AttnRes+ctrl+norm (fused)",
         "router+topk+plan (fused)", "MoE experts (fused)", "MoE combine (fused)", "per-stream mlp copy+sconv",
-        "final AttnRes+norm+unembed+top1"};
+        "final AttnRes+norm+unembed+top1", "MoE experts NF3 (fused)"};
     std::printf("[MULTI-PROF] 4-way eager verify, %d rounds, mean %.2f ms/round (GPU, event deltas)\n",
                 rounds_, rounds_ ? total_ms_ / rounds_ : 0.0);
     for (int c = 0; c < kNumClasses; ++c) {
         if (count_[c] == 0) continue;
         std::printf("  %-46s %7.2f ms/round  (%5.1f segments/round)\n", names[c], sum_ms_[c] / rounds_,
                     static_cast<double>(count_[c]) / rounds_);
+    }
+    const int fmt_cls[2] = {kMoe, kMoeNf3};
+    for (int f = 0; f < 2; ++f) {
+        if (sum_ms_[fmt_cls[f]] <= 0.0) continue;
+        std::printf("  MoE %s: %.1f MB/round over %.2f ms -> %.1f GB/s (items/visit %.1f)\n", f ? "NF3  " : "NVFP4",
+                    moe_bytes_[f] / rounds_ / 1e6, sum_ms_[fmt_cls[f]] / rounds_,
+                    moe_bytes_[f] / (sum_ms_[fmt_cls[f]] * 1e-3) / 1e9,
+                    moe_bytes_[f] / rounds_ / (f ? 3234816.0 : 4478976.0) / (count_[fmt_cls[f]] / static_cast<double>(rounds_)));
     }
     std::fflush(stdout);
 }
@@ -2109,7 +2130,11 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                     d_moe_w2_, max_items, C, M, stream);
             }
         }
-        mark(MultiProf::kMoe);
+        if (mprof_) {
+            const bool nf3 = (moe_qt != QuantType::NVFP4 && moe_qt != QuantType::MXFP8);
+            mprof_->note_items(nf3 ? 1 : 0, d_moe_item_count_, stream);
+            mark(nf3 ? MultiProf::kMoeNf3 : MultiProf::kMoe);
+        }
         launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
 
         mark(MultiProf::kCombine);
@@ -2172,6 +2197,13 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
 bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
                                      int num_streams,
                                      std::string* err) {
+    // INK4060_POISON=<byte>: diagnostic. Fill the runner scratch with this byte before every joint verify, so
+    // that any read of memory not written in this round changes the output.
+    static const int poison = [] {
+        const char* e = std::getenv("INK4060_POISON");
+        return e ? std::atoi(e) : -1;
+    }();
+    if (poison >= 0) cudaMemsetAsync(scratch_slab_, poison & 0xff, scratch_bytes_, stream_);
     if (!rcfg_.enable_dspark || !d_tap_buf_ || !d_swa_backup_multi_[0] ||
         !d_verify_sconv_x_multi_[0] || !d_verify_logits_) {
         if (err) *err = "ModelRunner::verify_block_multi requires RunnerConfig::enable_dspark = true";

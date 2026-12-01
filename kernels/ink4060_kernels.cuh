@@ -497,6 +497,9 @@ void launch_attn_k8v4_local_multi(
     int visit_sub_idx, int num_global_visits, int window, int heads, int kv_heads, int rel_extent,
     float qk_clip, float floor_pos, float alpha, int kv_is_k4v4, cudaStream_t stream);
 
+// Diagnostic: print registers / local memory / occupancy of the m16 MoE kernels (INK4060_MULTI_PROF).
+void report_moe_m16_kernel_attrs();
+
 // Diagnostic spin kernel (INK4060_MULTI_PROF).
 void launch_gpu_spin_us(int us, cudaStream_t stream);
 
