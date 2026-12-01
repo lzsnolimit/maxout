@@ -4986,7 +4986,9 @@ void launch_moe_plan(
     moe_plan_kernel<<<1, 256, 0, stream>>>(pick, items, members, item_count, rows, top_k, E, tile);
 }
 
-// INK4060_MOE_M16_UF=8 loads 8 weight groups ahead per warp instead of 4 (tuning knob).
+// Tuning knobs: INK4060_MOE_M16_UF=8 loads 8 weight groups ahead per warp instead of 4;
+// INK4060_MOE_M16_NT=2 gives each warp two n8 output tiles (A fragments loaded once for both). Every variant issues
+// the same per-tile mma sequence, so all are bit-identical.
 static int moe_m16_uf() {
     static const int v = [] {
         const char* e = std::getenv("INK4060_MOE_M16_UF");
@@ -4994,12 +4996,144 @@ static int moe_m16_uf() {
     }();
     return v;
 }
+static int moe_m16_nt() {
+    static const int v = [] {
+        const char* e = std::getenv("INK4060_MOE_M16_NT");
+        return (e && std::atoi(e) == 2) ? 2 : 1;
+    }();
+    return v;
+}
 
-// Grouped NVFP4 MoE for joint verify, items of <= 16 rows (plan tile 16): one warp per n8 output tile of one
-// expert, full K, no shared-memory staging or block syncs, UF 32-groups of weights loaded ahead. Each distinct
-// expert is read once per item. Per item it issues the same mma sequence with the same fragment values as the
-// prefill kernels for mt = 0 (cnt <= 16), so act/scratch outputs are bit-identical to them.
-template <int UF, bool W13>
+// INK4060_MOE_M16_GY=n caps grid.y at n; blocks then loop over items (it += gridDim.y), so fewer blocks exit
+// empty when the real item count is far below max_items. 0 (default) keeps grid.y = max_items.
+static int moe_m16_grid_y(int max_items) {
+    static const int v = [] {
+        const char* e = std::getenv("INK4060_MOE_M16_GY");
+        return e ? std::atoi(e) : 0;
+    }();
+    return (v > 0 && v < max_items) ? v : max_items;
+}
+
+// Table decode for the m16 MoE kernels (INK4060_MOE_M16_LUT, default on). The 8 positive products
+// bf16(__fmul_rn(v, sc)) of a group are built once per group; each bf16 pair is then 3 byte permutes plus a sign
+// flip. RN rounding and IEEE multiplication are sign-symmetric, so for finite scales the pairs are bit-identical to
+// pack_bf16_pair(__fmul_rn(decode(q0), sc), __fmul_rn(decode(q1), sc)).
+static int moe_m16_lut() {
+    static const int v = [] {
+        const char* e = std::getenv("INK4060_MOE_M16_LUT");
+        return (e && std::atoi(e) == 0) ? 0 : 1;
+    }();
+    return v;
+}
+
+__device__ __forceinline__ uint32_t bf162_bits(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+struct Lut8 {
+    uint32_t lo0, lo1, hi0, hi1;  // low / high bytes of table entries 0..3 and 4..7
+    // pair = entries sel&7 (low half) and (sel>>4)&7 (high half) of the table
+    __device__ __forceinline__ uint32_t pair(uint32_t sel) const {
+        const uint32_t lb = __byte_perm(lo0, lo1, sel);
+        const uint32_t hb = __byte_perm(hi0, hi1, sel);
+        return __byte_perm(lb, hb, 0x5140);
+    }
+};
+
+// NF3 entries q=0..7: -1, -m2, -m1, -m0, m0, m1, m2, 1 (times sc), as nf3_decode_reg.
+__device__ __forceinline__ Lut8 nf3_lut(float sc) {
+    const uint32_t p45 = bf162_bits(__fmul_rn(0.1128678f, sc), __fmul_rn(0.3489056f, sc));
+    const uint32_t p67 = bf162_bits(__fmul_rn(0.6197732f, sc), __fmul_rn(1.0000000f, sc));
+    Lut8 L;
+    L.lo1 = __byte_perm(p45, p67, 0x6420);
+    L.hi1 = __byte_perm(p45, p67, 0x7531);
+    L.lo0 = __byte_perm(L.lo1, 0u, 0x0123);
+    L.hi0 = __byte_perm(L.hi1, 0u, 0x0123) ^ 0x80808080u;
+    return L;
+}
+// selector for the NF3 pair whose low 2-bit codes are xx bits 0..3 and whose bit-2 codes are hh bits 0..1
+__device__ __forceinline__ uint32_t nf3_sel(uint32_t xx, uint32_t hh) {
+    return (xx & 3u) | ((xx & 0xcu) << 2) | ((hh & 1u) << 2) | ((hh & 2u) << 5);
+}
+
+// E2M1 entries n=0..7 (positive half) times sc, as e2m1_dev; bit 3 of each nibble is the sign.
+__device__ __forceinline__ Lut8 e2m1_lut(float sc) {
+    const uint32_t p01 = bf162_bits(__fmul_rn(0.0f, sc), __fmul_rn(0.5f, sc));
+    const uint32_t p23 = bf162_bits(__fmul_rn(1.0f, sc), __fmul_rn(1.5f, sc));
+    const uint32_t p45 = bf162_bits(__fmul_rn(2.0f, sc), __fmul_rn(3.0f, sc));
+    const uint32_t p67 = bf162_bits(__fmul_rn(4.0f, sc), __fmul_rn(6.0f, sc));
+    Lut8 L;
+    L.lo0 = __byte_perm(p01, p23, 0x6420);
+    L.hi0 = __byte_perm(p01, p23, 0x7531);
+    L.lo1 = __byte_perm(p45, p67, 0x6420);
+    L.hi1 = __byte_perm(p45, p67, 0x7531);
+    return L;
+}
+__device__ __forceinline__ uint32_t e2m1_pair(const Lut8& L, uint32_t p) {
+    const uint32_t sel = p & 0x77u;
+    const uint32_t lb = __byte_perm(L.lo0, L.lo1, sel);
+    const uint32_t hb = __byte_perm(L.hi0, L.hi1, sel) ^ (((p & 0x08u) << 4) | ((p & 0x80u) << 8));
+    return __byte_perm(lb, hb, 0x5140);
+}
+
+// Shared A-fragment gather for the grouped m16 MoE kernels: rows g and g+8 of the item (zero when absent).
+struct MoeM16A {
+    const uint32_t* x0;
+    const uint32_t* x1;
+    bool ok0, ok1;
+    __device__ __forceinline__ void load(int gi, int t, uint32_t (&a)[8]) const {
+        const int xo = gi * 16 + t;
+        a[0] = ok0 ? __ldg(x0 + xo) : 0u;
+        a[1] = ok1 ? __ldg(x1 + xo) : 0u;
+        a[2] = ok0 ? __ldg(x0 + xo + 4) : 0u;
+        a[3] = ok1 ? __ldg(x1 + xo + 4) : 0u;
+        a[4] = ok0 ? __ldg(x0 + xo + 8) : 0u;
+        a[5] = ok1 ? __ldg(x1 + xo + 8) : 0u;
+        a[6] = ok0 ? __ldg(x0 + xo + 12) : 0u;
+        a[7] = ok1 ? __ldg(x1 + xo + 12) : 0u;
+    }
+};
+
+__device__ __forceinline__ void moe_m16_store(const float (&acc)[4], bool W13, int n_base, int N, int t,
+                                              bool ok0, bool ok1, int pair0, int pair1, float gate_cap,
+                                              float up_cap, __nv_bfloat16* __restrict__ out) {
+    if (n_base >= N) return;
+    if (W13) {
+        const int M = N >> 1;
+        const int m = n_base / 2 + t;
+        if (m < M) {
+            if (ok0) {
+                const float g_bf = bf_round(acc[0]);
+                const float u_bf = bf_round(acc[1]);
+                const float gv = gate_cap * tanhf(g_bf / gate_cap);
+                const float uv = up_cap * tanhf(u_bf / up_cap);
+                const float sig = 1.0f / (1.0f + expf(-g_bf));
+                out[static_cast<size_t>(pair0) * M + m] = to_bf(gv * sig * uv);
+            }
+            if (ok1) {
+                const float g_bf = bf_round(acc[2]);
+                const float u_bf = bf_round(acc[3]);
+                const float gv = gate_cap * tanhf(g_bf / gate_cap);
+                const float uv = up_cap * tanhf(u_bf / up_cap);
+                const float sig = 1.0f / (1.0f + expf(-g_bf));
+                out[static_cast<size_t>(pair1) * M + m] = to_bf(gv * sig * uv);
+            }
+        }
+    } else {
+        const int c0 = n_base + 2 * t;
+        if (c0 + 1 < N) {
+            if (ok0) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair0) * N + c0) = __floats2bfloat162_rn(acc[0], acc[1]);
+            if (ok1) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair1) * N + c0) = __floats2bfloat162_rn(acc[2], acc[3]);
+        }
+    }
+}
+
+// Grouped NVFP4 MoE for joint verify, items of <= 16 rows (plan tile 16): each warp owns NT n8 output tiles of one
+// expert over the full K, no shared-memory staging or block syncs, UF 32-groups of weights loaded ahead. Each
+// distinct expert is read once per item. Per item and tile it issues the same mma sequence with the same fragment
+// values as the prefill kernels for mt = 0 (cnt <= 16), so act/scratch outputs are bit-identical to them.
+template <int UF, bool W13, int NT, bool LUT>
 __global__ void __launch_bounds__(128) moe_nvfp4_m16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ items,
@@ -5011,159 +5145,100 @@ __global__ void __launch_bounds__(128) moe_nvfp4_m16_kernel(
     const float* __restrict__ outer_den,
     __nv_bfloat16* __restrict__ out,
     int top_k, int N, int K, float gate_cap, float up_cap) {
-    const int it = static_cast<int>(blockIdx.y);
-    if (it >= __ldg(item_count)) return;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int n_base = (static_cast<int>(blockIdx.x) * 4 + warp) * 8;
+    const int n_base = (static_cast<int>(blockIdx.x) * 4 + warp) * 8 * NT;
     if (n_base >= N) return;
+    const int n_items = __ldg(item_count);
+    for (int it = static_cast<int>(blockIdx.y); it < n_items; it += static_cast<int>(gridDim.y)) {
+        const int e = __ldg(items + 3 * it + 0);
+        const int first = __ldg(items + 3 * it + 1);
+        const int cnt = __ldg(items + 3 * it + 2);
+        const float outer = __fdiv_rn(bf_round(__ldg(amax + e)), bf_round(__ldg(outer_den)));
 
-    const int e = __ldg(items + 3 * it + 0);
-    const int first = __ldg(items + 3 * it + 1);
-    const int cnt = __ldg(items + 3 * it + 2);
-    const float outer = __fdiv_rn(bf_round(__ldg(amax + e)), bf_round(__ldg(outer_den)));
-
-    const int n = n_base + g;
-    const size_t er = static_cast<size_t>(e) * N + static_cast<size_t>(n < N ? n : n_base);
-    const uint4* rc = reinterpret_cast<const uint4*>(codes + er * static_cast<size_t>(K >> 1));
-    const uint16_t* rs = reinterpret_cast<const uint16_t*>(scales + er * static_cast<size_t>(K >> 4));
-
-    const bool ok0 = g < cnt;
-    const bool ok1 = g + 8 < cnt;
-    const int pair0 = ok0 ? __ldg(members + first + g) : 0;
-    const int pair1 = ok1 ? __ldg(members + first + g + 8) : 0;
-    const int row0 = W13 ? pair0 / top_k : pair0;
-    const int row1 = W13 ? pair1 / top_k : pair1;
-    const uint32_t* x0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(row0) * K);
-    const uint32_t* x1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(row1) * K);
-    const int bsh = 8 * t;
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    auto dec = [&](uint32_t w, float sc) -> uint32_t {
-        const uint32_t p = (w >> bsh) & 0xffu;
-        return pack_bf16_pair(__fmul_rn(e2m1_dev(p & 15u), sc), __fmul_rn(e2m1_dev(p >> 4), sc));
-    };
-    auto do_group = [&](int gi, const uint4& cv, uint32_t sv) {
-        const float sc0 = __fmul_rn(e4m3_dev(static_cast<uint8_t>(sv & 0xffu)), outer);
-        const float sc1 = __fmul_rn(e4m3_dev(static_cast<uint8_t>((sv >> 8) & 0xffu)), outer);
-        const uint32_t b0 = dec(cv.x, sc0);
-        const uint32_t b1 = dec(cv.y, sc0);
-        const uint32_t b2 = dec(cv.z, sc1);
-        const uint32_t b3 = dec(cv.w, sc1);
-        const int xo = gi * 16 + t;
-        const uint32_t a0 = ok0 ? __ldg(x0 + xo) : 0u;
-        const uint32_t a1 = ok1 ? __ldg(x1 + xo) : 0u;
-        const uint32_t a2 = ok0 ? __ldg(x0 + xo + 4) : 0u;
-        const uint32_t a3 = ok1 ? __ldg(x1 + xo + 4) : 0u;
-        const uint32_t a4 = ok0 ? __ldg(x0 + xo + 8) : 0u;
-        const uint32_t a5 = ok1 ? __ldg(x1 + xo + 8) : 0u;
-        const uint32_t a6 = ok0 ? __ldg(x0 + xo + 12) : 0u;
-        const uint32_t a7 = ok1 ? __ldg(x1 + xo + 12) : 0u;
-        mma_bf16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
-        mma_bf16_m16n8k16(acc, a4, a5, a6, a7, b2, b3);
-    };
-
-    const int ng = K >> 5;
-    int gi = 0;
-    for (; gi + UF <= ng; gi += UF) {
-        uint4 cv[UF];
-        uint32_t sv[UF];
+        const uint4* rc[NT];
+        const uint16_t* rs[NT];
 #pragma unroll
-        for (int u = 0; u < UF; ++u) {
-            cv[u] = __ldg(rc + gi + u);
-            sv[u] = __ldg(rs + gi + u);
+        for (int j = 0; j < NT; ++j) {
+            const int n = n_base + j * 8 + g;
+            const size_t er = static_cast<size_t>(e) * N + static_cast<size_t>(n < N ? n : n_base);
+            rc[j] = reinterpret_cast<const uint4*>(codes + er * static_cast<size_t>(K >> 1));
+            rs[j] = reinterpret_cast<const uint16_t*>(scales + er * static_cast<size_t>(K >> 4));
+        }
+
+        MoeM16A A;
+        A.ok0 = g < cnt;
+        A.ok1 = g + 8 < cnt;
+        const int pair0 = A.ok0 ? __ldg(members + first + g) : 0;
+        const int pair1 = A.ok1 ? __ldg(members + first + g + 8) : 0;
+        A.x0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair0 / top_k : pair0) * K);
+        A.x1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair1 / top_k : pair1) * K);
+        const int bsh = 8 * t;
+
+        float acc[NT][4];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+        auto dec = [&](uint32_t w, float sc) -> uint32_t {
+            const uint32_t p = (w >> bsh) & 0xffu;
+            return pack_bf16_pair(__fmul_rn(e2m1_dev(p & 15u), sc), __fmul_rn(e2m1_dev(p >> 4), sc));
+        };
+        auto do_group = [&](int gi, const uint4 (&cv)[NT], const uint32_t (&sv)[NT]) {
+            uint32_t a[8];
+            A.load(gi, t, a);
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const float sc0 = __fmul_rn(e4m3_dev(static_cast<uint8_t>(sv[j] & 0xffu)), outer);
+                const float sc1 = __fmul_rn(e4m3_dev(static_cast<uint8_t>((sv[j] >> 8) & 0xffu)), outer);
+                if (LUT) {
+                    const Lut8 L0 = e2m1_lut(sc0), L1 = e2m1_lut(sc1);
+                    mma_bf16_m16n8k16(acc[j], a[0], a[1], a[2], a[3], e2m1_pair(L0, (cv[j].x >> bsh) & 0xffu),
+                                      e2m1_pair(L0, (cv[j].y >> bsh) & 0xffu));
+                    mma_bf16_m16n8k16(acc[j], a[4], a[5], a[6], a[7], e2m1_pair(L1, (cv[j].z >> bsh) & 0xffu),
+                                      e2m1_pair(L1, (cv[j].w >> bsh) & 0xffu));
+                } else {
+                    mma_bf16_m16n8k16(acc[j], a[0], a[1], a[2], a[3], dec(cv[j].x, sc0), dec(cv[j].y, sc0));
+                    mma_bf16_m16n8k16(acc[j], a[4], a[5], a[6], a[7], dec(cv[j].z, sc1), dec(cv[j].w, sc1));
+                }
+            }
+        };
+
+        const int ng = K >> 5;
+        int gi = 0;
+        for (; gi + UF <= ng; gi += UF) {
+            uint4 cv[UF][NT];
+            uint32_t sv[UF][NT];
+#pragma unroll
+            for (int u = 0; u < UF; ++u) {
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    cv[u][j] = __ldg(rc[j] + gi + u);
+                    sv[u][j] = __ldg(rs[j] + gi + u);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < UF; ++u) do_group(gi + u, cv[u], sv[u]);
+        }
+        for (; gi < ng; ++gi) {
+            uint4 cv[NT];
+            uint32_t sv[NT];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                cv[j] = __ldg(rc[j] + gi);
+                sv[j] = __ldg(rs[j] + gi);
+            }
+            do_group(gi, cv, sv);
         }
 #pragma unroll
-        for (int u = 0; u < UF; ++u) do_group(gi + u, cv[u], sv[u]);
-    }
-    for (; gi < ng; ++gi) do_group(gi, __ldg(rc + gi), __ldg(rs + gi));
-
-    if (W13) {
-        const int M = N >> 1;
-        const int m = n_base / 2 + t;
-        if (m < M) {
-            if (ok0) {
-                const float g_bf = bf_round(acc[0]);
-                const float u_bf = bf_round(acc[1]);
-                const float gv = gate_cap * tanhf(g_bf / gate_cap);
-                const float uv = up_cap * tanhf(u_bf / up_cap);
-                const float sig = 1.0f / (1.0f + expf(-g_bf));
-                out[static_cast<size_t>(pair0) * M + m] = to_bf(gv * sig * uv);
-            }
-            if (ok1) {
-                const float g_bf = bf_round(acc[2]);
-                const float u_bf = bf_round(acc[3]);
-                const float gv = gate_cap * tanhf(g_bf / gate_cap);
-                const float uv = up_cap * tanhf(u_bf / up_cap);
-                const float sig = 1.0f / (1.0f + expf(-g_bf));
-                out[static_cast<size_t>(pair1) * M + m] = to_bf(gv * sig * uv);
-            }
-        }
-    } else {
-        const int c0 = n_base + 2 * t;
-        if (c0 + 1 < N) {
-            if (ok0) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair0) * N + c0) = __floats2bfloat162_rn(acc[0], acc[1]);
-            if (ok1) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair1) * N + c0) = __floats2bfloat162_rn(acc[2], acc[3]);
-        }
-    }
-}
-
-void report_moe_m16_kernel_attrs() {
-    struct K { const char* name; const void* f; };
-    const K ks[] = {
-        {"moe_nvfp4_m16<4,W13>", reinterpret_cast<const void*>(moe_nvfp4_m16_kernel<4, true>)},
-        {"moe_nvfp4_m16<4,W2>", reinterpret_cast<const void*>(moe_nvfp4_m16_kernel<4, false>)},
-        {"moe_nf3_m16<4,W13>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, true>)},
-        {"moe_nf3_m16<4,W2>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, false>)},
-        {"moe_nf3_m16<8,W13>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<8, true>)},
-        {"moe_nf3_m16<8,W2>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<8, false>)},
-    };
-    for (const K& k : ks) {
-        cudaFuncAttributes a{};
-        cudaFuncGetAttributes(&a, k.f);
-        int blocks = 0;
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k.f, 128, 0);
-        std::printf("[MOE-M16-ATTR] %-22s regs=%d local=%zu B smem=%zu B blocks/SM=%d (warps/SM=%d)\n", k.name, a.numRegs,
-                    a.localSizeBytes, a.sharedSizeBytes, blocks, blocks * 4);
-    }
-}
-
-void launch_moe_nvfp4_w13_swiglu_m16(
-    const __nv_bfloat16* x, const int32_t* items, const int32_t* item_count, const int32_t* members,
-    const uint8_t* codes, const uint8_t* scales, const float* amax, const float* outer_den,
-    __nv_bfloat16* act_out, int max_items, int top_k, int M, int K, float gate_cap, float up_cap,
-    cudaStream_t stream) {
-    if (max_items <= 0 || M <= 0 || K <= 0) return;
-    dim3 grid(((2 * M + 7) / 8 + 3) / 4, max_items);
-    if (moe_m16_uf() == 8) {
-        moe_nvfp4_m16_kernel<8, true><<<grid, 128, 0, stream>>>(
-            x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, 2 * M, K, gate_cap, up_cap);
-    } else {
-        moe_nvfp4_m16_kernel<4, true><<<grid, 128, 0, stream>>>(
-            x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, 2 * M, K, gate_cap, up_cap);
-    }
-}
-
-void launch_moe_nvfp4_w2_m16(
-    const __nv_bfloat16* act, const int32_t* items, const int32_t* item_count, const int32_t* members,
-    const uint8_t* codes, const uint8_t* scales, const float* amax, const float* outer_den,
-    __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream) {
-    if (max_items <= 0 || N <= 0 || K <= 0) return;
-    dim3 grid(((N + 7) / 8 + 3) / 4, max_items);
-    if (moe_m16_uf() == 8) {
-        moe_nvfp4_m16_kernel<8, false><<<grid, 128, 0, stream>>>(
-            act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, 1, N, K, 0.0f, 0.0f);
-    } else {
-        moe_nvfp4_m16_kernel<4, false><<<grid, 128, 0, stream>>>(
-            act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, 1, N, K, 0.0f, 0.0f);
+        for (int j = 0; j < NT; ++j)
+            moe_m16_store(acc[j], W13, n_base + 8 * j, N, t, A.ok0, A.ok1, pair0, pair1, gate_cap, up_cap, out);
     }
 }
 
 // Grouped NF3_G32 MoE for joint verify (items <= 16 rows): same structure as moe_nvfp4_m16_kernel; fragments and
 // mma sequence match the NF3 prefill kernels for mt = 0, so outputs are bit-identical to them.
-template <int UF, bool W13>
+template <int UF, bool W13, int NT, bool LUT>
 __global__ void __launch_bounds__(128) moe_nf3_m16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ items,
@@ -5175,108 +5250,203 @@ __global__ void __launch_bounds__(128) moe_nf3_m16_kernel(
     const float* __restrict__ outer_arr,
     __nv_bfloat16* __restrict__ out,
     int top_k, int N, int K, float gate_cap, float up_cap) {
-    const int it = static_cast<int>(blockIdx.y);
-    if (it >= __ldg(item_count)) return;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int n_base = (static_cast<int>(blockIdx.x) * 4 + warp) * 8;
+    const int n_base = (static_cast<int>(blockIdx.x) * 4 + warp) * 8 * NT;
     if (n_base >= N) return;
+    const int n_items = __ldg(item_count);
+    for (int it = static_cast<int>(blockIdx.y); it < n_items; it += static_cast<int>(gridDim.y)) {
+        const int e = __ldg(items + 3 * it + 0);
+        const int first = __ldg(items + 3 * it + 1);
+        const int cnt = __ldg(items + 3 * it + 2);
+        const float outer = __ldg(outer_arr + e);
 
-    const int e = __ldg(items + 3 * it + 0);
-    const int first = __ldg(items + 3 * it + 1);
-    const int cnt = __ldg(items + 3 * it + 2);
-    const float outer = __ldg(outer_arr + e);
+        const size_t gpr = static_cast<size_t>(K >> 5);
+        const uint2* rl[NT];
+        const uint32_t* rh[NT];
+        const uint8_t* rsc[NT];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int n = n_base + j * 8 + g;
+            const size_t er = static_cast<size_t>(e) * N + static_cast<size_t>(n < N ? n : n_base);
+            rl[j] = reinterpret_cast<const uint2*>(lo2 + er * gpr * 2);
+            rh[j] = hi1 + er * gpr;
+            rsc[j] = scales + er * gpr;
+        }
 
-    const int n = n_base + g;
-    const size_t gpr = static_cast<size_t>(K >> 5);
-    const size_t er = static_cast<size_t>(e) * N + static_cast<size_t>(n < N ? n : n_base);
-    const uint2* rl = reinterpret_cast<const uint2*>(lo2 + er * gpr * 2);
-    const uint32_t* rh = hi1 + er * gpr;
-    const uint8_t* rs = scales + er * gpr;
+        MoeM16A A;
+        A.ok0 = g < cnt;
+        A.ok1 = g + 8 < cnt;
+        const int pair0 = A.ok0 ? __ldg(members + first + g) : 0;
+        const int pair1 = A.ok1 ? __ldg(members + first + g + 8) : 0;
+        A.x0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair0 / top_k : pair0) * K);
+        A.x1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair1 / top_k : pair1) * K);
 
-    const bool ok0 = g < cnt;
-    const bool ok1 = g + 8 < cnt;
-    const int pair0 = ok0 ? __ldg(members + first + g) : 0;
-    const int pair1 = ok1 ? __ldg(members + first + g + 8) : 0;
-    const int row0 = W13 ? pair0 / top_k : pair0;
-    const int row1 = W13 ? pair1 / top_k : pair1;
-    const uint32_t* x0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(row0) * K);
-    const uint32_t* x1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(row1) * K);
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    auto do_group = [&](int gi, const uint2& lv, uint32_t hi, uint32_t scb) {
-        const float sc = __fmul_rn(e4m3_dev(scb), outer);
-        auto dec_lo = [&](int i) -> float {
-            const uint32_t q = ((lv.x >> (2 * i)) & 3u) | (((hi >> i) & 1u) << 2);
-            return __fmul_rn(nf3_decode_reg(q), sc);
+        float acc[NT][4];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+        auto do_group = [&](int gi, const uint2 (&lv)[NT], const uint32_t (&hv)[NT], const uint32_t (&sv)[NT]) {
+            uint32_t a[8];
+            A.load(gi, t, a);
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const float sc = __fmul_rn(e4m3_dev(sv[j]), outer);
+                const uint32_t lx = lv[j].x, ly = lv[j].y, hi = hv[j];
+                auto dec_lo = [&](int i) -> float {
+                    const uint32_t q = ((lx >> (2 * i)) & 3u) | (((hi >> i) & 1u) << 2);
+                    return __fmul_rn(nf3_decode_reg(q), sc);
+                };
+                auto dec_hi = [&](int i) -> float {
+                    const uint32_t q = ((ly >> (2 * i)) & 3u) | (((hi >> (16 + i)) & 1u) << 2);
+                    return __fmul_rn(nf3_decode_reg(q), sc);
+                };
+                uint32_t b0, b1, b2, b3;
+                if (LUT) {
+                    const Lut8 L = nf3_lut(sc);
+                    const uint32_t xx = lx >> (4 * t), yy = ly >> (4 * t), hh = hi >> (2 * t);
+                    b0 = L.pair(nf3_sel(xx, hh));
+                    b1 = L.pair(nf3_sel(xx >> 16, hh >> 8));
+                    b2 = L.pair(nf3_sel(yy, hh >> 16));
+                    b3 = L.pair(nf3_sel(yy >> 16, hh >> 24));
+                } else {
+                    b0 = pack_bf16_pair(dec_lo(2 * t), dec_lo(2 * t + 1));
+                    b1 = pack_bf16_pair(dec_lo(2 * t + 8), dec_lo(2 * t + 9));
+                    b2 = pack_bf16_pair(dec_hi(2 * t), dec_hi(2 * t + 1));
+                    b3 = pack_bf16_pair(dec_hi(2 * t + 8), dec_hi(2 * t + 9));
+                }
+                mma_bf16_m16n8k16(acc[j], a[0], a[1], a[2], a[3], b0, b1);
+                mma_bf16_m16n8k16(acc[j], a[4], a[5], a[6], a[7], b2, b3);
+            }
         };
-        auto dec_hi = [&](int i) -> float {
-            const uint32_t q = ((lv.y >> (2 * i)) & 3u) | (((hi >> (16 + i)) & 1u) << 2);
-            return __fmul_rn(nf3_decode_reg(q), sc);
-        };
-        const uint32_t b0 = pack_bf16_pair(dec_lo(2 * t), dec_lo(2 * t + 1));
-        const uint32_t b1 = pack_bf16_pair(dec_lo(2 * t + 8), dec_lo(2 * t + 9));
-        const uint32_t b2 = pack_bf16_pair(dec_hi(2 * t), dec_hi(2 * t + 1));
-        const uint32_t b3 = pack_bf16_pair(dec_hi(2 * t + 8), dec_hi(2 * t + 9));
-        const int xo = gi * 16 + t;
-        const uint32_t a0 = ok0 ? __ldg(x0 + xo) : 0u;
-        const uint32_t a1 = ok1 ? __ldg(x1 + xo) : 0u;
-        const uint32_t a2 = ok0 ? __ldg(x0 + xo + 4) : 0u;
-        const uint32_t a3 = ok1 ? __ldg(x1 + xo + 4) : 0u;
-        const uint32_t a4 = ok0 ? __ldg(x0 + xo + 8) : 0u;
-        const uint32_t a5 = ok1 ? __ldg(x1 + xo + 8) : 0u;
-        const uint32_t a6 = ok0 ? __ldg(x0 + xo + 12) : 0u;
-        const uint32_t a7 = ok1 ? __ldg(x1 + xo + 12) : 0u;
-        mma_bf16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
-        mma_bf16_m16n8k16(acc, a4, a5, a6, a7, b2, b3);
+
+        const int ng = K >> 5;
+        int gi = 0;
+        for (; gi + UF <= ng; gi += UF) {
+            uint2 lv[UF][NT];
+            uint32_t hv[UF][NT], sv[UF][NT];
+#pragma unroll
+            for (int u = 0; u < UF; ++u) {
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    lv[u][j] = __ldg(rl[j] + gi + u);
+                    hv[u][j] = __ldg(rh[j] + gi + u);
+                    sv[u][j] = __ldg(rsc[j] + gi + u);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < UF; ++u) do_group(gi + u, lv[u], hv[u], sv[u]);
+        }
+        for (; gi < ng; ++gi) {
+            uint2 lv[NT];
+            uint32_t hv[NT], sv[NT];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                lv[j] = __ldg(rl[j] + gi);
+                hv[j] = __ldg(rh[j] + gi);
+                sv[j] = __ldg(rsc[j] + gi);
+            }
+            do_group(gi, lv, hv, sv);
+        }
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+            moe_m16_store(acc[j], W13, n_base + 8 * j, N, t, A.ok0, A.ok1, pair0, pair1, gate_cap, up_cap, out);
+    }
+}
+
+template <bool W13, int UF, int NT>
+static void moe_nvfp4_m16_launch(bool lut, dim3 grid, cudaStream_t stream, const __nv_bfloat16* x, const int32_t* items,
+                                 const int32_t* item_count, const int32_t* members, const uint8_t* codes,
+                                 const uint8_t* scales, const float* amax, const float* outer_den,
+                                 __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
+    if (lut)
+        moe_nvfp4_m16_kernel<UF, W13, NT, true><<<grid, 128, 0, stream>>>(x, items, item_count, members, codes, scales, amax,
+                                                               outer_den, out, top_k, N, K, gc, uc);
+    else
+        moe_nvfp4_m16_kernel<UF, W13, NT, false><<<grid, 128, 0, stream>>>(x, items, item_count, members, codes, scales, amax,
+                                                               outer_den, out, top_k, N, K, gc, uc);
+}
+
+template <bool W13>
+static void moe_nvfp4_m16_dispatch(int max_items, cudaStream_t stream, const __nv_bfloat16* x, const int32_t* items,
+                                   const int32_t* item_count, const int32_t* members, const uint8_t* codes,
+                                   const uint8_t* scales, const float* amax, const float* outer_den,
+                                   __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
+    const int nt = moe_m16_nt(), uf = moe_m16_uf();
+    const bool lut = moe_m16_lut() != 0;
+    dim3 grid(((N + 7) / 8 + 4 * nt - 1) / (4 * nt), moe_m16_grid_y(max_items));
+    if (nt == 2 && uf == 8) moe_nvfp4_m16_launch<W13, 8, 2>(lut, grid, stream, x, items, item_count, members, codes, scales, amax, outer_den, out, top_k, N, K, gc, uc);
+    else if (nt == 2) moe_nvfp4_m16_launch<W13, 4, 2>(lut, grid, stream, x, items, item_count, members, codes, scales, amax, outer_den, out, top_k, N, K, gc, uc);
+    else if (uf == 8) moe_nvfp4_m16_launch<W13, 8, 1>(lut, grid, stream, x, items, item_count, members, codes, scales, amax, outer_den, out, top_k, N, K, gc, uc);
+    else moe_nvfp4_m16_launch<W13, 4, 1>(lut, grid, stream, x, items, item_count, members, codes, scales, amax, outer_den, out, top_k, N, K, gc, uc);
+}
+
+template <bool W13, int UF, int NT>
+static void moe_nf3_m16_launch(bool lut, dim3 grid, cudaStream_t stream, const __nv_bfloat16* x, const int32_t* items,
+                               const int32_t* item_count, const int32_t* members, const uint32_t* lo2,
+                               const uint32_t* hi1, const uint8_t* scales, const float* outer,
+                               __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
+    if (lut)
+        moe_nf3_m16_kernel<UF, W13, NT, true><<<grid, 128, 0, stream>>>(x, items, item_count, members, lo2, hi1, scales, outer,
+                                                             out, top_k, N, K, gc, uc);
+    else
+        moe_nf3_m16_kernel<UF, W13, NT, false><<<grid, 128, 0, stream>>>(x, items, item_count, members, lo2, hi1, scales, outer,
+                                                             out, top_k, N, K, gc, uc);
+}
+
+template <bool W13>
+static void moe_nf3_m16_dispatch(int max_items, cudaStream_t stream, const __nv_bfloat16* x, const int32_t* items,
+                                 const int32_t* item_count, const int32_t* members, const uint32_t* lo2,
+                                 const uint32_t* hi1, const uint8_t* scales, const float* outer,
+                                 __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
+    const int nt = moe_m16_nt(), uf = moe_m16_uf();
+    const bool lut = moe_m16_lut() != 0;
+    dim3 grid(((N + 7) / 8 + 4 * nt - 1) / (4 * nt), moe_m16_grid_y(max_items));
+    if (nt == 2 && uf == 8) moe_nf3_m16_launch<W13, 8, 2>(lut, grid, stream, x, items, item_count, members, lo2, hi1, scales, outer, out, top_k, N, K, gc, uc);
+    else if (nt == 2) moe_nf3_m16_launch<W13, 4, 2>(lut, grid, stream, x, items, item_count, members, lo2, hi1, scales, outer, out, top_k, N, K, gc, uc);
+    else if (uf == 8) moe_nf3_m16_launch<W13, 8, 1>(lut, grid, stream, x, items, item_count, members, lo2, hi1, scales, outer, out, top_k, N, K, gc, uc);
+    else moe_nf3_m16_launch<W13, 4, 1>(lut, grid, stream, x, items, item_count, members, lo2, hi1, scales, outer, out, top_k, N, K, gc, uc);
+}
+
+void report_moe_m16_kernel_attrs() {
+    struct Kd { const char* name; const void* f; };
+    const Kd ks[] = {
+        {"nvfp4_m16<UF4,W13,NT1,LUT>", reinterpret_cast<const void*>(moe_nvfp4_m16_kernel<4, true, 1, true>)},
+        {"nvfp4_m16<UF4,W2,NT1,LUT>", reinterpret_cast<const void*>(moe_nvfp4_m16_kernel<4, false, 1, true>)},
+        {"nvfp4_m16<UF4,W13,NT1>", reinterpret_cast<const void*>(moe_nvfp4_m16_kernel<4, true, 1, false>)},
+        {"nf3_m16<UF4,W13,NT1,LUT>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, true, 1, true>)},
+        {"nf3_m16<UF4,W2,NT1,LUT>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, false, 1, true>)},
+        {"nf3_m16<UF4,W13,NT1>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, true, 1, false>)},
+        {"nf3_m16<UF8,W13,NT1,LUT>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<8, true, 1, true>)},
     };
-
-    const int ng = K >> 5;
-    int gi = 0;
-    for (; gi + UF <= ng; gi += UF) {
-        uint2 lv[UF];
-        uint32_t hv[UF], sv[UF];
-#pragma unroll
-        for (int u = 0; u < UF; ++u) {
-            lv[u] = __ldg(rl + gi + u);
-            hv[u] = __ldg(rh + gi + u);
-            sv[u] = __ldg(rs + gi + u);
-        }
-#pragma unroll
-        for (int u = 0; u < UF; ++u) do_group(gi + u, lv[u], hv[u], sv[u]);
+    for (const Kd& k : ks) {
+        cudaFuncAttributes a{};
+        cudaFuncGetAttributes(&a, k.f);
+        int blocks = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k.f, 128, 0);
+        std::printf("[MOE-M16-ATTR] %-28s regs=%d local=%zu B blocks/SM=%d (warps/SM=%d)\n", k.name, a.numRegs,
+                    a.localSizeBytes, blocks, blocks * 4);
     }
-    for (; gi < ng; ++gi) do_group(gi, __ldg(rl + gi), __ldg(rh + gi), __ldg(rs + gi));
+}
 
-    if (W13) {
-        const int M = N >> 1;
-        const int m = n_base / 2 + t;
-        if (m < M) {
-            if (ok0) {
-                const float g_bf = bf_round(acc[0]);
-                const float u_bf = bf_round(acc[1]);
-                const float gv = gate_cap * tanhf(g_bf / gate_cap);
-                const float uv = up_cap * tanhf(u_bf / up_cap);
-                const float sig = 1.0f / (1.0f + expf(-g_bf));
-                out[static_cast<size_t>(pair0) * M + m] = to_bf(gv * sig * uv);
-            }
-            if (ok1) {
-                const float g_bf = bf_round(acc[2]);
-                const float u_bf = bf_round(acc[3]);
-                const float gv = gate_cap * tanhf(g_bf / gate_cap);
-                const float uv = up_cap * tanhf(u_bf / up_cap);
-                const float sig = 1.0f / (1.0f + expf(-g_bf));
-                out[static_cast<size_t>(pair1) * M + m] = to_bf(gv * sig * uv);
-            }
-        }
-    } else {
-        const int c0 = n_base + 2 * t;
-        if (c0 + 1 < N) {
-            if (ok0) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair0) * N + c0) = __floats2bfloat162_rn(acc[0], acc[1]);
-            if (ok1) *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(pair1) * N + c0) = __floats2bfloat162_rn(acc[2], acc[3]);
-        }
-    }
+void launch_moe_nvfp4_w13_swiglu_m16(
+    const __nv_bfloat16* x, const int32_t* items, const int32_t* item_count, const int32_t* members,
+    const uint8_t* codes, const uint8_t* scales, const float* amax, const float* outer_den,
+    __nv_bfloat16* act_out, int max_items, int top_k, int M, int K, float gate_cap, float up_cap,
+    cudaStream_t stream) {
+    if (max_items <= 0 || M <= 0 || K <= 0) return;
+    moe_nvfp4_m16_dispatch<true>(max_items, stream, x, items, item_count, members, codes, scales, amax, outer_den,
+                                 act_out, top_k, 2 * M, K, gate_cap, up_cap);
+}
+
+void launch_moe_nvfp4_w2_m16(
+    const __nv_bfloat16* act, const int32_t* items, const int32_t* item_count, const int32_t* members,
+    const uint8_t* codes, const uint8_t* scales, const float* amax, const float* outer_den,
+    __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream) {
+    if (max_items <= 0 || N <= 0 || K <= 0) return;
+    moe_nvfp4_m16_dispatch<false>(max_items, stream, act, items, item_count, members, codes, scales, amax, outer_den,
+                                  scratch_w2, 1, N, K, 0.0f, 0.0f);
 }
 
 void launch_moe_nf3_w13_swiglu_m16(
@@ -5285,14 +5455,8 @@ void launch_moe_nf3_w13_swiglu_m16(
     __nv_bfloat16* act_out, int max_items, int top_k, int M, int K, float gate_cap, float up_cap,
     cudaStream_t stream) {
     if (max_items <= 0 || M <= 0 || K <= 0) return;
-    dim3 grid(((2 * M + 7) / 8 + 3) / 4, max_items);
-    if (moe_m16_uf() == 8) {
-        moe_nf3_m16_kernel<8, true><<<grid, 128, 0, stream>>>(
-            x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, 2 * M, K, gate_cap, up_cap);
-    } else {
-        moe_nf3_m16_kernel<4, true><<<grid, 128, 0, stream>>>(
-            x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, 2 * M, K, gate_cap, up_cap);
-    }
+    moe_nf3_m16_dispatch<true>(max_items, stream, x, items, item_count, members, lo2, hi1, scales, outer, act_out,
+                               top_k, 2 * M, K, gate_cap, up_cap);
 }
 
 void launch_moe_nf3_w2_m16(
@@ -5300,14 +5464,8 @@ void launch_moe_nf3_w2_m16(
     const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales, const float* outer,
     __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream) {
     if (max_items <= 0 || N <= 0 || K <= 0) return;
-    dim3 grid(((N + 7) / 8 + 3) / 4, max_items);
-    if (moe_m16_uf() == 8) {
-        moe_nf3_m16_kernel<8, false><<<grid, 128, 0, stream>>>(
-            act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, 1, N, K, 0.0f, 0.0f);
-    } else {
-        moe_nf3_m16_kernel<4, false><<<grid, 128, 0, stream>>>(
-            act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, 1, N, K, 0.0f, 0.0f);
-    }
+    moe_nf3_m16_dispatch<false>(max_items, stream, act, items, item_count, members, lo2, hi1, scales, outer,
+                                scratch_w2, 1, N, K, 0.0f, 0.0f);
 }
 
 void launch_moe_nvfp4_w13_swiglu_prefill(
