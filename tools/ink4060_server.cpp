@@ -182,6 +182,8 @@ int main(int argc, char** argv) {
     size_t headroom_mib = 512;
     int resident_slots = 4;          // 4 dedicated resident slots for 4-way joint speculative batching!
     bool use_k4v4 = true;            // v1.0 golden default: k4v4 AUTO-VRAM (~155K 0-spill on 16GB!)
+    bool kv_global_k3v3 = false;     // --kv-quant k4v4-g3: global paged KV k3v3 + E4M3 scales, local k4v4
+    int dspark_kv_window = 0;        // --dspark-kv-window N: DSpark layer-1 KV sliding window (0 = full context)
     bool enable_dspark = true;
     bool use_graph = true;
     bool use_l2 = true;
@@ -204,7 +206,11 @@ int main(int argc, char** argv) {
         else if (a == "--kv-mib") explicit_kv_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--kv-quant") {
             std::string q = next_val();
-            use_k4v4 = (q == "k4v4" || q == "4" || q == "q4");
+            kv_global_k3v3 = (q == "k4v4-g3" || q == "k8v4-g3");
+            use_k4v4 = (q == "k4v4" || q == "4" || q == "q4" || q == "k4v4-g3");
+        } else if (a == "--dspark-kv-window") {
+            dspark_kv_window = std::max(0, std::atoi(next_val().c_str()));
+            if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 2048);
         } else if (a == "--host-kv-mib") host_kv_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--max-gpu-weights-mib") max_gpu_weights_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--ram-cache-mib") {
@@ -267,7 +273,7 @@ int main(int argc, char** argv) {
         resident_slots = scfg.max_active_requests;
     }
     scfg.config_path = config_path;
-    scfg.kv_quant_label = use_k4v4 ? "k4v4" : "k8v4";
+    scfg.kv_quant_label = KvLayout::from_config(InklingConfig{}, use_k4v4, kv_global_k3v3).label();
 
     if (model_path.empty()) {
         model_path = auto_discover_model(app_dir);
@@ -368,12 +374,14 @@ int main(int argc, char** argv) {
 
     const AutoContextBudget budget = compute_auto_context_budget(
         cfg, use_dspark, resident_slots, scfg.prefill_chunk_tokens,
-        explicit_max_ctx, explicit_kv_mib, headroom_mib, use_k4v4, host_kv_mib);
+        explicit_max_ctx, explicit_kv_mib, headroom_mib, use_k4v4, host_kv_mib,
+        kv_global_k3v3, dspark_kv_window, std::max(4, scfg.max_active_requests) + 1);
     scfg.max_total_context_tokens = budget.max_total_context_tokens;
 
     std::printf("[AUTO-CTX] Mode=%s | KV=%s | Free VRAM after weights=%.1f / %.1f MiB | Reserved=%.1f MiB\n",
                 (explicit_max_ctx == 0 && explicit_kv_mib == 0) ? "AUTO-VRAM" : "EXPLICIT-CAPPED",
-                use_k4v4 ? "k4v4 (9.0 KiB/tok)" : "k8v4 (13.0 KiB/tok)",
+                kv_global_k3v3 ? (use_k4v4 ? "k4v4-g3 (global 6.5 KiB/tok)" : "k8v4-g3 (global 6.5 KiB/tok)")
+                               : (use_k4v4 ? "k4v4 (9.0 KiB/tok)" : "k8v4 (13.0 KiB/tok)"),
                 budget.free_vram_before_pool_bytes / (1024.0 * 1024.0),
                 budget.total_vram_bytes / (1024.0 * 1024.0),
                 budget.reserved_headroom_bytes / (1024.0 * 1024.0));
@@ -394,7 +402,7 @@ int main(int argc, char** argv) {
                 ram_budget.budget_bytes / (1024.0 * 1024.0 * 1024.0),
                 ram_budget.clamped_by_avail ? " [clamped to preserve OS headroom]" : "");
 
-    KvLayout layout = KvLayout::from_config(cfg, use_k4v4);
+    KvLayout layout = KvLayout::from_config(cfg, use_k4v4, kv_global_k3v3);
     DynamicKvPool pool(layout, budget.target_kv_vram_bytes, static_cast<size_t>(resident_slots), cuda_be, budget.host_kv_bytes);
     PrefixCache pcache(pool, ram_budget.budget_bytes);
 
@@ -462,6 +470,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<DSparkDrafter> drafter;
     if (use_dspark) {
         drafter = std::make_unique<DSparkDrafter>();
+        drafter->set_global_window(dspark_kv_window, std::max(4, scfg.max_active_requests) + 1);
         auto td0 = std::chrono::steady_clock::now();
         if (!drafter->init(weights, cuda_be, budget.max_total_context_tokens,
                            scfg.prefill_chunk_tokens, resident_slots, &err)) {

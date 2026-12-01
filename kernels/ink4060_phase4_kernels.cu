@@ -1584,7 +1584,7 @@ __device__ __forceinline__ void dequant_kv4_lane(
     const uint8_t* tok_ptr, int kvh, int lane, int g_idx, int kv_heads, int k4v4,
     float& k0, float& k1, float& k2, float& k3,
     float& v0, float& v1, float& v2, float& v3) {
-    if (k4v4) {
+    if (k4v4 & 1) {
         const size_t k_scales_off = static_cast<size_t>(kv_heads) * 64;
         const size_t v_codes_off = static_cast<size_t>(kv_heads) * 72;
         const size_t v_scales_off = static_cast<size_t>(kv_heads) * 136;
@@ -1621,15 +1621,232 @@ __device__ __forceinline__ void dequant_kv4_lane(
     }
 }
 
+// ---- Global k3v3 (kv code bit 1): 3-bit K/V codes + E4M3 group-32 scales, 104 B per head per token ----
+// Token layout (H = kv_heads): [K lo2 H*32][K hi1 H*16][V lo2 H*32][V hi1 H*16][K sc H*4][V sc H*4].
+// Lane l owns dims 4l..4l+3: lo2 byte l (2 bits per dim), hi1 nibble (l & 1) of byte l/2.
+// Code c in 0..7 decodes to (c - 3.5) * scale (8 symmetric levels); scale = amax / 3.5 rounded UP to E4M3.
+__device__ __forceinline__ size_t kv_tok_bytes(int code, bool is_global, int kv_heads) {
+    if (is_global && (code & 2)) return static_cast<size_t>(kv_heads) * 104;
+    return static_cast<size_t>(kv_heads) * ((code & 1) ? 144 : 208);
+}
+
+// Randomized Hadamard rotation of one 128-dim head held as 4 dims per lane (lane l owns dims 4l..4l+3).
+// Forward: x -> H (D x); inverse: y -> D (H y). H = normalized Walsh-Hadamard (self-inverse), D = fixed +-1 signs.
+// Spreads per-channel outliers over all dims before 3-bit quantization. Needs all 32 lanes active.
+__device__ __forceinline__ float kv_rot_sign(int d) {
+    return ((static_cast<uint32_t>(d) * 0x9E3779B1u) & 0x80000000u) ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ void wht128_lane(float& a0, float& a1, float& a2, float& a3, int lane) {
+    const float s0 = a0 + a1, d0 = a0 - a1, s1 = a2 + a3, d1 = a2 - a3;
+    a0 = s0 + s1; a1 = d0 + d1; a2 = s0 - s1; a3 = d0 - d1;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const float p0 = __shfl_xor_sync(0xffffffffu, a0, m);
+        const float p1 = __shfl_xor_sync(0xffffffffu, a1, m);
+        const float p2 = __shfl_xor_sync(0xffffffffu, a2, m);
+        const float p3 = __shfl_xor_sync(0xffffffffu, a3, m);
+        const bool hi = (lane & m) != 0;
+        a0 = hi ? (p0 - a0) : (a0 + p0);
+        a1 = hi ? (p1 - a1) : (a1 + p1);
+        a2 = hi ? (p2 - a2) : (a2 + p2);
+        a3 = hi ? (p3 - a3) : (a3 + p3);
+    }
+    const float r = 0.08838834764831845f;  // 1 / sqrt(128)
+    a0 *= r; a1 *= r; a2 *= r; a3 *= r;
+}
+
+__device__ __forceinline__ void kv_rotate_fwd(float* x, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) x[i] *= kv_rot_sign(lane * 4 + i);
+    wht128_lane(x[0], x[1], x[2], x[3], lane);
+}
+
+__device__ __forceinline__ void kv_rotate_inv(float& a0, float& a1, float& a2, float& a3, int lane) {
+    wht128_lane(a0, a1, a2, a3, lane);
+    a0 *= kv_rot_sign(lane * 4 + 0);
+    a1 *= kv_rot_sign(lane * 4 + 1);
+    a2 *= kv_rot_sign(lane * 4 + 2);
+    a3 *= kv_rot_sign(lane * 4 + 3);
+}
+
+// Inverse rotation of the m16n8k16 output fragments of one warp (rows g and g + 8):
+// acc[n][2i + e] holds dim d = 8n + 2t + e of row i (t = lane & 3). Local bits (e, n) in registers,
+// bits of t across the lane quad. Must be called by all 32 lanes.
+__device__ __forceinline__ void tc_rows_rotate_inv(float (&acc)[16][4], int lane) {
+    const int t = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float v[32];
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            v[2 * n] = acc[n][2 * i];
+            v[2 * n + 1] = acc[n][2 * i + 1];
+        }
+#pragma unroll
+        for (int h = 1; h < 32; h <<= 1) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                if ((j & h) == 0) {
+                    const float a = v[j], b = v[j + h];
+                    v[j] = a + b;
+                    v[j + h] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 1; m <= 2; m <<= 1) {
+            const bool hi = (lane & m) != 0;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float p = __shfl_xor_sync(0xffffffffu, v[j], m);
+                v[j] = hi ? (p - v[j]) : (v[j] + p);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                acc[n][2 * i + e] = v[2 * n + e] * 0.08838834764831845f * kv_rot_sign(8 * n + 2 * t + e);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float e4m3_pos_decode(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u;
+    const uint32_t m = b & 7u;
+    return e ? __int_as_float(static_cast<int>(((e + 120u) << 23) | (m << 20)))
+             : static_cast<float>(m) * 0.001953125f;
+}
+
+// Smallest positive E4M3 code whose value is >= x (so x / scale never exceeds the top level).
+__device__ __forceinline__ uint32_t e4m3_pos_encode_up(float x) {
+    if (!(x > 0.0f)) return 0u;
+    if (x <= 0.013671875f) {  // subnormal range: m * 2^-9, m = 1..7
+        const float m = ceilf(x * 512.0f);
+        return (m >= 8.0f) ? 8u : static_cast<uint32_t>(m);
+    }
+    int ex = 0;
+    const float f = frexpf(x, &ex);           // x = f * 2^ex, f in [0.5, 1)
+    int e = ex - 1;                            // x = (2f) * 2^e
+    int m = static_cast<int>(ceilf((2.0f * f - 1.0f) * 8.0f));
+    if (m >= 8) { m = 0; e += 1; }
+    int eb = e + 7;
+    if (eb < 1) { eb = 1; m = 0; }
+    if (eb > 15 || (eb == 15 && m > 6)) return 0x7Eu;  // max finite 448
+    return (static_cast<uint32_t>(eb) << 3) | static_cast<uint32_t>(m);
+}
+
+__device__ __forceinline__ void quant3_store(float x0, float x1, float x2, float x3, float amax,
+                                             uint8_t* lo_dst, uint8_t* hi_dst, uint8_t* sc_dst, int lane) {
+    const uint32_t sc_code = e4m3_pos_encode_up(amax * (1.0f / 3.5f));
+    const float sc = e4m3_pos_decode(sc_code);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const int c0 = max(0, min(7, __float2int_rn(x0 * inv + 3.5f)));
+    const int c1 = max(0, min(7, __float2int_rn(x1 * inv + 3.5f)));
+    const int c2 = max(0, min(7, __float2int_rn(x2 * inv + 3.5f)));
+    const int c3 = max(0, min(7, __float2int_rn(x3 * inv + 3.5f)));
+    lo_dst[lane] = static_cast<uint8_t>((c0 & 3) | ((c1 & 3) << 2) | ((c2 & 3) << 4) | ((c3 & 3) << 6));
+    const uint32_t hi = static_cast<uint32_t>((c0 >> 2) | ((c1 >> 2) << 1) | ((c2 >> 2) << 2) | ((c3 >> 2) << 3));
+    const uint32_t hi_odd = __shfl_xor_sync(0xffffffffu, hi, 1);
+    if ((lane & 1) == 0) hi_dst[lane >> 1] = static_cast<uint8_t>(hi | (hi_odd << 4));
+    if ((lane & 7) == 0) sc_dst[lane >> 3] = static_cast<uint8_t>(sc_code);
+}
+
+__device__ __forceinline__ void write_k3v3_token_head(
+    const __nv_bfloat16* k_raw_row,
+    const __nv_bfloat16* v_raw_row,
+    uint8_t* tok_ptr,
+    int h, int kv_heads, float qk_clip, float eps) {
+    const int lane = threadIdx.x;
+    const size_t H = static_cast<size_t>(kv_heads);
+
+    float kv[4];
+    float k_ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        kv[i] = bf_f(k_raw_row[h * 128 + lane * 4 + i]);
+        k_ss = __fmaf_rn(kv[i], kv[i], k_ss);
+    }
+    const float k_norm = sqrtf(warp_sum(k_ss));
+    const float k_fac = fminf(qk_clip / (k_norm + 1e-6f), 1.0f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) kv[i] *= k_fac;
+    kv_rotate_fwd(kv, lane);
+    float k_amax = fmaxf(fmaxf(fabsf(kv[0]), fabsf(kv[1])), fmaxf(fabsf(kv[2]), fabsf(kv[3])));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) k_amax = fmaxf(k_amax, __shfl_xor_sync(0xffffffffu, k_amax, o));
+    quant3_store(kv[0], kv[1], kv[2], kv[3], k_amax,
+                 tok_ptr + h * 32, tok_ptr + H * 32 + h * 16, tok_ptr + H * 96 + h * 4, lane);
+
+    float vv[4];
+    float v_ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        vv[i] = bf_f(v_raw_row[h * 128 + lane * 4 + i]);
+        v_ss = __fmaf_rn(vv[i], vv[i], v_ss);
+    }
+    const float v_r = rsqrtf(warp_sum(v_ss) * (1.0f / 128.0f) + eps);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vv[i] *= v_r;
+    kv_rotate_fwd(vv, lane);
+    float v_amax = fmaxf(fmaxf(fabsf(vv[0]), fabsf(vv[1])), fmaxf(fabsf(vv[2]), fabsf(vv[3])));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v_amax = fmaxf(v_amax, __shfl_xor_sync(0xffffffffu, v_amax, o));
+    quant3_store(vv[0], vv[1], vv[2], vv[3], v_amax,
+                 tok_ptr + H * 48 + h * 32, tok_ptr + H * 80 + h * 16, tok_ptr + H * 100 + h * 4, lane);
+}
+
+// ROT_DOMAIN = true: return K/V in the rotated domain (the caller rotates q and un-rotates the output once,
+// which is exact in math because the rotation is orthogonal); false: un-rotate every key here.
+template <bool ROT_DOMAIN>
+__device__ __forceinline__ void dequant_k3v3_lane(
+    const uint8_t* tok_ptr, int kvh, int lane, int g_idx, int kv_heads,
+    float& k0, float& k1, float& k2, float& k3,
+    float& v0, float& v1, float& v2, float& v3) {
+    const size_t H = static_cast<size_t>(kv_heads);
+    const float k_sc = e4m3_pos_decode(__ldg(tok_ptr + H * 96 + kvh * 4 + g_idx));
+    const uint32_t k_lo = __ldg(tok_ptr + kvh * 32 + lane);
+    const uint32_t k_hi = (static_cast<uint32_t>(__ldg(tok_ptr + H * 32 + kvh * 16 + (lane >> 1))) >> ((lane & 1) * 4)) & 0xfu;
+    k0 = (static_cast<float>((k_lo & 3u) | ((k_hi & 1u) << 2)) - 3.5f) * k_sc;
+    k1 = (static_cast<float>(((k_lo >> 2) & 3u) | (((k_hi >> 1) & 1u) << 2)) - 3.5f) * k_sc;
+    k2 = (static_cast<float>(((k_lo >> 4) & 3u) | (((k_hi >> 2) & 1u) << 2)) - 3.5f) * k_sc;
+    k3 = (static_cast<float>(((k_lo >> 6) & 3u) | (((k_hi >> 3) & 1u) << 2)) - 3.5f) * k_sc;
+    const float v_sc = e4m3_pos_decode(__ldg(tok_ptr + H * 100 + kvh * 4 + g_idx));
+    const uint32_t v_lo = __ldg(tok_ptr + H * 48 + kvh * 32 + lane);
+    const uint32_t v_hi = (static_cast<uint32_t>(__ldg(tok_ptr + H * 80 + kvh * 16 + (lane >> 1))) >> ((lane & 1) * 4)) & 0xfu;
+    v0 = (static_cast<float>((v_lo & 3u) | ((v_hi & 1u) << 2)) - 3.5f) * v_sc;
+    v1 = (static_cast<float>(((v_lo >> 2) & 3u) | (((v_hi >> 1) & 1u) << 2)) - 3.5f) * v_sc;
+    v2 = (static_cast<float>(((v_lo >> 4) & 3u) | (((v_hi >> 2) & 1u) << 2)) - 3.5f) * v_sc;
+    v3 = (static_cast<float>(((v_lo >> 6) & 3u) | (((v_hi >> 3) & 1u) << 2)) - 3.5f) * v_sc;
+    if (!ROT_DOMAIN) {
+        kv_rotate_inv(k0, k1, k2, k3, lane);
+        kv_rotate_inv(v0, v1, v2, v3, lane);
+    }
+}
+
+template <bool IS_GLOBAL, bool ROT_DOMAIN = false>
+__device__ __forceinline__ void dequant_kv_any(
+    const uint8_t* tok_ptr, int kvh, int lane, int g_idx, int kv_heads, int code,
+    float& k0, float& k1, float& k2, float& k3,
+    float& v0, float& v1, float& v2, float& v3) {
+    if (IS_GLOBAL && (code & 2)) {
+        dequant_k3v3_lane<ROT_DOMAIN>(tok_ptr, kvh, lane, g_idx, kv_heads, k0, k1, k2, k3, v0, v1, v2, v3);
+    } else {
+        dequant_kv4_lane(tok_ptr, kvh, lane, g_idx, kv_heads, code, k0, k1, k2, k3, v0, v1, v2, v3);
+    }
+}
+
 __device__ __forceinline__ void write_k8v4_token_head(
     const __nv_bfloat16* k_raw_row,
     const __nv_bfloat16* v_raw_row,
     uint8_t* tok_ptr,
     int h, int kv_heads, float qk_clip, float eps, int k4v4) {
     const int lane = threadIdx.x;
-    const size_t k_scales_off = static_cast<size_t>(kv_heads) * (k4v4 ? 64 : 128);
-    const size_t v_codes_off = static_cast<size_t>(kv_heads) * (k4v4 ? 72 : 136);
-    const size_t v_scales_off = static_cast<size_t>(kv_heads) * (k4v4 ? 136 : 200);
+    const size_t k_scales_off = static_cast<size_t>(kv_heads) * ((k4v4 & 1) ? 64 : 128);
+    const size_t v_codes_off = static_cast<size_t>(kv_heads) * ((k4v4 & 1) ? 72 : 136);
+    const size_t v_scales_off = static_cast<size_t>(kv_heads) * ((k4v4 & 1) ? 136 : 200);
 
     float kv[4];
     float k_ss = 0.0f;
@@ -1646,7 +1863,7 @@ __device__ __forceinline__ void write_k8v4_token_head(
     float k_amax = fmaxf(fmaxf(fabsf(kv[0]), fabsf(kv[1])), fmaxf(fabsf(kv[2]), fabsf(kv[3])));
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) k_amax = fmaxf(k_amax, __shfl_xor_sync(0xffffffffu, k_amax, o));
-    if (k4v4) {
+    if (k4v4 & 1) {
         const __half k_sc_h = __float2half_rn(k_amax / 7.0f);
         const float k_sc = __half2float(k_sc_h);
         const float k_inv = (k_sc > 0.0f) ? (1.0f / k_sc) : 0.0f;
@@ -1723,7 +1940,7 @@ __global__ void __launch_bounds__(32) kv_write_paged_k8v4_gen_kernel(
     const int blk_idx = pos >> 4;
     const int tok_in_blk = pos & 15;
     const int32_t phys_blk = block_table[blk_idx];
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = kv_tok_bytes(k4v4, true, kv_heads);
     const size_t visit_stride = 16ULL * tok_bytes;
 
     uint8_t* tok_ptr = global_kv_tok_ptr_rw(
@@ -1731,7 +1948,11 @@ __global__ void __launch_bounds__(32) kv_write_paged_k8v4_gen_kernel(
         global_visit_idx, num_global_visits, tok_in_blk, visit_stride, tok_bytes);
 
     const size_t row_off = static_cast<size_t>(row) * kv_heads * 128;
-    write_k8v4_token_head(k_raw + row_off, v_raw + row_off, tok_ptr, h, kv_heads, qk_clip, eps, k4v4);
+    if (k4v4 & 2) {
+        write_k3v3_token_head(k_raw + row_off, v_raw + row_off, tok_ptr, h, kv_heads, qk_clip, eps);
+    } else {
+        write_k8v4_token_head(k_raw + row_off, v_raw + row_off, tok_ptr, h, kv_heads, qk_clip, eps, k4v4);
+    }
 }
 
 __global__ void __launch_bounds__(32) kv_write_swa_k8v4_gen_kernel(
@@ -1747,7 +1968,7 @@ __global__ void __launch_bounds__(32) kv_write_swa_k8v4_gen_kernel(
 
     const int pos = (d_meta ? d_meta->pos : pos0) + row;
     const int slot = pos % window;
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = static_cast<size_t>(kv_heads) * ((k4v4 & 1) ? 144 : 208);
     uint8_t* tok_ptr = swa_rings_vram +
                        (static_cast<size_t>(local_visit_idx) * window + slot) * tok_bytes;
 
@@ -1764,7 +1985,7 @@ __global__ void __launch_bounds__(32) kv_write_linear_k8v4_kernel(
     const int row = static_cast<int>(blockIdx.y);
     if (h >= kv_heads) return;
 
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = static_cast<size_t>(kv_heads) * ((k4v4 & 1) ? 144 : 208);
     uint8_t* tok_ptr = linear_kv_buf + static_cast<size_t>(row) * tok_bytes;
     const size_t row_off = static_cast<size_t>(row) * kv_heads * 128;
     write_k8v4_token_head(k_raw + row_off, v_raw + row_off, tok_ptr, h, kv_heads, qk_clip, eps, k4v4);
@@ -1779,7 +2000,7 @@ __global__ void __launch_bounds__(256) swa_commit_chunk_k8v4_kernel(
     const int idx_r = static_cast<int>(blockIdx.y);
     if (idx_r >= count_r) return;
     const int r = start_r + idx_r;
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = static_cast<size_t>(kv_heads) * ((k4v4 & 1) ? 144 : 208);
     const int words = static_cast<int>(tok_bytes / 16);
     const int w = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (w >= words) return;
@@ -1846,6 +2067,12 @@ __global__ void __launch_bounds__(128) attn_k8v4_decode_meta_kernel(
             qv[g][i] = (IS_GLOBAL ? bf_round(qc * tau) : qc) * attn_scale;
         }
     }
+    // Global k3v3: keys are stored rotated; rotate q once instead of un-rotating every key.
+    const bool rot_dom = IS_GLOBAL && (k4v4 & 2);
+    if (rot_dom) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) kv_rotate_fwd(qv[g], lane);
+    }
 
     float m_w[G];
     float l_w[G];
@@ -1858,7 +2085,7 @@ __global__ void __launch_bounds__(128) attn_k8v4_decode_meta_kernel(
     }
 
     const int g_idx = lane >> 3;
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = kv_tok_bytes(k4v4, IS_GLOBAL, kv_heads);
     const size_t visit_stride = 16ULL * tok_bytes;
 
     for (int kp = t_lo + warp; kp < t_hi; kp += 4) {
@@ -1876,7 +2103,7 @@ __global__ void __launch_bounds__(128) attn_k8v4_decode_meta_kernel(
         }
 
         float k0, k1, k2, k3, v0, v1, v2, v3;
-        dequant_kv4_lane(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
+        dequant_kv_any<IS_GLOBAL, IS_GLOBAL>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
 
         const int dist = pos - kp;
 #pragma unroll
@@ -1929,14 +2156,18 @@ __global__ void __launch_bounds__(128) attn_k8v4_decode_meta_kernel(
         const size_t idx = static_cast<size_t>(h) * kAttnMaxSplits + split;
         if (lane == 0) part_ml[idx] = make_float2(mf, lf);
         float* dst_o = part_o + idx * 128;
+        float acc4[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int d = lane * 4 + i;
             float acc = 0.0f;
 #pragma unroll
             for (int w = 0; w < 4; ++w) acc = __fmaf_rn(sm_o[g][w][d], wf[w], acc);
-            dst_o[d] = acc;
+            acc4[i] = acc;
         }
+        if (rot_dom) kv_rotate_inv(acc4[0], acc4[1], acc4[2], acc4[3], lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst_o[lane * 4 + i] = acc4[i];
     }
 }
 
@@ -2042,7 +2273,7 @@ __device__ __forceinline__ void attn_k8v4_prefill_body(
     }
 
     const int g_idx = lane >> 3;
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = kv_tok_bytes(k4v4, IS_GLOBAL, kv_heads);
     const size_t visit_stride = 16ULL * tok_bytes;
 
     for (int kt = blk_lo; kt <= blk_hi; kt += kTileK) {
@@ -2065,7 +2296,7 @@ __device__ __forceinline__ void attn_k8v4_prefill_body(
                     tok_ptr = kv_base + (static_cast<size_t>(visit_sub_idx) * window + slot) * tok_bytes;
                 }
                 float k0, k1, k2, k3, v0, v1, v2, v3;
-                dequant_kv4_lane(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
+                dequant_kv_any<IS_GLOBAL>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
                 sm_k[t][lane * 4 + 0] = k0;
                 sm_k[t][lane * 4 + 1] = k1;
                 sm_k[t][lane * 4 + 2] = k2;
@@ -2243,6 +2474,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
                 const float qc = bf_round(qv[i] * q_fac);
                 qf[i] = IS_GLOBAL ? bf_round(qc * tau) : qc;
             }
+            if (IS_GLOBAL && (k4v4 & 2)) kv_rotate_fwd(qf, lane);  // rotated-domain keys (global k3v3)
             q_u2 = make_uint2(pack_bf16_pair(qf[0], qf[1]), pack_bf16_pair(qf[2], qf[3]));
         }
         *reinterpret_cast<uint2*>(sm_kv + p * kDim + lane * 4) = q_u2;
@@ -2300,7 +2532,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
     const int v_row = lane & 15;
     const int v_pc = lane >> 4;
 
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = kv_tok_bytes(k4v4, IS_GLOBAL, kv_heads);
     const size_t visit_stride = 16ULL * tok_bytes;
 
     for (int kt = blk_lo; kt <= blk_hi; kt += kKeys) {
@@ -2327,7 +2559,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
                     tok_ptr = kv_base + (static_cast<size_t>(visit_sub_idx) * window + slot) * tok_bytes;
                 }
                 float k0, k1, k2, k3, v0, v1, v2, v3;
-                dequant_kv4_lane(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
+                dequant_kv_any<IS_GLOBAL, IS_GLOBAL>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
                 ku2 = make_uint2(pack_bf16_pair(k0, k1), pack_bf16_pair(k2, k3));
                 vu2 = make_uint2(pack_bf16_pair(v0, v1), pack_bf16_pair(v2, v3));
             }
@@ -2456,6 +2688,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
 
     // Epilogue: fold sink logit + apply sigmoid(gate) + write BF16 pairs
     if (busy) {
+        if (IS_GLOBAL && (k4v4 & 2)) tc_rows_rotate_inv(acc, lane);  // back from the rotated domain (linear)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
@@ -2546,11 +2779,12 @@ __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
                 const float qc = bf_round(qv[g][i] * q_fac);
                 qv[g][i] = bf_round(qc * tau) * attn_scale;
             }
+            if (k4v4 & 2) kv_rotate_fwd(qv[g], lane);  // rotated-domain keys (global k3v3)
         }
     }
 
     const int g_idx = lane >> 3;
-    const size_t tok_bytes = static_cast<size_t>(kv_heads) * (k4v4 ? 144 : 208);
+    const size_t tok_bytes = kv_tok_bytes(k4v4, true, kv_heads);
     const size_t visit_stride = 16ULL * tok_bytes;
 
     for (int kt = k_lo; kt < k_hi; kt += kTileK) {
@@ -2564,7 +2798,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
                     kv_base, host_kv_slab, vram_blocks, phys_blk,
                     visit_sub_idx, num_global_visits, tok_in_blk, visit_stride, tok_bytes);
                 float k0, k1, k2, k3, v0, v1, v2, v3;
-                dequant_kv4_lane(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
+                dequant_kv_any<true, true>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
                 sm_k[t][lane * 4 + 0] = k0;
                 sm_k[t][lane * 4 + 1] = k1;
                 sm_k[t][lane * 4 + 2] = k2;
@@ -2617,6 +2851,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
             const size_t idx = (static_cast<size_t>(warp) * heads + h) * kAttnMaxSplits + split;
             if (lane == 0) part_ml[idx] = make_float2(m_w[g], l_w[g]);
             float* dst_o = part_o + idx * 128;
+            if (k4v4 & 2) kv_rotate_inv(o_w[g][0], o_w[g][1], o_w[g][2], o_w[g][3], lane);
 #pragma unroll
             for (int i = 0; i < 4; ++i) dst_o[lane * 4 + i] = o_w[g][i];
         }
@@ -4723,7 +4958,7 @@ void launch_swa_commit_chunk_k8v4(
     // If rows > window, only the last `window` tokens survive in the ring
     const int start_r = (rows > window) ? (rows - window) : 0;
     const int count_r = rows - start_r;
-    const int words = (kv_heads * (kv_is_k4v4 ? 144 : 208)) / 16;
+    const int words = (kv_heads * ((kv_is_k4v4 & 1) ? 144 : 208)) / 16;
     dim3 grid((words + 255) / 256, count_r);
     swa_commit_chunk_k8v4_kernel<<<grid, 256, 0, stream>>>(
         linear_kv_buf, swa_rings_vram, pos0, start_r, count_r, local_visit_idx, window, kv_heads, kv_is_k4v4, d_meta);

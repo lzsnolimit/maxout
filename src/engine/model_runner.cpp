@@ -639,7 +639,7 @@ void ModelRunner::enqueue_48_visits(int rows,
     auto* global_kv_slab = static_cast<uint8_t*>(kv_pool_->global_kv_slab());
     auto* host_kv_slab = static_cast<uint8_t*>(kv_pool_->host_global_kv_slab());
     const int32_t vram_blocks = static_cast<int32_t>(kv_pool_->vram_block_count());
-    const int kv_is_k4v4 = kv_pool_->layout().k4v4 ? 1 : 0;
+    const int kv_is_k4v4 = kv_pool_->layout().kernel_code();
     auto* swa_rings = static_cast<uint8_t*>(slot->swa_rings_vram);
     auto* conv_base = static_cast<float*>(slot->conv_state_vram);
     const size_t conv_stride = cfg_.conv_state_floats_per_visit();
@@ -1385,7 +1385,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
         return false;
     }
 
-    const int kv_is_k4v4 = kv_pool_->layout().k4v4 ? 1 : 0;
+    const int kv_is_k4v4 = kv_pool_->layout().kernel_code();
 
     // 1. Upload per-round dynamic inputs outside CUDA Graph (pos0, block_table, token embeddings)
     h_meta_stage_->pos = pos0;
@@ -1638,7 +1638,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     auto* global_kv_slab = static_cast<uint8_t*>(kv_pool_->global_kv_slab());
     auto* host_kv_slab = static_cast<uint8_t*>(kv_pool_->host_global_kv_slab());
     const int32_t vram_blocks = static_cast<int32_t>(kv_pool_->vram_block_count());
-    const int kv_is_k4v4 = kv_pool_->layout().k4v4 ? 1 : 0;
+    const int kv_is_k4v4 = kv_pool_->layout().kernel_code();
 
     uint8_t* swa_rings_s[4] = {};
     float* conv_base_s[4] = {};
@@ -1647,7 +1647,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         conv_base_s[s] = static_cast<float*>(slots[s]->conv_state_vram);
     }
     const size_t conv_stride = cfg_.conv_state_floats_per_visit();
-    const size_t swa_tok_bytes = static_cast<size_t>(KVH) * (kv_is_k4v4 ? 144ULL : 208ULL);
+    const size_t swa_tok_bytes = static_cast<size_t>(KVH) * ((kv_is_k4v4 & 1) ? 144ULL : 208ULL);
 
     // 0. Embed RMSNorm -> blocks[0] across all `rows`
     launch_rms_norm_bf16(d_embed_in_, nullptr,
@@ -2248,7 +2248,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         return true;
     }
 
-    const int kv_is_k4v4 = kv_pool_->layout().k4v4 ? 1 : 0;
+    const int kv_is_k4v4 = kv_pool_->layout().kernel_code();
 
     // 1. Upload step meta, block tables, and stacked embeddings [total_rows, C]
     int32_t combined_tokens[kMaxMultiVerifyRows];
@@ -2563,7 +2563,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
     auto* global_kv_slab = static_cast<uint8_t*>(kv_pool_->global_kv_slab());
     auto* host_kv_slab = static_cast<uint8_t*>(kv_pool_->host_global_kv_slab());
     const int32_t vram_blocks = static_cast<int32_t>(kv_pool_->vram_block_count());
-    const int kv_is_k4v4 = kv_pool_->layout().k4v4 ? 1 : 0;
+    const int kv_is_k4v4 = kv_pool_->layout().kernel_code();
     auto* swa_rings = static_cast<uint8_t*>(slot->swa_rings_vram);
     auto* conv_base = static_cast<float*>(slot->conv_state_vram);
     const size_t conv_stride = cfg_.conv_state_floats_per_visit();
