@@ -1607,6 +1607,49 @@ __device__ __forceinline__ void kv_rotate_inv(float& a0, float& a1, float& a2, f
     a3 *= kv_rot_sign(lane * 4 + 3);
 }
 
+// Inverse rotation of the m16n8k16 output fragments of one warp (rows g and g + 8):
+// acc[n][2i + e] holds dim d = 8n + 2t + e of row i (t = lane & 3). Local bits (e, n) in registers,
+// bits of t across the lane quad. Must be called by all 32 lanes.
+__device__ __forceinline__ void tc_rows_rotate_inv(float (&acc)[16][4], int lane) {
+    const int t = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float v[32];
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            v[2 * n] = acc[n][2 * i];
+            v[2 * n + 1] = acc[n][2 * i + 1];
+        }
+#pragma unroll
+        for (int h = 1; h < 32; h <<= 1) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                if ((j & h) == 0) {
+                    const float a = v[j], b = v[j + h];
+                    v[j] = a + b;
+                    v[j + h] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 1; m <= 2; m <<= 1) {
+            const bool hi = (lane & m) != 0;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float p = __shfl_xor_sync(0xffffffffu, v[j], m);
+                v[j] = hi ? (p - v[j]) : (v[j] + p);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                acc[n][2 * i + e] = v[2 * n + e] * 0.08838834764831845f * kv_rot_sign(8 * n + 2 * t + e);
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ float e4m3_pos_decode(uint32_t b) {
     const uint32_t e = (b >> 3) & 15u;
     const uint32_t m = b & 7u;
@@ -1692,6 +1735,9 @@ __device__ __forceinline__ void write_k3v3_token_head(
                  tok_ptr + H * 48 + h * 32, tok_ptr + H * 80 + h * 16, tok_ptr + H * 100 + h * 4, lane);
 }
 
+// ROT_DOMAIN = true: return K/V in the rotated domain (the caller rotates q and un-rotates the output once,
+// which is exact in math because the rotation is orthogonal); false: un-rotate every key here.
+template <bool ROT_DOMAIN>
 __device__ __forceinline__ void dequant_k3v3_lane(
     const uint8_t* tok_ptr, int kvh, int lane, int g_idx, int kv_heads,
     float& k0, float& k1, float& k2, float& k3,
@@ -1711,17 +1757,19 @@ __device__ __forceinline__ void dequant_k3v3_lane(
     v1 = (static_cast<float>(((v_lo >> 2) & 3u) | (((v_hi >> 1) & 1u) << 2)) - 3.5f) * v_sc;
     v2 = (static_cast<float>(((v_lo >> 4) & 3u) | (((v_hi >> 2) & 1u) << 2)) - 3.5f) * v_sc;
     v3 = (static_cast<float>(((v_lo >> 6) & 3u) | (((v_hi >> 3) & 1u) << 2)) - 3.5f) * v_sc;
-    kv_rotate_inv(k0, k1, k2, k3, lane);
-    kv_rotate_inv(v0, v1, v2, v3, lane);
+    if (!ROT_DOMAIN) {
+        kv_rotate_inv(k0, k1, k2, k3, lane);
+        kv_rotate_inv(v0, v1, v2, v3, lane);
+    }
 }
 
-template <bool IS_GLOBAL>
+template <bool IS_GLOBAL, bool ROT_DOMAIN = false>
 __device__ __forceinline__ void dequant_kv_any(
     const uint8_t* tok_ptr, int kvh, int lane, int g_idx, int kv_heads, int code,
     float& k0, float& k1, float& k2, float& k3,
     float& v0, float& v1, float& v2, float& v3) {
     if (IS_GLOBAL && (code & 2)) {
-        dequant_k3v3_lane(tok_ptr, kvh, lane, g_idx, kv_heads, k0, k1, k2, k3, v0, v1, v2, v3);
+        dequant_k3v3_lane<ROT_DOMAIN>(tok_ptr, kvh, lane, g_idx, kv_heads, k0, k1, k2, k3, v0, v1, v2, v3);
     } else {
         dequant_kv4_lane(tok_ptr, kvh, lane, g_idx, kv_heads, code, k0, k1, k2, k3, v0, v1, v2, v3);
     }
@@ -1956,6 +2004,12 @@ __global__ void __launch_bounds__(128) attn_k8v4_decode_meta_kernel(
             qv[g][i] = (IS_GLOBAL ? bf_round(qc * tau) : qc) * attn_scale;
         }
     }
+    // Global k3v3: keys are stored rotated; rotate q once instead of un-rotating every key.
+    const bool rot_dom = IS_GLOBAL && (k4v4 & 2);
+    if (rot_dom) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) kv_rotate_fwd(qv[g], lane);
+    }
 
     float m_w[G];
     float l_w[G];
@@ -1986,7 +2040,7 @@ __global__ void __launch_bounds__(128) attn_k8v4_decode_meta_kernel(
         }
 
         float k0, k1, k2, k3, v0, v1, v2, v3;
-        dequant_kv_any<IS_GLOBAL>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
+        dequant_kv_any<IS_GLOBAL, IS_GLOBAL>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
 
         const int dist = pos - kp;
 #pragma unroll
@@ -2039,14 +2093,18 @@ __global__ void __launch_bounds__(128) attn_k8v4_decode_meta_kernel(
         const size_t idx = static_cast<size_t>(h) * kAttnMaxSplits + split;
         if (lane == 0) part_ml[idx] = make_float2(mf, lf);
         float* dst_o = part_o + idx * 128;
+        float acc4[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int d = lane * 4 + i;
             float acc = 0.0f;
 #pragma unroll
             for (int w = 0; w < 4; ++w) acc = __fmaf_rn(sm_o[g][w][d], wf[w], acc);
-            dst_o[d] = acc;
+            acc4[i] = acc;
         }
+        if (rot_dom) kv_rotate_inv(acc4[0], acc4[1], acc4[2], acc4[3], lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst_o[lane * 4 + i] = acc4[i];
     }
 }
 
@@ -2314,6 +2372,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
                 const float qc = bf_round(qv[i] * q_fac);
                 qf[i] = IS_GLOBAL ? bf_round(qc * tau) : qc;
             }
+            if (IS_GLOBAL && (k4v4 & 2)) kv_rotate_fwd(qf, lane);  // rotated-domain keys (global k3v3)
             q_u2 = make_uint2(pack_bf16_pair(qf[0], qf[1]), pack_bf16_pair(qf[2], qf[3]));
         }
         *reinterpret_cast<uint2*>(sm_kv + p * kDim + lane * 4) = q_u2;
@@ -2398,7 +2457,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
                     tok_ptr = kv_base + (static_cast<size_t>(visit_sub_idx) * window + slot) * tok_bytes;
                 }
                 float k0, k1, k2, k3, v0, v1, v2, v3;
-                dequant_kv_any<IS_GLOBAL>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
+                dequant_kv_any<IS_GLOBAL, IS_GLOBAL>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
                 ku2 = make_uint2(pack_bf16_pair(k0, k1), pack_bf16_pair(k2, k3));
                 vu2 = make_uint2(pack_bf16_pair(v0, v1), pack_bf16_pair(v2, v3));
             }
@@ -2527,6 +2586,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
 
     // Epilogue: fold sink logit + apply sigmoid(gate) + write BF16 pairs
     if (busy) {
+        if (IS_GLOBAL && (k4v4 & 2)) tc_rows_rotate_inv(acc, lane);  // back from the rotated domain (linear)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
@@ -2617,6 +2677,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
                 const float qc = bf_round(qv[g][i] * q_fac);
                 qv[g][i] = bf_round(qc * tau) * attn_scale;
             }
+            if (k4v4 & 2) kv_rotate_fwd(qv[g], lane);  // rotated-domain keys (global k3v3)
         }
     }
 
@@ -2635,7 +2696,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
                     kv_base, host_kv_slab, vram_blocks, phys_blk,
                     visit_sub_idx, num_global_visits, tok_in_blk, visit_stride, tok_bytes);
                 float k0, k1, k2, k3, v0, v1, v2, v3;
-                dequant_kv_any<true>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
+                dequant_kv_any<true, true>(tok_ptr, kvh, lane, g_idx, kv_heads, k4v4, k0, k1, k2, k3, v0, v1, v2, v3);
                 sm_k[t][lane * 4 + 0] = k0;
                 sm_k[t][lane * 4 + 1] = k1;
                 sm_k[t][lane * 4 + 2] = k2;
@@ -2688,6 +2749,7 @@ __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
             const size_t idx = (static_cast<size_t>(warp) * heads + h) * kAttnMaxSplits + split;
             if (lane == 0) part_ml[idx] = make_float2(m_w[g], l_w[g]);
             float* dst_o = part_o + idx * 128;
+            if (k4v4 & 2) kv_rotate_inv(o_w[g][0], o_w[g][1], o_w[g][2], o_w[g][3], lane);
 #pragma unroll
             for (int i = 0; i < 4; ++i) dst_o[lane * 4 + i] = o_w[g][i];
         }
