@@ -638,6 +638,7 @@ int main(int argc, char** argv) {
     std::string out_path;
     std::string profile = "12g-tight";  // "12g-tight" (~12.2 GiB VRAM) or "12g" (~12.65 GiB VRAM)
     bool keep_vision = true;            // Preserve model.visual.* in lazy on-demand slab (0 permanent VRAM!)
+    bool drafter_q6 = false;            // --drafter-q6: drafter transformer layers Q6_G32 instead of Q8_G32
     int num_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     num_threads = std::min(num_threads, 8);  // keep RAM & CPU friendly alongside live Strata
 
@@ -648,9 +649,10 @@ int main(int argc, char** argv) {
         else if (arg == "--profile" && i + 1 < argc) profile = argv[++i];
         else if (arg == "--threads" && i + 1 < argc) num_threads = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--no-vision") keep_vision = false;
+        else if (arg == "--drafter-q6") drafter_q6 = true;
     }
     if (src_dir.empty() || out_path.empty()) {
-        std::fprintf(stderr, "Usage: %s --src <unbound-src-dir> --out <output.ik4060> [--profile 12g-tight|12g|12g-hq|sq15-nvfp4|sq15-lossless] [--threads N] [--no-vision]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s --src <unbound-src-dir> --out <output.ik4060> [--profile 12g-tight|12g|12g-hq|sq15-nvfp4|sq15-lossless] [--threads N] [--no-vision] [--drafter-q6]\n", argv[0]);
         return 1;
     }
 
@@ -1183,7 +1185,32 @@ int main(int argc, char** argv) {
 
             const bool quant_mtp = (t.dtype == "BF16" && t.shape.size() == 2 &&
                                     (t.shape[0] * t.shape[1] >= 1024ULL * 1024ULL) && (t.shape[1] % 32 == 0));
-            if (quant_mtp) {
+            // --drafter-q6: the drafter transformer layers (mtp.layers.*) go to Q6_G32. The Markov-head tensors
+            // stay Q8_G32: the drafter reads rnn_proj and markov_w1 with Q8-only kernels.
+            const bool q6_mtp = quant_mtp && drafter_q6 && name.rfind("mtp.layers.", 0) == 0;
+            if (q6_mtp) {
+                const uint64_t N = t.shape[0], K = t.shape[1];
+                std::vector<uint16_t> bf16_all(N * K);
+                mtp_sf.read_slice(t, 0, bf16_all.data(), N * K * sizeof(uint16_t));
+                std::vector<uint8_t> lo4(N * (K / 2)), hi2(N * (K / 4));
+                std::vector<uint16_t> sc(N * (K / 32));
+                QualityAccum qa;
+                quantize_rows_q6_g32(bf16_all.data(), N, K, lo4.data(), hi2.data(), sc.data(), qa);
+                entry.qtype = QuantType::Q6_G32;
+                entry.group_size = 32;
+                entry.sub_offset[0] = 0;
+                std::fwrite(lo4.data(), 1, lo4.size(), out_fp);
+                write_pad_align(out_fp);
+                entry.sub_offset[1] = tell64(out_fp) - entry.data_offset;
+                std::fwrite(hi2.data(), 1, hi2.size(), out_fp);
+                write_pad_align(out_fp);
+                entry.sub_offset[2] = tell64(out_fp) - entry.data_offset;
+                std::fwrite(sc.data(), 1, sc.size() * sizeof(uint16_t), out_fp);
+                entry.data_bytes = tell64(out_fp) - entry.data_offset;
+                entry.sqnr_db = qa.sqnr_db();
+                entry.cosine_sim = qa.cosine();
+                qa_mtp.add(qa);
+            } else if (quant_mtp) {
                 const uint64_t N = t.shape[0], K = t.shape[1];
                 std::vector<uint16_t> bf16_all(N * K);
                 mtp_sf.read_slice(t, 0, bf16_all.data(), N * K * sizeof(uint16_t));
