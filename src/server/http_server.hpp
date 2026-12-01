@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -82,6 +83,34 @@ struct InferenceRequest {
                        const std::string& error)> on_event;
 };
 
+// Scheduler-loop timing and path counters (always on; a few clock reads per loop iteration).
+// Exposed in /api/status as "sched". All times are host wall times of the scheduler thread.
+struct SchedProfileStats {
+    static constexpr int kHistBins = 8;  // fused iteration wall ms: <90,<110,<130,<150,<200,<300,<500,>=500
+    uint64_t iterations = 0;
+    uint64_t fused_rounds[5] = {};     // fused speculative rounds by width (index 2..4)
+    double fused_gpu_ms[5] = {};       // speculative_step_multi wall (draft+verify+ingest, incl. syncs)
+    double fused_post_ms[5] = {};      // commit + detokenize + parser/JSON/send of all streams of the round
+    double fused_iter_ms[5] = {};      // full loop iteration wall (start of this iteration .. start of next)
+    uint64_t fused_iter_hist[kHistBins] = {};  // 4-way only
+    double fused_iter_max_ms = 0.0;    // 4-way only
+    uint64_t single_decode_steps = 0;  // round-robin step_decode calls (1-way path)
+    double single_decode_ms = 0.0;
+    uint64_t prefill_steps = 0;        // step_prefill calls (one chunk each)
+    double prefill_ms = 0.0;
+    uint64_t prefill_steps_interleaved = 0;  // prefill chunks run next to a fused round
+    uint64_t rr_iters_multi = 0;       // iterations with >= 2 active jobs that used the round-robin path
+    uint64_t rr_reason_prefill = 0;    //   ... because a job was in prefill
+    uint64_t rr_reason_ineligible = 0; //   ... because fewer than 2 jobs could use the fused DSpark path
+    uint64_t rr_reason_blocks = 0;     //   ... because the KV pool had too few free blocks
+    uint64_t rr_reason_width = 0;      //   ... because more jobs were active than the fused width
+    double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
+    double finish_ms = 0.0;            // finish_job + re-admission after finished jobs
+    uint64_t finishes = 0;
+    uint64_t graph_captures = 0;       // process-wide CUDA Graph captures (DecodeCudaGraph)
+    double graph_capture_ms = 0.0;
+};
+
 struct ServerMetricsSnapshot {
     uint64_t total_requests = 0;
     uint64_t completed_requests = 0;
@@ -100,6 +129,7 @@ struct ServerMetricsSnapshot {
     double last_stream_decode_tps = 0.0;   // Per-stream decode tok/s
     int last_decode_ways = 1;              // Active fused decode way-count (1..4)
     DSparkStats dspark_stats{};
+    SchedProfileStats sched{};
     KvPoolStats kv_stats{};
     PrefixCacheStats prefix_stats{};
     double vram_used_mib = 0.0;
@@ -231,6 +261,15 @@ private:
     double last_stream_decode_tps_ = 0.0;
     int last_decode_ways_ = 1;
     DSparkStats dspark_stats_{};
+    SchedProfileStats sched_{};        // guarded by metrics_mu_
+
+    // Scheduler-thread-only values written by step_decode_multi for the loop profiler.
+    double last_multi_gpu_ms_ = 0.0;
+    double last_multi_post_ms_ = 0.0;
+    uint64_t last_multi_emitted_ = 0;
+    // Debug switches read once from the environment at construction.
+    bool sched_legacy_ = false;        // INK4060_SCHED_LEGACY=1: old fused-path rules (A/B only)
+    std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration
 };
 
 // Native C++20 OpenAI + Anthropic HTTP/1.1 Keep-Alive + SSE server with embedded Management Web UI.

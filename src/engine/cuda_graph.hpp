@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace ink4060 {
@@ -43,11 +45,17 @@ public:
     int captured_slot_id() const { return captured_slot_id_; }
     size_t num_nodes() const { return num_nodes_; }
 
+    // Process-wide diagnostics: number of successful captures and their total host time
+    // (begin_capture .. instantiate), summed over all DecodeCudaGraph objects.
+    static uint64_t total_captures();
+    static double total_capture_ms();
+
 private:
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
     int captured_slot_id_ = -1;
     size_t num_nodes_ = 0;
+    std::chrono::steady_clock::time_point capture_t0_{};
 };
 
 }  // namespace ink4060

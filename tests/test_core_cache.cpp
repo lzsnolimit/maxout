@@ -788,6 +788,19 @@ static int test_virtual_slots_total_context_pool(const InklingConfig& cfg) {
     CHECK(pool.stats().active_virtual_slots == N);
     CHECK(pool.stats().virtual_slot_swaps >= static_cast<uint64_t>(N - 2));
 
+    // bound_phys_slot: only the 2 most recently pinned sequences own a physical slot; the others are parked.
+    for (int i = 0; i < N; ++i) {
+        const int ps = pool.bound_phys_slot(seqs[i].virtual_slot_id);
+        if (i >= N - 2) {
+            CHECK(ps >= 0 && ps == seqs[i].local_slot_id);
+        } else {
+            CHECK(ps == -1);
+        }
+    }
+    CHECK(pool.bound_phys_slot(-1) == -1);
+    CHECK(pool.bound_phys_slot(1 << 20) == -1);
+    const int released_vslot = seqs[N - 1].virtual_slot_id;
+
     // Interleaved verification across all 16 concurrent sequences: every single one restores bit-exactly!
     for (int round = 0; round < 2; ++round) {
         for (int i = 0; i < N; ++i) {
@@ -808,6 +821,7 @@ static int test_virtual_slots_total_context_pool(const InklingConfig& cfg) {
     CHECK(pool.stats().active_local_slots == 0);
     CHECK(pool.stats().active_virtual_slots == 0);
     CHECK(pool.stats().virtual_slot_ram_bytes == 0);
+    CHECK(pool.bound_phys_slot(released_vslot) == -1);
     std::printf("[PASS] test_virtual_slots_total_context_pool (16 concurrent seqs on 2 VRAM slots, zero --parallel cap, bit-exact swaps=%llu)\n",
                 static_cast<unsigned long long>(pool.stats().virtual_slot_swaps));
     return 0;

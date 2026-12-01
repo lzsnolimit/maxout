@@ -78,12 +78,16 @@ bool send_sse_chunk(SockType s, bool chunked, const std::string& payload) {
     if (!chunked) {
         return send_all(s, payload.data(), payload.size());
     }
+    // One send() per chunk (size line + payload + CRLF) instead of three small ones.
     char hdr[32];
     int hlen = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", payload.size());
     if (hlen <= 0) return false;
-    if (!send_all(s, hdr, static_cast<size_t>(hlen))) return false;
-    if (!send_all(s, payload.data(), payload.size())) return false;
-    return send_all(s, "\r\n", 2);
+    std::string frame;
+    frame.reserve(static_cast<size_t>(hlen) + payload.size() + 2);
+    frame.append(hdr, static_cast<size_t>(hlen));
+    frame.append(payload);
+    frame.append("\r\n", 2);
+    return send_all(s, frame.data(), frame.size());
 }
 
 bool send_sse_end(SockType s, bool chunked) {
@@ -597,6 +601,40 @@ AutoContextBudget compute_auto_context_budget(
     return res;
 }
 
+static std::string sched_profile_json(const SchedProfileStats& p) {
+    std::ostringstream o;
+    o << "{\"iterations\":" << p.iterations;
+    for (int w = 2; w <= 4; ++w) {
+        const double n = static_cast<double>(std::max<uint64_t>(1, p.fused_rounds[w]));
+        o << ",\"fused" << w << "_rounds\":" << p.fused_rounds[w]
+          << ",\"fused" << w << "_gpu_ms_avg\":" << p.fused_gpu_ms[w] / n
+          << ",\"fused" << w << "_post_ms_avg\":" << p.fused_post_ms[w] / n
+          << ",\"fused" << w << "_iter_ms_avg\":" << p.fused_iter_ms[w] / n
+          << ",\"fused" << w << "_gpu_ms_sum\":" << p.fused_gpu_ms[w]
+          << ",\"fused" << w << "_post_ms_sum\":" << p.fused_post_ms[w]
+          << ",\"fused" << w << "_iter_ms_sum\":" << p.fused_iter_ms[w];
+    }
+    o << ",\"fused4_iter_hist_edges_ms\":[90,110,130,150,200,300,500],\"fused4_iter_hist\":[";
+    for (int b = 0; b < SchedProfileStats::kHistBins; ++b) o << (b ? "," : "") << p.fused_iter_hist[b];
+    o << "],\"fused4_iter_max_ms\":" << p.fused_iter_max_ms
+      << ",\"single_decode_steps\":" << p.single_decode_steps
+      << ",\"single_decode_ms_sum\":" << p.single_decode_ms
+      << ",\"prefill_steps\":" << p.prefill_steps
+      << ",\"prefill_ms_sum\":" << p.prefill_ms
+      << ",\"prefill_steps_interleaved\":" << p.prefill_steps_interleaved
+      << ",\"rr_iters_multi\":" << p.rr_iters_multi
+      << ",\"rr_reason_prefill\":" << p.rr_reason_prefill
+      << ",\"rr_reason_ineligible\":" << p.rr_reason_ineligible
+      << ",\"rr_reason_blocks\":" << p.rr_reason_blocks
+      << ",\"rr_reason_width\":" << p.rr_reason_width
+      << ",\"admit_ms_sum\":" << p.admit_ms
+      << ",\"finish_ms_sum\":" << p.finish_ms
+      << ",\"finishes\":" << p.finishes
+      << ",\"graph_captures\":" << p.graph_captures
+      << ",\"graph_capture_ms_sum\":" << p.graph_capture_ms << "}";
+    return o.str();
+}
+
 // =============================================================================
 // Continuous Dynamic Total-Context-Pool Scheduler (ZERO fixed --parallel cap!)
 // =============================================================================
@@ -617,9 +655,26 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
                               : pool_cap;
     max_pool_blocks_ = max_context_tokens_ / kKvBlockTokens;
     runner_.set_prefix_cache(&pcache_);
+    if (const char* e = std::getenv("INK4060_SCHED_LEGACY"); e && std::string(e) == "1") {
+        sched_legacy_ = true;
+        std::printf("[SCHED] INK4060_SCHED_LEGACY=1: legacy fused-path rules\n");
+    }
+    if (const char* e = std::getenv("INK4060_SCHED_TRACE"); e && *e) {
+        sched_trace_ = std::fopen(e, "w");
+        if (sched_trace_) {
+            std::fprintf(sched_trace_, "t_ms kind ways gpu_ms post_ms prefill_ms single_ms finish_ms admit_ms iter_ms emitted active prefilling captures\n");
+            std::printf("[SCHED] per-iteration trace -> %s\n", e);
+        }
+    }
 }
 
-ContinuousScheduler::~ContinuousScheduler() { stop(); }
+ContinuousScheduler::~ContinuousScheduler() {
+    stop();
+    if (sched_trace_) {
+        std::fclose(sched_trace_);
+        sched_trace_ = nullptr;
+    }
+}
 
 void ContinuousScheduler::start() {
     if (running_.exchange(true)) return;
@@ -676,7 +731,10 @@ ServerMetricsSnapshot ContinuousScheduler::metrics() const {
         snap.last_stream_decode_tps = last_stream_decode_tps_;
         snap.last_decode_ways = last_decode_ways_;
         snap.dspark_stats = dspark_stats_;
+        snap.sched = sched_;
     }
+    snap.sched.graph_captures = DecodeCudaGraph::total_captures();
+    snap.sched.graph_capture_ms = DecodeCudaGraph::total_capture_ms();
     snap.kv_stats = pool_.stats();
     snap.prefix_stats = pcache_.stats();
     query_gpu_vram_mib(snap.vram_used_mib, snap.vram_total_mib);
@@ -1340,8 +1398,9 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         for (int s = 0; s < n_streams; ++s) errs[static_cast<size_t>(s)] = multi_err;
         return false;
     }
-    const double round_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - round_t0).count();
+    const auto round_t1 = std::chrono::steady_clock::now();
+    const double round_ms = std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+    last_multi_gpu_ms_ = round_ms;
 
     uint64_t sum_rounds = 0, sum_drafted = 0, sum_accepted = 0, sum_emitted = 0;
     for (int s = 0; s < n_streams; ++s) {
@@ -1432,6 +1491,8 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         last_stream_decode_tps_ = inst_tot_tps / n_streams;
         last_decode_ways_ = n_streams;
     }
+    last_multi_emitted_ = sum_emitted;
+    last_multi_post_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - round_t1).count();
     return all_ok;
 }
 
@@ -1506,6 +1567,44 @@ void ContinuousScheduler::worker_loop() {
     std::vector<std::unique_ptr<ActiveJob>> active;
     std::deque<std::unique_ptr<ActiveJob>> paused;
 
+    using Clk = std::chrono::steady_clock;
+    auto ms_since = [](Clk::time_point t0) {
+        return std::chrono::duration<double, std::milli>(Clk::now() - t0).count();
+    };
+    auto is_prefilling = [](const ActiveJob& j) { return !j.prefill_done || j.resuming_prefill; };
+
+    // Loop profiler: values of the current iteration; published under metrics_mu_ at the start of the next one.
+    const Clk::time_point loop_t0 = Clk::now();
+    Clk::time_point it_t0{};
+    bool have_prev = false;
+    char it_kind = 'I';
+    int it_ways = 0;
+    double it_gpu_ms = 0.0, it_post_ms = 0.0, it_prefill_ms = 0.0, it_finish_ms = 0.0, it_admit_ms = 0.0;
+    double it_single_ms = 0.0;
+    uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0;
+    size_t it_active = 0, it_prefilling = 0;
+    int it_rr_reason = 0;  // 0 none, 1 prefill, 2 ineligible, 3 blocks, 4 width
+    bool it_interleaved = false;
+
+    auto finish_and_readmit = [&](size_t idx, const std::string& reason, const std::string& err_msg) {
+        const Clk::time_point f0 = Clk::now();
+        finish_job(*active[idx], reason, err_msg);
+        active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
+        ++it_finishes;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            try_admit_locked(active, paused);
+        }
+        {
+            size_t tot_toks = 0;
+            for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            active_requests_ = active.size();
+            active_context_tokens_ = tot_toks;
+        }
+        it_finish_ms += ms_since(f0);
+    };
+
     while (running_.load()) {
         {
             std::unique_lock<std::mutex> lk(mu_);
@@ -1515,6 +1614,21 @@ void ContinuousScheduler::worker_loop() {
                 });
                 if (!running_.load()) break;
             }
+        }
+        const Clk::time_point now_t0 = Clk::now();
+        const double prev_iter_ms = have_prev ? std::chrono::duration<double, std::milli>(now_t0 - it_t0).count() : 0.0;
+        if (have_prev && sched_trace_) {
+            std::fprintf(sched_trace_, "%.3f %c %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %llu %zu %zu %llu\n",
+                         std::chrono::duration<double, std::milli>(it_t0 - loop_t0).count(), it_kind, it_ways,
+                         it_gpu_ms, it_post_ms, it_prefill_ms, it_single_ms, it_finish_ms, it_admit_ms, prev_iter_ms,
+                         static_cast<unsigned long long>(it_emitted), it_active, it_prefilling,
+                         static_cast<unsigned long long>(DecodeCudaGraph::total_captures()));
+            if ((sched_.iterations & 63ULL) == 0) std::fflush(sched_trace_);
+        }
+        it_t0 = now_t0;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
             try_admit_locked(active, paused);
         }
 
@@ -1524,9 +1638,57 @@ void ContinuousScheduler::worker_loop() {
             std::lock_guard<std::mutex> mlk(metrics_mu_);
             active_requests_ = active.size();
             active_context_tokens_ = tot_toks;
+            // Publish the previous iteration.
+            if (have_prev) {
+                SchedProfileStats& sp = sched_;
+                ++sp.iterations;
+                if (it_kind == 'F' && it_ways >= 2 && it_ways <= 4) {
+                    ++sp.fused_rounds[it_ways];
+                    sp.fused_gpu_ms[it_ways] += it_gpu_ms;
+                    sp.fused_post_ms[it_ways] += it_post_ms;
+                    sp.fused_iter_ms[it_ways] += prev_iter_ms;
+                    if (it_ways == 4) {
+                        static const double kEdges[SchedProfileStats::kHistBins - 1] = {90, 110, 130, 150, 200, 300, 500};
+                        int b = 0;
+                        while (b < SchedProfileStats::kHistBins - 1 && prev_iter_ms >= kEdges[b]) ++b;
+                        ++sp.fused_iter_hist[b];
+                        sp.fused_iter_max_ms = std::max(sp.fused_iter_max_ms, prev_iter_ms);
+                    }
+                }
+                sp.single_decode_steps += it_single_steps;
+                sp.single_decode_ms += it_single_ms;
+                sp.prefill_steps += it_prefill_steps;
+                sp.prefill_ms += it_prefill_ms;
+                if (it_interleaved) sp.prefill_steps_interleaved += it_prefill_steps;
+                if (it_kind == 'R' && it_active >= 2) {
+                    ++sp.rr_iters_multi;
+                    if (it_rr_reason == 1) ++sp.rr_reason_prefill;
+                    else if (it_rr_reason == 2) ++sp.rr_reason_ineligible;
+                    else if (it_rr_reason == 3) ++sp.rr_reason_blocks;
+                    else if (it_rr_reason == 4) ++sp.rr_reason_width;
+                }
+                sp.admit_ms += it_admit_ms;
+                sp.finish_ms += it_finish_ms;
+                sp.finishes += it_finishes;
+            }
         }
+        it_kind = active.empty() ? 'I' : 'R';
+        it_ways = 0;
+        it_gpu_ms = it_post_ms = it_prefill_ms = it_finish_ms = it_single_ms = 0.0;
+        it_emitted = it_prefill_steps = it_single_steps = it_finishes = 0;
+        it_rr_reason = 0;
+        it_interleaved = false;
+        it_active = active.size();
+        it_prefilling = 0;
+        for (const auto& j : active) it_prefilling += is_prefilling(*j) ? 1 : 0;
+        have_prev = !active.empty();
+        it_admit_ms = ms_since(now_t0);
 
         const size_t res_slots = std::max<size_t>(1, pool_.stats().max_local_slots);
+        // When a fused round ran, the round-robin pass below only serves the jobs that were not in it
+        // (prefill chunks, or decode jobs that cannot use the fused DSpark path this iteration).
+        bool rest_only = false;
+        std::vector<const ActiveJob*> fused_set;
         // Adaptive 2~4-Way Fused Joint Speculative Batching fast path (N concurrent decode requests -> N x 4 <= 16 rows!)
         if (active.size() >= 2 && res_slots >= 2) {
             const size_t max_ways = std::min<size_t>(4, res_slots);
@@ -1535,8 +1697,10 @@ void ContinuousScheduler::worker_loop() {
             batch_idx.reserve(max_ways);
             batch_jobs.reserve(max_ways);
             size_t total_need_blks = 0;
-            for (size_t idx = 0; idx < active.size() && batch_jobs.size() < max_ways; ++idx) {
-                if (can_dspark_decode_job(*active[idx])) {
+            size_t n_ready_ineligible = 0;
+            for (size_t idx = 0; idx < active.size(); ++idx) {
+                if (is_prefilling(*active[idx])) continue;
+                if (batch_jobs.size() < max_ways && can_dspark_decode_job(*active[idx])) {
                     const ActiveJob& j = *active[idx];
                     const int next_end = j.seq.num_tokens + 8;
                     const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
@@ -1544,45 +1708,86 @@ void ContinuousScheduler::worker_loop() {
                     total_need_blks += need_b;
                     batch_idx.push_back(idx);
                     batch_jobs.push_back(active[idx].get());
+                } else {
+                    ++n_ready_ineligible;
                 }
             }
-            // Only enter pure fused decode round if ALL active jobs are ready to decode (no prefill job waiting)
-            if (batch_jobs.size() >= 2 && batch_jobs.size() == active.size() &&
-                pool_.stats().free_blocks() >= total_need_blks) {
+            const size_t n_prefilling = it_prefilling;
+            // Legacy rule: only when ALL active jobs are fused-eligible. New rule: jobs in prefill (or decode jobs
+            // that cannot join the fused round) do not block it; they get one step each right after it (below).
+            const bool shape_ok = sched_legacy_ ? (batch_jobs.size() == active.size()) : true;
+            const bool blocks_ok = shape_ok && batch_jobs.size() >= 2 && pool_.stats().free_blocks() >= total_need_blks;
+            if (batch_jobs.size() >= 2 && shape_ok && blocks_ok) {
+                if (!sched_legacy_) {
+                    // Stable stream order by resident slot, so the CUDA Graph key (slot tuple) depends only on
+                    // the set of slots, not on arrival/completion order: no new capture when the order changes.
+                    std::vector<std::pair<std::pair<int, int>, size_t>> order;
+                    order.reserve(batch_jobs.size());
+                    for (size_t k = 0; k < batch_jobs.size(); ++k) {
+                        const ActiveJob& j = *batch_jobs[k];
+                        int ps = pool_.bound_phys_slot(j.seq.virtual_slot_id);
+                        int ds = j.dseq.resident_local_slot;
+                        order.push_back({{ps < 0 ? 1000 : ps, ds < 0 ? 1000 : ds}, k});
+                    }
+                    std::stable_sort(order.begin(), order.end(),
+                                     [](const auto& a, const auto& b) { return a.first < b.first; });
+                    std::vector<size_t> bi2;
+                    std::vector<ActiveJob*> bj2;
+                    for (const auto& o : order) {
+                        bi2.push_back(batch_idx[o.second]);
+                        bj2.push_back(batch_jobs[o.second]);
+                    }
+                    batch_idx.swap(bi2);
+                    batch_jobs.swap(bj2);
+                }
                 std::vector<bool> fins;
                 std::vector<std::string> rsns, errs;
+                last_multi_gpu_ms_ = last_multi_post_ms_ = 0.0;
+                last_multi_emitted_ = 0;
                 (void)step_decode_multi(batch_jobs, fins, rsns, errs);
-                bool erased = false;
-                for (int k = static_cast<int>(batch_jobs.size()) - 1; k >= 0; --k) {
-                    const size_t idx = batch_idx[static_cast<size_t>(k)];
-                    const std::string& ek = errs[static_cast<size_t>(k)];
-                    const bool fk = fins[static_cast<size_t>(k)];
-                    const std::string& rk = rsns[static_cast<size_t>(k)];
-                    if (!ek.empty() || fk) {
-                        finish_job(*active[idx], ek.empty() ? rk : "error", ek);
-                        active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
-                        erased = true;
-                    }
+                it_kind = 'F';
+                it_ways = static_cast<int>(batch_jobs.size());
+                it_gpu_ms = last_multi_gpu_ms_;
+                it_post_ms = last_multi_post_ms_;
+                it_emitted = last_multi_emitted_;
+                // Finish jobs in descending active index so earlier indices stay valid.
+                std::vector<std::pair<size_t, size_t>> done;  // (active idx, batch k)
+                for (size_t k = 0; k < batch_jobs.size(); ++k) {
+                    if (!errs[k].empty() || fins[k]) done.push_back({batch_idx[k], k});
                 }
-                if (erased) {
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        try_admit_locked(active, paused);
-                    }
-                    {
-                        size_t tot_toks = 0;
-                        for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
-                        std::lock_guard<std::mutex> mlk(metrics_mu_);
-                        active_requests_ = active.size();
-                        active_context_tokens_ = tot_toks;
-                    }
+                std::sort(done.begin(), done.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                for (const auto& d : done) {
+                    const std::string& ek = errs[d.second];
+                    finish_and_readmit(d.first, ek.empty() ? rsns[d.second] : "error", ek);
                 }
-                continue;
+                if (sched_legacy_) continue;
+                for (size_t k = 0; k < batch_jobs.size(); ++k) {
+                    if (errs[k].empty() && !fins[k]) fused_set.push_back(batch_jobs[k]);  // finished ones are freed
+                }
+                bool any_rest = false;
+                for (const auto& j : active) {
+                    if (std::find(fused_set.begin(), fused_set.end(), j.get()) == fused_set.end()) any_rest = true;
+                }
+                if (!any_rest) continue;
+                rest_only = true;
+                it_interleaved = true;
+            } else {
+                if (!shape_ok) {
+                    it_rr_reason = (n_ready_ineligible > 0) ? ((batch_jobs.size() == max_ways) ? 4 : 2) : 1;
+                } else if (batch_jobs.size() < 2) {
+                    it_rr_reason = (n_prefilling > 0) ? 1 : 2;
+                } else {
+                    it_rr_reason = 3;
+                }
             }
         }
 
-        const int quantum = (active.size() > res_slots) ? 8 : 1;
+        const int quantum = (!rest_only && active.size() > res_slots) ? 8 : 1;
         for (size_t i = 0; i < active.size() && running_.load();) {
+            if (rest_only && std::find(fused_set.begin(), fused_set.end(), active[i].get()) != fused_set.end()) {
+                ++i;
+                continue;
+            }
             std::string err;
             bool finished = false;
             std::string finish_reason = "stop";
@@ -1618,8 +1823,11 @@ void ContinuousScheduler::worker_loop() {
                 }
 
                 ActiveJob& cur_job = *active[i];
+                const Clk::time_point st0 = Clk::now();
                 if (!cur_job.prefill_done || cur_job.resuming_prefill) {
                     ok = step_prefill(cur_job, err);
+                    ++it_prefill_steps;
+                    it_prefill_ms += ms_since(st0);
                     if (ok && cur_job.prefill_done && !cur_job.resuming_prefill &&
                         (cur_job.next_token == cfg_.eos_token_id ||
                          cur_job.timings.completion_tokens >= cur_job.req->max_tokens)) {
@@ -1628,23 +1836,13 @@ void ContinuousScheduler::worker_loop() {
                     }
                 } else {
                     ok = step_decode(cur_job, finished, finish_reason, err);
+                    ++it_single_steps;
+                    it_single_ms += ms_since(st0);
                 }
             }
 
             if (!ok || finished) {
-                finish_job(*active[i], ok ? finish_reason : "error", ok ? "" : err);
-                active.erase(active.begin() + static_cast<ptrdiff_t>(i));
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    try_admit_locked(active, paused);
-                }
-                {
-                    size_t tot_toks = 0;
-                    for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
-                    std::lock_guard<std::mutex> mlk(metrics_mu_);
-                    active_requests_ = active.size();
-                    active_context_tokens_ = tot_toks;
-                }
+                finish_and_readmit(i, ok ? finish_reason : "error", ok ? "" : err);
             } else {
                 ++i;
             }
@@ -2023,6 +2221,7 @@ void HttpServer::handle_api_status(intptr_t sock, bool keep_alive) {
         << ",\"last_total_decode_tps\":" << m.last_decode_tps
         << ",\"last_stream_decode_tps\":" << m.last_stream_decode_tps
         << ",\"last_decode_ways\":" << m.last_decode_ways
+        << ",\"sched\":" << sched_profile_json(m.sched)
         << ",\"vram_used_mib\":" << m.vram_used_mib
         << ",\"vram_total_mib\":" << m.vram_total_mib
         << ",\"gpu_util_pct\":" << m.gpu_util_pct
