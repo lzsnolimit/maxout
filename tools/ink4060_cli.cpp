@@ -248,7 +248,7 @@ int run_phase4_benchmarks(ModelRunner& runner, DynamicKvPool& pool, PrefixCache&
     runner.set_cuda_graph(true);
     (void)runner.set_l2_pinning(true, &err);
     std::printf("\n=== CONTEXT SCALING (Prefill & Plain Decode, %s Paged KV, CUDA Graph + L2) ===\n",
-                pool.layout().k4v4 ? "k4v4" : "k8v4");
+                pool.layout().label());
     for (int ctx : ctx_lengths) {
         if (static_cast<size_t>(ctx + 32) > pool.stats().max_tokens_capacity()) {
             std::printf("  [%6d tok] skipped (exceeds pool capacity %zu)\n", ctx, pool.stats().max_tokens_capacity());
@@ -556,31 +556,28 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     }
     const std::string& dump_path = opt.dump_path;
     const std::string& ref_path = opt.ref_path;
+    // The reference is streamed one token row at a time (a 10K-token dump is about 8 GB).
     std::vector<float> ref_lps;
+    FILE* ref_fp = nullptr;
     uint32_t ref_T = 0, ref_V = 0;
     if (!ref_path.empty()) {
-        FILE* fp = std::fopen(ref_path.c_str(), "rb");
-        if (!fp) {
+        ref_fp = std::fopen(ref_path.c_str(), "rb");
+        if (!ref_fp) {
             std::fprintf(stderr, "Failed to open KLD reference file: %s\n", ref_path.c_str());
             return 1;
         }
-        if (std::fread(&ref_T, 4, 1, fp) != 1 || std::fread(&ref_V, 4, 1, fp) != 1) {
-            std::fclose(fp);
+        if (std::fread(&ref_T, 4, 1, ref_fp) != 1 || std::fread(&ref_V, 4, 1, ref_fp) != 1) {
+            std::fclose(ref_fp);
             return 1;
         }
         if (ref_T != T) {
             std::fprintf(stderr, "KLD ref token count mismatch: ref=%u vs cur=%zu\n", ref_T, T);
-            std::fclose(fp);
+            std::fclose(ref_fp);
             return 1;
         }
-        ref_lps.resize(static_cast<size_t>(ref_T) * ref_V);
-        if (std::fread(ref_lps.data(), sizeof(float), ref_lps.size(), fp) != ref_lps.size()) {
-            std::fprintf(stderr, "Truncated KLD reference file\n");
-            std::fclose(fp);
-            return 1;
-        }
-        std::fclose(fp);
+        ref_lps.resize(ref_V);
     }
+    auto close_ref = [&]() { if (ref_fp) { std::fclose(ref_fp); ref_fp = nullptr; } };
 
     SequenceKvState seq{};
     seq.local_slot_id = pool.acquire_local_slot();
@@ -618,6 +615,7 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
         if (!runner.decode_step(seq, ids[i], greedy, &pred, &logits, &err)) {
             std::fprintf(stderr, "KLD decode_step failed at %zu: %s\n", i, err.c_str());
             if (dump_fp) std::fclose(dump_fp);
+            close_ref();
             seq.release_all(pool);
             return 1;
         }
@@ -633,9 +631,10 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
             std::fwrite(&t_u32, 4, 1, dump_fp);
             std::fwrite(&V, 4, 1, dump_fp);
         }
-        if (!ref_lps.empty() && V != ref_V) {
+        if (ref_fp && V != ref_V) {
             std::fprintf(stderr, "KLD ref vocab mismatch: ref=%u vs cur=%u\n", ref_V, V);
             if (dump_fp) std::fclose(dump_fp);
+            close_ref();
             seq.release_all(pool);
             return 1;
         }
@@ -649,8 +648,15 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
         sum_nll -= static_cast<double>(lps[static_cast<size_t>(ids[i + 1])]);
 
         if (dump_fp) std::fwrite(lps.data(), sizeof(float), V, dump_fp);
-        if (!ref_lps.empty()) {
-            const float* r = ref_lps.data() + j * ref_V;
+        if (ref_fp) {
+            if (std::fread(ref_lps.data(), sizeof(float), ref_V, ref_fp) != ref_V) {
+                std::fprintf(stderr, "Truncated KLD reference file at token %zu\n", j);
+                if (dump_fp) std::fclose(dump_fp);
+                close_ref();
+                seq.release_all(pool);
+                return 1;
+            }
+            const float* r = ref_lps.data();
             double kl = 0.0;
             uint32_t ref_best = 0, q_best = 0;
             float ref_max = r[0], q_max = lps[0];
@@ -673,14 +679,16 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
         }
     }
     if (dump_fp) std::fclose(dump_fp);
+    const bool have_ref = (ref_fp != nullptr);
+    close_ref();
     seq.release_all(pool);
 
     const double avg_nll = sum_nll / static_cast<double>(T);
     const double ppl = std::exp(avg_nll);
     std::printf("\n[KLD-EVAL] Source=%s | Prefix=%zu | Tokens=%zu | KV=%s | avg_NLL=%.5f | PPL=%.4f",
-                source.c_str(), (start > 0 ? start + 1 : 0), T, pool.layout().k4v4 ? "k4v4" : "k8v4", avg_nll, ppl);
+                source.c_str(), (start > 0 ? start + 1 : 0), T, pool.layout().label(), avg_nll, ppl);
     if (!dump_path.empty()) std::printf(" | dumped=%s", dump_path.c_str());
-    if (!ref_lps.empty()) {
+    if (have_ref) {
         std::sort(per_tok_kld.begin(), per_tok_kld.end());
         const double p99 = per_tok_kld[std::min(per_tok_kld.size() - 1, (per_tok_kld.size() * 99) / 100)];
         std::printf(" | KLD=%.6f (p99=%.6f) | Top1=%.2f%% | Top5=%.2f%%",
@@ -760,23 +768,35 @@ struct DistinctExpertStats {
 
 int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
                        const BpeTokenizer& tok, const std::vector<int>& ctx_lengths,
-                       DSparkDrafter* drafter = nullptr) {
+                       DSparkDrafter* drafter = nullptr,
+                       const std::vector<int32_t>* src_ids = nullptr,  // --ctx-file: real text instead of synthetic
+                       int gen_tokens = 64) {
     std::string err;
     SamplingParams greedy{};
     greedy.temperature = 0.0f;
     double used_mib = 0, total_mib = 0, free_mib = 0;
     const auto st = pool.stats();
     const bool use_dspark = (drafter != nullptr && drafter->is_ready());
-    std::printf("\n=== CONTEXT SCALING ONLY (KV=%s, DSpark=%s, VRAM_blks=%zu, HostMapped_blks=%zu, Cap=%zu tok) ===\n",
-                pool.layout().k4v4 ? "k4v4" : "k8v4",
-                use_dspark ? "ON" : "OFF",
-                st.total_vram_blocks, st.total_host_blocks, st.max_tokens_capacity());
+    std::printf("\n=== CONTEXT SCALING ONLY (KV=%s, DSpark=%s, L1 window=%d, VRAM_blks=%zu, HostMapped_blks=%zu, Cap=%zu tok, src=%s, gen=%d) ===\n",
+                pool.layout().label(),
+                use_dspark ? "ON" : "OFF", use_dspark ? drafter->global_window() : 0,
+                st.total_vram_blocks, st.total_host_blocks, st.max_tokens_capacity(),
+                src_ids ? "file" : "synthetic", gen_tokens);
     for (int ctx : ctx_lengths) {
         if (static_cast<size_t>(ctx + 64) > pool.stats().max_tokens_capacity()) {
             std::printf("  [%6d tok] skipped (exceeds pool capacity %zu)\n", ctx, pool.stats().max_tokens_capacity());
             continue;
         }
-        auto ids = make_synthetic_context(tok, ctx);
+        std::vector<int32_t> ids;
+        if (src_ids) {
+            if (src_ids->size() < static_cast<size_t>(ctx)) {
+                std::printf("  [%6d tok] skipped (--ctx-file has only %zu tokens)\n", ctx, src_ids->size());
+                continue;
+            }
+            ids.assign(src_ids->begin(), src_ids->begin() + ctx);
+        } else {
+            ids = make_synthetic_context(tok, ctx);
+        }
         SequenceKvState seq{};
         seq.local_slot_id = pool.acquire_local_slot();
         if (seq.local_slot_id < 0) return 1;
@@ -819,7 +839,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
             }
             int gen_cnt = 0;
             auto td0 = std::chrono::steady_clock::now();
-            while (gen_cnt < 64 && seq.num_tokens + 8 < static_cast<int>(pool.stats().max_tokens_capacity())) {
+            while (gen_cnt < gen_tokens && seq.num_tokens + 8 < static_cast<int>(pool.stats().max_tokens_capacity())) {
                 std::vector<int32_t> newly;
                 if (!drafter->speculative_step(runner, seq, dseq, nt, greedy, newly, &dst, &err)) {
                     drafter->release_seq(dseq);
@@ -841,7 +861,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
                     return 1;
                 }
             }
-            const int dec_steps = 32;
+            const int dec_steps = std::max(8, gen_tokens / 2);
             auto td0 = std::chrono::steady_clock::now();
             for (int i = 0; i < dec_steps; ++i) {
                 if (!runner.decode_step(seq, nt, greedy, &nt, nullptr, &err)) {
@@ -953,7 +973,7 @@ int run_needle_and_cache_exactness(ModelRunner& runner, DynamicKvPool& pool, Pre
 
     const bool use_dspark = (drafter != nullptr && drafter->is_ready());
     std::printf("\n=== NEEDLE-IN-A-HAYSTACK & CACHE EXACTNESS TEST (ctx=%d tok, KV=%s, DSpark=%s, ckpt=%d + tail=%d) ===\n",
-                N, pool.layout().k4v4 ? "k4v4" : "k8v4", use_dspark ? "ON" : "OFF", ckpt_pos, tail_len);
+                N, pool.layout().label(), use_dspark ? "ON" : "OFF", ckpt_pos, tail_len);
     std::fflush(stdout);
 
     // 1. Cold full prefill up to ckpt_pos -> insert HybridCheckpoint -> prefill remaining tail -> decode
@@ -985,7 +1005,7 @@ int run_needle_and_cache_exactness(ModelRunner& runner, DynamicKvPool& pool, Pre
     auto tc0 = std::chrono::steady_clock::now();
     const int saved = pcache.insert_checkpoint(ckpt_slice, s_cold);
     bool dspark_saved = false;
-    if (use_dspark && d_cold.has_f_rnn && d_cold.ctx_start == 0 && d_cold.ctx_len == ckpt_pos) {
+    if (use_dspark && d_cold.has_f_rnn && d_cold.ctx_origin == 0 && d_cold.abs_len() == ckpt_pos) {
         std::unordered_set<uint64_t> prot_packs;
         uint64_t prot_ckpt = 0;
         pcache.collect_prefix_ssd_protection(ckpt_slice, prot_packs, prot_ckpt);
@@ -1222,6 +1242,10 @@ int main(int argc, char** argv) {
     int slots = 4;
     int chunk = 1024;
     bool use_k4v4 = false;
+    bool kv_global_k3v3 = false;
+    int dspark_kv_window = 0;
+    std::string ctx_file;
+    int ctx_gen = 64;
     bool use_graph = true;
     bool use_l2 = true;
     bool use_dspark = false;
@@ -1256,7 +1280,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-total-ctx" || a == "--kv-pool-tokens") max_total_ctx = std::atoi(next_val().c_str());
         else if (a == "--kv-quant") {
             std::string q = next_val();
-            use_k4v4 = (q == "k4v4" || q == "4" || q == "q4");
+            kv_global_k3v3 = (q == "k4v4-g3" || q == "k8v4-g3");
+            use_k4v4 = (q == "k4v4" || q == "4" || q == "q4" || q == "k4v4-g3");
         } else if (a == "--host-kv-mib") host_kv_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--max-gpu-weights-mib") max_gpu_weights_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--ram-cache-mib") {
@@ -1290,6 +1315,12 @@ int main(int argc, char** argv) {
         else if (a == "--kld-prefix-file") kld_opt.prefix_file = next_val();
         else if (a == "--kld-tokens") kld_opt.score_tokens = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--round-profile") round_profile = true;
+        else if (a == "--dspark-kv-window") {
+            dspark_kv_window = std::max(0, std::atoi(next_val().c_str()));
+            if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 2048);
+        }
+        else if (a == "--ctx-file") ctx_file = next_val();
+        else if (a == "--ctx-gen") ctx_gen = std::max(8, std::atoi(next_val().c_str()));
         else if (a == "--count-tokens") count_token_files.push_back(next_val());
         else if (a == "--test-needle") test_needle_ctx = std::atoi(next_val().c_str());
         else if (a == "--ctx-only") {
@@ -1396,10 +1427,11 @@ int main(int argc, char** argv) {
     const InklingConfig& cfg = weights.config();
     const bool dspark_active = use_dspark && cfg.mtp.enabled && (mr.gpu_drafter_bytes > 0);
     const AutoContextBudget budget = compute_auto_context_budget(
-        cfg, dspark_active, slots, chunk, max_total_ctx, kv_mib, headroom_mib, use_k4v4, host_kv_mib);
+        cfg, dspark_active, slots, chunk, max_total_ctx, kv_mib, headroom_mib, use_k4v4, host_kv_mib,
+        kv_global_k3v3, dspark_kv_window, std::max(4, slots) + 1);
     std::printf("[AUTO-CTX] Mode=%s | KV=%s | Free VRAM after weights=%.1f / %.1f MiB | Pool=%d tok (VRAM KV=%.1f MiB, HostMapped KV=%.1f MiB, DSpark KV=%.1f MiB)\n",
                 (max_total_ctx == 0 && kv_mib == 0) ? "AUTO-VRAM" : "EXPLICIT",
-                use_k4v4 ? "k4v4" : "k8v4",
+                kv_global_k3v3 ? (use_k4v4 ? "k4v4-g3" : "k8v4-g3") : (use_k4v4 ? "k4v4" : "k8v4"),
                 budget.free_vram_before_pool_bytes / (1024.0 * 1024.0),
                 budget.total_vram_bytes / (1024.0 * 1024.0),
                 budget.max_total_context_tokens,
@@ -1416,7 +1448,7 @@ int main(int argc, char** argv) {
                 ram_budget.budget_bytes / (1024.0 * 1024.0 * 1024.0),
                 ram_budget.clamped_by_avail ? " [clamped]" : "");
 
-    KvLayout layout = KvLayout::from_config(cfg, use_k4v4);
+    KvLayout layout = KvLayout::from_config(cfg, use_k4v4, kv_global_k3v3);
     DynamicKvPool pool(layout, budget.target_kv_vram_bytes, static_cast<size_t>(slots), cuda_be, budget.host_kv_bytes);
     PrefixCache pcache(pool, ram_budget.budget_bytes);
 
@@ -1464,6 +1496,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<DSparkDrafter> drafter;
     if (dspark_active) {
         drafter = std::make_unique<DSparkDrafter>();
+        drafter->set_global_window(dspark_kv_window, std::max(4, slots) + 1);
         auto td_init0 = std::chrono::steady_clock::now();
         if (!drafter->init(weights, cuda_be, budget.max_total_context_tokens, chunk, slots, &err)) {
             std::fprintf(stderr, "DSparkDrafter init failed: %s\n", err.c_str());
@@ -1981,7 +2014,17 @@ int main(int argc, char** argv) {
     }
 
     if (ctx_only) {
-        return run_ctx_only_bench(runner, pool, tok, ctx_lengths, drafter.get());
+        std::vector<int32_t> ctx_src;
+        if (!ctx_file.empty()) {
+            std::string text;
+            if (!read_text_file(ctx_file, text)) {
+                std::fprintf(stderr, "Failed to read --ctx-file %s\n", ctx_file.c_str());
+                return 1;
+            }
+            ctx_src = tok.encode(text, false);
+        }
+        return run_ctx_only_bench(runner, pool, tok, ctx_lengths, drafter.get(),
+                                  ctx_file.empty() ? nullptr : &ctx_src, ctx_gen);
     }
 
     if (bench_phase4) {
@@ -2210,7 +2253,7 @@ int main(int argc, char** argv) {
             prefill_cursor = prompt_aligned;
             std::vector<int32_t> ckpt_slice(cache_key_ids.begin(), cache_key_ids.begin() + prompt_aligned);
             pcache.insert_checkpoint(ckpt_slice, seq);
-            if (run_dspark && dseq.has_f_rnn && dseq.ctx_start == 0 && dseq.ctx_len == prompt_aligned) {
+            if (run_dspark && dseq.has_f_rnn && dseq.ctx_origin == 0 && dseq.abs_len() == prompt_aligned) {
                 std::unordered_set<uint64_t> prot_packs;
                 uint64_t prot_ckpt = 0;
                 pcache.collect_prefix_ssd_protection(ckpt_slice, prot_packs, prot_ckpt);

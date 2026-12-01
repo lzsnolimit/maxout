@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,8 +21,9 @@ namespace ink4060 {
 
 // Per-sequence DSpark drafter KV & recurrent-context state (ZERO fixed --parallel cap!).
 struct DSparkSeqState {
-    int ctx_start = 0;                 // absolute position of first ingested context tap
-    int ctx_len = 0;                   // number of ingested context tokens
+    int ctx_start = 0;                 // absolute position of the first context tap still held (moves with the L1 window)
+    int ctx_len = 0;                   // number of held context tokens, relative to ctx_start
+    int ctx_origin = 0;                // absolute position where ingestion began (0 = full history ingested)
     std::vector<int32_t> global_blocks;// paged 16-token Q8_0 blocks for draft layer 1
     int resident_local_slot = -1;      // >= 0 when layers 0,2 BF16 SWA rings are resident in VRAM
     void* ram_local_rings = nullptr;   // pinned host RAM backup (8.0 MiB) when swapped out
@@ -30,7 +32,14 @@ struct DSparkSeqState {
     uint64_t last_use_tick = 0;
     int adaptive_draft_steps = 4;      // dynamic verify horizon in [3..7] (default starts at 4 -> verify 5)
     float ema_accepted = 2.0f;         // exponential moving average of accepted drafts/round
+    int abs_len() const { return ctx_start + ctx_len; }  // absolute end of ingested context
 };
+
+// Layer-1 global KV blocks one sequence can hold with a sliding window of `window` tokens
+// (window + one partial block + one prefill chunk in flight + slack).
+inline int dspark_window_seq_blocks(int window, int max_prefill_chunk) {
+    return (window + 16 + max_prefill_chunk + 15) / 16 + 2;
+}
 
 struct DSparkStats {
     uint64_t total_rounds = 0;
@@ -90,6 +99,21 @@ public:
     int num_spec_tokens() const { return mtp_.block_size - 1; }
     size_t free_global_blocks() const { return free_global_blocks_.size(); }
     int max_global_blocks() const { return max_blocks_; }
+    // Layer-1 global KV sliding window (0 = full context). Call before init(). With a window,
+    // the pool holds window_seqs sequences of dspark_window_seq_blocks() blocks each.
+    void set_global_window(int window_tokens, int window_seqs) {
+        global_window_ = window_tokens > 0 ? window_tokens : 0;
+        window_seqs_ = window_seqs > 0 ? window_seqs : 1;
+    }
+    int global_window() const { return global_window_; }
+    // Blocks a sequence needs to hold rel_tokens of context (capped by the window).
+    size_t seq_blocks_needed(size_t rel_tokens) const {
+        size_t n = (rel_tokens + 15) / 16;
+        if (global_window_ > 0) {
+            n = std::min(n, static_cast<size_t>(dspark_window_seq_blocks(global_window_, max_prefill_chunk_)));
+        }
+        return n;
+    }
     void set_cuda_graph(bool enabled);
     bool cuda_graph_enabled() const { return use_cuda_graph_; }
     size_t draft_graph_num_nodes(int ns = 4) const;
@@ -224,6 +248,9 @@ private:
     size_t total_vram_bytes_ = 0;
     int max_prefill_chunk_ = 256;
     int max_blocks_ = 0;
+    int global_window_ = 0;
+    int window_seqs_ = 1;
+    void apply_global_window(DSparkSeqState& dseq);
 
     // Target shared weights
     const LoadedTensor* t_embed_ = nullptr;

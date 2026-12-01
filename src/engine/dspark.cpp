@@ -323,6 +323,11 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     // 1. Dynamic Global KV Pool for Layer 1 (paged 16-token Q4_0 blocks, 18.0 KiB/block)
     global_block_bytes_ = static_cast<size_t>(kDsparkBlockTokens) * static_cast<size_t>(KVH) * 144ULL;
     max_blocks_ = std::max(64, (max_total_context_tokens + kDsparkBlockTokens - 1) / kDsparkBlockTokens);
+    if (global_window_ > 0) {
+        // Sliding window: each sequence keeps only the last global_window_ tokens of layer-1 KV.
+        const int per_seq = dspark_window_seq_blocks(global_window_, max_prefill_chunk_);
+        max_blocks_ = std::min(max_blocks_, std::max(per_seq, per_seq * window_seqs_));
+    }
     const size_t global_slab_bytes = static_cast<size_t>(max_blocks_) * global_block_bytes_;
     d_global_kv_slab_ = static_cast<uint8_t*>(cuda_backend_->alloc_vram(global_slab_bytes));
     if (!d_global_kv_slab_) {
@@ -582,8 +587,8 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
                                            size_t max_cache_bytes, int expected_ctx_len,
                                            const std::unordered_set<uint64_t>* protected_pack_ids,
                                            uint64_t protected_ckpt_hash) {
-    if (!ready_ || !dseq.has_f_rnn || dseq.ctx_start != 0 || dseq.ctx_len <= 0) return false;
-    if (expected_ctx_len > 0 && dseq.ctx_len != expected_ctx_len) return false;
+    if (!ready_ || !dseq.has_f_rnn || dseq.ctx_origin != 0 || dseq.ctx_len <= 0) return false;
+    if (expected_ctx_len > 0 && dseq.abs_len() != expected_ctx_len) return false;
     const size_t need_blocks = static_cast<size_t>((dseq.ctx_len + kDsparkBlockTokens - 1) / kDsparkBlockTokens);
     if (dseq.global_blocks.size() < need_blocks) return false;
     const size_t gbytes = need_blocks * global_block_bytes_;
@@ -681,12 +686,20 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
 }
 
 bool DSparkDrafter::upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSparkSeqState& dseq) {
-    const size_t n_blocks = ckpt.global_blocks_data.size() / global_block_bytes_;
+    const size_t all_blocks = ckpt.global_blocks_data.size() / global_block_bytes_;
+    // With a layer-1 window, upload only the newest blocks that the window can still read.
+    size_t skip = 0;
+    if (global_window_ > 0) {
+        const size_t keep = static_cast<size_t>((global_window_ + kDsparkBlockTokens - 1) / kDsparkBlockTokens + 1);
+        if (all_blocks > keep) skip = all_blocks - keep;
+    }
+    const size_t n_blocks = all_blocks - skip;
     release_seq(dseq);
     if (free_global_blocks_.size() < n_blocks) return false;
 
-    dseq.ctx_start = ckpt.ctx_start;
-    dseq.ctx_len = ckpt.ctx_len;
+    dseq.ctx_origin = 0;
+    dseq.ctx_start = ckpt.ctx_start + static_cast<int>(skip) * kDsparkBlockTokens;
+    dseq.ctx_len = ckpt.ctx_len - static_cast<int>(skip) * kDsparkBlockTokens;
     dseq.f_rnn_bf16 = ckpt.f_rnn_bf16;
     dseq.has_f_rnn = !ckpt.f_rnn_bf16.empty();
     dseq.adaptive_draft_steps = 4;
@@ -698,7 +711,7 @@ bool DSparkDrafter::upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSpar
         free_global_blocks_.pop_back();
         dseq.global_blocks.push_back(b);
         cudaMemcpyAsync(d_global_kv_slab_ + static_cast<size_t>(b) * global_block_bytes_,
-                        ckpt.global_blocks_data.data() + i * global_block_bytes_,
+                        ckpt.global_blocks_data.data() + (skip + i) * global_block_bytes_,
                         global_block_bytes_, cudaMemcpyHostToDevice, stream_);
     }
     __nv_bfloat16* local_ring = pin_local_ring(dseq);
@@ -721,7 +734,7 @@ bool DSparkDrafter::restore_prefix_checkpoint(uint64_t prefix_hash, DSparkSeqSta
     auto it = prefix_cache_map_.find(prefix_hash);
     if (it != prefix_cache_map_.end()) {
         const PrefixCheckpoint& ckpt = *it->second;
-        if (expected_ctx_len > 0 && ckpt.ctx_len != expected_ctx_len) return false;
+        if (expected_ctx_len > 0 && ckpt.ctx_start + ckpt.ctx_len != expected_ctx_len) return false;
         prefix_cache_lru_.splice(prefix_cache_lru_.begin(), prefix_cache_lru_, it->second);
         return upload_prefix_checkpoint(ckpt, dseq);
     }
@@ -762,6 +775,7 @@ bool DSparkDrafter::restore_prefix_checkpoint(uint64_t prefix_hash, DSparkSeqSta
 void DSparkDrafter::reset_seq(DSparkSeqState& dseq, int ctx_start) {
     release_seq(dseq);
     dseq.ctx_start = ctx_start;
+    dseq.ctx_origin = ctx_start;
     dseq.ctx_len = 0;
     dseq.has_f_rnn = false;
     dseq.f_rnn_bf16.assign(static_cast<size_t>(mtp_.hidden_size), 0);
@@ -925,7 +939,22 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
         if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark ingest_context_taps sync", err)) return false;
     }
     dseq.ctx_len = std::max(dseq.ctx_len, rel_pos0 + count);
+    apply_global_window(dseq);
     return true;
+}
+
+// Slide the layer-1 window: drop whole blocks older than global_window_ tokens and move ctx_start
+// forward by the same multiple of 16. Block indices stay (pos - ctx_start) >> 4, so the kernels
+// read exactly the keys in [ctx_start, pos0): between global_window_ and global_window_ + 15 tokens.
+void DSparkDrafter::apply_global_window(DSparkSeqState& dseq) {
+    if (global_window_ <= 0) return;
+    const int drop = (dseq.ctx_len - global_window_) / kDsparkBlockTokens;
+    if (drop <= 0) return;
+    const size_t n = std::min(static_cast<size_t>(drop), dseq.global_blocks.size());
+    for (size_t i = 0; i < n; ++i) free_global_blocks_.push_back(dseq.global_blocks[i]);
+    dseq.global_blocks.erase(dseq.global_blocks.begin(), dseq.global_blocks.begin() + static_cast<std::ptrdiff_t>(n));
+    dseq.ctx_start += static_cast<int>(n) * kDsparkBlockTokens;
+    dseq.ctx_len -= static_cast<int>(n) * kDsparkBlockTokens;
 }
 
 bool DSparkDrafter::draft_block(DSparkSeqState& dseq,

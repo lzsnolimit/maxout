@@ -1107,7 +1107,7 @@ void launch_swa_backup_slots(
     int pos0, int count, int num_local_visits, int window, int kv_heads, cudaStream_t stream, int kv_is_k4v4,
     const DecodeStepMeta* d_meta) {
     if (count <= 0) return;
-    const int tok_bytes = kv_heads * (kv_is_k4v4 ? 144 : 208);
+    const int tok_bytes = kv_heads * ((kv_is_k4v4 & 1) ? 144 : 208);
     dim3 grid(static_cast<unsigned>(count), static_cast<unsigned>(num_local_visits));
     swa_backup_slots_kernel<<<grid, 256, 0, stream>>>(swa_rings_vram, backup_buf, pos0, count, num_local_visits, window, tok_bytes, d_meta);
 }
@@ -1116,7 +1116,7 @@ void launch_swa_restore_slots(
     const uint8_t* backup_buf, uint8_t* swa_rings_vram,
     int pos0, int accepted, int count, int num_local_visits, int window, int kv_heads, cudaStream_t stream, int kv_is_k4v4) {
     if (accepted >= count) return;
-    const int tok_bytes = kv_heads * (kv_is_k4v4 ? 144 : 208);
+    const int tok_bytes = kv_heads * ((kv_is_k4v4 & 1) ? 144 : 208);
     dim3 grid(static_cast<unsigned>(count - accepted), static_cast<unsigned>(num_local_visits));
     swa_restore_slots_kernel<<<grid, 256, 0, stream>>>(backup_buf, swa_rings_vram, pos0, accepted, count, num_local_visits, window, tok_bytes);
 }
