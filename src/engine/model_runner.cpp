@@ -33,6 +33,14 @@ static int moe_m16_min_rows() {
     }();
     return v;
 }
+// INK4060_SINGLE_GRAPH=0 (diagnostic): run single-stream decode and verify eagerly; multi-stream graphs unchanged.
+static bool single_graph_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("INK4060_SINGLE_GRAPH");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
 static bool moe_use_m16(int rows) { return moe16_mode() == Moe16Mode::M16 && rows >= moe_m16_min_rows(); }
 
 namespace ink4060 {
@@ -1291,7 +1299,7 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
     cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
     upload_block_table(seq, stream_);
 
-    if (rcfg_.use_cuda_graph && !d_moe_trace_ && slot->slot_id >= 0 &&
+    if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < decode_graphs_.size()) {
         DecodeCudaGraph& graph = *decode_graphs_[static_cast<size_t>(slot->slot_id)];
         if (!graph.is_captured() || graph.captured_slot_id() != slot->slot_id) {
@@ -1405,7 +1413,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
         enqueue_48_visits(count, pos0, false, true, true, true, slot, stream_, use_meta, false);
     };
 
-    if (rcfg_.use_cuda_graph && !d_moe_trace_ && count >= 2 && count <= 8 && slot->slot_id >= 0 &&
+    if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && count >= 2 && count <= 8 && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < verify_graphs_.size()) {
         DecodeCudaGraph& vgraph = *verify_graphs_[static_cast<size_t>(slot->slot_id)][static_cast<size_t>(count)];
         if (!vgraph.is_captured() || vgraph.captured_slot_id() != slot->slot_id) {
@@ -1552,10 +1560,20 @@ MultiProf* MultiProf::from_env() {
     auto* p = new MultiProf();
     p->events_.resize(kMaxMarks + 1);
     for (auto& ev : p->events_) cudaEventCreate(&ev);
+    cudaHostAlloc(reinterpret_cast<void**>(&p->h_items_), 64 * sizeof(int32_t), cudaHostAllocDefault);
+    report_moe_m16_kernel_attrs();
     return p;
 }
 
+void MultiProf::note_items(int fmt, const int32_t* d_item_count, cudaStream_t stream) {
+    if (n_items_ >= 64) return;
+    item_fmt_[n_items_] = fmt;
+    cudaMemcpyAsync(h_items_ + n_items_, d_item_count, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    ++n_items_;
+}
+
 void MultiProf::begin(cudaStream_t stream) {
+    n_items_ = 0;
     n_ = 0;
     cudaEventRecord(events_[0], stream);
 }
@@ -1578,6 +1596,9 @@ void MultiProf::end_round(cudaStream_t stream) {
         round_ms += ms;
     }
     total_ms_ += round_ms;
+    // bytes per distinct expert: NVFP4 W13+W2 codes + E4M3 scales; NF3_G32 3.25 bpw
+    const double per_expert[2] = {4478976.0, 3234816.0};
+    for (int i = 0; i < n_items_; ++i) moe_bytes_[item_fmt_[i]] += h_items_[i] * per_expert[item_fmt_[i]];
     ++rounds_;
     if (rounds_ % 32 == 0) print();
 }
@@ -1588,13 +1609,21 @@ void MultiProf::print() const {
         "per-stream k/v copy+sconv", "local KV write (fused)", "per-stream rel table",
         "per-stream KV write+attention", "per-stream attn-out copy+sconv", "pre-MLP AttnRes+ctrl+norm (fused)",
         "router+topk+plan (fused)", "MoE experts (fused)", "MoE combine (fused)", "per-stream mlp copy+sconv",
-        "final AttnRes+norm+unembed+top1"};
+        "final AttnRes+norm+unembed+top1", "MoE experts NF3 (fused)"};
     std::printf("[MULTI-PROF] 4-way eager verify, %d rounds, mean %.2f ms/round (GPU, event deltas)\n",
                 rounds_, rounds_ ? total_ms_ / rounds_ : 0.0);
     for (int c = 0; c < kNumClasses; ++c) {
         if (count_[c] == 0) continue;
         std::printf("  %-46s %7.2f ms/round  (%5.1f segments/round)\n", names[c], sum_ms_[c] / rounds_,
                     static_cast<double>(count_[c]) / rounds_);
+    }
+    const int fmt_cls[2] = {kMoe, kMoeNf3};
+    for (int f = 0; f < 2; ++f) {
+        if (sum_ms_[fmt_cls[f]] <= 0.0) continue;
+        std::printf("  MoE %s: %.1f MB/round over %.2f ms -> %.1f GB/s (items/visit %.1f)\n", f ? "NF3  " : "NVFP4",
+                    moe_bytes_[f] / rounds_ / 1e6, sum_ms_[fmt_cls[f]] / rounds_,
+                    moe_bytes_[f] / (sum_ms_[fmt_cls[f]] * 1e-3) / 1e9,
+                    moe_bytes_[f] / rounds_ / (f ? 3234816.0 : 4478976.0) / (count_[fmt_cls[f]] / static_cast<double>(rounds_)));
     }
     std::fflush(stdout);
 }
@@ -1627,13 +1656,18 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     const float EPS = cfg_.rms_norm_eps;
     // INK4060_MULTI_PROF diagnostic: mark(cls) ends a timed segment of class cls (no-op otherwise).
     auto mark = [&](int cls) { if (mprof_) mprof_->mark(cls, stream); };
-    // INK4060_MULTI_FUSE=0 restores one ShortConv launch + one D2D copy per stream per tensor.
-    static const bool fuse_env = [] {
+    // INK4060_MULTI_FUSE=0 restores one ShortConv launch + one D2D copy per stream per tensor. A bit mask
+    // (diagnostic) keeps only some fused launches: 1 K/V sconv, 2 rel table, 4 local attention,
+    // 8 attn-out sconv, 16 MLP sconv (default 31 = all). Fused local attention needs the fused rel table.
+    static const int fuse_env = [] {
         const char* e = std::getenv("INK4060_MULTI_FUSE");
-        return !(e && e[0] == '0');
+        return e ? (std::atoi(e) & 31) : 31;
     }();
-    bool fuse_streams = fuse_env;
-    for (int s = 0; s < num_streams; ++s) fuse_streams = fuse_streams && counts[s] <= 16;
+    bool fuse_ok = fuse_env != 0;
+    for (int s = 0; s < num_streams; ++s) fuse_ok = fuse_ok && counts[s] <= 16;
+    const bool fuse_kv = fuse_ok && (fuse_env & 1), fuse_rel = fuse_ok && (fuse_env & 2),
+               fuse_attn = fuse_rel && (fuse_env & 4), fuse_ao = fuse_ok && (fuse_env & 8),
+               fuse_mlp = fuse_ok && (fuse_env & 16);
 
     auto* global_kv_slab = static_cast<uint8_t*>(kv_pool_->global_kv_slab());
     auto* host_kv_slab = static_cast<uint8_t*>(kv_pool_->host_global_kv_slab());
@@ -1648,6 +1682,30 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     }
     const size_t conv_stride = cfg_.conv_state_floats_per_visit();
     const size_t swa_tok_bytes = static_cast<size_t>(KVH) * ((kv_is_k4v4 & 1) ? 144ULL : 208ULL);
+    // INK4060_HASH_TRACE diagnostic: per-stream hash of a buffer after a step, slot (visit, site, stream).
+    // INK4060_HASH_SITES=<bit mask over sites 0..11, bit 12 = final taps> limits the hashed sites (default all).
+    static const int hash_mask = [] {
+        const char* e = std::getenv("INK4060_HASH_SITES");
+        return e ? std::atoi(e) : 0x1fff;
+    }();
+    auto hrows = [&](int hv, int site, const void* base, size_t row_bytes) {
+        if (!d_hash_ || !((hash_mask >> (hv == cfg_.num_visits() ? 12 : site)) & 1)) return;
+        HashJob4 j{};
+        for (int s = 0; s < num_streams; ++s) {
+            j.p[s] = static_cast<const char*>(base) + static_cast<size_t>(row_offs[s]) * row_bytes;
+            j.bytes[s] = static_cast<size_t>(counts[s]) * row_bytes;
+        }
+        launch_hash4(j, num_streams, d_hash_ + (static_cast<size_t>(hv) * kHashSites + site) * 4, stream);
+    };
+    auto hslots = [&](int hv, int site, const void* const* ptrs, size_t bytes) {
+        if (!d_hash_ || !((hash_mask >> site) & 1)) return;
+        HashJob4 j{};
+        for (int s = 0; s < num_streams; ++s) {
+            j.p[s] = ptrs[s];
+            j.bytes[s] = bytes;
+        }
+        launch_hash4(j, num_streams, d_hash_ + (static_cast<size_t>(hv) * kHashSites + site) * 4, stream);
+    };
 
     // 0. Embed RMSNorm -> blocks[0] across all `rows`
     launch_rms_norm_bf16(d_embed_in_, nullptr,
@@ -1777,8 +1835,10 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream);
         }
         mark(MultiProf::kDense);
+        hrows(v, 10, d_q_raw_, static_cast<size_t>(Q) * 2);
+        hrows(v, 11, d_k_raw_, static_cast<size_t>(KV) * 2);
 
-        if (fuse_streams) {
+        if (fuse_kv) {
             // K and V ShortConv (+ raw-input save) of all streams in one launch; same math as the loop below.
             SconvMultiArgs ka{}, va{};
             for (int s = 0; s < num_streams; ++s) {
@@ -1835,6 +1895,8 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         }
 
         mark(MultiProf::kStreamKvSconv);
+        hrows(v, 0, d_k_conv_, static_cast<size_t>(KV) * 2);
+        hrows(v, 1, d_v_conv_, static_cast<size_t>(KV) * 2);
         // Rel table + KV write + Attention (split per stream 0..num_streams-1)
         const auto* q_scale = reinterpret_cast<const __nv_bfloat16*>(lw.q_l2_clip_scale->ptr);
         const auto* rel_scale = reinterpret_cast<const __nv_bfloat16*>(lw.rel_l2_clip_scale->ptr);
@@ -1845,7 +1907,8 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                                 cfg_.qk_l2_clip_threshold, EPS, stream, kv_is_k4v4);
         }
         mark(MultiProf::kKvWriteLocal);
-        if (fuse_streams) {
+        if (!vs.is_global) hrows(v, 2, d_swa_chunk_kv_, swa_tok_bytes);
+        if (fuse_rel) {
             RelMultiArgs ra{};
             ra.num_streams = num_streams;
             for (int s = 0; s < num_streams; ++s) {
@@ -1858,7 +1921,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                    cfg_.log_scaling_alpha, stream);
         }
         // Local (SWA) attention of all streams in one launch (each stream <= 8 rows; same kernel body).
-        bool local_attn_fused = fuse_streams && !vs.is_global;
+        bool local_attn_fused = fuse_attn && !vs.is_global;
         for (int s = 0; s < num_streams; ++s) local_attn_fused = local_attn_fused && counts[s] <= 8;
         if (local_attn_fused) {
             AttnLocalMultiArgs la{};
@@ -1886,7 +1949,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             const size_t roff = static_cast<size_t>(row_offs[s]);
             const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
 
-            if (!fuse_streams)
+            if (!fuse_rel)
             launch_rel_table_prefill(d_rel_raw_ + roff * H * DREL, rel_scale, rel_proj, pos0_s,
                                      d_rel_tab_ + roff * H * REXT,
                                      ns, H, DREL, REXT, vs.is_global ? 1 : 0,
@@ -1943,10 +2006,18 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         }
 
         mark(MultiProf::kStreamAttn);
+        hrows(v, 3, d_rel_tab_, static_cast<size_t>(H) * REXT * 2);
+        hrows(v, 4, d_attn_out_, static_cast<size_t>(Q) * 2);
+        if (!vs.is_global && d_hash_) {
+            const void* rp[4] = {};
+            for (int s = 0; s < num_streams; ++s)
+                rp[s] = swa_rings_s[s] + static_cast<size_t>(vs.local_visit_idx) * WIN * swa_tok_bytes;
+            hslots(v, 9, rp, static_cast<size_t>(WIN) * swa_tok_bytes);
+        }
         // Fused Output projection across all `rows`
         launch_linear(d_attn_out_, lw.wo_ud, d_proj_out_, nullptr, rows, C, Q, stream);
         mark(MultiProf::kDense);
-        if (fuse_streams) {
+        if (fuse_ao) {
             SconvMultiArgs aa{};
             for (int s = 0; s < num_streams; ++s) {
                 const size_t roff = static_cast<size_t>(row_offs[s]);
@@ -1974,6 +2045,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         }
 
         mark(MultiProf::kStreamAttnSconv);
+        hrows(v, 5, d_resid_fp32_, static_cast<size_t>(C) * 4);
         // Pre-MLP Block AttnRes `ar` across all `rows`
         AttnResBlocks mlp_arb{};
         const int mlp_n_blocks = blk_idx + 1;
@@ -2111,15 +2183,20 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                     d_moe_w2_, max_items, C, M, stream);
             }
         }
-        mark(MultiProf::kMoe);
+        if (mprof_) {
+            const bool nf3 = (moe_qt != QuantType::NVFP4 && moe_qt != QuantType::MXFP8);
+            mprof_->note_items(nf3 ? 1 : 0, d_moe_item_count_, stream);
+            mark(nf3 ? MultiProf::kMoeNf3 : MultiProf::kMoe);
+        }
         launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
 
         mark(MultiProf::kCombine);
+        hrows(v, 6, d_moe_out_, static_cast<size_t>(C) * 2);
         // mlp_sconv (mode 2) split per stream 0..num_streams-1
         __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
                                      ? d_blocks_[blk_idx + 1]
                                      : d_partial_bf16_;
-        if (fuse_streams) {
+        if (fuse_mlp) {
             SconvMultiArgs ma{};
             for (int s = 0; s < num_streams; ++s) {
                 const size_t roff = static_cast<size_t>(row_offs[s]);
@@ -2146,6 +2223,12 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                nullptr, nullptr, d_resid_fp32_ + roff * C,
                                mlp_dst + roff * C, ns, 0, C, 2, stream);
         }
+        hrows(v, 7, mlp_dst, static_cast<size_t>(C) * 2);
+        if (d_hash_) {
+            const void* cp[4] = {};
+            for (int s = 0; s < num_streams; ++s) cp[s] = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
+            hslots(v, 8, cp, (6ULL * C + 6ULL * KV) * sizeof(float));
+        }
     }
 
     mark(MultiProf::kStreamMlpSconv);
@@ -2161,6 +2244,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                          d_uq_, rows, C, EPS, stream);
     if (d_tap_buf_) {
         launch_dspark_scatter_tap(d_uq_, d_tap_buf_, rows, 3, 4, C, stream);
+        hrows(num_visits, 0, d_tap_buf_, 4ULL * C * 2);
     }
     launch_linear(d_uq_, t_unembed_, nullptr, d_verify_logits_, rows, VOCAB, C, stream);
     if (cfg_.final_logit_softcapping > 0.0f) {
@@ -2171,9 +2255,44 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     mark(MultiProf::kFinal);
 }
 
+// INK4060_HASH_TRACE: binary records. Marker: int32 -1, int32 run. Round: int32 round, int32 slot_key,
+// int32 num_streams, int32 tokens[16], int32 top1[16], uint64 hashes[kHashSlots].
+// INK4060_MULTI_VERIFY_GRAPH: 1 (default) replays a CUDA graph for 4x4-row multi verify rounds; 0 runs them eagerly
+// with device step meta; 2 runs them eagerly with host positions (as the non-graph path).
+static int multi_verify_graph_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("INK4060_MULTI_VERIFY_GRAPH");
+        return e ? std::atoi(e) : 1;
+    }();
+    return v;
+}
+
+static FILE* hash_trace_file() {
+    static FILE* f = [] () -> FILE* {
+        const char* e = std::getenv("INK4060_HASH_TRACE");
+        return (e && e[0]) ? std::fopen(e, "wb") : nullptr;
+    }();
+    return f;
+}
+
+void hash_trace_mark(int run) {
+    if (FILE* f = hash_trace_file()) {
+        const int32_t rec[2] = {-1, run};
+        std::fwrite(rec, sizeof(rec), 1, f);
+        std::fflush(f);
+    }
+}
+
 bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
                                      int num_streams,
                                      std::string* err) {
+    // INK4060_POISON=<byte>: diagnostic. Fill the runner scratch with this byte before every joint verify, so
+    // that any read of memory not written in this round changes the output.
+    static const int poison = [] {
+        const char* e = std::getenv("INK4060_POISON");
+        return e ? std::atoi(e) : -1;
+    }();
+    if (poison >= 0) cudaMemsetAsync(scratch_slab_, poison & 0xff, scratch_bytes_, stream_);
     if (!rcfg_.enable_dspark || !d_tap_buf_ || !d_swa_backup_multi_[0] ||
         !d_verify_sconv_x_multi_[0] || !d_verify_logits_) {
         if (err) *err = "ModelRunner::verify_block_multi requires RunnerConfig::enable_dspark = true";
@@ -2271,7 +2390,32 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     lookup_embed_to_device(combined_tokens, total_rows, stream_);
 
     // 2. Snapshot ShortConv + SWA rings for all slots + Fused 48-visit target verification via WDDM CUDA Graph!
+    if (hash_trace_file() && !d_hash_) {
+        cudaMalloc(&d_hash_, kHashSlots * sizeof(unsigned long long));
+        cudaMallocHost(&h_hash_, kHashSlots * sizeof(unsigned long long));
+    }
     auto enqueue_multi_body = [&](bool use_meta) {
+        if (d_hash_) {
+            cudaMemsetAsync(d_hash_, 0, kHashSlots * sizeof(unsigned long long), stream_);
+            static const int start_mask = [] {
+                const char* e = std::getenv("INK4060_HASH_SITES");
+                return e ? std::atoi(e) : 0x1fff;
+            }();
+            if (start_mask & (1 << 13)) {
+                // Persistent per-slot state at round start (written by earlier rounds, rewinds and restores).
+                HashJob4 jc{}, jr{};
+                const size_t ring_bytes = static_cast<size_t>(cfg_.num_local_visits) * cfg_.sliding_window_size *
+                                          cfg_.num_key_value_heads * ((kv_is_k4v4 & 1) ? 144ULL : 208ULL);
+                for (int s = 0; s < num_streams; ++s) {
+                    jc.p[s] = slots[s]->conv_state_vram;
+                    jc.bytes[s] = cfg_.conv_state_bytes_total();
+                    jr.p[s] = slots[s]->swa_rings_vram;
+                    jr.bytes[s] = ring_bytes;
+                }
+                launch_hash4(jc, num_streams, d_hash_ + (48ULL * kHashSites + 1) * 4, stream_);
+                launch_hash4(jr, num_streams, d_hash_ + (48ULL * kHashSites + 2) * 4, stream_);
+            }
+        }
         for (int s = 0; s < num_streams; ++s) {
             cudaMemcpyAsync(slots[s]->conv_backup_vram, slots[s]->conv_state_vram,
                             cfg_.conv_state_bytes_total(), cudaMemcpyDeviceToDevice, stream_);
@@ -2290,7 +2434,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         mprof_->begin(stream_);
         enqueue_multi_body(true);
         mprof_->end_round(stream_);
-    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_le4) {
+    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_le4 && multi_verify_graph_mode() == 1) {
         // Graph key = slot tuple + per-stream row count (1..4), so adaptive draft lengths reuse their graphs.
         int graph_key = slot_key;
         for (int s = 0; s < num_streams; ++s) graph_key |= ((counts[s] - 1) & 7) << (12 + 3 * s);
@@ -2312,7 +2456,9 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         if (!gptr->launch(stream_, err)) return false;
     } else {
         prof_launch_begin(rprof_, prof_t0, stream_);
-        enqueue_multi_body(false);
+        // INK4060_MULTI_VERIFY_GRAPH=0: eager rounds still read positions from the uploaded step meta (the same
+        // kernel paths as the graph); the eager default (and =2) passes host positions.
+        enqueue_multi_body(multi_verify_graph_mode() == 0 && all_count_le4);
     }
     RoundProfiler::Clock::time_point prof_t1{};
     if (rprof_) {
@@ -2333,7 +2479,22 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     }
     cudaMemcpyAsync(h_verify_top1_ids_, d_verify_top1_id_,
                     static_cast<size_t>(total_rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+    if (d_hash_) cudaMemcpyAsync(h_hash_, d_hash_, kHashSlots * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream_);
     if (!check_cuda(cudaStreamSynchronize(stream_), "verify_block_multi sync", err)) return false;
+    if (d_hash_) {
+        static int32_t hash_round = 0;
+        int32_t head[3 + 16 + 16] = {};
+        head[0] = hash_round++;
+        head[1] = slot_key;
+        head[2] = num_streams;
+        for (int r = 0; r < total_rows && r < 16; ++r) {
+            head[3 + r] = combined_tokens[r];
+            head[19 + r] = h_verify_top1_ids_[r];
+        }
+        FILE* f = hash_trace_file();
+        std::fwrite(head, sizeof(head), 1, f);
+        std::fwrite(h_hash_, sizeof(unsigned long long), kHashSlots, f);
+    }
     prof_post.arm(prof_t1);
 
     // 4. Verify & rewind each sequence slice independently
