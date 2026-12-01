@@ -93,6 +93,8 @@ public:
     void set_cuda_graph(bool enabled);
     bool cuda_graph_enabled() const { return use_cuda_graph_; }
     size_t draft_graph_num_nodes(int ns = 4) const;
+    // Diagnostics (CLI --round-profile); null by default.
+    void set_round_profiler(RoundProfiler* p) { rprof_ = p; }
 
     // Manage per-sequence DSpark state (unbounded concurrent sequences via virtual local rings)
     void reset_seq(DSparkSeqState& dseq, int ctx_start = 0);
@@ -314,6 +316,7 @@ private:
     std::vector<std::array<std::unique_ptr<DecodeCudaGraph>, 8>> draft_graphs_;
     std::unordered_map<int, std::unique_ptr<DecodeCudaGraph>> draft_multi_graphs_;
     DSparkSeqState* last_f_rnn_owner_ = nullptr;
+    RoundProfiler* rprof_ = nullptr;
 
     // Lightweight host RAM LRU cache for warm cached-prefix DSpark restoration
     struct PrefixCheckpoint {

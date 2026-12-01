@@ -27,6 +27,13 @@ inline float bf16_to_f32_host(uint16_t u) {
     return f;
 }
 
+// --round-profile helper (no-op when the profiler pointer is null)
+inline void prof_draft_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, cudaStream_t stream) {
+    if (!p) return;
+    p->add_host(RoundProfiler::DraftPrep, RoundProfiler::ms_since(t0));
+    p->gpu_begin(RoundProfiler::DraftGpu, stream);
+}
+
 }  // namespace
 
 DSparkDrafter::~DSparkDrafter() { shutdown(); }
@@ -933,6 +940,8 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
         if (err) *err = "DSparkDrafter not initialized";
         return false;
     }
+    RoundProfiler::Clock::time_point prof_t0{};
+    if (rprof_) prof_t0 = RoundProfiler::Clock::now();
     const int C = mtp_.hidden_size;
     const int H = mtp_.num_attention_heads;
     const int KVH = mtp_.num_key_value_heads;
@@ -1078,11 +1087,15 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
                 if (!dgraph.begin_capture(stream_, err)) return false;
                 enqueue_greedy_all(d_step_meta_);
                 if (!dgraph.end_capture(stream_, res_slot, err)) return false;
+                if (rprof_) rprof_->note_capture();
             }
+            prof_draft_begin(rprof_, prof_t0, stream_);
             if (!dgraph.launch(stream_, err)) return false;
         } else {
+            prof_draft_begin(rprof_, prof_t0, stream_);
             enqueue_greedy_all(d_step_meta_);
         }
+        if (rprof_) rprof_->gpu_end(RoundProfiler::DraftGpu, stream_);
 
         cudaMemcpyAsync(h_draft_ids_stage_ + 1, d_draft_ids_ + 1,
                         static_cast<size_t>(NS) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
@@ -1155,11 +1168,20 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
                        ? std::min(fixed_draft_steps, max_ns)
                        : std::clamp(dseq.adaptive_draft_steps, 3, max_ns);
 
+    RoundProfiler::Clock::time_point prof_round0{}, prof_t{};
+    if (rprof_) {
+        rprof_->begin_round(1);
+        prof_round0 = prof_t = RoundProfiler::Clock::now();
+    }
     std::vector<int32_t> draft_toks;
     std::vector<std::vector<float>> draft_probs;
     if (!draft_block(dseq, anchor_token, pos0, sp, draft_toks,
                      (sp.temperature > 0.0f) ? &draft_probs : nullptr, err, ns)) {
         return false;
+    }
+    if (rprof_) {
+        rprof_->add_host(RoundProfiler::DraftWall, RoundProfiler::ms_since(prof_t));
+        prof_t = RoundProfiler::Clock::now();
     }
 
     int32_t verify_tokens[8];
@@ -1172,10 +1194,19 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
                              &accepted_kv, &out_emitted_tokens, err)) {
         return false;
     }
+    if (rprof_) {
+        rprof_->add_host(RoundProfiler::VerifyWall, RoundProfiler::ms_since(prof_t));
+        prof_t = RoundProfiler::Clock::now();
+        rprof_->gpu_begin(RoundProfiler::IngestGpu, stream_);
+    }
 
     // Ingest the `accepted_kv` committed target taps into DSpark context KV & update f_rnn (async on stream_!)
     if (!ingest_context_taps(dseq, runner.d_tap_buf(), pos0, accepted_kv, true, err, /*sync_after=*/false)) {
         return false;
+    }
+    if (rprof_) {
+        rprof_->gpu_end(RoundProfiler::IngestGpu, stream_);
+        rprof_->add_host(RoundProfiler::IngestWall, RoundProfiler::ms_since(prof_t));
     }
 
     const int acc_drafts = std::max(0, accepted_kv - 1);
@@ -1200,6 +1231,11 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
         stats->total_accepted_drafts += static_cast<uint64_t>(acc_drafts);
         stats->total_emitted += static_cast<uint64_t>(out_emitted_tokens.size());
     }
+    if (rprof_) {
+        rprof_->add_host(RoundProfiler::RoundWall, RoundProfiler::ms_since(prof_round0));
+        const int em = static_cast<int>(out_emitted_tokens.size());
+        rprof_->end_round(&acc_drafts, &em);
+    }
     return true;
 }
 
@@ -1218,6 +1254,8 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         if (err) *err = "DSparkDrafter::draft_block_multi requires 1 <= num_streams <= 4";
         return false;
     }
+    RoundProfiler::Clock::time_point prof_t0{};
+    if (rprof_) prof_t0 = RoundProfiler::Clock::now();
     const int C = mtp_.hidden_size;
     const int H = mtp_.num_attention_heads;
     const int KVH = mtp_.num_key_value_heads;
@@ -1448,11 +1486,15 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
             if (!gptr->begin_capture(stream_, err)) return false;
             enqueue_multi_all(true);
             if (!gptr->end_capture(stream_, slot_key, err)) return false;
+            if (rprof_) rprof_->note_capture();
         }
+        prof_draft_begin(rprof_, prof_t0, stream_);
         if (!gptr->launch(stream_, err)) return false;
     } else {
+        prof_draft_begin(rprof_, prof_t0, stream_);
         enqueue_multi_all(false);
     }
+    if (rprof_) rprof_->gpu_end(RoundProfiler::DraftGpu, stream_);
 
     for (int s = 0; s < num_streams; ++s) {
         cudaMemcpyAsync(h_draft_ids_stage_ + s * 8 + 1, d_draft_ids_multi_[s] + 1,
@@ -1518,6 +1560,11 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         if (items[s].sp.temperature > 0.0f) all_greedy = false;
     }
 
+    RoundProfiler::Clock::time_point prof_round0{}, prof_t{};
+    if (rprof_) {
+        rprof_->begin_round(num_streams);
+        prof_round0 = prof_t = RoundProfiler::Clock::now();
+    }
     std::vector<int32_t> drafts[4];
     std::vector<std::vector<float>> probs[4];
     if (all_greedy) {
@@ -1531,6 +1578,10 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
                 return false;
             }
         }
+    }
+    if (rprof_) {
+        rprof_->add_host(RoundProfiler::DraftWall, RoundProfiler::ms_since(prof_t));
+        prof_t = RoundProfiler::Clock::now();
     }
 
     int32_t verify_toks[4][4] = {};
@@ -1551,6 +1602,11 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     if (!runner.verify_block_multi(vslices, num_streams, err)) {
         return false;
     }
+    if (rprof_) {
+        rprof_->add_host(RoundProfiler::VerifyWall, RoundProfiler::ms_since(prof_t));
+        prof_t = RoundProfiler::Clock::now();
+        rprof_->gpu_begin(RoundProfiler::IngestGpu, stream_);
+    }
 
     const int C = mtp_.hidden_size;
     const int num_taps = static_cast<int>(mtp_.target_layer_ids.size());
@@ -1570,6 +1626,17 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
             items[s].stats->total_accepted_drafts += static_cast<uint64_t>(acc_drafts);
             items[s].stats->total_emitted += static_cast<uint64_t>(items[s].out_emitted->size());
         }
+    }
+    if (rprof_) {
+        rprof_->gpu_end(RoundProfiler::IngestGpu, stream_);
+        rprof_->add_host(RoundProfiler::IngestWall, RoundProfiler::ms_since(prof_t));
+        rprof_->add_host(RoundProfiler::RoundWall, RoundProfiler::ms_since(prof_round0));
+        int acc_d[4] = {}, em[4] = {};
+        for (int s = 0; s < num_streams; ++s) {
+            acc_d[s] = std::max(0, acc_kvs[s] - 1);
+            em[s] = static_cast<int>(items[s].out_emitted->size());
+        }
+        rprof_->end_round(acc_d, em);
     }
     return true;
 }
