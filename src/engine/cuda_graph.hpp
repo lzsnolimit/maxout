@@ -47,6 +47,9 @@ public:
 
     // Process-wide diagnostics: number of successful captures and their total host time
     // (begin_capture .. instantiate), summed over all DecodeCudaGraph objects.
+    // LRU tick for graph caches keyed by shape (see evict_lru_graphs).
+    uint64_t lru_tick = 0;
+
     static uint64_t total_captures();
     static double total_capture_ms();
 
@@ -57,5 +60,23 @@ private:
     size_t num_nodes_ = 0;
     std::chrono::steady_clock::time_point capture_t0_{};
 };
+
+// Cap of shape-keyed multi-stream graphs kept per cache (verify, draft).
+constexpr size_t kMaxMultiGraphs = 40;
+
+// Keep at most `cap` graphs in a map<int, unique_ptr<DecodeCudaGraph>>; drop the least recently used ones
+// (never `keep_key`). Call only when no graph of the map is in flight (e.g. right after a stream sync).
+template <class Map>
+inline void evict_lru_graphs(Map& graphs, size_t cap, int keep_key) {
+    while (graphs.size() > cap) {
+        auto victim = graphs.end();
+        for (auto it = graphs.begin(); it != graphs.end(); ++it) {
+            if (it->first == keep_key || !it->second) continue;
+            if (victim == graphs.end() || it->second->lru_tick < victim->second->lru_tick) victim = it;
+        }
+        if (victim == graphs.end()) break;
+        graphs.erase(victim);
+    }
+}
 
 }  // namespace ink4060

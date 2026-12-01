@@ -1,4 +1,5 @@
 #include "engine/dspark.hpp"
+#include "engine/draft_policy.hpp"
 #include "kernels/ink4060_kernels.cuh"
 
 #include <algorithm>
@@ -26,6 +27,14 @@ inline float bf16_to_f32_host(uint16_t u) {
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
+}
+
+// Opt-in switches (read once), both OFF by default because they did not pay off on the 4-way live mix
+// (S4 round 2: adaptive rows -7% tok/s, n-gram -2%, verify round time is flat in the row count):
+// INK4060_ADAPT_ROWS=1 enables per-stream draft lengths 1..3, INK4060_NGRAM=1 enables prompt-lookup drafts.
+bool env_switch_on(const char* name) {
+    const char* e = std::getenv(name);
+    return e && e[0] == '1' && e[1] == '\0';
 }
 
 // --round-profile helper (no-op when the profiler pointer is null)
@@ -1579,16 +1588,25 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         }
     }
 
-    if (use_cuda_graph_ && all_ns3 && distinct_slots) {
-        auto& gptr = draft_multi_graphs_[slot_key];
-        if (!gptr) gptr = std::make_unique<DecodeCudaGraph>();
-        if (!gptr->is_captured() || gptr->captured_slot_id() != slot_key) {
+    (void)all_ns3;
+    if (use_cuda_graph_ && distinct_slots) {
+        // Graph key = slot tuple + per-stream draft length (1..3).
+        int graph_key = slot_key;
+        for (int s = 0; s < num_streams; ++s) graph_key |= ((eff_ns[s] - 1) & 3) << (12 + 2 * s);
+        static uint64_t s_draft_graph_tick = 0;
+        if (!draft_multi_graphs_[graph_key] || !draft_multi_graphs_[graph_key]->is_captured() ||
+            draft_multi_graphs_[graph_key]->captured_slot_id() != graph_key) {
             if (!check_cuda(cudaStreamSynchronize(stream_), "draft_multi pre-capture sync", err)) return false;
-            if (!gptr->begin_capture(stream_, err)) return false;
+            evict_lru_graphs(draft_multi_graphs_, kMaxMultiGraphs, graph_key);
+            auto& g = draft_multi_graphs_[graph_key];
+            if (!g) g = std::make_unique<DecodeCudaGraph>();
+            if (!g->begin_capture(stream_, err)) return false;
             enqueue_multi_all(true);
-            if (!gptr->end_capture(stream_, slot_key, err)) return false;
+            if (!g->end_capture(stream_, graph_key, err)) return false;
             if (rprof_) rprof_->note_capture();
         }
+        auto& gptr = draft_multi_graphs_[graph_key];
+        gptr->lru_tick = ++s_draft_graph_tick;
         prof_draft_begin(rprof_, prof_t0, stream_);
         if (!gptr->launch(stream_, err)) return false;
     } else {
@@ -1661,6 +1679,34 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         if (items[s].sp.temperature > 0.0f) all_greedy = false;
     }
 
+    // Greedy only, for streams with a token history (server): per-stream draft length from recent acceptance,
+    // and prompt-lookup (n-gram) drafts. Callers without a history (CLI bench) keep 3 DSpark drafts per stream.
+    // Every drafted token is still checked by the target verify, so the output stays greedy.
+    static const bool s_adapt_rows = env_switch_on("INK4060_ADAPT_ROWS");
+    static const bool s_ngram = env_switch_on("INK4060_NGRAM");
+    int32_t ng_toks[4][3] = {};
+    int ng_k[4] = {};
+    bool use_ng[4] = {};
+    if (all_greedy) {
+        for (int s = 0; s < num_streams; ++s) {
+            DSparkSeqState& d = *dseqs[s];
+            const float p_ds = d.ds_acc_num / std::max(1e-3f, d.ds_acc_den);
+            const float p_ng = d.ng_acc_num / std::max(1e-3f, d.ng_acc_den);
+            const std::vector<int32_t>* h = items[s].history;
+            if (s_ngram && h && !h->empty() && h->back() == anchors[s]) {
+                ng_k[s] = ngram_propose(*h, 3, ng_toks[s]);
+            }
+            use_ng[s] = ng_k[s] > 0 && p_ng >= 0.40f && p_ng >= p_ds - 0.10f;
+            if (s_adapt_rows && h) {  // only callers that pass a history (the server) opt in
+                const int target = multi_ns_for_p(use_ng[s] ? std::max(p_ng, p_ds) : p_ds);
+                d.multi_ns = use_ng[s] ? std::max(target, ng_k[s]) : target;
+            } else {
+                d.multi_ns = 3;
+            }
+            ns_arr[s] = std::clamp(d.multi_ns, 1, 3);
+        }
+    }
+
     RoundProfiler::Clock::time_point prof_round0{}, prof_t{};
     if (rprof_) {
         rprof_->begin_round(num_streams);
@@ -1691,6 +1737,10 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     for (int s = 0; s < num_streams; ++s) {
         verify_toks[s][0] = anchors[s];
         for (int i = 0; i < ns_arr[s]; ++i) verify_toks[s][i + 1] = drafts[s][i];
+        // Prompt-lookup tokens replace the first DSpark drafts of this stream (the rest stay DSpark drafts).
+        if (use_ng[s]) {
+            for (int i = 0; i < std::min(ng_k[s], ns_arr[s]); ++i) verify_toks[s][i + 1] = ng_toks[s][i];
+        }
         vslices[s].seq = items[s].seq;
         vslices[s].tokens = verify_toks[s];
         vslices[s].count = ns_arr[s] + 1;
@@ -1721,6 +1771,25 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         }
         const int acc_drafts = std::max(0, acc_kvs[s] - 1);
         dseqs[s]->ema_accepted = 0.70f * dseqs[s]->ema_accepted + 0.30f * static_cast<float>(acc_drafts);
+        if (all_greedy) {
+            // Chain acceptance: accepted drafts plus one rejection when the chain stopped early.
+            DSparkSeqState& d = *dseqs[s];
+            constexpr float kDecay = 0.92f;
+            const float rej = (acc_drafts < ns_arr[s]) ? 1.0f : 0.0f;
+            if (use_ng[s]) {
+                const int ng_used = std::min(ng_k[s], ns_arr[s]);
+                const int ng_acc = std::min(acc_drafts, ng_used);
+                d.ng_acc_num = kDecay * d.ng_acc_num + static_cast<float>(ng_acc);
+                d.ng_acc_den = kDecay * d.ng_acc_den + static_cast<float>(ng_acc) + ((ng_acc < ng_used) ? 1.0f : 0.0f);
+                if (items[s].stats) {
+                    items[s].stats->ngram_drafted += static_cast<uint64_t>(ng_used);
+                    items[s].stats->ngram_accepted += static_cast<uint64_t>(ng_acc);
+                }
+            } else {
+                d.ds_acc_num = kDecay * d.ds_acc_num + static_cast<float>(acc_drafts);
+                d.ds_acc_den = kDecay * d.ds_acc_den + static_cast<float>(acc_drafts) + rej;
+            }
+        }
         if (items[s].stats) {
             items[s].stats->total_rounds += 1;
             items[s].stats->total_drafted += static_cast<uint64_t>(ns_arr[s]);

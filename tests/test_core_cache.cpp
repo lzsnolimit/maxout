@@ -1,3 +1,4 @@
+#include "engine/draft_policy.hpp"
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "cache/ssd_cache.hpp"
@@ -1610,9 +1611,40 @@ static int test_app_settings_max_active_requests_roundtrip() {
     return 0;
 }
 
+static int test_draft_policy_ngram_and_rows() {
+    // n = 4 match: most recent earlier occurrence wins, continuation copied.
+    std::vector<int32_t> h = {1, 2, 3, 4, 9, 8, 7, 5, 1, 2, 3, 4, 6, 6, 0, 1, 2, 3, 4};
+    int32_t out[3] = {};
+    CHECK(ngram_propose(h, 3, out) == 3);
+    CHECK(out[0] == 6 && out[1] == 6 && out[2] == 0);
+    // Continuation shorter than max_out at the end of the history (overlapping match).
+    std::vector<int32_t> h2 = {5, 7, 7, 7, 7, 7};
+    CHECK(ngram_propose(h2, 3, out) == 1);  // last 4 = 7777 found at i=1, only one token follows
+    CHECK(out[0] == 7);
+    // Only a 3-gram match exists.
+    std::vector<int32_t> h3 = {10, 11, 12, 13, 99, 11, 12, 13};
+    CHECK(ngram_propose(h3, 2, out) == 2);
+    CHECK(out[0] == 99 && out[1] == 11);
+    // No match, too short, and a match outside the window.
+    std::vector<int32_t> h4 = {1, 2, 3, 4, 5, 6, 7};
+    CHECK(ngram_propose(h4, 3, out) == 0);
+    std::vector<int32_t> h5 = {1, 2, 3};
+    CHECK(ngram_propose(h5, 3, out) == 0);
+    CHECK(ngram_propose(h3, 2, out, 4) == 0);
+    // Row policy thresholds.
+    CHECK(multi_ns_for_p(0.9f) == 3);
+    CHECK(multi_ns_for_p(0.62f) == 3);
+    CHECK(multi_ns_for_p(0.5f) == 2);
+    CHECK(multi_ns_for_p(0.45f) == 2);
+    CHECK(multi_ns_for_p(0.3f) == 1);
+    std::printf("[PASS] test_draft_policy_ngram_and_rows\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cfg_path = (argc > 1) ? argv[1] : "";
     if (test_config_and_visit_plan(cfg_path) != 0) return 1;
+    if (test_draft_policy_ngram_and_rows() != 0) return 1;
 
     InklingConfig cfg;
     std::string err;

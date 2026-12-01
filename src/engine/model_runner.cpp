@@ -2195,7 +2195,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     int row_offs[4] = {};
     int total_rows = 0;
     ActiveLocalSlot* slots[4] = {};
-    bool all_count_4 = true;
+    bool all_count_le4 = true;
 
     for (int s = 0; s < num_streams; ++s) {
         if (!slices[s].seq || slices[s].count <= 0 || slices[s].count > 8) {
@@ -2203,7 +2203,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
             return false;
         }
         counts[s] = slices[s].count;
-        if (counts[s] != 4) all_count_4 = false;
+        if (counts[s] > 4) all_count_le4 = false;
         row_offs[s] = total_rows;
         total_rows += counts[s];
         pos0s[s] = slices[s].seq->num_tokens;
@@ -2288,16 +2288,24 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         mprof_->begin(stream_);
         enqueue_multi_body(true);
         mprof_->end_round(stream_);
-    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_4) {
-        auto& gptr = verify_multi_graphs_[slot_key];
-        if (!gptr) gptr = std::make_unique<DecodeCudaGraph>();
-        if (!gptr->is_captured() || gptr->captured_slot_id() != slot_key) {
+    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_le4) {
+        // Graph key = slot tuple + per-stream row count (1..4), so adaptive draft lengths reuse their graphs.
+        int graph_key = slot_key;
+        for (int s = 0; s < num_streams; ++s) graph_key |= ((counts[s] - 1) & 3) << (12 + 2 * s);
+        static uint64_t s_verify_graph_tick = 0;
+        if (!verify_multi_graphs_[graph_key] || !verify_multi_graphs_[graph_key]->is_captured() ||
+            verify_multi_graphs_[graph_key]->captured_slot_id() != graph_key) {
             if (!check_cuda(cudaStreamSynchronize(stream_), "verify_multi pre-capture sync", err)) return false;
-            if (!gptr->begin_capture(stream_, err)) return false;
+            evict_lru_graphs(verify_multi_graphs_, kMaxMultiGraphs, graph_key);
+            auto& g = verify_multi_graphs_[graph_key];
+            if (!g) g = std::make_unique<DecodeCudaGraph>();
+            if (!g->begin_capture(stream_, err)) return false;
             enqueue_multi_body(true);
-            if (!gptr->end_capture(stream_, slot_key, err)) return false;
+            if (!g->end_capture(stream_, graph_key, err)) return false;
             if (rprof_) rprof_->note_capture();
         }
+        auto& gptr = verify_multi_graphs_[graph_key];
+        gptr->lru_tick = ++s_verify_graph_tick;
         prof_launch_begin(rprof_, prof_t0, stream_);
         if (!gptr->launch(stream_, err)) return false;
     } else {
