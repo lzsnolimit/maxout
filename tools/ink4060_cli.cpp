@@ -621,7 +621,17 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
         const size_t i = start + j;
         int32_t pred = -1;
         // R > 1: tokens [i+1-R, i] run as one R-row forward (multi-row kernels); only its last row is scored.
-        if (R > 1 && (j + 1) % static_cast<size_t>(R) != 0) continue;
+        if (R > 1 && (j + 1) % static_cast<size_t>(R) != 0) {
+            // The reference is streamed: read past the row of a token that is not scored, so that
+            // scored token j stays aligned with reference row j.
+            if (ref_fp && std::fread(ref_lps.data(), sizeof(float), ref_V, ref_fp) != ref_V) {
+                std::fprintf(stderr, "Truncated KLD reference file at token %zu\n", j);
+                close_ref();
+                seq.release_all(pool);
+                return 1;
+            }
+            continue;
+        }
         const bool ok = (R > 1)
                             ? runner.prefill(seq, ids.data() + (i + 1 - R), R, true, &pred, &logits, &err)
                             : runner.decode_step(seq, ids[i], greedy, &pred, &logits, &err);
