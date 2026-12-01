@@ -503,6 +503,7 @@ struct KldOptions {
     std::string prefix_file;   // --kld-prefix-file: long-context source (defaults to --kld-corpus)
     int prefix_tokens = 0;     // --kld-prefix N: prefill N tokens of context before scoring
     int score_tokens = 0;      // --kld-tokens M: tokens to score (0 = all corpus tokens, or 512 with a prefix)
+    int chunk_rows = 1;        // --kld-chunk-rows R: score every R-th token from an R-row forward (multi-row path)
 };
 
 // Teacher-forced KLD / Top-1 / Top-5 against a dumped reference distribution.
@@ -612,10 +613,23 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     std::vector<float> logits;
     std::vector<float> lps;
 
+    const int R = std::max(1, opt.chunk_rows);
+    if (R > 1 && !dump_path.empty()) {
+        std::fprintf(stderr, "--kld-chunk-rows only compares against --eval-kld-ref (no dump)\n");
+        seq.release_all(pool);
+        return 1;
+    }
+    size_t n_scored = 0;
     for (size_t j = 0; j < T; ++j) {
         const size_t i = start + j;
         int32_t pred = -1;
-        if (!runner.decode_step(seq, ids[i], greedy, &pred, &logits, &err)) {
+        // R > 1: tokens [i+1-R, i] run as one R-row forward (multi-row kernels); only its last row is scored.
+        if (R > 1 && (j + 1) % static_cast<size_t>(R) != 0) continue;
+        const bool ok = (R > 1)
+                            ? runner.prefill(seq, ids.data() + (i + 1 - R), R, true, &pred, &logits, &err)
+                            : runner.decode_step(seq, ids[i], greedy, &pred, &logits, &err);
+        ++n_scored;
+        if (!ok) {
             std::fprintf(stderr, "KLD decode_step failed at %zu: %s\n", i, err.c_str());
             if (dump_fp) std::fclose(dump_fp);
             seq.release_all(pool);
@@ -675,6 +689,7 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     if (dump_fp) std::fclose(dump_fp);
     seq.release_all(pool);
 
+    if (R > 1) T = n_scored;
     const double avg_nll = sum_nll / static_cast<double>(T);
     const double ppl = std::exp(avg_nll);
     std::printf("\n[KLD-EVAL] Source=%s | Prefix=%zu | Tokens=%zu | KV=%s | avg_NLL=%.5f | PPL=%.4f",
@@ -1289,6 +1304,7 @@ int main(int argc, char** argv) {
         else if (a == "--kld-prefix") kld_opt.prefix_tokens = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--kld-prefix-file") kld_opt.prefix_file = next_val();
         else if (a == "--kld-tokens") kld_opt.score_tokens = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--kld-chunk-rows") kld_opt.chunk_rows = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--round-profile") round_profile = true;
         else if (a == "--count-tokens") count_token_files.push_back(next_val());
         else if (a == "--test-needle") test_needle_ctx = std::atoi(next_val().c_str());

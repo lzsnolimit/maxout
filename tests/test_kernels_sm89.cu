@@ -1380,6 +1380,361 @@ static int test_dspark_markov_q8_top1(cudaStream_t stream) {
     return 0;
 }
 
+// Joint-verify small-M kernels (gemm_q6_g32 m16 path, grouped NVFP4/NF3 m16 MoE) must be bit-identical to the
+// 64x64-tile tensor-core kernels they replace: same fragments and mma order. The 64x64 dense kernel is reached
+// with rows > 16; output rows are independent, so the first rows of both runs must match bit for bit.
+template <typename T>
+static bool bits_equal(const std::vector<T>& a, const std::vector<T>& b, size_t n) {
+    return std::memcmp(a.data(), b.data(), n * sizeof(T)) == 0;
+}
+
+static int test_small_m_bit_identity(cudaStream_t stream) {
+    Rng rng;
+    // ---- Dense Q6_G32: N not a multiple of 64 (tail tile), rows 2..16 vs the 64x64-tile kernel at 20 rows
+    {
+        const int N = 1000, K = 2304, RB = 20;
+        std::vector<uint8_t> lo4(static_cast<size_t>(N) * K / 2), hi2(static_cast<size_t>(N) * K / 4);
+        std::vector<__half> sc(static_cast<size_t>(N) * K / 32);
+        std::vector<__nv_bfloat16> x(static_cast<size_t>(RB) * K);
+        for (auto& b : lo4) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& b : hi2) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& v : sc) v = __float2half(rng.next_f32(0.001f, 0.02f));
+        for (auto& v : x) v = h_f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+        uint8_t *d_lo, *d_hi;
+        __half* d_sc;
+        __nv_bfloat16 *d_x, *d_ob;
+        float* d_of;
+        CUDA_CHECK(cudaMalloc(&d_lo, lo4.size()));
+        CUDA_CHECK(cudaMalloc(&d_hi, hi2.size()));
+        CUDA_CHECK(cudaMalloc(&d_sc, sc.size() * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_x, x.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_ob, static_cast<size_t>(RB) * N * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_of, static_cast<size_t>(RB) * N * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_lo, lo4.data(), lo4.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hi, hi2.data(), hi2.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc, sc.data(), sc.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x, x.data(), x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        launch_gemm_q6_g32_prefill(d_x, d_lo, d_hi, d_sc, d_ob, d_of, RB, N, K, stream);
+        std::vector<__nv_bfloat16> ref_b(static_cast<size_t>(RB) * N), out_b(ref_b.size());
+        std::vector<float> ref_f(ref_b.size()), out_f(ref_b.size());
+        CUDA_CHECK(cudaMemcpyAsync(ref_b.data(), d_ob, ref_b.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(ref_f.data(), d_of, ref_f.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int rows : {9, 12, 16}) {
+            CUDA_CHECK(cudaMemset(d_ob, 0, ref_b.size() * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMemset(d_of, 0, ref_f.size() * sizeof(float)));
+            launch_gemm_q6_g32_prefill(d_x, d_lo, d_hi, d_sc, d_ob, d_of, rows, N, K, stream);
+            CUDA_CHECK(cudaMemcpyAsync(out_b.data(), d_ob, out_b.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(out_f.data(), d_of, out_f.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(bits_equal(ref_b, out_b, static_cast<size_t>(rows) * N));
+            CHECK(bits_equal(ref_f, out_f, static_cast<size_t>(rows) * N));
+        }
+        cudaFree(d_lo); cudaFree(d_hi); cudaFree(d_sc); cudaFree(d_x); cudaFree(d_ob); cudaFree(d_of);
+    }
+
+    // ---- Grouped MoE (NVFP4 and NF3): m16 launchers vs prefill launchers on the same tile-16 plan
+    const int E = 16, top_k = 8, M = 1152, C = 2304, rows = 16;
+    std::vector<int32_t> pick(static_cast<size_t>(rows) * top_k);
+    for (int r = 0; r < rows; ++r) {
+        int perm[16];
+        for (int i = 0; i < E; ++i) perm[i] = i;
+        for (int i = E - 1; i > 0; --i) std::swap(perm[i], perm[rng.next_u32() % (i + 1)]);
+        for (int k = 0; k < top_k; ++k) pick[static_cast<size_t>(r) * top_k + k] = perm[k];
+    }
+    std::vector<__nv_bfloat16> x(static_cast<size_t>(rows) * C), act(static_cast<size_t>(rows) * top_k * M);
+    for (auto& v : x) v = h_f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+    for (auto& v : act) v = h_f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+    int32_t *d_pick, *d_items, *d_members, *d_icnt;
+    __nv_bfloat16 *d_x, *d_act, *d_o1, *d_o2;
+    const size_t act_n = static_cast<size_t>(rows) * top_k * M, w2_n = static_cast<size_t>(rows) * top_k * C;
+    CUDA_CHECK(cudaMalloc(&d_pick, pick.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_items, 3 * 128 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_members, pick.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_icnt, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_x, x.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_act, act.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_o1, w2_n * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_o2, w2_n * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemcpy(d_pick, pick.data(), pick.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x, x.data(), x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_act, act.data(), act.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    launch_moe_plan(d_pick, d_items, d_members, d_icnt, rows, top_k, E, 16, stream);
+    const int max_items = std::min(rows * top_k, E);
+    auto compare = [&](size_t n, bool& same) -> int {
+        std::vector<__nv_bfloat16> a(n), b(n);
+        CUDA_CHECK(cudaMemcpyAsync(a.data(), d_o1, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(b.data(), d_o2, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        same = bits_equal(a, b, n);
+        return 0;
+    };
+    auto clear = [&]() -> int {
+        CUDA_CHECK(cudaMemset(d_o1, 0, w2_n * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemset(d_o2, 0xff, w2_n * sizeof(__nv_bfloat16)));
+        return 0;
+    };
+    bool same = false;
+    {
+        std::vector<uint8_t> c13(static_cast<size_t>(E) * 2 * M * (C / 2)), s13(static_cast<size_t>(E) * 2 * M * (C / 16));
+        std::vector<uint8_t> c2(static_cast<size_t>(E) * C * (M / 2)), s2(static_cast<size_t>(E) * C * (M / 16));
+        for (auto& b : c13) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& b : s13) b = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
+        for (auto& b : c2) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& b : s2) b = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
+        std::vector<float> amax(E);
+        for (int e = 0; e < E; ++e) amax[e] = 0.5f + 0.05f * e;
+        const float den = 16.0f;
+        uint8_t *d_c13, *d_s13, *d_c2, *d_s2;
+        float *d_amax, *d_den;
+        CUDA_CHECK(cudaMalloc(&d_c13, c13.size()));
+        CUDA_CHECK(cudaMalloc(&d_s13, s13.size()));
+        CUDA_CHECK(cudaMalloc(&d_c2, c2.size()));
+        CUDA_CHECK(cudaMalloc(&d_s2, s2.size()));
+        CUDA_CHECK(cudaMalloc(&d_amax, E * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_den, sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_c13, c13.data(), c13.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_s13, s13.data(), s13.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_c2, c2.data(), c2.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_s2, s2.data(), s2.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_amax, amax.data(), E * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_den, &den, sizeof(float), cudaMemcpyHostToDevice));
+        if (clear()) return 1;
+        launch_moe_nvfp4_w13_swiglu_prefill(d_x, d_items, d_icnt, d_members, d_c13, d_s13, d_amax, d_den, d_o1,
+                                            max_items, top_k, M, C, 4.0f, 25.0f, stream);
+        launch_moe_nvfp4_w13_swiglu_m16(d_x, d_items, d_icnt, d_members, d_c13, d_s13, d_amax, d_den, d_o2,
+                                        max_items, top_k, M, C, 4.0f, 25.0f, stream);
+        if (compare(act_n, same)) return 1;
+        CHECK(same);
+        if (clear()) return 1;
+        launch_moe_nvfp4_w2_prefill(d_act, d_items, d_icnt, d_members, d_c2, d_s2, d_amax, d_den, d_o1, max_items, C, M, stream);
+        launch_moe_nvfp4_w2_m16(d_act, d_items, d_icnt, d_members, d_c2, d_s2, d_amax, d_den, d_o2, max_items, C, M, stream);
+        if (compare(w2_n, same)) return 1;
+        CHECK(same);
+        cudaFree(d_c13); cudaFree(d_s13); cudaFree(d_c2); cudaFree(d_s2); cudaFree(d_amax); cudaFree(d_den);
+    }
+    {
+        const size_t g13 = static_cast<size_t>(E) * 2 * M * (C / 32), g2 = static_cast<size_t>(E) * C * (M / 32);
+        std::vector<uint32_t> lo13(g13 * 2), hi13(g13), lo2(g2 * 2), hi2(g2);
+        std::vector<uint8_t> sc13(g13), sc2(g2);
+        for (auto& v : lo13) v = rng.next_u32();
+        for (auto& v : hi13) v = rng.next_u32();
+        for (auto& v : lo2) v = rng.next_u32();
+        for (auto& v : hi2) v = rng.next_u32();
+        for (auto& v : sc13) v = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
+        for (auto& v : sc2) v = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
+        std::vector<float> outer(E);
+        for (int e = 0; e < E; ++e) outer[e] = 0.01f + 0.001f * e;
+        uint32_t *d_lo13, *d_hi13, *d_lo2, *d_hi2;
+        uint8_t *d_sc13, *d_sc2;
+        float* d_outer;
+        CUDA_CHECK(cudaMalloc(&d_lo13, lo13.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_hi13, hi13.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_lo2, lo2.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_hi2, hi2.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_sc13, sc13.size()));
+        CUDA_CHECK(cudaMalloc(&d_sc2, sc2.size()));
+        CUDA_CHECK(cudaMalloc(&d_outer, E * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_lo13, lo13.data(), lo13.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hi13, hi13.data(), hi13.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_lo2, lo2.data(), lo2.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hi2, hi2.data(), hi2.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc13, sc13.data(), sc13.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc2, sc2.data(), sc2.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_outer, outer.data(), E * sizeof(float), cudaMemcpyHostToDevice));
+        if (clear()) return 1;
+        launch_moe_nf3_w13_swiglu_prefill(d_x, d_items, d_icnt, d_members, d_lo13, d_hi13, d_sc13, d_outer, d_o1,
+                                          max_items, top_k, M, C, 4.0f, 25.0f, stream);
+        launch_moe_nf3_w13_swiglu_m16(d_x, d_items, d_icnt, d_members, d_lo13, d_hi13, d_sc13, d_outer, d_o2,
+                                      max_items, top_k, M, C, 4.0f, 25.0f, stream);
+        if (compare(act_n, same)) return 1;
+        CHECK(same);
+        if (clear()) return 1;
+        launch_moe_nf3_w2_prefill(d_act, d_items, d_icnt, d_members, d_lo2, d_hi2, d_sc2, d_outer, d_o1, max_items, C, M, stream);
+        launch_moe_nf3_w2_m16(d_act, d_items, d_icnt, d_members, d_lo2, d_hi2, d_sc2, d_outer, d_o2, max_items, C, M, stream);
+        if (compare(w2_n, same)) return 1;
+        CHECK(same);
+        cudaFree(d_lo13); cudaFree(d_hi13); cudaFree(d_lo2); cudaFree(d_hi2);
+        cudaFree(d_sc13); cudaFree(d_sc2); cudaFree(d_outer);
+    }
+    cudaFree(d_pick); cudaFree(d_items); cudaFree(d_members); cudaFree(d_icnt);
+    cudaFree(d_x); cudaFree(d_act); cudaFree(d_o1); cudaFree(d_o2);
+    std::printf("[PASS] Small-M verify kernels bit-identical | Q6 m16 (rows 9/12/16, N tail) | NVFP4+NF3 m16 MoE W13+W2 (16 rows)\n");
+    return 0;
+}
+
+// 4-way verify fusion (INK4060_MULTI_FUSE): multi-stream ShortConv(+save), rel table and local SWA attention must
+// be bit-identical to the per-stream launches they replace.
+template <typename T>
+static int upload(T** d, const std::vector<T>& h) {
+    CUDA_CHECK(cudaMalloc(d, h.size() * sizeof(T)));
+    CUDA_CHECK(cudaMemcpy(*d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return 0;
+}
+template <typename T>
+static int download(std::vector<T>& h, const T* d) {
+    CUDA_CHECK(cudaMemcpy(h.data(), d, h.size() * sizeof(T), cudaMemcpyDeviceToHost));
+    return 0;
+}
+
+static int test_multi_stream_fusion_bit_identity(cudaStream_t stream) {
+    Rng rng;
+    const int NS = 4, rows = 4, R = NS * rows;
+    auto rand_bf = [&](size_t n, float lo, float hi) {
+        std::vector<__nv_bfloat16> v(n);
+        for (auto& x : v) x = h_f32_to_bf16(rng.next_f32(lo, hi));
+        return v;
+    };
+    auto rand_f = [&](size_t n, float lo, float hi) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = rng.next_f32(lo, hi);
+        return v;
+    };
+    // ---- ShortConv: mode 0 with dynamic taps (K/V pair), mode 1 (resid from base), mode 2 (resid -> out)
+    for (int mode = 0; mode < 3; ++mode) {
+        const int C = (mode == 0) ? 1024 : 2304, heads = (mode == 0) ? 8 : 0;
+        const int ntens = (mode == 0) ? 2 : 1;
+        auto x = rand_bf(static_cast<size_t>(ntens) * R * C, -1.0f, 1.0f);
+        auto st = rand_f(static_cast<size_t>(ntens) * NS * 3 * C, -1.0f, 1.0f);
+        auto w = rand_bf(static_cast<size_t>(ntens) * 4 * C, -0.5f, 0.5f);
+        auto dyn = rand_f(static_cast<size_t>(ntens) * R * 8 * 4, -0.2f, 0.2f);
+        auto base = rand_bf(static_cast<size_t>(R) * C, -1.0f, 1.0f);
+        auto resid = rand_f(static_cast<size_t>(R) * C, -1.0f, 1.0f);
+        __nv_bfloat16 *d_x, *d_w, *d_base, *d_out[2], *d_save[2];
+        float *d_st[2], *d_dyn, *d_resid[2];
+        if (upload(&d_x, x) || upload(&d_w, w) || upload(&d_dyn, dyn) || upload(&d_base, base)) return 1;
+        const size_t out_n = static_cast<size_t>(ntens) * R * C;
+        for (int k = 0; k < 2; ++k) {
+            if (upload(&d_st[k], st) || upload(&d_resid[k], resid)) return 1;
+            CUDA_CHECK(cudaMalloc(&d_out[k], out_n * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_save[k], out_n * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMemset(d_out[k], 0, out_n * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMemset(d_save[k], 0, out_n * sizeof(__nv_bfloat16)));
+        }
+        SconvMultiArgs ar[2] = {};
+        for (int t = 0; t < ntens; ++t) {
+            for (int s = 0; s < NS; ++s) {
+                const size_t ro = static_cast<size_t>(t) * R * C + static_cast<size_t>(s) * rows * C;
+                const __nv_bfloat16* xs = d_x + ro;
+                float* sts0 = d_st[0] + (static_cast<size_t>(t) * NS + s) * 3 * C;
+                const float* dy = (mode == 0) ? d_dyn + (static_cast<size_t>(t) * R + s * rows) * 8 * 4 : nullptr;
+                const __nv_bfloat16* bs = (mode == 1) ? d_base + static_cast<size_t>(s) * rows * C : nullptr;
+                float* rs0 = (mode == 0) ? nullptr : d_resid[0] + static_cast<size_t>(s) * rows * C;
+                __nv_bfloat16* os0 = (mode == 1) ? nullptr : d_out[0] + ro;
+                // reference: per-stream copy + launch_sconv_batch
+                CUDA_CHECK(cudaMemcpyAsync(d_save[0] + ro, xs, static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16),
+                                           cudaMemcpyDeviceToDevice, stream));
+                launch_sconv_batch(xs, sts0, d_w + static_cast<size_t>(t) * 4 * C, dy, bs, rs0, os0, rows, heads, C, mode, stream);
+                ar[t].x[s] = xs;
+                ar[t].state[s] = d_st[1] + (static_cast<size_t>(t) * NS + s) * 3 * C;
+                ar[t].dyn[s] = dy;
+                ar[t].base[s] = bs;
+                ar[t].resid[s] = (mode == 0) ? nullptr : d_resid[1] + static_cast<size_t>(s) * rows * C;
+                ar[t].out[s] = (mode == 1) ? nullptr : d_out[1] + ro;
+                ar[t].save[s] = d_save[1] + ro;
+                ar[t].rows[s] = rows;
+            }
+        }
+        launch_sconv_multi(ar[0], ntens == 2 ? &ar[1] : nullptr, d_w, ntens == 2 ? d_w + 4 * C : nullptr, NS, heads, C, mode, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> a_st(st.size()), b_st(st.size()), a_r(resid.size()), b_r(resid.size());
+        std::vector<__nv_bfloat16> a_o(out_n), b_o(out_n), a_s(out_n), b_s(out_n);
+        if (download(a_st, d_st[0]) || download(b_st, d_st[1]) || download(a_r, d_resid[0]) || download(b_r, d_resid[1]) ||
+            download(a_o, d_out[0]) || download(b_o, d_out[1]) || download(a_s, d_save[0]) || download(b_s, d_save[1])) return 1;
+        CHECK(bits_equal(a_st, b_st, st.size()));
+        CHECK(bits_equal(a_r, b_r, resid.size()));
+        CHECK(bits_equal(a_o, b_o, out_n));
+        CHECK(bits_equal(a_s, b_s, out_n));
+        cudaFree(d_x); cudaFree(d_w); cudaFree(d_dyn); cudaFree(d_base);
+        for (int k = 0; k < 2; ++k) { cudaFree(d_st[k]); cudaFree(d_resid[k]); cudaFree(d_out[k]); cudaFree(d_save[k]); }
+    }
+
+    // ---- Rel table (global, per-stream positions via meta) and local SWA attention (k4v4 ring + chunk)
+    const int H = 24, KVH = 8, DREL = 16, REXT = 1024, WIN = 1024;
+    const int pos0s[NS] = {37, 300, 1100, 5};
+    std::vector<DecodeStepMeta> h_meta(NS);
+    for (int s = 0; s < NS; ++s) h_meta[s] = {pos0s[s], pos0s[s] + rows};
+    DecodeStepMeta* d_meta;
+    if (upload(&d_meta, h_meta)) return 1;
+    auto rel_raw = rand_bf(static_cast<size_t>(R) * H * DREL, -2.0f, 2.0f);
+    auto rel_sc = rand_bf(static_cast<size_t>(H) * DREL, 0.5f, 1.5f);
+    auto rel_pj = rand_bf(static_cast<size_t>(DREL) * REXT, -0.5f, 0.5f);
+    __nv_bfloat16 *d_rr, *d_rs, *d_rp, *d_rt0, *d_rt1;
+    if (upload(&d_rr, rel_raw) || upload(&d_rs, rel_sc) || upload(&d_rp, rel_pj)) return 1;
+    const size_t rt_n = static_cast<size_t>(R) * H * REXT;
+    CUDA_CHECK(cudaMalloc(&d_rt0, rt_n * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_rt1, rt_n * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemset(d_rt0, 0, rt_n * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemset(d_rt1, 0, rt_n * sizeof(__nv_bfloat16)));
+    RelMultiArgs ra{};
+    ra.num_streams = NS;
+    for (int s = 0; s < NS; ++s) {
+        const size_t ro = static_cast<size_t>(s) * rows;
+        launch_rel_table_prefill(d_rr + ro * H * DREL, d_rs, d_rp, 0, d_rt0 + ro * H * REXT, rows, H, DREL, REXT, 1,
+                                 8.0f, 8192.0f, 0.1f, stream, d_meta + s);
+        ra.meta[s] = d_meta + s;
+        ra.row_off[s] = s * rows;
+    }
+    launch_rel_table_multi(d_rr, d_rs, d_rp, ra, R, d_rt1, H, DREL, REXT, 1, 8.0f, 8192.0f, 0.1f, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    {
+        std::vector<__nv_bfloat16> a(rt_n), b(rt_n);
+        if (download(a, d_rt0) || download(b, d_rt1)) return 1;
+        CHECK(bits_equal(a, b, rt_n));
+    }
+
+    const int Qw = H * 128, nlv = 4, vis = 2;
+    const size_t tok_b = static_cast<size_t>(KVH) * 144;
+    const size_t ring_b = static_cast<size_t>(nlv) * WIN * tok_b;
+    auto q = rand_bf(static_cast<size_t>(R) * Qw, -1.0f, 1.0f);
+    auto qs = rand_bf(Qw, 0.5f, 1.5f);
+    auto sink = rand_bf(static_cast<size_t>(R) * H, -1.0f, 1.0f);
+    auto gate = rand_bf(static_cast<size_t>(R) * Qw, -2.0f, 2.0f);
+    std::vector<uint8_t> ring(ring_b * NS), chunk(static_cast<size_t>(R) * tok_b);
+    for (auto& b : ring) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    for (auto& b : chunk) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    // keep fp16 scale bytes finite: clear the exponent MSB of every odd byte
+    for (size_t i = 1; i < ring.size(); i += 2) ring[i] &= 0x3fu;
+    for (size_t i = 1; i < chunk.size(); i += 2) chunk[i] &= 0x3fu;
+    __nv_bfloat16 *d_q, *d_qs, *d_sink, *d_gate, *d_o0, *d_o1;
+    uint8_t *d_ring, *d_chunk;
+    if (upload(&d_q, q) || upload(&d_qs, qs) || upload(&d_sink, sink) || upload(&d_gate, gate) ||
+        upload(&d_ring, ring) || upload(&d_chunk, chunk)) return 1;
+    CUDA_CHECK(cudaMalloc(&d_o0, q.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_o1, q.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemset(d_o0, 0, q.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemset(d_o1, 0, q.size() * sizeof(__nv_bfloat16)));
+    AttnLocalMultiArgs la{};
+    for (int s = 0; s < NS; ++s) {
+        const size_t ro = static_cast<size_t>(s) * rows;
+        launch_attn_k8v4_prefill(d_q + ro * Qw, d_qs, d_rt1 + ro * H * REXT, d_sink + ro * H, d_gate + ro * Qw,
+                                 d_ring + s * ring_b, nullptr, d_chunk + ro * tok_b, d_o0 + ro * Qw, 0, rows, 0, vis, 8, WIN,
+                                 H, KVH, REXT, 22.6f, 8192.0f, 0.1f, stream, nullptr, 0, 1, d_meta + s);
+        la.q_raw[s] = d_q + ro * Qw;
+        la.rel_tab[s] = d_rt1 + ro * H * REXT;
+        la.sink[s] = d_sink + ro * H;
+        la.gate[s] = d_gate + ro * Qw;
+        la.ring[s] = d_ring + s * ring_b;
+        la.chunk[s] = d_chunk + ro * tok_b;
+        la.out[s] = d_o1 + ro * Qw;
+        la.meta[s] = d_meta + s;
+        la.pos0[s] = 0;
+        la.rows[s] = rows;
+    }
+    launch_attn_k8v4_local_multi(la, NS, d_qs, vis, 8, WIN, H, KVH, REXT, 22.6f, 8192.0f, 0.1f, 1, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    {
+        std::vector<__nv_bfloat16> a(q.size()), b(q.size());
+        if (download(a, d_o0) || download(b, d_o1)) return 1;
+        CHECK(bits_equal(a, b, q.size()));
+    }
+    cudaFree(d_meta); cudaFree(d_rr); cudaFree(d_rs); cudaFree(d_rp); cudaFree(d_rt0); cudaFree(d_rt1);
+    cudaFree(d_q); cudaFree(d_qs); cudaFree(d_sink); cudaFree(d_gate); cudaFree(d_o0); cudaFree(d_o1);
+    cudaFree(d_ring); cudaFree(d_chunk);
+    std::printf("[PASS] 4-way verify fusion bit-identical | ShortConv multi (modes 0/1/2 + save) | rel table multi | local SWA attention multi\n");
+    return 0;
+}
+
 int main() {
     cudaStream_t stream;
     cudaEvent_t ev0, ev1;
@@ -1397,6 +1752,8 @@ int main() {
     if (test_k4v4_and_tc_prefill_tiered(stream) != 0) return 1;
     if (test_vision_kernels_vs_cpu(stream) != 0) return 1;
     if (test_dspark_markov_q8_top1(stream) != 0) return 1;
+    if (test_small_m_bit_identity(stream) != 0) return 1;
+    if (test_multi_stream_fusion_bit_identity(stream) != 0) return 1;
 
     // Projected 48-visit plain decode latency (WITHOUT DSpark!) from real measured sm_89 kernels
     const double core_moe_ms = 36.0 * (nv13 + nv2) * 1e-3;

@@ -3,10 +3,37 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
 #include <unordered_set>
+
+
+// 16-row joint verify MoE kernel choice, read once per process from INK4060_MOE16:
+//   "m16" (default): grouped warp-per-n8-tile tensor-core kernels (NVFP4 and NF3; bit-identical to "prefill"),
+//   "prefill": 64x64-tile tensor-core prefill kernels, "verify": grouped CUDA-core verify kernels.
+enum class Moe16Mode { M16, Prefill, Verify };
+static Moe16Mode moe16_mode() {
+    static const Moe16Mode v = [] {
+        const char* e = std::getenv("INK4060_MOE16");
+        if (e && std::strcmp(e, "verify") == 0) return Moe16Mode::Verify;
+        if (e && std::strcmp(e, "prefill") == 0) return Moe16Mode::Prefill;
+        return Moe16Mode::M16;
+    }();
+    return v;
+}
+static bool moe16_use_verify() { return moe16_mode() == Moe16Mode::Verify; }
+// Smallest row count (2..16) that uses the "m16" MoE kernels in multi-row verify; INK4060_MOE_M16_MIN_ROWS.
+static int moe_m16_min_rows() {
+    static const int v = [] {
+        const char* e = std::getenv("INK4060_MOE_M16_MIN_ROWS");
+        const int r = e ? std::atoi(e) : 16;
+        return (r >= 2 && r <= 16) ? r : 16;
+    }();
+    return v;
+}
+static bool moe_use_m16(int rows) { return moe16_mode() == Moe16Mode::M16 && rows >= moe_m16_min_rows(); }
 
 namespace ink4060 {
 
@@ -947,7 +974,35 @@ void ModelRunner::enqueue_48_visits(int rows,
             launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
                             rows, KTOP, E, 16, stream);
             const int max_items = std::min(rows * KTOP, E);
-            if (moe_qt == QuantType::NVFP4) {
+            if (moe_qt == QuantType::NVFP4 && moe_use_m16(rows)) {
+                launch_moe_nvfp4_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nvfp4_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (moe_qt == QuantType::NF3_G32_E4M3 && moe_use_m16(rows)) {
+                launch_moe_nf3_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(1)),
+                    lw.moe_w13->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nf3_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
+                    lw.moe_w2->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (moe_qt == QuantType::NVFP4) {
                 launch_moe_nvfp4_w13_swiglu_verify(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
@@ -1490,6 +1545,60 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
     return true;
 }
 
+
+MultiProf* MultiProf::from_env() {
+    const char* e = std::getenv("INK4060_MULTI_PROF");
+    if (!(e && e[0] == '1')) return nullptr;
+    auto* p = new MultiProf();
+    p->events_.resize(kMaxMarks + 1);
+    for (auto& ev : p->events_) cudaEventCreate(&ev);
+    return p;
+}
+
+void MultiProf::begin(cudaStream_t stream) {
+    n_ = 0;
+    cudaEventRecord(events_[0], stream);
+}
+
+void MultiProf::mark(int cls, cudaStream_t stream) {
+    if (n_ >= kMaxMarks) return;
+    cls_[n_] = cls;
+    ++n_;
+    cudaEventRecord(events_[n_], stream);
+}
+
+void MultiProf::end_round(cudaStream_t stream) {
+    cudaStreamSynchronize(stream);
+    double round_ms = 0.0;
+    for (int i = 0; i < n_; ++i) {
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, events_[i], events_[i + 1]);
+        sum_ms_[cls_[i]] += ms;
+        ++count_[cls_[i]];
+        round_ms += ms;
+    }
+    total_ms_ += round_ms;
+    ++rounds_;
+    if (rounds_ % 32 == 0) print();
+}
+
+void MultiProf::print() const {
+    static const char* names[kNumClasses] = {
+        "pre-attn AttnRes+ctrl+norm (fused rows)", "dense linears q/k/v/rel/gate/sink/wo (fused)",
+        "per-stream k/v copy+sconv", "local KV write (fused)", "per-stream rel table",
+        "per-stream KV write+attention", "per-stream attn-out copy+sconv", "pre-MLP AttnRes+ctrl+norm (fused)",
+        "router+topk+plan (fused)", "MoE experts (fused)", "MoE combine (fused)", "per-stream mlp copy+sconv",
+        "final AttnRes+norm+unembed+top1"};
+    std::printf("[MULTI-PROF] 4-way eager verify, %d rounds, mean %.2f ms/round (GPU, event deltas)\n",
+                rounds_, rounds_ ? total_ms_ / rounds_ : 0.0);
+    for (int c = 0; c < kNumClasses; ++c) {
+        if (count_[c] == 0) continue;
+        std::printf("  %-46s %7.2f ms/round  (%5.1f segments/round)\n", names[c], sum_ms_[c] / rounds_,
+                    static_cast<double>(count_[c]) / rounds_);
+    }
+    std::fflush(stdout);
+}
+
 void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                           const int* counts,
                                           const int* pos0s,
@@ -1516,6 +1625,15 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     const int WIN = cfg_.sliding_window_size;
     const int VOCAB = cfg_.unpadded_vocab_size;
     const float EPS = cfg_.rms_norm_eps;
+    // INK4060_MULTI_PROF diagnostic: mark(cls) ends a timed segment of class cls (no-op otherwise).
+    auto mark = [&](int cls) { if (mprof_) mprof_->mark(cls, stream); };
+    // INK4060_MULTI_FUSE=0 restores one ShortConv launch + one D2D copy per stream per tensor.
+    static const bool fuse_env = [] {
+        const char* e = std::getenv("INK4060_MULTI_FUSE");
+        return !(e && e[0] == '0');
+    }();
+    bool fuse_streams = fuse_env;
+    for (int s = 0; s < num_streams; ++s) fuse_streams = fuse_streams && counts[s] <= 16;
 
     auto* global_kv_slab = static_cast<uint8_t*>(kv_pool_->global_kv_slab());
     auto* host_kv_slab = static_cast<uint8_t*>(kv_pool_->host_global_kv_slab());
@@ -1641,6 +1759,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             uv_ptr = d_uq_;
         }
 
+        mark(MultiProf::kPreAttn);
         // Fused Attention projections across all `rows`
         launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream);
         launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
@@ -1657,7 +1776,32 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             launch_rowdot_bf16(uv_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_proj->ptr),
                                nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream);
         }
+        mark(MultiProf::kDense);
 
+        if (fuse_streams) {
+            // K and V ShortConv (+ raw-input save) of all streams in one launch; same math as the loop below.
+            SconvMultiArgs ka{}, va{};
+            for (int s = 0; s < num_streams; ++s) {
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                float* v_conv = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
+                __nv_bfloat16* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                ka.x[s] = d_k_raw_ + roff * KV;
+                ka.state[s] = v_conv + 6 * C;
+                ka.dyn[s] = vs.is_global ? d_k_dyn_ + roff * KVH * 4 : nullptr;
+                ka.out[s] = d_k_conv_ + roff * KV;
+                ka.save[s] = v_saved + 2ULL * kMaxVerifyPerSeq * C;
+                ka.rows[s] = counts[s];
+                va.x[s] = d_v_raw_ + roff * KV;
+                va.state[s] = v_conv + 6 * C + 3 * KV;
+                va.dyn[s] = vs.is_global ? d_v_dyn_ + roff * KVH * 4 : nullptr;
+                va.out[s] = d_v_conv_ + roff * KV;
+                va.save[s] = v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV;
+                va.rows[s] = counts[s];
+            }
+            launch_sconv_multi(ka, &va, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
+                               reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+                               num_streams, KVH, KV, 0, stream);
+        } else
         for (int s = 0; s < num_streams; ++s) {
             const int ns = counts[s];
             const size_t roff = static_cast<size_t>(row_offs[s]);
@@ -1690,6 +1834,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             }
         }
 
+        mark(MultiProf::kStreamKvSconv);
         // Rel table + KV write + Attention (split per stream 0..num_streams-1)
         const auto* q_scale = reinterpret_cast<const __nv_bfloat16*>(lw.q_l2_clip_scale->ptr);
         const auto* rel_scale = reinterpret_cast<const __nv_bfloat16*>(lw.rel_l2_clip_scale->ptr);
@@ -1699,6 +1844,41 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             launch_kv_write_linear_k8v4_prefill(d_k_conv_, d_v_conv_, d_swa_chunk_kv_, rows, KVH,
                                                 cfg_.qk_l2_clip_threshold, EPS, stream, kv_is_k4v4);
         }
+        mark(MultiProf::kKvWriteLocal);
+        if (fuse_streams) {
+            RelMultiArgs ra{};
+            ra.num_streams = num_streams;
+            for (int s = 0; s < num_streams; ++s) {
+                ra.meta[s] = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
+                ra.pos0[s] = pos0s[s];
+                ra.row_off[s] = row_offs[s];
+            }
+            launch_rel_table_multi(d_rel_raw_, rel_scale, rel_proj, ra, rows, d_rel_tab_, H, DREL, REXT,
+                                   vs.is_global ? 1 : 0, cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor,
+                                   cfg_.log_scaling_alpha, stream);
+        }
+        // Local (SWA) attention of all streams in one launch (each stream <= 8 rows; same kernel body).
+        bool local_attn_fused = fuse_streams && !vs.is_global;
+        for (int s = 0; s < num_streams; ++s) local_attn_fused = local_attn_fused && counts[s] <= 8;
+        if (local_attn_fused) {
+            AttnLocalMultiArgs la{};
+            for (int s = 0; s < num_streams; ++s) {
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                la.q_raw[s] = d_q_raw_ + roff * Q;
+                la.rel_tab[s] = d_rel_tab_ + roff * H * REXT;
+                la.sink[s] = d_sink_buf_ + roff * H;
+                la.gate[s] = d_gate_buf_ + roff * Q;
+                la.ring[s] = swa_rings_s[s];
+                la.chunk[s] = d_swa_chunk_kv_ + roff * swa_tok_bytes;
+                la.out[s] = d_attn_out_ + roff * Q;
+                la.meta[s] = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
+                la.pos0[s] = pos0s[s];
+                la.rows[s] = counts[s];
+            }
+            launch_attn_k8v4_local_multi(la, num_streams, q_scale, vs.local_visit_idx, cfg_.num_global_visits, WIN,
+                                         H, KVH, REXT, cfg_.qk_l2_clip_threshold, cfg_.log_scaling_n_floor,
+                                         cfg_.log_scaling_alpha, kv_is_k4v4, stream);
+        }
 
         for (int s = 0; s < num_streams; ++s) {
             const int ns = counts[s];
@@ -1706,11 +1886,13 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             const size_t roff = static_cast<size_t>(row_offs[s]);
             const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
 
+            if (!fuse_streams)
             launch_rel_table_prefill(d_rel_raw_ + roff * H * DREL, rel_scale, rel_proj, pos0_s,
                                      d_rel_tab_ + roff * H * REXT,
                                      ns, H, DREL, REXT, vs.is_global ? 1 : 0,
                                      cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha,
                                      stream, v_meta_s);
+            mark(MultiProf::kStreamRel);
 
             if (vs.is_global) {
                 launch_kv_write_paged_k8v4_prefill(d_k_conv_ + roff * KV, d_v_conv_ + roff * KV,
@@ -1744,6 +1926,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 }
             } else {
                 uint8_t* swa_chunk_s = d_swa_chunk_kv_ + roff * swa_tok_bytes;
+                if (!local_attn_fused)
                 launch_attn_k8v4_prefill(d_q_raw_ + roff * Q, q_scale,
                                          d_rel_tab_ + roff * H * REXT,
                                          d_sink_buf_ + roff * H,
@@ -1759,8 +1942,24 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             }
         }
 
+        mark(MultiProf::kStreamAttn);
         // Fused Output projection across all `rows`
         launch_linear(d_attn_out_, lw.wo_ud, d_proj_out_, nullptr, rows, C, Q, stream);
+        mark(MultiProf::kDense);
+        if (fuse_streams) {
+            SconvMultiArgs aa{};
+            for (int s = 0; s < num_streams; ++s) {
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                aa.x[s] = d_proj_out_ + roff * C;
+                aa.state[s] = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
+                aa.base[s] = (pos_in_blk == 0) ? nullptr : (d_partial_bf16_ + roff * C);
+                aa.resid[s] = d_resid_fp32_ + roff * C;
+                aa.save[s] = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                aa.rows[s] = counts[s];
+            }
+            launch_sconv_multi(aa, nullptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sconv_w->ptr), nullptr,
+                               num_streams, 0, C, 1, stream);
+        } else
         for (int s = 0; s < num_streams; ++s) {
             const int ns = counts[s];
             const size_t roff = static_cast<size_t>(row_offs[s]);
@@ -1774,6 +1973,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                nullptr, sconv_base, d_resid_fp32_ + roff * C, nullptr, ns, 0, C, 1, stream);
         }
 
+        mark(MultiProf::kStreamAttnSconv);
         // Pre-MLP Block AttnRes `ar` across all `rows`
         AttnResBlocks mlp_arb{};
         const int mlp_n_blocks = blk_idx + 1;
@@ -1797,6 +1997,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                              reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
                              d_uq_, rows, C, EPS, stream);
 
+        mark(MultiProf::kPreMlp);
         // Fused MoE Router + Top-K + Experts across all `rows` (pools expert weights across all active streams!)
         launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
                            nullptr, d_router_scores_, rows, E, C, 1, stream);
@@ -1804,13 +2005,27 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
                         d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
         if (d_moe_trace_) trace_moe_pick(v, rows, stream);
+        mark(MultiProf::kRouter);
 
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
         launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
                         rows, KTOP, E, 16, stream);
         const int max_items = std::min(rows * KTOP, E);
         if (moe_qt == QuantType::NVFP4) {
-            if (rows >= 16) {
+            if (moe_use_m16(rows)) {
+                launch_moe_nvfp4_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nvfp4_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (rows >= 16 && !moe16_use_verify()) {
                 launch_moe_nvfp4_w13_swiglu_prefill(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
@@ -1847,7 +2062,22 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
                 d_moe_w2_, max_items, C, M, stream);
         } else {
-            if (rows >= 16) {
+            if (moe_use_m16(rows)) {
+                launch_moe_nf3_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(1)),
+                    lw.moe_w13->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nf3_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
+                    lw.moe_w2->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (rows >= 16 && !moe16_use_verify()) {
                 launch_moe_nf3_w13_swiglu_prefill(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
@@ -1879,12 +2109,29 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                     d_moe_w2_, max_items, C, M, stream);
             }
         }
+        mark(MultiProf::kMoe);
         launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
 
+        mark(MultiProf::kCombine);
         // mlp_sconv (mode 2) split per stream 0..num_streams-1
         __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
                                      ? d_blocks_[blk_idx + 1]
                                      : d_partial_bf16_;
+        if (fuse_streams) {
+            SconvMultiArgs ma{};
+            for (int s = 0; s < num_streams; ++s) {
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                ma.x[s] = d_moe_out_ + roff * C;
+                ma.state[s] = conv_base_s[s] + static_cast<size_t>(v) * conv_stride + 3 * C;
+                ma.resid[s] = d_resid_fp32_ + roff * C;
+                ma.out[s] = mlp_dst + roff * C;
+                ma.save[s] = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV) +
+                             kMaxVerifyPerSeq * C;
+                ma.rows[s] = counts[s];
+            }
+            launch_sconv_multi(ma, nullptr, reinterpret_cast<const __nv_bfloat16*>(lw.mlp_sconv_w->ptr), nullptr,
+                               num_streams, 0, C, 2, stream);
+        } else
         for (int s = 0; s < num_streams; ++s) {
             const int ns = counts[s];
             const size_t roff = static_cast<size_t>(row_offs[s]);
@@ -1899,6 +2146,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         }
     }
 
+    mark(MultiProf::kStreamMlpSconv);
     // 2. Final output AttnRes + Norm + Tap 48 capture + Fused Unembed + Softcap + Top-1 across `rows`
     AttnResBlocks fin_arb{};
     const int fin_n = std::min(8, max_phys_blocks);
@@ -1918,6 +2166,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                             cfg_.final_logit_softcapping, stream);
     }
     launch_top1_fp32(d_verify_logits_, VOCAB, VOCAB, rows, d_verify_top1_val_, d_verify_top1_id_, stream);
+    mark(MultiProf::kFinal);
 }
 
 bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
@@ -2032,7 +2281,14 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         enqueue_48_visits_multi(num_streams, counts, pos0s, slots, stream_, use_meta);
     };
 
-    if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_4) {
+    if (mprof_ && num_streams == 4) {
+        // Eager diagnostic round: a spin kernel holds the GPU until all launches are queued, so the
+        // per-segment event deltas measure GPU execution, not host launch rate.
+        launch_gpu_spin_us(30000, stream_);
+        mprof_->begin(stream_);
+        enqueue_multi_body(true);
+        mprof_->end_round(stream_);
+    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_4) {
         auto& gptr = verify_multi_graphs_[slot_key];
         if (!gptr) gptr = std::make_unique<DecodeCudaGraph>();
         if (!gptr->is_captured() || gptr->captured_slot_id() != slot_key) {
@@ -2554,7 +2810,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                         d_moe_w2_, d_moe_out_, KTOP, C, M, stream_);
                 }
             });
-        } else if (rows <= 12) {
+        } else if (rows <= (moe16_use_verify() ? 16 : 12)) {
             const int max_items = std::min(rows * KTOP, E);
             measure(t_moe_plan_comb, [&] {
                 launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_, rows, KTOP, E, 16, stream_);

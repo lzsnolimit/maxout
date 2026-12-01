@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_set>
@@ -388,17 +389,20 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     const size_t o_v_ctx = plan_at(cur_ingest, static_cast<size_t>(max_prefill_chunk_) * KV * sizeof(__nv_bfloat16));
 
     size_t cur_draft = union_base;
-    const size_t o_resid = plan_at(cur_draft, static_cast<size_t>(B) * C * sizeof(__nv_bfloat16));
-    const size_t o_h = plan_at(cur_draft, static_cast<size_t>(B) * C * sizeof(__nv_bfloat16));
-    const size_t o_q = plan_at(cur_draft, static_cast<size_t>(B) * Q * sizeof(__nv_bfloat16));
-    const size_t o_k = plan_at(cur_draft, static_cast<size_t>(B) * KV * sizeof(__nv_bfloat16));
-    const size_t o_v = plan_at(cur_draft, static_cast<size_t>(B) * KV * sizeof(__nv_bfloat16));
-    const size_t o_attn = plan_at(cur_draft, static_cast<size_t>(B) * Q * sizeof(__nv_bfloat16));
-    const size_t o_o = plan_at(cur_draft, static_cast<size_t>(B) * C * sizeof(__nv_bfloat16));
-    const size_t o_gate = plan_at(cur_draft, static_cast<size_t>(B) * IM * sizeof(__nv_bfloat16));
-    const size_t o_up = plan_at(cur_draft, static_cast<size_t>(B) * IM * sizeof(__nv_bfloat16));
-    const size_t o_mmid = plan_at(cur_draft, static_cast<size_t>(B) * IM * sizeof(__nv_bfloat16));
-    const size_t o_mout = plan_at(cur_draft, static_cast<size_t>(B) * C * sizeof(__nv_bfloat16));
+    // Block buffers hold up to 4 streams x B rows so draft_block_multi runs each drafter linear once for all
+    // streams (weights read once per round instead of once per stream). Single-stream paths use the first B rows.
+    const size_t BR = static_cast<size_t>(kDraftBatchStreams) * static_cast<size_t>(B);
+    const size_t o_resid = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
+    const size_t o_h = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
+    const size_t o_q = plan_at(cur_draft, BR * Q * sizeof(__nv_bfloat16));
+    const size_t o_k = plan_at(cur_draft, BR * KV * sizeof(__nv_bfloat16));
+    const size_t o_v = plan_at(cur_draft, BR * KV * sizeof(__nv_bfloat16));
+    const size_t o_attn = plan_at(cur_draft, BR * Q * sizeof(__nv_bfloat16));
+    const size_t o_o = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
+    const size_t o_gate = plan_at(cur_draft, BR * IM * sizeof(__nv_bfloat16));
+    const size_t o_up = plan_at(cur_draft, BR * IM * sizeof(__nv_bfloat16));
+    const size_t o_mmid = plan_at(cur_draft, BR * IM * sizeof(__nv_bfloat16));
+    const size_t o_mout = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
     const size_t o_po = plan_at(cur_draft, static_cast<size_t>(B) * H * kAttnMaxSplits * 128 * sizeof(float));
     const size_t o_pml = plan_at(cur_draft, static_cast<size_t>(B) * H * kAttnMaxSplits * sizeof(float2));
     const size_t o_base_lg = plan_at(cur_draft, static_cast<size_t>(kMaxMultiNS) * V * sizeof(float));
@@ -519,10 +523,11 @@ bool DSparkDrafter::init(const Ik4060ModelWeights& weights,
 void DSparkDrafter::launch_linear(const __nv_bfloat16* x, const LoadedTensor* w,
                                   __nv_bfloat16* out_bf16, float* out_fp32,
                                   int rows, int N, int K) const {
+    const int gemv_max = draft_batch_layers() ? 8 : 16;
     if (w->meta.qtype == QuantType::Q8_G32) {
         const auto* codes = reinterpret_cast<const int8_t*>(w->sub_ptr(0));
         const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(1));
-        if (rows >= 2 && rows <= 16) {
+        if (rows >= 2 && rows <= gemv_max) {
             launch_gemv_batch_q8_g32(x, codes, sc, out_bf16, out_fp32, rows, N, K, stream_);
         } else {
             launch_gemm_q8_g32_prefill(x, codes, sc, out_bf16, out_fp32, rows, N, K, stream_);
@@ -531,7 +536,7 @@ void DSparkDrafter::launch_linear(const __nv_bfloat16* x, const LoadedTensor* w,
         const auto* lo4 = w->sub_ptr(0);
         const auto* hi2 = w->sub_ptr(1);
         const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(2));
-        if (rows >= 2 && rows <= 16) {
+        if (rows >= 2 && rows <= gemv_max) {
             launch_gemv_batch_q6_g32(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream_);
         } else {
             launch_gemm_q6_g32_prefill(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream_);
@@ -1239,6 +1244,99 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
     return true;
 }
 
+bool DSparkDrafter::draft_batch_layers() {
+    // INK4060_DRAFT_BATCH=0 restores the per-stream drafter layers (gemv_batch per stream).
+    static const bool v = [] {
+        const char* e = std::getenv("INK4060_DRAFT_BATCH");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
+// draft_block_multi body with every drafter linear run once over num_streams x B rows. Row-wise kernels
+// (norms, SiLU) run over all rows; RoPE and block attention stay per stream (own position, KV and meta).
+void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
+                                                 __nv_bfloat16* const* local_rings, const int* pos_starts,
+                                                 const int* eff_ns, const int* row_offs,
+                                                 DSparkSeqState* const* dseqs) {
+    const int C = mtp_.hidden_size;
+    const int H = mtp_.num_attention_heads;
+    const int KVH = mtp_.num_key_value_heads;
+    const int Q = H * mtp_.head_dim;
+    const int KV = KVH * mtp_.head_dim;
+    const int IM = mtp_.intermediate_size;
+    const int B = mtp_.block_size;
+    const int NR = num_streams * B;
+    auto rows_of = [&](__nv_bfloat16* base, int s, int width) {
+        return base + static_cast<size_t>(s) * B * width;
+    };
+
+    for (int s = 0; s < num_streams; ++s) {
+        __nv_bfloat16* resid_s = rows_of(d_blk_resid_, s, C);
+        launch_rms_norm_bf16(d_anchor_raw_multi_[s], nullptr,
+                             reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                             resid_s, 1, C, cfg_.rms_norm_eps, stream_);
+        for (int b = 1; b < B; ++b) {
+            cudaMemcpyAsync(resid_s + static_cast<size_t>(b) * C, t_mask_embed_->ptr,
+                            static_cast<size_t>(C) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+        }
+    }
+    for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
+        const DSparkLayerWeights& lw = layers_[i];
+        if (i == 0) {
+            launch_rms_norm_bf16(d_blk_resid_, nullptr,
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                 d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
+        } else {
+            launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
+                                      reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                      d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
+        }
+        launch_linear(d_blk_h_, lw.q_proj, d_blk_q_, nullptr, NR, Q, C);
+        launch_linear(d_blk_h_, lw.k_proj, d_blk_k_, nullptr, NR, KV, C);
+        launch_linear(d_blk_h_, lw.v_proj, d_blk_v_, nullptr, NR, KV, C);
+        for (int s = 0; s < num_streams; ++s) {
+            const DecodeStepMeta* meta_ptr = use_meta ? d_step_meta_multi_[s] : nullptr;
+            __nv_bfloat16* q_s = rows_of(d_blk_q_, s, Q);
+            __nv_bfloat16* k_s = rows_of(d_blk_k_, s, KV);
+            __nv_bfloat16* v_s = rows_of(d_blk_v_, s, KV);
+            launch_dspark_qk_norm_rope(q_s, k_s,
+                                       reinterpret_cast<const __nv_bfloat16*>(lw.q_norm->ptr),
+                                       reinterpret_cast<const __nv_bfloat16*>(lw.k_norm->ptr),
+                                       pos_starts[s], B, H, KVH, mtp_.head_dim,
+                                       mtp_.rope_theta, mtp_.rms_norm_eps, stream_, meta_ptr);
+            const void* ctx_kv = lw.is_local ? static_cast<const void*>(local_rings[s])
+                                             : static_cast<const void*>(d_global_kv_slab_);
+            launch_dspark_block_attn(q_s, k_s, v_s, ctx_kv,
+                                     lw.is_local ? nullptr : d_block_table_multi_[s],
+                                     d_part_o_, d_part_ml_, rows_of(d_blk_attn_, s, Q),
+                                     dseqs[s]->ctx_start, pos_starts[s], B,
+                                     lw.is_local ? 1 : 0, lw.local_idx, mtp_.sliding_window_size,
+                                     H, KVH, stream_, meta_ptr);
+        }
+        launch_linear(d_blk_attn_, lw.o_proj, d_blk_o_, nullptr, NR, C, Q);
+        launch_dspark_add_rmsnorm(d_blk_o_, d_blk_resid_,
+                                  reinterpret_cast<const __nv_bfloat16*>(lw.post_attention_layernorm->ptr),
+                                  d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
+        launch_linear(d_blk_h_, lw.gate_proj, d_blk_gate_, nullptr, NR, IM, C);
+        launch_linear(d_blk_h_, lw.up_proj, d_blk_up_, nullptr, NR, IM, C);
+        launch_dspark_silu_mul(d_blk_gate_, d_blk_up_, d_blk_mlp_mid_, static_cast<int64_t>(NR) * IM, stream_);
+        launch_linear(d_blk_mlp_mid_, lw.down_proj, d_blk_mlp_out_, nullptr, NR, C, IM);
+    }
+    launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
+                              reinterpret_cast<const __nv_bfloat16*>(t_norm_->ptr),
+                              d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
+    for (int s = 0; s < num_streams; ++s) {
+        const __nv_bfloat16* spec_hidden = rows_of(d_blk_h_, s, C) + C;
+        const int ns = eff_ns[s];
+        cudaMemcpyAsync(d_ctx_norm_ + static_cast<size_t>(row_offs[s]) * C, spec_hidden,
+                        static_cast<size_t>(ns) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+        launch_dspark_build_markov_ctx_inputs(spec_hidden, d_f_rnn_multi_[s],
+                                              d_markov_ctx_in_ + static_cast<size_t>(row_offs[s]) * (2 * C),
+                                              ns, C, stream_);
+    }
+}
+
 bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
                                       const int32_t* anchors,
                                       const int* pos_starts,
@@ -1344,6 +1442,9 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     };
 
     auto enqueue_multi_all = [&](bool use_meta) {
+        if (draft_batch_layers()) {
+            enqueue_multi_layers_batched(num_streams, use_meta, local_rings, pos_starts, eff_ns, row_offs, dseqs);
+        } else
         for (int s = 0; s < num_streams; ++s) {
             const DSparkSeqState& dseq = *dseqs[s];
             __nv_bfloat16* local_ring = local_rings[s];
