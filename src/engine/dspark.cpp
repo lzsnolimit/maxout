@@ -1084,7 +1084,11 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
             }
         };
 
-        if (use_cuda_graph_ && res_slot >= 0 && static_cast<size_t>(res_slot) < draft_graphs_.size() &&
+        static const bool single_graph_env = [] {
+            const char* e = std::getenv("INK4060_SINGLE_GRAPH");
+            return !(e && e[0] == '0');
+        }();
+        if (use_cuda_graph_ && single_graph_env && res_slot >= 0 && static_cast<size_t>(res_slot) < draft_graphs_.size() &&
             NS >= 1 && NS <= 7) {
             DecodeCudaGraph& dgraph = *draft_graphs_[static_cast<size_t>(res_slot)][static_cast<size_t>(NS)];
             if (!dgraph.is_captured() || dgraph.captured_slot_id() != res_slot) {

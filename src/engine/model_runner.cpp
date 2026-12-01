@@ -33,6 +33,14 @@ static int moe_m16_min_rows() {
     }();
     return v;
 }
+// INK4060_SINGLE_GRAPH=0 (diagnostic): run single-stream decode and verify eagerly; multi-stream graphs unchanged.
+static bool single_graph_enabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("INK4060_SINGLE_GRAPH");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
 static bool moe_use_m16(int rows) { return moe16_mode() == Moe16Mode::M16 && rows >= moe_m16_min_rows(); }
 
 namespace ink4060 {
@@ -1291,7 +1299,7 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
     cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
     upload_block_table(seq, stream_);
 
-    if (rcfg_.use_cuda_graph && !d_moe_trace_ && slot->slot_id >= 0 &&
+    if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < decode_graphs_.size()) {
         DecodeCudaGraph& graph = *decode_graphs_[static_cast<size_t>(slot->slot_id)];
         if (!graph.is_captured() || graph.captured_slot_id() != slot->slot_id) {
@@ -1405,7 +1413,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
         enqueue_48_visits(count, pos0, false, true, true, true, slot, stream_, use_meta, false);
     };
 
-    if (rcfg_.use_cuda_graph && !d_moe_trace_ && count >= 2 && count <= 8 && slot->slot_id >= 0 &&
+    if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && count >= 2 && count <= 8 && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < verify_graphs_.size()) {
         DecodeCudaGraph& vgraph = *verify_graphs_[static_cast<size_t>(slot->slot_id)][static_cast<size_t>(count)];
         if (!vgraph.is_captured() || vgraph.captured_slot_id() != slot->slot_id) {
