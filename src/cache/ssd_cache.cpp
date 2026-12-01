@@ -319,7 +319,7 @@ SsdNamespaceKey compute_ssd_namespace_key(uint64_t model_fp_lo,
         static_cast<uint64_t>(layout.sliding_window),
         static_cast<uint64_t>(layout.block_tokens),
         static_cast<uint64_t>(layout.conv_state_bytes),
-        static_cast<uint64_t>(layout.k4v4 ? 0x4B345634ULL : 0x4B385634ULL),
+        static_cast<uint64_t>(layout.k4v4 ? 0x4B345634ULL : 0x4B385634ULL) ^ (layout.global_k3v3 ? 0x4733000000000000ULL : 0ULL),
     };
     for (size_t i = 0; i < 9; ++i) {
         lo = mix64(lo ^ (fields[i] + static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL));
@@ -705,7 +705,7 @@ bool SsdCacheStore::open(const std::string& cache_dir,
         de.path = ld.dsp.path;
         de.file_bytes = ld.dsp.file_bytes;
         de.last_access_tick = t;
-        de.max_block_index = ld.dsp.meta.ctx_len / kKvBlockTokens;
+        de.max_block_index = (ld.dsp.meta.ctx_start + ld.dsp.meta.ctx_len) / kKvBlockTokens;
         used_bytes_ += de.file_bytes;
         namespace_used_bytes_ += de.file_bytes;
         disk_entries_.emplace(eid, std::move(de));
@@ -736,7 +736,7 @@ bool SsdCacheStore::open(const std::string& cache_dir,
         FILE* mf = fopen_path(meta_path, "wb");
         if (mf) {
             std::fprintf(mf, "namespace=%s\nkv_quant=%s\nglobal_block_bytes=%zu\nsliding_window=%d\nconv_state_bytes=%zu\n",
-                         ns_hex.c_str(), layout_.k4v4 ? "k4v4" : "k8v4",
+                         ns_hex.c_str(), layout_.label(),
                          layout_.global_block_bytes(), layout_.sliding_window, layout_.conv_state_bytes);
             std::fclose(mf);
         }
@@ -1421,6 +1421,7 @@ bool SsdCacheStore::write_dspark_checkpoint(uint64_t prefix_hash,
         uint64_t existing_sz = 0;
         if (it != dsparks_.end()) {
             if (it->second.meta.ctx_len == ctx_len &&
+                it->second.meta.ctx_start == ctx_start &&
                 it->second.meta.global_data_bytes == global_data_bytes &&
                 it->second.meta.local_ring_bytes == local_ring_bytes) {
                 const uint64_t t = ++tick_;
@@ -1525,7 +1526,7 @@ bool SsdCacheStore::write_dspark_checkpoint(uint64_t prefix_hash,
         de.path = dst_path;
         de.file_bytes = total_file_bytes;
         de.last_access_tick = t;
-        de.max_block_index = ctx_len / kKvBlockTokens;
+        de.max_block_index = (ctx_start + ctx_len) / kKvBlockTokens;
 
         used_bytes_ += total_file_bytes;
         namespace_used_bytes_ += total_file_bytes;
@@ -1560,7 +1561,8 @@ bool SsdCacheStore::read_dspark_checkpoint(uint64_t prefix_hash,
         di = it->second;
     }
 
-    if (expected_ctx_len > 0 && di.meta.ctx_len != expected_ctx_len) return false;
+    // ctx_start > 0 when the checkpoint holds only a layer-1 window; the prefix length is start + len.
+    if (expected_ctx_len > 0 && di.meta.ctx_start + di.meta.ctx_len != expected_ctx_len) return false;
     if (di.hidden_size != expected_hidden_size ||
         di.global_block_bytes != expected_global_block_bytes ||
         di.meta.local_ring_bytes != expected_local_ring_bytes ||

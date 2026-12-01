@@ -1431,6 +1431,57 @@ static int test_ssd_dspark_expected_ctx_len_and_lru(const InklingConfig& cfg) {
     return 0;
 }
 
+// Global k3v3 layout (--kv-quant k4v4-g3) and DSpark layer-1 window checkpoints (ctx_start > 0).
+static int test_k4v4_g3_layout_and_windowed_dspark_ckpt(const InklingConfig& cfg) {
+    namespace fs = std::filesystem;
+    const KvLayout k4 = KvLayout::from_config(cfg, true);
+    const KvLayout g3 = KvLayout::from_config(cfg, true, true);    // local k4v4 + global k3v3
+    const KvLayout g3l8 = KvLayout::from_config(cfg, false, true); // local k8v4 + global k3v3
+    CHECK(g3.k4v4 && g3.global_k3v3 && !g3l8.k4v4 && g3l8.global_k3v3);
+    CHECK(g3.kernel_code() == 3 && g3l8.kernel_code() == 2 && k4.kernel_code() == 1 &&
+          KvLayout::from_config(cfg).kernel_code() == 0);
+    CHECK(std::string(g3.label()) == "k4v4-g3" && std::string(g3l8.label()) == "k8v4-g3" &&
+          std::string(k4.label()) == "k4v4" && std::string(KvLayout::from_config(cfg).label()) == "k8v4");
+    CHECK(g3l8.bytes_per_token_per_visit() == 1664 && g3l8.global_block_bytes() == 106496);
+    // Local SWA rings keep k4v4 (1152 B/tok/visit); global paged KV is 104 B/head -> 8 x 16 x 832 B.
+    CHECK(g3.bytes_per_token_per_visit() == 1152);
+    CHECK(g3.local_ring_full_bytes() == k4.local_ring_full_bytes());
+    CHECK(g3.global_bytes_per_token_per_visit() == 832);
+    CHECK(g3.global_block_bytes() == 106496);
+    CHECK(k4.global_bytes_per_token_per_visit() == k4.bytes_per_token_per_visit());
+    CHECK(k4.global_block_bytes() == 147456);
+
+    // The SSD namespace separates k4v4 and k4v4-g3 (different global block bytes).
+    const SsdNamespaceKey ns4 = compute_ssd_namespace_key(0x7777ULL, 0x8888ULL, k4);
+    const SsdNamespaceKey nsg = compute_ssd_namespace_key(0x7777ULL, 0x8888ULL, g3);
+    CHECK(ns4.fp_lo != nsg.fp_lo || ns4.fp_hi != nsg.fp_hi);
+
+    // A windowed DSpark checkpoint stores ctx_start > 0; the prefix length is ctx_start + ctx_len.
+    const fs::path root = make_temp_ssd_dir("dspark_window");
+    auto ssd = std::make_shared<SsdCacheStore>();
+    CHECK(ssd->open(path_to_utf8_str(root), 4ULL * 1024 * 1024, nsg, g3));
+    std::vector<uint16_t> f_rnn(32, 0x3C00u);
+    std::vector<uint8_t> lr(64ULL * 1024, 0x11), gb(64ULL * 1024, 0x22);
+    CHECK(ssd->write_dspark_checkpoint(0x201ULL, 4096, 512, 32, 2048,
+                                       f_rnn.data(), f_rnn.size(), lr.data(), lr.size(), gb.data(), gb.size()));
+    int32_t cs = 0, cl = 0;
+    std::vector<uint16_t> out_f;
+    std::vector<uint8_t> out_lr, out_gb;
+    CHECK(!ssd->read_dspark_checkpoint(0x201ULL, 512, 32, 2048, lr.size(), cs, cl, out_f, out_lr, out_gb));
+    CHECK(ssd->read_dspark_checkpoint(0x201ULL, 4608, 32, 2048, lr.size(), cs, cl, out_f, out_lr, out_gb));
+    CHECK(cs == 4096 && cl == 512 && out_gb.size() == gb.size());
+    // Same hash and length but a different window start is a different checkpoint (rewritten, not deduplicated).
+    CHECK(ssd->write_dspark_checkpoint(0x201ULL, 4352, 256, 32, 2048,
+                                       f_rnn.data(), f_rnn.size(), lr.data(), lr.size(), gb.data(), gb.size()));
+    CHECK(ssd->read_dspark_checkpoint(0x201ULL, 4608, 32, 2048, lr.size(), cs, cl, out_f, out_lr, out_gb));
+    CHECK(cs == 4352 && cl == 256);
+    ssd.reset();
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    std::printf("[PASS] test_k4v4_g3_layout_and_windowed_dspark_ckpt (global k3v3 104 KiB/block)\n");
+    return 0;
+}
+
 static int test_compute_auto_ram_cache_budget() {
     const AutoRamCacheBudget a = compute_auto_ram_cache_budget(false, 0, 0.25);
     CHECK(a.auto_sized);
@@ -1623,6 +1674,7 @@ int main(int argc, char** argv) {
     if (test_ssd_zero_ram_direct_offload(cfg) != 0) return 1;
     if (test_ssd_namespace_isolation_and_unicode_path(cfg) != 0) return 1;
     if (test_ssd_dspark_expected_ctx_len_and_lru(cfg) != 0) return 1;
+    if (test_k4v4_g3_layout_and_windowed_dspark_ckpt(cfg) != 0) return 1;
     if (test_compute_auto_ram_cache_budget() != 0) return 1;
     if (bench_step1_baseline(cfg) != 0) return 1;
 

@@ -323,6 +323,9 @@ AutoContextBudget compute_auto_context_budget(
     size_t explicit_kv_mib,            // 0 => auto from usable VRAM
     size_t wddm_headroom_mib = 512,
     bool use_k4v4 = false,
-    size_t host_kv_mib = 0);
+    size_t host_kv_mib = 0,
+    bool global_k3v3 = false,          // global paged KV in k3v3 (local SWA stays k4v4)
+    int dspark_kv_window = 0,          // >0: DSpark layer-1 KV is a per-sequence sliding window of this many tokens
+    int dspark_window_seqs = 0);       // sequences that can hold a window at once (pool size)
 
 }  // namespace ink4060

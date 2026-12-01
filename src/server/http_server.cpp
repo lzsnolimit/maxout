@@ -516,7 +516,10 @@ AutoContextBudget compute_auto_context_budget(
     size_t explicit_kv_mib,
     size_t wddm_headroom_mib,
     bool use_k4v4,
-    size_t host_kv_mib) {
+    size_t host_kv_mib,
+    bool global_k3v3,
+    int dspark_kv_window,
+    int dspark_window_seqs) {
     AutoContextBudget res{};
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
@@ -526,7 +529,7 @@ AutoContextBudget compute_auto_context_budget(
     res.free_vram_before_pool_bytes = free_b;
     res.total_vram_bytes = total_b;
 
-    const KvLayout layout = KvLayout::from_config(cfg, use_k4v4);
+    const KvLayout layout = KvLayout::from_config(cfg, use_k4v4, global_k3v3);
     const size_t per_local_slot = layout.local_ring_full_bytes() + 2ULL * layout.conv_state_bytes;
     const size_t local_slots_bytes = static_cast<size_t>(std::max(1, resident_local_slots)) * per_local_slot;
 
@@ -548,13 +551,21 @@ AutoContextBudget compute_auto_context_budget(
     res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom;
 
     const size_t target_blk_bytes = layout.global_block_bytes();
-    const size_t dspark_blk_bytes = enable_dspark
-                                        ? (static_cast<size_t>(kDsparkBlockTokens) *
-                                           static_cast<size_t>(cfg.mtp.num_key_value_heads) * 144ULL)
-                                        : 0ULL;
+    const size_t dspark_one_blk_bytes = static_cast<size_t>(kDsparkBlockTokens) *
+                                        static_cast<size_t>(cfg.mtp.num_key_value_heads) * 144ULL;
+    // Full-context DSpark: one layer-1 block per target block. Windowed DSpark: a fixed pool.
+    const bool dspark_windowed = enable_dspark && dspark_kv_window > 0;
+    const size_t dspark_blk_bytes = (enable_dspark && !dspark_windowed) ? dspark_one_blk_bytes : 0ULL;
+    const size_t dspark_window_bytes =
+        dspark_windowed ? static_cast<size_t>(dspark_window_seq_blocks(dspark_kv_window, std::max(8, max_prefill_chunk))) *
+                              static_cast<size_t>(std::max(1, dspark_window_seqs)) * dspark_one_blk_bytes
+                        : 0ULL;
     const size_t combined_blk_bytes = target_blk_bytes + dspark_blk_bytes;
 
     size_t avail_for_kv = (free_b > res.reserved_headroom_bytes) ? (free_b - res.reserved_headroom_bytes) : (64ULL * 1024ULL * 1024ULL);
+    avail_for_kv = (avail_for_kv > dspark_window_bytes + 64ULL * combined_blk_bytes)
+                       ? (avail_for_kv - dspark_window_bytes)
+                       : 64ULL * combined_blk_bytes;
     size_t host_blocks = (host_kv_mib > 0) ? ((host_kv_mib * 1024ULL * 1024ULL) / target_blk_bytes) : 0ULL;
 
     if (enable_dspark && host_blocks > 0) {
@@ -593,7 +604,7 @@ AutoContextBudget compute_auto_context_budget(
     res.max_total_context_tokens = static_cast<int>(total_blocks * kKvBlockTokens);
     res.target_kv_vram_bytes = chosen_vram_blocks * target_blk_bytes;
     res.host_kv_bytes = chosen_host_blocks * target_blk_bytes;
-    res.dspark_kv_vram_bytes = total_blocks * dspark_blk_bytes;
+    res.dspark_kv_vram_bytes = dspark_windowed ? dspark_window_bytes : total_blocks * dspark_blk_bytes;
     return res;
 }
 
@@ -751,7 +762,7 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
                 restored_dspark = drafter_->restore_prefix_checkpoint(ph, job->dseq, acq.reused_tokens);
             }
             if (!restored_dspark) {
-                const size_t dneed = (target_len + 256 + kDsparkBlockTokens - 1) / kDsparkBlockTokens;
+                const size_t dneed = drafter_->seq_blocks_needed(static_cast<size_t>(target_len) + 256);
                 if (drafter_->free_global_blocks() >= dneed) {
                     drafter_->reset_seq(job->dseq, job->prefill_cursor);
                 } else {
@@ -833,9 +844,9 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
                 restored_dspark = drafter_->restore_prefix_checkpoint(ph, job->dseq, acq.reused_tokens);
             }
             if (!restored_dspark) {
-                const size_t dneed = ((prompt_len > static_cast<size_t>(acq.reused_tokens)
+                const size_t dneed = drafter_->seq_blocks_needed((prompt_len > static_cast<size_t>(acq.reused_tokens)
                                            ? prompt_len - static_cast<size_t>(acq.reused_tokens)
-                                           : 16ULL) + 64ULL + kDsparkBlockTokens - 1) / kDsparkBlockTokens;
+                                           : 16ULL) + 64ULL);
                 if (drafter_->free_global_blocks() >= dneed) {
                     drafter_->reset_seq(job->dseq, job->prefill_cursor);
                 } else {
@@ -878,7 +889,7 @@ bool ContinuousScheduler::ensure_vram_headroom(std::vector<std::unique_ptr<Activ
                                                victim->all_cache_keys.begin() + victim->seq.num_tokens);
             pcache_.insert_checkpoint(aligned_slice, victim->seq);
             if (victim->use_dspark && drafter_ && victim->dseq.has_f_rnn &&
-                victim->dseq.ctx_start == 0 && victim->dseq.ctx_len == victim->seq.num_tokens) {
+                victim->dseq.ctx_origin == 0 && victim->dseq.abs_len() == victim->seq.num_tokens) {
                 std::unordered_set<uint64_t> prot_packs;
                 uint64_t prot_ckpt = 0;
                 pcache_.collect_prefix_ssd_protection(aligned_slice, prot_packs, prot_ckpt);
@@ -1130,7 +1141,7 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
         std::vector<int32_t> ckpt_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + target_end);
         pcache_.insert_checkpoint(ckpt_slice, job.seq);
         if (job.use_dspark && drafter_ && job.dseq.has_f_rnn &&
-            job.dseq.ctx_start == 0 && job.dseq.ctx_len == target_end) {
+            job.dseq.ctx_origin == 0 && job.dseq.abs_len() == target_end) {
             std::unordered_set<uint64_t> prot_packs;
             uint64_t prot_ckpt = 0;
             pcache_.collect_prefix_ssd_protection(ckpt_slice, prot_packs, prot_ckpt);
@@ -1216,7 +1227,7 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
     }
     // When token penalties are active, use exact per-token decode_step so frequency counts update strictly per token!
     const bool can_dspark = job.use_dspark && !job.req->sampling.has_penalties() &&
-                            job.dseq.has_f_rnn && (job.dseq.ctx_start <= 256) &&
+                            job.dseq.has_f_rnn && (job.dseq.ctx_origin <= 256) &&
                             (rem_budget >= 2) &&
                             (job.seq.num_tokens + 8 < static_cast<int>(max_context_tokens_));
 
@@ -1298,7 +1309,7 @@ bool ContinuousScheduler::can_dspark_decode_job(ActiveJob& job) const {
     const int rem_budget = job.req->max_tokens - job.timings.completion_tokens;
     if (rem_budget < 2) return false;
     if (job.seq.num_tokens + 8 >= static_cast<int>(max_context_tokens_)) return false;
-    if (!job.use_dspark || !drafter_ || job.req->sampling.has_penalties() || !job.dseq.has_f_rnn || job.dseq.ctx_start > 256) {
+    if (!job.use_dspark || !drafter_ || job.req->sampling.has_penalties() || !job.dseq.has_f_rnn || job.dseq.ctx_origin > 256) {
         return false;
     }
     const size_t cur_rel = static_cast<size_t>(std::max(0, job.seq.num_tokens - job.dseq.ctx_start));
@@ -1478,7 +1489,7 @@ void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_r
         std::vector<int32_t> aligned_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + job.seq.num_tokens);
         pcache_.insert_checkpoint(aligned_slice, job.seq);
         if (job.use_dspark && drafter_ && job.dseq.has_f_rnn &&
-            job.dseq.ctx_start == 0 && job.dseq.ctx_len == job.seq.num_tokens) {
+            job.dseq.ctx_origin == 0 && job.dseq.abs_len() == job.seq.num_tokens) {
             std::unordered_set<uint64_t> prot_packs;
             uint64_t prot_ckpt = 0;
             pcache_.collect_prefix_ssd_protection(aligned_slice, prot_packs, prot_ckpt);
