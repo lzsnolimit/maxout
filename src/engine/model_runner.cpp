@@ -1648,13 +1648,18 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     const float EPS = cfg_.rms_norm_eps;
     // INK4060_MULTI_PROF diagnostic: mark(cls) ends a timed segment of class cls (no-op otherwise).
     auto mark = [&](int cls) { if (mprof_) mprof_->mark(cls, stream); };
-    // INK4060_MULTI_FUSE=0 restores one ShortConv launch + one D2D copy per stream per tensor.
-    static const bool fuse_env = [] {
+    // INK4060_MULTI_FUSE=0 restores one ShortConv launch + one D2D copy per stream per tensor. A bit mask
+    // (diagnostic) keeps only some fused launches: 1 K/V sconv, 2 rel table, 4 local attention,
+    // 8 attn-out sconv, 16 MLP sconv (default 31 = all). Fused local attention needs the fused rel table.
+    static const int fuse_env = [] {
         const char* e = std::getenv("INK4060_MULTI_FUSE");
-        return !(e && e[0] == '0');
+        return e ? (std::atoi(e) & 31) : 31;
     }();
-    bool fuse_streams = fuse_env;
-    for (int s = 0; s < num_streams; ++s) fuse_streams = fuse_streams && counts[s] <= 16;
+    bool fuse_ok = fuse_env != 0;
+    for (int s = 0; s < num_streams; ++s) fuse_ok = fuse_ok && counts[s] <= 16;
+    const bool fuse_kv = fuse_ok && (fuse_env & 1), fuse_rel = fuse_ok && (fuse_env & 2),
+               fuse_attn = fuse_rel && (fuse_env & 4), fuse_ao = fuse_ok && (fuse_env & 8),
+               fuse_mlp = fuse_ok && (fuse_env & 16);
 
     auto* global_kv_slab = static_cast<uint8_t*>(kv_pool_->global_kv_slab());
     auto* host_kv_slab = static_cast<uint8_t*>(kv_pool_->host_global_kv_slab());
@@ -1799,7 +1804,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         }
         mark(MultiProf::kDense);
 
-        if (fuse_streams) {
+        if (fuse_kv) {
             // K and V ShortConv (+ raw-input save) of all streams in one launch; same math as the loop below.
             SconvMultiArgs ka{}, va{};
             for (int s = 0; s < num_streams; ++s) {
@@ -1866,7 +1871,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                                 cfg_.qk_l2_clip_threshold, EPS, stream, kv_is_k4v4);
         }
         mark(MultiProf::kKvWriteLocal);
-        if (fuse_streams) {
+        if (fuse_rel) {
             RelMultiArgs ra{};
             ra.num_streams = num_streams;
             for (int s = 0; s < num_streams; ++s) {
@@ -1879,7 +1884,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                    cfg_.log_scaling_alpha, stream);
         }
         // Local (SWA) attention of all streams in one launch (each stream <= 8 rows; same kernel body).
-        bool local_attn_fused = fuse_streams && !vs.is_global;
+        bool local_attn_fused = fuse_attn && !vs.is_global;
         for (int s = 0; s < num_streams; ++s) local_attn_fused = local_attn_fused && counts[s] <= 8;
         if (local_attn_fused) {
             AttnLocalMultiArgs la{};
@@ -1907,7 +1912,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             const size_t roff = static_cast<size_t>(row_offs[s]);
             const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
 
-            if (!fuse_streams)
+            if (!fuse_rel)
             launch_rel_table_prefill(d_rel_raw_ + roff * H * DREL, rel_scale, rel_proj, pos0_s,
                                      d_rel_tab_ + roff * H * REXT,
                                      ns, H, DREL, REXT, vs.is_global ? 1 : 0,
@@ -1967,7 +1972,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         // Fused Output projection across all `rows`
         launch_linear(d_attn_out_, lw.wo_ud, d_proj_out_, nullptr, rows, C, Q, stream);
         mark(MultiProf::kDense);
-        if (fuse_streams) {
+        if (fuse_ao) {
             SconvMultiArgs aa{};
             for (int s = 0; s < num_streams; ++s) {
                 const size_t roff = static_cast<size_t>(row_offs[s]);
@@ -2142,7 +2147,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
                                      ? d_blocks_[blk_idx + 1]
                                      : d_partial_bf16_;
-        if (fuse_streams) {
+        if (fuse_mlp) {
             SconvMultiArgs ma{};
             for (int s = 0; s < num_streams; ++s) {
                 const size_t roff = static_cast<size_t>(row_offs[s]);
