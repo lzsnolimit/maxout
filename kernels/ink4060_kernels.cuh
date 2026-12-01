@@ -449,6 +449,57 @@ void launch_moe_nvfp4_w2_prefill(
     int max_items, int N, int K,
     cudaStream_t stream);
 
+// Per-stream ShortConv of up to 4 verify streams in one launch (+ raw-input save for rewind). Bit-identical to
+// launch_sconv_batch per stream for rows <= 16.
+struct SconvMultiArgs {
+    const __nv_bfloat16* x[4];
+    float* state[4];
+    const float* dyn[4];
+    const __nv_bfloat16* base[4];
+    float* resid[4];
+    __nv_bfloat16* out[4];
+    __nv_bfloat16* save[4];
+    int rows[4];
+};
+void launch_sconv_multi(const SconvMultiArgs& a0, const SconvMultiArgs* a1,
+                        const __nv_bfloat16* w0, const __nv_bfloat16* w1,
+                        int num_streams, int heads, int C, int mode, cudaStream_t stream);
+
+// Rel tables of up to 4 stacked verify streams in one launch (bit-identical to launch_rel_table_prefill per stream).
+struct RelMultiArgs {
+    const DecodeStepMeta* meta[4];
+    int pos0[4];
+    int row_off[4];
+    int num_streams;
+};
+void launch_rel_table_multi(
+    const __nv_bfloat16* rel_raw, const __nv_bfloat16* rel_scale, const __nv_bfloat16* rel_proj,
+    const RelMultiArgs& a, int total_rows, __nv_bfloat16* rel_tab,
+    int heads, int d_rel, int rel_extent, int is_global, float rel_clip, float floor_pos, float alpha,
+    cudaStream_t stream);
+
+// Local SWA attention of up to 4 verify streams (each <= 8 rows) in one launch; same body as the per-stream
+// launch_attn_k8v4_prefill non-TC path (bit-identical).
+struct AttnLocalMultiArgs {
+    const __nv_bfloat16* q_raw[4];
+    const __nv_bfloat16* rel_tab[4];
+    const __nv_bfloat16* sink[4];
+    const __nv_bfloat16* gate[4];
+    const uint8_t* ring[4];
+    const uint8_t* chunk[4];
+    __nv_bfloat16* out[4];
+    const DecodeStepMeta* meta[4];
+    int pos0[4];
+    int rows[4];
+};
+void launch_attn_k8v4_local_multi(
+    const AttnLocalMultiArgs& a, int num_streams, const __nv_bfloat16* q_scale,
+    int visit_sub_idx, int num_global_visits, int window, int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha, int kv_is_k4v4, cudaStream_t stream);
+
+// Diagnostic spin kernel (INK4060_MULTI_PROF).
+void launch_gpu_spin_us(int us, cudaStream_t stream);
+
 // Grouped NVFP4 MoE for items of <= 16 rows (plan tile 16); bit-identical to the prefill kernels for such items.
 void launch_moe_nvfp4_w13_swiglu_m16(
     const __nv_bfloat16* x, const int32_t* items, const int32_t* item_count, const int32_t* members,

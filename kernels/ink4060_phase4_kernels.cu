@@ -1299,7 +1299,7 @@ __global__ void __launch_bounds__(256) moe_topk_kernel(
 // =============================================================================
 // 6. ShortConv 4-tap Batched + Residual Modes (Inkling-2-Mini causal ShortConv)
 // =============================================================================
-__global__ void __launch_bounds__(128) sconv_batch_kernel(
+__device__ __forceinline__ void sconv_batch_body(
     const __nv_bfloat16* __restrict__ x,
     float* __restrict__ state,
     const __nv_bfloat16* __restrict__ w,
@@ -1307,9 +1307,8 @@ __global__ void __launch_bounds__(128) sconv_batch_kernel(
     const __nv_bfloat16* __restrict__ base,
     float* __restrict__ resid,
     __nv_bfloat16* __restrict__ out,
-    int rows, int heads, int C, int mode) {
-    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (c >= C) return;
+    __nv_bfloat16* __restrict__ save,
+    int rows, int heads, int C, int mode, int c) {
 
     float h0 = state[c];
     float h1 = state[C + c];
@@ -1332,6 +1331,7 @@ __global__ void __launch_bounds__(128) sconv_batch_kernel(
 
     for (int t = 0; t < rows; ++t) {
         const size_t at = static_cast<size_t>(t) * C + c;
+        if (save) save[at] = x[at];
         const float xv = bf_f(x[at]);
         float y;
         if (dyn_taps) {
@@ -1364,6 +1364,37 @@ __global__ void __launch_bounds__(128) sconv_batch_kernel(
     state[C + c] = h1;
     state[2 * C + c] = h2;
 }
+
+
+__global__ void __launch_bounds__(128) sconv_batch_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ state,
+    const __nv_bfloat16* __restrict__ w,
+    const float* __restrict__ dyn_taps,
+    const __nv_bfloat16* __restrict__ base,
+    float* __restrict__ resid,
+    __nv_bfloat16* __restrict__ out,
+    int rows, int heads, int C, int mode) {
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    sconv_batch_body(x, state, w, dyn_taps, base, resid, out, nullptr, rows, heads, C, mode, c);
+}
+
+// One launch for the per-stream ShortConv of up to 4 streams (blockIdx.y) and up to 2 tensors (blockIdx.z, e.g. K
+// and V), each also saving its raw input rows (the verify rewind history). Per-channel math is sconv_batch_kernel's.
+__global__ void __launch_bounds__(128) sconv_multi_kernel(SconvMultiArgs a0, SconvMultiArgs a1,
+                                                          const __nv_bfloat16* __restrict__ w0,
+                                                          const __nv_bfloat16* __restrict__ w1,
+                                                          int heads, int C, int mode) {
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int s = static_cast<int>(blockIdx.y);
+    const SconvMultiArgs& a = (blockIdx.z == 0) ? a0 : a1;
+    const __nv_bfloat16* w = (blockIdx.z == 0) ? w0 : w1;
+    sconv_batch_body(a.x[s], a.state[s], w, a.dyn[s], a.base[s], a.resid[s], a.out[s], a.save[s],
+                     a.rows[s], heads, C, mode, c);
+}
+
 
 // 2D Parallel 4-tap causal FIR ShortConv for prefill (rows > 16): bit-exact to sconv_batch_kernel!
 // Each block processes 128 channels x 16 time steps, keeping h0..h2 in registers across the 16 steps.
@@ -1447,20 +1478,15 @@ __global__ void __launch_bounds__(128) sconv_state_update_kernel(
 // =============================================================================
 // 7. Rel-Table Prep (Decode Meta + Prefill)
 // =============================================================================
-__global__ void __launch_bounds__(256) rel_table_kernel(
+__device__ __forceinline__ void rel_table_body(
     const __nv_bfloat16* __restrict__ rel_raw,
     const __nv_bfloat16* __restrict__ rel_scale,
     const __nv_bfloat16* __restrict__ rel_proj,
-    const DecodeStepMeta* __restrict__ d_meta,
-    int pos0,
     __nv_bfloat16* __restrict__ rel_tab,
     int heads, int d_rel, int rel_extent,
-    int is_global, float rel_clip, float floor_pos, float alpha) {
-    __shared__ float r_sh[32];
-    const size_t rh = blockIdx.x;
-    const int row = static_cast<int>(rh / heads);
+    int is_global, float rel_clip, float floor_pos, float alpha,
+    size_t rh, int pos, float* r_sh) {
     const int h = static_cast<int>(rh % heads);
-    const int pos = (d_meta ? d_meta->pos : pos0) + row;
 
     // Warp 0 clips & scales rel_raw[row, h, 0..d_rel-1]
     if (threadIdx.x < 32) {
@@ -1491,6 +1517,43 @@ __global__ void __launch_bounds__(256) rel_table_kernel(
         dst[d] = to_bf(acc);
     }
 }
+
+__global__ void __launch_bounds__(256) rel_table_kernel(
+    const __nv_bfloat16* __restrict__ rel_raw,
+    const __nv_bfloat16* __restrict__ rel_scale,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    const DecodeStepMeta* __restrict__ d_meta,
+    int pos0,
+    __nv_bfloat16* __restrict__ rel_tab,
+    int heads, int d_rel, int rel_extent,
+    int is_global, float rel_clip, float floor_pos, float alpha) {
+    __shared__ float r_sh[32];
+    const size_t rh = blockIdx.x;
+    const int row = static_cast<int>(rh / heads);
+    const int pos = (d_meta ? d_meta->pos : pos0) + row;
+    rel_table_body(rel_raw, rel_scale, rel_proj, rel_tab, heads, d_rel, rel_extent, is_global, rel_clip, floor_pos,
+                   alpha, rh, pos, r_sh);
+}
+
+// Rel tables of all verify streams in one launch: rows are stacked per stream; each stream has its own position.
+__global__ void __launch_bounds__(256) rel_table_multi_kernel(
+    const __nv_bfloat16* __restrict__ rel_raw,
+    const __nv_bfloat16* __restrict__ rel_scale,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    RelMultiArgs a,
+    __nv_bfloat16* __restrict__ rel_tab,
+    int heads, int d_rel, int rel_extent,
+    int is_global, float rel_clip, float floor_pos, float alpha) {
+    __shared__ float r_sh[32];
+    const size_t rh = blockIdx.x;
+    const int row = static_cast<int>(rh / heads);
+    int s = 0;
+    while (s + 1 < a.num_streams && row >= a.row_off[s + 1]) ++s;
+    const int pos = (a.meta[s] ? a.meta[s]->pos : a.pos0[s]) + (row - a.row_off[s]);
+    rel_table_body(rel_raw, rel_scale, rel_proj, rel_tab, heads, d_rel, rel_extent, is_global, rel_clip, floor_pos,
+                   alpha, rh, pos, r_sh);
+}
+
 
 // =============================================================================
 // 8. Generalized k8v4/k4v4 KV Write (Two-Tier VRAM + Mapped Host RAM Global & Local SWA-1024)
@@ -1912,7 +1975,7 @@ __global__ void __launch_bounds__(128) attn_k8v4_merge_meta_kernel(
 // 10. Batched Prefill Attention (Global Paged & Local SWA-1024, Shared KV Tile)
 // =============================================================================
 template <bool IS_GLOBAL, int G>
-__global__ void __launch_bounds__(256) attn_k8v4_prefill_kernel(
+__device__ __forceinline__ void attn_k8v4_prefill_body(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ q_scale,
     const __nv_bfloat16* __restrict__ rel_tab,
@@ -1928,14 +1991,14 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_kernel(
     int visit_sub_idx, int num_global_visits, int window,
     int heads, int kv_heads, int rel_extent,
     float qk_clip, float floor_pos, float alpha, int k4v4,
-    const DecodeStepMeta* __restrict__ d_meta) {
+    const DecodeStepMeta* __restrict__ d_meta, int bx, int by) {
     constexpr int kTileK = 16;
     __shared__ float sm_k[kTileK][128];
     __shared__ float sm_v[kTileK][128];
 
     const int eff_pos0 = d_meta ? d_meta->pos : pos0;
-    const int r0 = static_cast<int>(blockIdx.x) * 8;
-    const int kvh = static_cast<int>(blockIdx.y);
+    const int r0 = bx * 8;
+    const int kvh = by;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = r0 + warp;
@@ -2067,6 +2130,45 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_kernel(
             }
         }
     }
+}
+
+template <bool IS_GLOBAL, int G>
+__global__ void __launch_bounds__(256) attn_k8v4_prefill_kernel(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ rel_tab,
+    const __nv_bfloat16* __restrict__ sink,
+    const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ kv_base,
+    const uint8_t* __restrict__ host_kv_slab,
+    int32_t vram_blocks,
+    const int32_t* __restrict__ block_table,
+    const uint8_t* __restrict__ swa_chunk_kv,
+    __nv_bfloat16* __restrict__ out,
+    int pos0, int rows,
+    int visit_sub_idx, int num_global_visits, int window,
+    int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha, int k4v4,
+    const DecodeStepMeta* __restrict__ d_meta) {
+    attn_k8v4_prefill_body<IS_GLOBAL, G>(q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks,
+                                         block_table, swa_chunk_kv, out, pos0, rows, visit_sub_idx, num_global_visits,
+                                         window, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, k4v4, d_meta,
+                                         static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y));
+}
+
+// Local (SWA) attention of up to 4 verify streams in one launch (blockIdx.z = stream); each stream runs exactly
+// the attn_k8v4_prefill_kernel body with its own query rows, ring, chunk, position and output.
+template <int G>
+__global__ void __launch_bounds__(256) attn_k8v4_local_multi_kernel(
+    AttnLocalMultiArgs a, const __nv_bfloat16* __restrict__ q_scale,
+    int visit_sub_idx, int num_global_visits, int window, int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha, int k4v4) {
+    const int s = static_cast<int>(blockIdx.z);
+    if (static_cast<int>(blockIdx.x) * 8 >= a.rows[s]) return;
+    attn_k8v4_prefill_body<false, G>(a.q_raw[s], q_scale, a.rel_tab[s], a.sink[s], a.gate[s], a.ring[s], nullptr, 0,
+                                     nullptr, a.chunk[s], a.out[s], a.pos0[s], a.rows[s], visit_sub_idx,
+                                     num_global_visits, window, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha,
+                                     k4v4, a.meta[s], static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y));
 }
 
 // =============================================================================
@@ -4503,6 +4605,24 @@ void launch_moe_topk(
     moe_topk_kernel<<<rows, 256, 0, stream>>>(scores, bias, pick, wts, E, K, route_scale);
 }
 
+void launch_sconv_multi(const SconvMultiArgs& a0, const SconvMultiArgs* a1,
+                        const __nv_bfloat16* w0, const __nv_bfloat16* w1,
+                        int num_streams, int heads, int C, int mode, cudaStream_t stream) {
+    if (num_streams <= 0 || C <= 0) return;
+    dim3 grid((C + 127) / 128, num_streams, a1 ? 2 : 1);
+    sconv_multi_kernel<<<grid, 128, 0, stream>>>(a0, a1 ? *a1 : a0, w0, a1 ? w1 : w0, heads, C, mode);
+}
+
+void launch_rel_table_multi(
+    const __nv_bfloat16* rel_raw, const __nv_bfloat16* rel_scale, const __nv_bfloat16* rel_proj,
+    const RelMultiArgs& a, int total_rows, __nv_bfloat16* rel_tab,
+    int heads, int d_rel, int rel_extent, int is_global, float rel_clip, float floor_pos, float alpha,
+    cudaStream_t stream) {
+    if (total_rows <= 0 || heads <= 0) return;
+    rel_table_multi_kernel<<<total_rows * heads, 256, 0, stream>>>(
+        rel_raw, rel_scale, rel_proj, a, rel_tab, heads, d_rel, rel_extent, is_global, rel_clip, floor_pos, alpha);
+}
+
 void launch_sconv_batch(
     const __nv_bfloat16* x, float* state, const __nv_bfloat16* w,
     const float* dyn_taps, const __nv_bfloat16* base, float* resid, __nv_bfloat16* out,
@@ -4702,6 +4822,27 @@ void launch_attn_k8v4_global_verify_split(
     attn_k8v4_global_verify_merge_kernel<<<mgrid, 128, 0, stream>>>(part_o, part_ml, sink, gate, out, heads, num_splits);
 }
 
+void launch_attn_k8v4_local_multi(
+    const AttnLocalMultiArgs& a, int num_streams, const __nv_bfloat16* q_scale,
+    int visit_sub_idx, int num_global_visits, int window, int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha, int kv_is_k4v4, cudaStream_t stream) {
+    int max_rows = 0;
+    for (int s = 0; s < num_streams; ++s) max_rows = (a.rows[s] > max_rows) ? a.rows[s] : max_rows;
+    if (max_rows <= 0) return;
+    dim3 grid((max_rows + 7) / 8, kv_heads, num_streams);
+    const int G = heads / kv_heads;
+    if (G == 3) {
+        attn_k8v4_local_multi_kernel<3><<<grid, 256, 0, stream>>>(a, q_scale, visit_sub_idx, num_global_visits, window, heads,
+                                                                  kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+    } else if (G == 2) {
+        attn_k8v4_local_multi_kernel<2><<<grid, 256, 0, stream>>>(a, q_scale, visit_sub_idx, num_global_visits, window, heads,
+                                                                  kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+    } else {
+        attn_k8v4_local_multi_kernel<1><<<grid, 256, 0, stream>>>(a, q_scale, visit_sub_idx, num_global_visits, window, heads,
+                                                                  kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+    }
+}
+
 void launch_attn_k8v4_prefill(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,
     const __nv_bfloat16* sink, const __nv_bfloat16* gate,
@@ -4776,6 +4917,24 @@ void launch_attn_k8v4_prefill(
                 visit_sub_idx, num_global_visits, window, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4, d_meta);
         }
     }
+}
+
+
+// Diagnostic: one thread spins for ~us microseconds of wall time (holds the stream so later launches queue up).
+__device__ __forceinline__ unsigned long long gpu_globaltimer_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+__global__ void gpu_spin_kernel(unsigned long long ns) {
+    const unsigned long long t0 = gpu_globaltimer_ns();
+    while (gpu_globaltimer_ns() - t0 < ns) {
+    }
+}
+
+void launch_gpu_spin_us(int us, cudaStream_t stream) {
+    gpu_spin_kernel<<<1, 1, 0, stream>>>(static_cast<unsigned long long>(us) * 1000ULL);
 }
 
 void launch_gemm_q6_g32_prefill(
