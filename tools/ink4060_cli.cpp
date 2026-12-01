@@ -1923,12 +1923,14 @@ int main(int argc, char** argv) {
             if (!run_multi_bench(3, "3-Way mixed x3 ", mixed_prompts, effort)) return 1;
             if (!run_multi_bench(3, "3-Way code x3  ", multi_prompts, effort)) return 1;
             if (!run_multi_bench(4, "4-Way mixed x4 ", mixed_prompts, effort)) return 1;
+            hash_trace_mark(0);
             if (!run_multi_bench(4, "4-Way code x4  ", multi_prompts, effort)) return 1;
             {
                 const char* e = std::getenv("INK4060_MULTI_REPEAT");
                 const int nrep = e ? std::atoi(e) : 0;
                 for (int r = 1; r <= nrep; ++r) {
                     repeat_run = r;
+                    hash_trace_mark(r);
                     if (!run_multi_bench(4, "4-Way code x4  ", multi_prompts, effort)) return 1;
                 }
                 repeat_run = 0;
