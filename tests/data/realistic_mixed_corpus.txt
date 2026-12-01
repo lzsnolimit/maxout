@@ -1,0 +1,697 @@
+### Rust: a bounded token-bucket rate limiter with tests
+
+use std::time::{Duration, Instant};
+
+/// A token bucket that refills at a fixed rate and holds at most `capacity` tokens.
+#[derive(Debug)]
+pub struct TokenBucket {
+    capacity: f64,
+    tokens: f64,
+    refill_per_sec: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
+        assert!(capacity > 0, "capacity must be positive");
+        assert!(refill_per_sec > 0.0, "refill rate must be positive");
+        Self {
+            capacity: capacity as f64,
+            tokens: capacity as f64,
+            refill_per_sec,
+            last: Instant::now(),
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        self.last = now;
+    }
+
+    /// Try to take `n` tokens. Returns the time to wait when there are not enough tokens.
+    pub fn try_take(&mut self, n: u32) -> Result<(), Duration> {
+        self.try_take_at(n, Instant::now())
+    }
+
+    pub fn try_take_at(&mut self, n: u32, now: Instant) -> Result<(), Duration> {
+        self.refill(now);
+        let need = n as f64;
+        if need > self.capacity {
+            return Err(Duration::MAX);
+        }
+        if self.tokens >= need {
+            self.tokens -= need;
+            Ok(())
+        } else {
+            let missing = need - self.tokens;
+            Err(Duration::from_secs_f64(missing / self.refill_per_sec))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drains_and_refills() {
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new(4, 2.0);
+        for _ in 0..4 {
+            assert!(b.try_take_at(1, t0).is_ok());
+        }
+        let wait = b.try_take_at(1, t0).unwrap_err();
+        assert!((wait.as_secs_f64() - 0.5).abs() < 1e-9);
+        assert!(b.try_take_at(1, t0 + Duration::from_millis(500)).is_ok());
+    }
+
+    #[test]
+    fn rejects_requests_larger_than_capacity() {
+        let mut b = TokenBucket::new(3, 1.0);
+        assert_eq!(b.try_take(4), Err(Duration::MAX));
+    }
+}
+
+### Go: concurrent URL status checker with a worker pool and context cancellation
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+)
+
+type Result struct {
+	URL      string
+	Status   int
+	Latency  time.Duration
+	Err      error
+}
+
+func check(ctx context.Context, client *http.Client, url string) Result {
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	if err != nil {
+		return Result{URL: url, Err: err}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return Result{URL: url, Err: err, Latency: time.Since(start)}
+	}
+	defer resp.Body.Close()
+	return Result{URL: url, Status: resp.StatusCode, Latency: time.Since(start)}
+}
+
+func CheckAll(ctx context.Context, urls []string, workers int) []Result {
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan string)
+	out := make(chan Result)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for u := range jobs {
+				select {
+				case out <- check(ctx, client, u):
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for _, u := range urls {
+			select {
+			case jobs <- u:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(out)
+	}()
+
+	var results []Result
+	for r := range out {
+		results = append(results, r)
+	}
+	sort.Slice(results, func(i, j int) bool { return results[i].URL < results[j].URL })
+	return results
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, r := range CheckAll(ctx, []string{"https://example.org", "https://example.com"}, 4) {
+		var urlErr interface{ Timeout() bool }
+		switch {
+		case r.Err == nil:
+			fmt.Printf("%-30s %d %v\n", r.URL, r.Status, r.Latency.Round(time.Millisecond))
+		case errors.As(r.Err, &urlErr) && urlErr.Timeout():
+			fmt.Printf("%-30s timeout\n", r.URL)
+		default:
+			fmt.Printf("%-30s error: %v\n", r.URL, r.Err)
+		}
+	}
+}
+
+### TypeScript: a typed event emitter and a debounced search box model
+
+type Listener<T> = (payload: T) => void;
+
+export class TypedEmitter<Events extends Record<string, unknown>> {
+  private listeners: { [K in keyof Events]?: Set<Listener<Events[K]>> } = {};
+
+  on<K extends keyof Events>(event: K, fn: Listener<Events[K]>): () => void {
+    const set = (this.listeners[event] ??= new Set());
+    set.add(fn);
+    return () => set.delete(fn);
+  }
+
+  emit<K extends keyof Events>(event: K, payload: Events[K]): void {
+    this.listeners[event]?.forEach((fn) => fn(payload));
+  }
+}
+
+interface SearchEvents {
+  query: string;
+  results: { query: string; items: string[] };
+  error: Error;
+}
+
+export function debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return (...args: A) => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+export class SearchBox extends TypedEmitter<SearchEvents> {
+  private latest = 0;
+
+  constructor(private readonly fetcher: (q: string) => Promise<string[]>) {
+    super();
+    this.on("query", debounce((q: string) => void this.run(q), 250));
+  }
+
+  private async run(q: string): Promise<void> {
+    const ticket = ++this.latest;
+    try {
+      const items = await this.fetcher(q.trim());
+      if (ticket === this.latest) this.emit("results", { query: q, items });
+    } catch (e) {
+      this.emit("error", e instanceof Error ? e : new Error(String(e)));
+    }
+  }
+}
+
+### SQL: monthly retention cohorts (PostgreSQL)
+
+WITH first_orders AS (
+    SELECT customer_id,
+           date_trunc('month', MIN(ordered_at))::date AS cohort_month
+    FROM orders
+    WHERE status <> 'cancelled'
+    GROUP BY customer_id
+),
+activity AS (
+    SELECT DISTINCT o.customer_id,
+           date_trunc('month', o.ordered_at)::date AS active_month
+    FROM orders o
+    WHERE o.status <> 'cancelled'
+),
+cohort_activity AS (
+    SELECT f.cohort_month,
+           (EXTRACT(YEAR FROM age(a.active_month, f.cohort_month)) * 12
+            + EXTRACT(MONTH FROM age(a.active_month, f.cohort_month)))::int AS month_offset,
+           COUNT(DISTINCT a.customer_id) AS active_customers
+    FROM first_orders f
+    JOIN activity a USING (customer_id)
+    GROUP BY 1, 2
+)
+SELECT c.cohort_month,
+       c.month_offset,
+       c.active_customers,
+       ROUND(100.0 * c.active_customers
+             / FIRST_VALUE(c.active_customers) OVER (PARTITION BY c.cohort_month ORDER BY c.month_offset), 1)
+           AS retention_pct
+FROM cohort_activity c
+WHERE c.month_offset BETWEEN 0 AND 11
+ORDER BY c.cohort_month, c.month_offset;
+
+-- Index that makes the two scans above cheap on a large table:
+CREATE INDEX IF NOT EXISTS idx_orders_customer_time
+    ON orders (customer_id, ordered_at)
+    WHERE status <> 'cancelled';
+
+### Java: an LRU cache with a doubly linked list and a hash map
+
+import java.util.HashMap;
+import java.util.Map;
+
+public final class LruCache<K, V> {
+    private static final class Node<K, V> {
+        final K key;
+        V value;
+        Node<K, V> prev, next;
+        Node(K key, V value) { this.key = key; this.value = value; }
+    }
+
+    private final int capacity;
+    private final Map<K, Node<K, V>> index = new HashMap<>();
+    private final Node<K, V> head = new Node<>(null, null);
+    private final Node<K, V> tail = new Node<>(null, null);
+
+    public LruCache(int capacity) {
+        if (capacity <= 0) throw new IllegalArgumentException("capacity must be > 0");
+        this.capacity = capacity;
+        head.next = tail;
+        tail.prev = head;
+    }
+
+    public synchronized V get(K key) {
+        Node<K, V> n = index.get(key);
+        if (n == null) return null;
+        unlink(n);
+        pushFront(n);
+        return n.value;
+    }
+
+    public synchronized void put(K key, V value) {
+        Node<K, V> n = index.get(key);
+        if (n != null) {
+            n.value = value;
+            unlink(n);
+            pushFront(n);
+            return;
+        }
+        if (index.size() == capacity) {
+            Node<K, V> lru = tail.prev;
+            unlink(lru);
+            index.remove(lru.key);
+        }
+        n = new Node<>(key, value);
+        index.put(key, n);
+        pushFront(n);
+    }
+
+    private void unlink(Node<K, V> n) {
+        n.prev.next = n.next;
+        n.next.prev = n.prev;
+    }
+
+    private void pushFront(Node<K, V> n) {
+        n.next = head.next;
+        n.prev = head;
+        head.next.prev = n;
+        head.next = n;
+    }
+}
+
+### Haskell: run-length encoding and a tiny expression evaluator
+
+module Main where
+
+import Data.List (group)
+import qualified Data.Map.Strict as M
+
+rle :: String -> [(Char, Int)]
+rle = map (\g -> (head g, length g)) . group
+
+unrle :: [(Char, Int)] -> String
+unrle = concatMap (\(c, n) -> replicate n c)
+
+data Expr
+  = Lit Double
+  | Var String
+  | Add Expr Expr
+  | Mul Expr Expr
+  | Div Expr Expr
+  deriving (Show)
+
+eval :: M.Map String Double -> Expr -> Either String Double
+eval _ (Lit x) = Right x
+eval env (Var v) = maybe (Left ("unbound variable: " ++ v)) Right (M.lookup v env)
+eval env (Add a b) = (+) <$> eval env a <*> eval env b
+eval env (Mul a b) = (*) <$> eval env a <*> eval env b
+eval env (Div a b) = do
+  x <- eval env a
+  y <- eval env b
+  if y == 0 then Left "division by zero" else Right (x / y)
+
+main :: IO ()
+main = do
+  print (rle "aaabccddddd")
+  putStrLn (unrle [('x', 3), ('y', 1)])
+  let env = M.fromList [("r", 2.0), ("pi", 3.14159)]
+  print (eval env (Mul (Var "pi") (Mul (Var "r") (Var "r"))))
+  print (eval env (Div (Lit 1) (Lit 0)))
+
+### Bash: rotate log files and keep the newest seven compressed copies
+
+#!/usr/bin/env bash
+set -euo pipefail
+
+log_dir="${1:-/var/log/myapp}"
+keep="${KEEP:-7}"
+
+shopt -s nullglob
+for log in "$log_dir"/*.log; do
+  [[ -s "$log" ]] || continue
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  mv -- "$log" "$log.$stamp"
+  : > "$log"
+  gzip -9 -- "$log.$stamp"
+  mapfile -t old < <(ls -1t -- "$log".*.gz 2>/dev/null | tail -n +"$((keep + 1))")
+  if ((${#old[@]})); then
+    rm -f -- "${old[@]}"
+  fi
+  echo "rotated $(basename "$log"), kept ${keep} archives"
+done
+
+### C: in-place quickselect for the k-th smallest element
+
+#include <stddef.h>
+
+static void swap_int(int *a, int *b) { int t = *a; *a = *b; *b = t; }
+
+/* Lomuto partition around the last element; returns the final pivot index. */
+static size_t partition(int *v, size_t lo, size_t hi) {
+    int pivot = v[hi];
+    size_t i = lo;
+    for (size_t j = lo; j < hi; ++j) {
+        if (v[j] < pivot) swap_int(&v[i++], &v[j]);
+    }
+    swap_int(&v[i], &v[hi]);
+    return i;
+}
+
+/* Returns the k-th smallest value (0-based). Expected O(n), worst case O(n^2). */
+int quickselect(int *v, size_t n, size_t k) {
+    size_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        swap_int(&v[mid], &v[hi]);          /* middle element as pivot avoids sorted-input worst case */
+        size_t p = partition(v, lo, hi);
+        if (p == k) return v[p];
+        if (k < p) hi = p - 1; else lo = p + 1;
+    }
+    return v[lo];
+}
+
+### Python: streaming statistics with Welford's algorithm and a sliding-window median
+
+from __future__ import annotations
+
+import bisect
+from collections import deque
+from dataclasses import dataclass, field
+
+
+@dataclass
+class RunningStats:
+    n: int = 0
+    mean: float = 0.0
+    m2: float = 0.0
+    lo: float = float("inf")
+    hi: float = float("-inf")
+
+    def push(self, x: float) -> None:
+        self.n += 1
+        delta = x - self.mean
+        self.mean += delta / self.n
+        self.m2 += delta * (x - self.mean)
+        self.lo = min(self.lo, x)
+        self.hi = max(self.hi, x)
+
+    @property
+    def variance(self) -> float:
+        return self.m2 / (self.n - 1) if self.n > 1 else 0.0
+
+
+@dataclass
+class WindowMedian:
+    size: int
+    _win: deque = field(default_factory=deque)
+    _sorted: list = field(default_factory=list)
+
+    def push(self, x: float) -> float:
+        self._win.append(x)
+        bisect.insort(self._sorted, x)
+        if len(self._win) > self.size:
+            old = self._win.popleft()
+            del self._sorted[bisect.bisect_left(self._sorted, old)]
+        m = len(self._sorted)
+        mid = m // 2
+        return self._sorted[mid] if m % 2 else 0.5 * (self._sorted[mid - 1] + self._sorted[mid])
+
+
+if __name__ == "__main__":
+    s, w = RunningStats(), WindowMedian(5)
+    for value in [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]:
+        s.push(value)
+        print(f"x={value:4.1f} median5={w.push(value):4.1f} mean={s.mean:6.3f} var={s.variance:6.3f}")
+
+### Technical note: why decode speed on consumer GPUs is a memory problem
+
+When a large language model generates text one token at a time, each step must read almost every weight that the step uses from graphics memory. For a dense model with 8 billion parameters stored at 4 bits per weight, that is about 4 GB per token. A card with 288 GB/s of memory bandwidth can therefore produce at most about 70 tokens per second, even if its arithmetic units sit idle most of the time. The arithmetic per weight is tiny: one multiply and one add for each element of the input vector. This ratio of work to data, called arithmetic intensity, is far below what the hardware can sustain, so the step is limited by bandwidth and not by compute.
+
+Mixture-of-experts models change the picture in a useful way. Only a small subset of experts runs for each token, so the bytes read per token are much smaller than the total model size. A model with 128 experts per layer that routes each token to 8 of them reads about one sixteenth of the expert weights for a single token. The catch appears when several tokens are processed at once. If four users are served together, or if a speculative decoder verifies a block of draft tokens, every row in the batch can pick different experts. The number of distinct experts per layer grows with the number of rows, and with it the number of bytes that must be read. In the worst case, sixteen rows that each pick eight experts would touch all 128 experts, and the advantage of sparsity would be gone for that layer.
+
+In practice the rows are correlated. Tokens from the same sentence often prefer similar experts, and some experts are popular across most inputs. Measuring the actual number of distinct experts per layer visit is therefore a better guide than either the best case or the worst case. If sixteen rows touch, on average, forty distinct experts, the batched step reads five times the expert data of a single-row step but produces up to sixteen tokens of useful work, which is a good trade.
+
+Speculative decoding exploits the same effect from another direction. A small draft model proposes several tokens, and the large model checks all of them in one forward pass. Because the large model's step is dominated by reading weights, checking four tokens costs little more than checking one, as long as the extra rows do not force many extra expert reads. Each accepted draft token is a token that did not need its own full forward pass. The speedup depends on two numbers: how many draft tokens are accepted per round, and how much more expensive a multi-row verification is than a single-row decode.
+
+A careful benchmark must separate these effects. Wall-clock throughput alone mixes the cost of drafting, the cost of verification, host overhead such as copying small buffers and synchronizing the stream, and the acceptance rate of the draft model. A per-round breakdown shows where the time goes. If host overhead is a large fraction of a round, then capturing more of the work in a single graph or removing synchronization points will help. If verification dominates and the distinct-expert count is high, then grouping rows by expert or reducing the number of rows per stream may help more.
+
+### Release notes (excerpt): storage service 3.4
+
+This release improves recovery time after an unclean shutdown and reduces memory use for large directories.
+
+Highlights:
+
+- The write-ahead log is now replayed in parallel per volume. On a server with eight volumes, recovery after a power loss took 41 seconds in our tests, compared with 3 minutes 12 seconds in version 3.3.
+- Directory listings are streamed instead of being built in memory. A listing of a directory with ten million entries now uses less than 64 MB of memory.
+- The `scrub` command checks block checksums in the background at a configurable rate. The default rate is 50 MB/s per disk, which keeps the impact on foreground latency below two percent in our measurements.
+
+Behavior changes:
+
+- The default value of `max_open_files` is now computed from the system limit instead of being fixed at 4096. Set the value explicitly if you depend on the old behavior.
+- Requests that use the deprecated v1 listing API now return the header `Deprecation: true`. The v1 API will be removed in version 4.0.
+
+Known issues:
+
+- On file systems that do not support `fallocate`, preallocation falls back to writing zeros, which can make the first write to a new segment slow. A fix is planned for 3.4.1.
+
+Upgrade procedure: stop the service, back up the configuration directory, install the new package, and start the service. The on-disk format did not change, so a downgrade to 3.3 is possible until you enable the new `compact_index` option.
+
+### Essay: on reading old manuals
+
+There is a particular pleasure in reading the manual of a machine that no longer exists. The prose is often plain and patient. It assumes that the reader will sit with the device for an afternoon, try each switch, and write down what happens. A 1970s manual for a laboratory oscilloscope, for example, may spend three pages on the trigger circuit, with a drawing for each mode and a short paragraph about the mistakes that beginners make. It does not try to sell anything. It simply explains.
+
+Modern documentation has different pressures. Products change every few weeks, so the text must be easy to update, and the reader is assumed to be in a hurry. The result is often a collection of short pages that each answer one question but never explain how the parts fit together. Both styles have value. The short page is right when you know what you are looking for. The long, patient chapter is right when you need to build a model of the whole system in your head.
+
+The best technical writing I know combines the two. It starts with a clear picture of the system: what the parts are, how data moves between them, and which limits matter. Then it gives precise, short procedures for common tasks, each one with the expected result so that the reader can tell whether it worked. Finally, it records the surprises: the cases where the system behaves in a way that the simple picture does not predict. Those notes are often the most valuable part, because they hold knowledge that someone paid for with a long night of debugging.
+
+### Field guide entry: the common kestrel
+
+The common kestrel is a small falcon of open country across Europe, Africa and Asia. It is best known for hovering: it faces into the wind, beats its wings rapidly, spreads its tail, and holds its head almost perfectly still while it watches the ground below. When it sees a vole or a large insect, it drops in stages and then pounces with its feet.
+
+Adults are about 32 to 39 centimeters long with a wingspan of 65 to 80 centimeters. The male has a blue-grey head and tail and a chestnut back with small dark spots. The female is browner overall, with dark bars on the back and tail. Both sexes show a black band near the tip of the tail.
+
+Kestrels nest in tree holes, on cliff ledges, in old crow nests and often on buildings. They do not build a nest of their own. A typical clutch has four to six eggs, which hatch after about four weeks. The young leave the nest after another four to five weeks but stay near their parents for some time while they learn to hunt.
+
+Populations fell in many areas in the second half of the twentieth century, mostly because of changes in farming that reduced the number of small mammals. Nest boxes on farmland have helped local populations recover in several countries.
+
+### 中文散文：秋天的旧书店
+
+城南有一家开了三十多年的旧书店，门面不大，招牌上的字已经褪成了淡灰色。店主姓周，六十出头，戴一副圆框眼镜，说话慢，算账却很快。每到秋天，梧桐叶落满门前的台阶，他就搬一把竹椅坐在门口，一边晒太阳，一边给旧书补封皮。
+
+店里的书按一种只有他自己明白的规则摆放。文学和历史挤在同一排书架上，几本讲木工的手册夹在诗集中间，地图册则横躺在最下层，书脊朝外，像一排沉睡的旅人。第一次来的人常常找不到想要的书，只好去问他。他听完书名，抬头想一想，便能准确地说出在哪一排、哪一层、从左数第几本。有人问他是怎么记住的，他笑着说：“书放久了，自己会告诉你它在哪儿。”
+
+我最喜欢在下雨的午后去那里。雨点打在铁皮雨棚上，声音细密而均匀，店里的灯光昏黄，空气里有纸张、灰尘和一点点樟脑的味道。我会随手抽出一本书，翻到中间读几页。很多书的扉页上写着前主人的名字和购书日期，有的还夹着车票、书签、干枯的树叶，甚至一封没有寄出的信。那封信只有半页，字迹清秀，写的是一个人对远方朋友的问候，说今年的桂花开得晚，但是很香。我把信放回原处，没有带走。它属于那本书，也属于那段我永远不会知道的故事。
+
+后来城市改造，这条街要拓宽，书店也在拆迁名单上。最后一个月，周老板把大部分书低价卖掉，剩下的捐给了附近的小学。关门那天，很多老顾客都来了，有人带来一束花，有人只是站在门口看了很久。周老板还是坐在那把竹椅上，像往常一样给一本旧书补封皮。补完以后，他把书递给我，说：“这本你拿去吧，你翻过它好几次了。”那是一本讲二十四节气的小册子，封面上画着一只停在稻穗上的麻雀。
+
+现在那条街已经变成宽阔的马路，两旁是新的商场和写字楼。每次路过，我都会想起那个下雨的午后，想起铁皮雨棚上的雨声，想起那封写着桂花的信。城市在变，人也在变，但有些东西会以另一种方式留下来，比如一本书，一段记忆，或者一个人认真做事的样子。
+
+### 中文技术说明：如何评估量化模型的质量
+
+把大模型的权重从十六位浮点数压缩到四位甚至三位，可以显著减少显存占用并提高解码速度，但也会带来精度损失。评估这种损失时，只看困惑度是不够的。困惑度反映的是模型对真实文本的平均预测能力，它对少量关键位置上的错误并不敏感。一个量化模型的困惑度可能只比原模型高百分之一，但在某些代码补全或数学推理任务上，它给出的第一选择却和原模型不同，最终答案也随之出错。
+
+更直接的方法是比较两个模型在同一段文本上的输出分布。具体做法是：先用原模型对评测文本逐个位置计算下一个词的完整概率分布，把结果保存下来；再用量化模型在完全相同的输入上计算分布；最后逐个位置计算两者之间的 KL 散度，并统计量化模型的第一候选与原模型一致的比例，也就是 Top-1 一致率，以及原模型的第一候选是否落在量化模型的前五个候选之内，也就是 Top-5 一致率。
+
+评测文本的选择同样重要。如果只用几百个词的单一段落，结果的波动会很大，而且无法覆盖模型的实际使用场景。比较稳妥的做法是准备一个至少一万词的混合语料，其中包括多种编程语言的代码、英文技术文档、中文散文、带推理过程的数学题和多轮对话。此外，长上下文下的表现也需要单独评估：先把几万甚至二十万个词的上下文写入缓存，再对最后几百个位置计算 KL 散度。这样可以发现一些只在长距离依赖中才出现的问题，例如注意力缓存量化带来的累积误差。
+
+最后要注意统计口径。平均 KL 散度容易被少数极端位置拉高，所以报告时最好同时给出第九十九百分位数。不同实验之间比较时，必须保证输入完全相同、分词结果相同、评分的位置也相同，否则数字之间没有可比性。
+
+### 中文短文：学做一道家常菜
+
+周末在家，我决定学做西红柿炒鸡蛋。这道菜看起来简单，真正做好却不容易。第一次做的时候，我把鸡蛋和西红柿一起下锅，结果鸡蛋炒得太老，西红柿又出了很多水，整盘菜看起来灰扑扑的。
+
+母亲在电话里告诉我，关键是分两次炒。先把鸡蛋打散，加一点盐和几滴水，热锅多放油，油热以后倒入蛋液，等边缘凝固再轻轻推动，八成熟就盛出来。然后锅里留一点底油，放入切成块的西红柿，中火翻炒到出汁，加一小勺糖中和酸味，再把鸡蛋倒回去，翻匀以后撒一点葱花就可以出锅了。
+
+第二次按照这个方法做，鸡蛋嫩滑，汤汁红亮，味道酸甜适中。我拍了一张照片发给母亲，她回了一句：“火候比上次好多了，下次试试加一点番茄酱。”原来，一道家常菜里也有这么多讲究。做菜和做其他事情一样，先弄清楚每一步的道理，再一点一点地练习，慢慢就能做好。
+
+### Worked problems with reasoning
+
+Problem 1. A tank is filled by pipe A in 6 hours and by pipe B in 9 hours. A drain empties the full tank in 12 hours. If all three are open at the same time, starting with an empty tank, how long does it take to fill the tank?
+
+Solution. Work in fractions of the tank per hour. Pipe A adds 1/6, pipe B adds 1/9, and the drain removes 1/12. The net rate is
+1/6 + 1/9 - 1/12.
+The least common denominator is 36, so the rate is 6/36 + 4/36 - 3/36 = 7/36 of the tank per hour. The time to fill one tank is the reciprocal: 36/7 hours, which is 5 hours and 1/7 of an hour. Since 1/7 of 60 minutes is about 8.57 minutes, the answer is about 5 hours 9 minutes.
+
+Problem 2. Prove that the sum of the first n odd numbers is n^2.
+
+Proof by induction. For n = 1 the sum is 1 = 1^2, so the claim holds. Assume that 1 + 3 + ... + (2k - 1) = k^2 for some k >= 1. The next odd number is 2(k + 1) - 1 = 2k + 1. Then
+1 + 3 + ... + (2k - 1) + (2k + 1) = k^2 + 2k + 1 = (k + 1)^2.
+So the claim holds for k + 1, and by induction it holds for every positive integer n.
+
+A second view: arrange dots in a square of side k. To get a square of side k + 1, add one row and one column that share a corner, which is k + k + 1 = 2k + 1 dots. Each odd number is exactly the "L" shape that grows the square by one.
+
+Problem 3. A fair die is rolled until a six appears. What is the expected number of rolls?
+
+Solution. Let E be the expected number of rolls. The first roll is a six with probability 1/6, and then we stop after one roll. With probability 5/6 it is not a six; then we have used one roll and the situation is the same as at the start. So
+E = 1 + (5/6) E.
+Solving gives E/6 = 1, so E = 6. This is the mean of a geometric distribution with success probability p, which is 1/p in general.
+
+Problem 4. Find all real x such that sqrt(x + 6) = x.
+
+Solution. The right side must be non-negative, so x >= 0. Square both sides: x + 6 = x^2, so x^2 - x - 6 = 0, which factors as (x - 3)(x + 2) = 0. The candidates are x = 3 and x = -2. The value x = -2 fails the condition x >= 0 (and indeed sqrt(4) = 2, not -2), so it is an extraneous root introduced by squaring. Check x = 3: sqrt(9) = 3. The only solution is x = 3.
+
+Problem 5. A rectangle has perimeter 40 cm. What dimensions give the largest area, and what is that area?
+
+Solution. Let the sides be a and b with 2a + 2b = 40, so b = 20 - a. The area is A(a) = a(20 - a) = 20a - a^2. This is a downward parabola with its maximum at a = -20 / (2 * -1) = 10. Then b = 10, so the best rectangle is a 10 cm by 10 cm square, with area 100 cm^2. One can also use the inequality between the arithmetic and geometric means: sqrt(ab) <= (a + b)/2 = 10, so ab <= 100, with equality only when a = b.
+
+Problem 6. Compute the derivative of f(x) = x^2 * e^(3x) and find where f'(x) = 0.
+
+Solution. Use the product rule: f'(x) = 2x * e^(3x) + x^2 * 3e^(3x) = e^(3x) (3x^2 + 2x) = x e^(3x) (3x + 2). Because e^(3x) is never zero, f'(x) = 0 exactly when x = 0 or x = -2/3. Checking the sign of x(3x + 2): it is positive for x < -2/3, negative between -2/3 and 0, and positive for x > 0. So f has a local maximum at x = -2/3, where f(-2/3) = (4/9) e^(-2) ≈ 0.0601, and a local minimum at x = 0, where f(0) = 0.
+
+Problem 7. How many ways can 8 people sit at a round table if two of them, Ana and Ben, refuse to sit next to each other?
+
+Solution. For a round table, rotations are the same arrangement, so n people can sit in (n - 1)! ways. With 8 people there are 7! = 5040 arrangements. Count the arrangements in which Ana and Ben sit together: treat them as one block, so there are 7 units around the table, which can be arranged in 6! = 720 ways, and the block itself has 2 internal orders. That gives 1440 arrangements with the two together. The answer is 5040 - 1440 = 3600.
+
+Problem 8. Solve the system
+3x + 2y - z = 1
+2x - 2y + 4z = -2
+-x + 0.5y - z = 0.
+
+Solution. From the third equation, x = 0.5y - z. Substitute into the first: 3(0.5y - z) + 2y - z = 1, so 1.5y - 3z + 2y - z = 1, which gives 3.5y - 4z = 1. Substitute into the second: 2(0.5y - z) - 2y + 4z = -2, so y - 2z - 2y + 4z = -2, which gives -y + 2z = -2, so y = 2z + 2. Put this into 3.5y - 4z = 1: 3.5(2z + 2) - 4z = 1, so 7z + 7 - 4z = 1, so 3z = -6 and z = -2. Then y = 2(-2) + 2 = -2 and x = 0.5(-2) - (-2) = -1 + 2 = 1. Check in the first equation: 3(1) + 2(-2) - (-2) = 3 - 4 + 2 = 1. The solution is x = 1, y = -2, z = -2.
+
+Problem 9. A loan of 10,000 is repaid with 12 equal monthly payments at a monthly interest rate of 1%. What is the payment?
+
+Solution. For a loan P, monthly rate r and n payments, the payment is
+M = P * r / (1 - (1 + r)^(-n)).
+Here P = 10000, r = 0.01 and n = 12. First, (1.01)^12 ≈ 1.126825, so (1.01)^(-12) ≈ 0.887449. Then 1 - 0.887449 = 0.112551, and M ≈ 10000 * 0.01 / 0.112551 ≈ 100 / 0.112551 ≈ 888.49. The total paid is about 12 * 888.49 = 10661.88, so the interest is about 661.88.
+
+Problem 10. Show that sqrt(2) is irrational.
+
+Proof. Suppose that sqrt(2) = p/q with integers p and q that have no common factor. Then p^2 = 2q^2, so p^2 is even, and therefore p is even (the square of an odd number is odd). Write p = 2m. Then 4m^2 = 2q^2, so q^2 = 2m^2, and q is even as well. Now both p and q are even, which contradicts the assumption that they have no common factor. Hence sqrt(2) cannot be written as a fraction of integers.
+
+### Chat transcript 1
+
+User: My Python script reads a 3 GB CSV file with pandas and the process gets killed. The machine has 8 GB of RAM. What can I do?
+
+Assistant: The process is probably running out of memory, because pandas loads the whole file and often needs two to three times the file size while it parses. You have a few options:
+
+1. Read the file in chunks and process each chunk separately:
+
+```python
+import pandas as pd
+
+totals = {}
+for chunk in pd.read_csv("events.csv", chunksize=500_000, usecols=["user_id", "amount"]):
+    for user, amount in chunk.groupby("user_id")["amount"].sum().items():
+        totals[user] = totals.get(user, 0.0) + amount
+```
+
+2. Load only the columns you need with `usecols`, and give compact types with `dtype`, for example `{"user_id": "int32", "amount": "float32"}`. Text columns with few distinct values can use `"category"`.
+
+3. If you need SQL-style queries over the whole file, a tool such as DuckDB can query the CSV directly without loading it into memory first.
+
+Which operation do you run on the data? If it is a group-by or a filter, the chunked approach is usually enough.
+
+User: It's a group-by on user_id and then I need the median amount per user, not the sum.
+
+Assistant: A median cannot be combined from chunk medians the way a sum can, so the chunked approach needs a change. Two practical ways:
+
+- Sort or partition by user first. If you split the file into, say, 64 files by `hash(user_id) % 64`, each user's rows are in exactly one file. Each small file fits in memory, and you can compute exact medians file by file.
+- Use DuckDB, which spills to disk when needed:
+
+```sql
+SELECT user_id, median(amount) AS median_amount
+FROM read_csv_auto('events.csv')
+GROUP BY user_id;
+```
+
+With 8 GB of RAM and a 3 GB file, the DuckDB query is the simplest option and gives exact results.
+
+User: DuckDB worked, it took 40 seconds. Thanks!
+
+Assistant: Good to hear. If you run it often, convert the CSV to Parquet once (`COPY (SELECT * FROM read_csv_auto('events.csv')) TO 'events.parquet'`); later queries will read only the needed columns and usually run several times faster.
+
+### Chat transcript 2
+
+User: 我想周末带父母去附近爬山，他们都六十多岁了，膝盖不太好，有什么需要注意的吗？
+
+Assistant: 带膝盖不太好的长辈爬山，可以从下面几个方面准备：
+
+1. 选路线：优先选坡度平缓、有台阶扶手或者有缆车的线路，单程时间控制在一个半小时以内。下山对膝盖的压力比上山大，如果有缆车，可以考虑坐缆车下山。
+2. 装备：准备一副登山杖，能分担膝盖的一部分压力；鞋子要选鞋底防滑、有一定缓冲的运动鞋；如果医生建议过，可以戴护膝。
+3. 节奏：每走二十到三十分钟休息一次，下台阶时侧身慢走，步子小一点。
+4. 补给：带足饮用水和一些容易消化的小零食，比如香蕉和饼干。
+5. 天气：出发前查看天气预报，雨后路面湿滑，最好改期。
+
+另外，如果父母平时有高血压或者心脏方面的问题，出发前最好确认一下常用药有没有带上。
+
+User: 好的，那如果中途有人膝盖疼怎么办？
+
+Assistant: 如果中途膝盖开始疼，建议这样处理：先停下来休息，不要硬撑；如果休息后疼痛明显减轻，可以放慢速度，用登山杖辅助，选择最近的路线返回；如果疼痛加重、关节肿胀或者无法正常弯曲，就不要继续走了，可以联系景区工作人员帮忙。回家以后可以先冷敷十五到二十分钟，如果两三天后还在疼，最好去医院检查一下。
+
+### Chat transcript 3
+
+User: Can you explain the difference between a process and a thread in two or three sentences?
+
+Assistant: A process is a running program with its own memory space, file handles and other resources, isolated from other processes by the operating system. A thread is a path of execution inside a process; all threads of one process share the same memory, so they can communicate cheaply but must coordinate access to shared data with locks or other synchronization.
+
+User: So why would anyone use multiple processes instead of threads?
+
+Assistant: Mainly for isolation and, in some languages, for parallelism. If one process crashes or corrupts its memory, the others keep running, which is why browsers run each site in its own process. In CPython, the global interpreter lock prevents threads from running Python code in parallel on several cores, so CPU-heavy work is often split across processes instead. The cost is that processes must exchange data through pipes, sockets or shared memory, which is slower and more complex than sharing variables between threads.
+
+User: And what's a good rule of thumb for choosing?
+
+Assistant: Use threads (or async I/O) when the work mostly waits on the network or disk and needs to share a lot of state. Use processes when the work is CPU-bound in a language with a global lock, when you need fault isolation, or when the parts run different programs. When in doubt, start with the simpler model for your language and measure before you change it.
+
+### Chat transcript 4
+
+User: I keep getting "fatal: refusing to merge unrelated histories" when I pull. What happened?
+
+Assistant: Git shows this message when the local branch and the remote branch have no common commit. It often happens when you create a repository on a hosting site with a README, and then you create a separate repository locally with `git init` and make your own first commit. The two histories start from different root commits.
+
+If you are sure that both histories should be combined, run:
+
+```
+git pull origin main --allow-unrelated-histories
+```
+
+Git will create a merge commit. If both sides have a file with the same name, such as README.md, you will get a conflict that you resolve in the normal way. If the remote only has the generated README and you do not need it, another option is to push your local history with `git push --force-with-lease`, but only do that if nobody else uses the remote branch.
+
+User: The remote only has a README and a license file. I want to keep the license.
+
+Assistant: Then the merge is the right choice. Run the pull with `--allow-unrelated-histories`, resolve the README conflict if there is one, and commit. The license file will come in from the remote side without a conflict, because your local history does not have a file with that name.
+

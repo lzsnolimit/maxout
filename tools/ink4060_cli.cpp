@@ -5,6 +5,7 @@
 #include "core/config.hpp"
 #include "engine/dspark.hpp"
 #include "engine/model_runner.hpp"
+#include "engine/round_profile.hpp"
 #include "engine/vision.hpp"
 #include "format/ik4060_loader.hpp"
 #include "server/http_server.hpp"
@@ -18,8 +19,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -483,11 +487,75 @@ std::string kld_benchmark_corpus() {
         "reveals subtle calibration drift long before perplexity visibly degrades.\n";
 }
 
-int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& tok,
-                 const std::string& dump_path, const std::string& ref_path) {
+bool read_text_file(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+struct KldOptions {
+    std::string dump_path;
+    std::string ref_path;
+    std::string corpus_path;   // --kld-corpus: text file instead of the built-in passage
+    std::string prefix_file;   // --kld-prefix-file: long-context source (defaults to --kld-corpus)
+    int prefix_tokens = 0;     // --kld-prefix N: prefill N tokens of context before scoring
+    int score_tokens = 0;      // --kld-tokens M: tokens to score (0 = all corpus tokens, or 512 with a prefix)
+};
+
+// Teacher-forced KLD / Top-1 / Top-5 against a dumped reference distribution.
+// Without a prefix: scores tokens 1..M of the corpus (each predicted from all earlier tokens).
+// With --kld-prefix N: tokens [0, N-1) are prefilled in chunks, then tokens N..N+M-1 are scored by
+// teacher-forced decode steps, so each scored token sees at least N tokens of context.
+// Dump format (unchanged): uint32 T, uint32 V, then T x V float32 log-probs. The reference must come from a
+// run with the same tokens (same corpus, prefix and M); only T is checked.
+int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& tok, const KldOptions& opt) {
     std::string err;
-    auto ids = tok.encode(kld_benchmark_corpus(), false);
-    const size_t T = ids.size() - 1;
+    std::vector<int32_t> ids;
+    std::string source = "built-in";
+    size_t start = 0;
+    size_t T = 0;
+    if (opt.prefix_tokens > 0) {
+        const std::string& path = !opt.prefix_file.empty() ? opt.prefix_file : opt.corpus_path;
+        std::string text;
+        if (path.empty() || !read_text_file(path, text)) {
+            std::fprintf(stderr, "--kld-prefix needs a readable --kld-prefix-file or --kld-corpus (got '%s')\n", path.c_str());
+            return 1;
+        }
+        source = path;
+        ids = tok.encode(text, false);
+        T = static_cast<size_t>(opt.score_tokens > 0 ? opt.score_tokens : 512);
+        const size_t need = static_cast<size_t>(opt.prefix_tokens) + T;
+        if (ids.size() < need) {
+            std::fprintf(stderr, "KLD source has %zu tokens; prefix %d + scored %zu needs %zu\n",
+                         ids.size(), opt.prefix_tokens, T, need);
+            return 1;
+        }
+        ids.resize(need);
+        start = static_cast<size_t>(opt.prefix_tokens) - 1;
+    } else {
+        if (!opt.corpus_path.empty()) {
+            std::string text;
+            if (!read_text_file(opt.corpus_path, text)) {
+                std::fprintf(stderr, "Failed to read --kld-corpus file: %s\n", opt.corpus_path.c_str());
+                return 1;
+            }
+            source = opt.corpus_path;
+            ids = tok.encode(text, false);
+        } else {
+            ids = tok.encode(kld_benchmark_corpus(), false);
+        }
+        if (ids.size() < 2) {
+            std::fprintf(stderr, "KLD corpus too short (%zu tokens)\n", ids.size());
+            return 1;
+        }
+        T = ids.size() - 1;
+        if (opt.score_tokens > 0) T = std::min(T, static_cast<size_t>(opt.score_tokens));
+    }
+    const std::string& dump_path = opt.dump_path;
+    const std::string& ref_path = opt.ref_path;
     std::vector<float> ref_lps;
     uint32_t ref_T = 0, ref_V = 0;
     if (!ref_path.empty()) {
@@ -520,6 +588,20 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     SamplingParams greedy{};
     greedy.temperature = 0.0f;
 
+    double prefill_s = 0.0;
+    if (start > 0) {
+        const auto tp0 = std::chrono::steady_clock::now();
+        if (!runner.prefill(seq, ids.data(), static_cast<int>(start), false, nullptr, nullptr, &err)) {
+            std::fprintf(stderr, "KLD prefix prefill failed (%zu tokens): %s\n", start, err.c_str());
+            seq.release_all(pool);
+            return 1;
+        }
+        prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+        std::printf("[KLD-EVAL] Prefilled %zu context tokens in %.1f s (%.0f tok/s)\n",
+                    start, prefill_s, prefill_s > 0.0 ? start / prefill_s : 0.0);
+        std::fflush(stdout);
+    }
+
     FILE* dump_fp = nullptr;
     double sum_nll = 0.0;
     double sum_kld = 0.0;
@@ -530,7 +612,8 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     std::vector<float> logits;
     std::vector<float> lps;
 
-    for (size_t i = 0; i < T; ++i) {
+    for (size_t j = 0; j < T; ++j) {
+        const size_t i = start + j;
         int32_t pred = -1;
         if (!runner.decode_step(seq, ids[i], greedy, &pred, &logits, &err)) {
             std::fprintf(stderr, "KLD decode_step failed at %zu: %s\n", i, err.c_str());
@@ -539,7 +622,7 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
             return 1;
         }
         const uint32_t V = static_cast<uint32_t>(logits.size());
-        if (i == 0 && !dump_path.empty()) {
+        if (j == 0 && !dump_path.empty()) {
             dump_fp = std::fopen(dump_path.c_str(), "wb");
             if (!dump_fp) {
                 std::fprintf(stderr, "Failed to open dump path: %s\n", dump_path.c_str());
@@ -549,6 +632,12 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
             const uint32_t t_u32 = static_cast<uint32_t>(T);
             std::fwrite(&t_u32, 4, 1, dump_fp);
             std::fwrite(&V, 4, 1, dump_fp);
+        }
+        if (!ref_lps.empty() && V != ref_V) {
+            std::fprintf(stderr, "KLD ref vocab mismatch: ref=%u vs cur=%u\n", ref_V, V);
+            if (dump_fp) std::fclose(dump_fp);
+            seq.release_all(pool);
+            return 1;
         }
         float mx = logits[0];
         for (float v : logits) mx = std::max(mx, v);
@@ -561,7 +650,7 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
 
         if (dump_fp) std::fwrite(lps.data(), sizeof(float), V, dump_fp);
         if (!ref_lps.empty()) {
-            const float* r = ref_lps.data() + i * ref_V;
+            const float* r = ref_lps.data() + j * ref_V;
             double kl = 0.0;
             uint32_t ref_best = 0, q_best = 0;
             float ref_max = r[0], q_max = lps[0];
@@ -588,8 +677,8 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
 
     const double avg_nll = sum_nll / static_cast<double>(T);
     const double ppl = std::exp(avg_nll);
-    std::printf("\n[KLD-EVAL] Tokens=%zu | KV=%s | avg_NLL=%.5f | PPL=%.4f",
-                T, pool.layout().k4v4 ? "k4v4" : "k8v4", avg_nll, ppl);
+    std::printf("\n[KLD-EVAL] Source=%s | Prefix=%zu | Tokens=%zu | KV=%s | avg_NLL=%.5f | PPL=%.4f",
+                source.c_str(), (start > 0 ? start + 1 : 0), T, pool.layout().k4v4 ? "k4v4" : "k8v4", avg_nll, ppl);
     if (!dump_path.empty()) std::printf(" | dumped=%s", dump_path.c_str());
     if (!ref_lps.empty()) {
         std::sort(per_tok_kld.begin(), per_tok_kld.end());
@@ -603,6 +692,71 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     std::fflush(stdout);
     return 0;
 }
+
+// Distinct-expert counter U: number of distinct experts selected by all rows of one MoE visit.
+struct DistinctExpertStats {
+    std::vector<double> sum;
+    std::vector<int> mn, mx;
+    std::vector<uint64_t> n;
+    std::map<int, uint64_t> hist;  // U value -> count over all visits
+    int rows = 0;
+
+    void add(const std::vector<int32_t>& ids, int num_visits, int r, int top_k) {
+        if (sum.empty()) {
+            sum.assign(num_visits, 0.0);
+            mn.assign(num_visits, 1 << 30);
+            mx.assign(num_visits, 0);
+            n.assign(num_visits, 0);
+        }
+        rows = r;
+        std::vector<char> seen;
+        for (int v = 0; v < num_visits; ++v) {
+            seen.assign(1024, 0);
+            int u = 0;
+            const int32_t* p = ids.data() + static_cast<size_t>(v) * r * top_k;
+            for (int k = 0; k < r * top_k; ++k) {
+                const int e = p[k];
+                if (e >= 0 && e < 1024 && !seen[e]) {
+                    seen[e] = 1;
+                    ++u;
+                }
+            }
+            sum[v] += u;
+            mn[v] = std::min(mn[v], u);
+            mx[v] = std::max(mx[v], u);
+            ++n[v];
+            ++hist[u];
+        }
+    }
+
+    void print(const char* label) const {
+        if (sum.empty()) {
+            std::printf("  [MOE-U %s] no samples\n", label);
+            return;
+        }
+        double tot = 0.0;
+        uint64_t cnt = 0;
+        int gmin = 1 << 30, gmax = 0;
+        for (size_t v = 0; v < sum.size(); ++v) {
+            tot += sum[v];
+            cnt += n[v];
+            gmin = std::min(gmin, mn[v]);
+            gmax = std::max(gmax, mx[v]);
+        }
+        std::printf("  [MOE-U %s] rows=%d samples/visit=%llu | U mean=%.2f min=%d max=%d (over %llu visit samples)\n",
+                    label, rows, static_cast<unsigned long long>(n[0]), cnt ? tot / cnt : 0.0, gmin, gmax,
+                    static_cast<unsigned long long>(cnt));
+        std::printf("    per visit (idx:mean/min/max):");
+        for (size_t v = 0; v < sum.size(); ++v) {
+            if (v % 8 == 0) std::printf("\n     ");
+            std::printf(" %2zu:%.1f/%d/%d", v, n[v] ? sum[v] / n[v] : 0.0, mn[v], mx[v]);
+        }
+        std::printf("\n    histogram (U:count):");
+        for (const auto& kv : hist) std::printf(" %d:%llu", kv.first, static_cast<unsigned long long>(kv.second));
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+};
 
 int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
                        const BpeTokenizer& tok, const std::vector<int>& ctx_lengths,
@@ -1078,6 +1232,9 @@ int main(int argc, char** argv) {
     int test_needle_ctx = 0;
     std::string kld_dump_path;
     std::string kld_ref_path;
+    KldOptions kld_opt;
+    bool round_profile = false;
+    std::vector<std::string> count_token_files;
     std::vector<int> ctx_lengths = {2048, 16384, 32768, 65536, 102400, 128000};
 
     for (int i = 1; i < argc; ++i) {
@@ -1128,6 +1285,12 @@ int main(int argc, char** argv) {
         else if (a == "--profile-diag") profile_diag = true;
         else if (a == "--eval-kld-dump") kld_dump_path = next_val();
         else if (a == "--eval-kld-ref") kld_ref_path = next_val();
+        else if (a == "--kld-corpus") kld_opt.corpus_path = next_val();
+        else if (a == "--kld-prefix") kld_opt.prefix_tokens = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--kld-prefix-file") kld_opt.prefix_file = next_val();
+        else if (a == "--kld-tokens") kld_opt.score_tokens = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--round-profile") round_profile = true;
+        else if (a == "--count-tokens") count_token_files.push_back(next_val());
         else if (a == "--test-needle") test_needle_ctx = std::atoi(next_val().c_str());
         else if (a == "--ctx-only") {
             ctx_only = true;
@@ -1149,16 +1312,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (model_path.empty() || tok_path.empty()) {
+    if (model_path.empty() && (tok_path.empty() || count_token_files.empty())) {
         std::fprintf(stderr,
-                     "Usage: %s --model <model.ik4060> --tokenizer <tokenizer.json> "
+                     "Usage: %s --model <model.ik4060> [--tokenizer <tokenizer.json> (default: embedded)] "
                      "[--prompt <text>] [--system <text>] [--effort none|low|high] "
                      "[--max-tokens N] [--temp T] [--max-total-ctx N (0=auto-VRAM)] "
                      "[--kv-mib M (0=auto-VRAM)] [--kv-quant k8v4|k4v4] [--host-kv-mib 0] "
                      "[--max-gpu-weights-mib 0] [--ram-cache-mib auto|M] [--ssd-cache-dir <dir>] "
                      "[--ssd-cache-gb 200] [--chunk B] [--dspark] [--test-dspark] "
                      "[--no-graph] [--no-l2-pin] [--bench-phase4] [--ctx-only N1,N2] "
-                     "[--eval-kld-dump <file>] [--eval-kld-ref <file>]\n",
+                     "[--eval-kld-dump <file>] [--eval-kld-ref <file>] [--kld-corpus <file>] "
+                     "[--kld-prefix N --kld-prefix-file <file>] [--kld-tokens M] "
+                     "[--round-profile (with --test-dspark)] [--count-tokens <file> ...]\n",
                      argv[0]);
         return 1;
     }
@@ -1166,12 +1331,36 @@ int main(int argc, char** argv) {
     std::string err;
     BpeTokenizer tok;
     auto t0 = std::chrono::steady_clock::now();
-    if (!tok.load_from_file(tok_path, &err)) {
-        std::fprintf(stderr, "Tokenizer load failed: %s\n", err.c_str());
-        return 1;
+    if (!tok_path.empty()) {
+        if (!tok.load_from_file(tok_path, &err)) {
+            std::fprintf(stderr, "Tokenizer load failed: %s\n", err.c_str());
+            return 1;
+        }
+    } else {
+        std::string embedded_tok_json;
+        if (!Ik4060ModelWeights::extract_embedded_tokenizer_json(model_path, embedded_tok_json, &err) ||
+            !tok.load_from_json_str(embedded_tok_json, &err)) {
+            std::fprintf(stderr, "Embedded tokenizer load failed (pass --tokenizer <tokenizer.json>): %s\n", err.c_str());
+            return 1;
+        }
     }
     const double tok_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[LOAD] Tokenizer loaded: vocab=%zu, eos=%d (%.1f ms)\n", tok.vocab_size(), tok.eos_token_id(), tok_ms);
+    std::printf("[LOAD] Tokenizer loaded (%s): vocab=%zu, eos=%d (%.1f ms)\n",
+                tok_path.empty() ? "embedded" : tok_path.c_str(), tok.vocab_size(), tok.eos_token_id(), tok_ms);
+
+    if (!count_token_files.empty()) {
+        // CPU only: token counts of text files with the model tokenizer (no special tokens added).
+        for (const auto& f : count_token_files) {
+            std::string text;
+            if (!read_text_file(f, text)) {
+                std::fprintf(stderr, "Failed to read %s\n", f.c_str());
+                return 1;
+            }
+            const auto ids = tok.encode(text, false);
+            std::printf("[COUNT-TOKENS] %s | bytes=%zu | tokens=%zu\n", f.c_str(), text.size(), ids.size());
+        }
+        return 0;
+    }
 
     auto cuda_be = std::make_shared<CudaMemoryBackend>();
     size_t max_gpu_weight_bytes = max_gpu_weights_mib * 1024ULL * 1024ULL;
@@ -1373,6 +1562,15 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
 
+        RoundProfiler rprof;
+        if (round_profile) {
+            runner.set_round_profiler(&rprof);
+            drafter->set_round_profiler(&rprof);
+            std::printf("[ROUND-PROFILE] ON: host parts = steady_clock wall time; *_gpu = cudaEvent pair around one "
+                        "CUDA Graph replay (or eager enqueue), recorded outside capture; rounds that captured a graph "
+                        "are skipped; one cudaEventSynchronize per round is added.\n");
+        }
+
         struct Case { const char* name; const char* prompt; int gen_n; };
         const Case cases[] = {
             {"code", "Write a concise Python function implementing binary search with edge-case handling and type hints. Output code and brief explanation.", 256},
@@ -1428,8 +1626,11 @@ int main(int argc, char** argv) {
                 DSparkStats st{};
                 double sum_draft_ms = 0.0, sum_verify_ms = 0.0, sum_ingest_ms = 0.0;
                 uint64_t pos_acc[7] = {};
+                if (round_profile) rprof.reset();
                 auto ts0 = std::chrono::steady_clock::now();
                 while (static_cast<int>(spec_gen.size()) < c.gen_n && anchor != cfg.eos_token_id) {
+                    const auto tr0 = std::chrono::steady_clock::now();
+                    if (round_profile) rprof.begin_round(1);
                     const int pos0 = s_spec.num_tokens;
                     const int ns = is_adaptive ? std::clamp(dseq.adaptive_draft_steps, 3, 7) : 7;
                     std::vector<int32_t> draft_toks;
@@ -1438,7 +1639,9 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "draft_block failed: %s\n", err.c_str());
                         return 1;
                     }
-                    sum_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                    const double draft_ms_r = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                    sum_draft_ms += draft_ms_r;
+                    if (round_profile) rprof.add_host(RoundProfiler::DraftWall, draft_ms_r);
 
                     int32_t vtoks[8];
                     vtoks[0] = anchor;
@@ -1450,14 +1653,24 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "verify_block failed: %s\n", err.c_str());
                         return 1;
                     }
-                    sum_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                    const double verify_ms_r = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                    sum_verify_ms += verify_ms_r;
+                    if (round_profile) {
+                        rprof.add_host(RoundProfiler::VerifyWall, verify_ms_r);
+                        rprof.gpu_begin(RoundProfiler::IngestGpu, runner.stream());
+                    }
 
                     auto ti0 = std::chrono::steady_clock::now();
                     if (!drafter->ingest_context_taps(dseq, runner.d_tap_buf(), pos0, acc_kv, true, &err, /*sync_after=*/false)) {
                         std::fprintf(stderr, "ingest_context_taps failed: %s\n", err.c_str());
                         return 1;
                     }
-                    sum_ingest_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+                    const double ingest_ms_r = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+                    sum_ingest_ms += ingest_ms_r;
+                    if (round_profile) {
+                        rprof.gpu_end(RoundProfiler::IngestGpu, runner.stream());
+                        rprof.add_host(RoundProfiler::IngestWall, ingest_ms_r);
+                    }
 
                     const int acc_d = std::max(0, acc_kv - 1);
                     dseq.ema_accepted = 0.70f * dseq.ema_accepted + 0.30f * static_cast<float>(acc_d);
@@ -1472,6 +1685,12 @@ int main(int argc, char** argv) {
                     st.total_accepted_drafts += static_cast<uint64_t>(acc_d);
                     st.total_emitted += static_cast<uint64_t>(emitted.size());
                     for (int k = 0; k < std::min(7, acc_d); ++k) pos_acc[k]++;
+                    if (round_profile) {
+                        rprof.add_host(RoundProfiler::RoundWall,
+                                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count());
+                        const int em_n = static_cast<int>(emitted.size());
+                        rprof.end_round(&acc_d, &em_n);
+                    }
 
                     for (int32_t t : emitted) {
                         anchor = t;
@@ -1507,6 +1726,10 @@ int main(int argc, char** argv) {
                                 100.0 * pos_acc[0] / rnds, 100.0 * pos_acc[1] / rnds, 100.0 * pos_acc[2] / rnds,
                                 100.0 * pos_acc[3] / rnds, 100.0 * pos_acc[4] / rnds, 100.0 * pos_acc[5] / rnds,
                                 100.0 * pos_acc[6] / rnds);
+                }
+                if (round_profile) {
+                    const std::string lbl = std::string(c.name) + (is_adaptive ? " Adapt-K" : " Fixed-8");
+                    rprof.print(lbl.c_str());
                 }
                 if (!exact) {
                     std::printf("         first_diff=%d plain=%d spec=%d\n", first_diff,
@@ -1569,6 +1792,7 @@ int main(int argc, char** argv) {
                 int full_rounds = 0;
                 int full_emitted_toks = 0;
                 double full_ms = 0.0;
+                if (round_profile) rprof.reset();
                 auto t_all0 = std::chrono::steady_clock::now();
 
                 while (true) {
@@ -1638,6 +1862,7 @@ int main(int argc, char** argv) {
                             full_rounds > 0 ? static_cast<double>(full_emitted_toks) / full_rounds : 0.0,
                             tot_tps);
                 std::fflush(stdout);
+                if (round_profile) rprof.print(label);
                 for (int s = 0; s < n_ways; ++s) {
                     drafter->release_seq(dseqs[s]);
                     seqs[s].release_all(pool);
@@ -1651,12 +1876,104 @@ int main(int argc, char** argv) {
             if (!run_multi_bench(3, "3-Way code x3  ", multi_prompts, effort)) return 1;
             if (!run_multi_bench(4, "4-Way mixed x4 ", mixed_prompts, effort)) return 1;
             if (!run_multi_bench(4, "4-Way code x4  ", multi_prompts, effort)) return 1;
+
+            if (round_profile) {
+                // Distinct-expert counter U. Tracing copies the router top-k ids after every MoE visit (D2D,
+                // then one D2H per call); while tracing, decode/verify run eagerly (no graph replay), so these
+                // rounds are not timed.
+                runner.set_round_profiler(nullptr);
+                drafter->set_round_profiler(nullptr);
+                std::printf("\n=== MOE DISTINCT-EXPERT COUNTER U (eager trace, mixed prompts) ===\n");
+                if (!runner.set_moe_trace(true, &err)) {
+                    std::fprintf(stderr, "set_moe_trace failed: %s\n", err.c_str());
+                    return 1;
+                }
+                const int nv = cfg.num_visits();
+                std::vector<int32_t> tids;
+                int trows = 0, tk = 0;
+
+                // (a) 1-row decode
+                {
+                    std::vector<ChatMessage> ms = {{"user", mixed_prompts[1], "", ""}};
+                    std::string pstr;
+                    if (!BpeTokenizer::render_chat_template(ms, effort, pstr, &err)) return 1;
+                    auto pids = tok.encode(pstr, true);
+                    SequenceKvState sd{};
+                    sd.virtual_slot_id = pool.acquire_virtual_slot();
+                    int32_t nt = -1;
+                    if (!runner.prefill(sd, pids.data(), static_cast<int>(pids.size()), true, &nt, nullptr, &err)) return 1;
+                    DistinctExpertStats u1;
+                    for (int i = 0; i < 64 && nt != cfg.eos_token_id; ++i) {
+                        if (!runner.decode_step(sd, nt, greedy, &nt, nullptr, &err)) return 1;
+                        if (!runner.fetch_moe_trace(tids, trows, tk, &err)) return 1;
+                        u1.add(tids, nv, trows, tk);
+                    }
+                    sd.release_all(pool);
+                    u1.print("1-row decode");
+                }
+
+                // (b) 4-way joint verify, 4 rows per stream = 16 rows
+                {
+                    std::vector<int32_t> pids[4];
+                    SequenceKvState seqs[4]{};
+                    DSparkSeqState dseqs[4]{};
+                    int32_t anchors[4] = {-1, -1, -1, -1};
+                    DSparkStats sts[4]{};
+                    for (int s = 0; s < 4; ++s) {
+                        std::vector<ChatMessage> ms = {{"user", mixed_prompts[s], "", ""}};
+                        std::string pstr;
+                        if (!BpeTokenizer::render_chat_template(ms, effort, pstr, &err)) return 1;
+                        pids[s] = tok.encode(pstr, true);
+                        seqs[s].virtual_slot_id = pool.acquire_virtual_slot();
+                        drafter->reset_seq(dseqs[s], 0);
+                        auto tap_s = [&, s](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+                            return drafter->ingest_context_taps(dseqs[s], d_taps, pos0, cnt,
+                                                                pos0 + cnt == static_cast<int>(pids[s].size()), cerr);
+                        };
+                        if (!runner.prefill_with_taps(seqs[s], pids[s].data(), static_cast<int>(pids[s].size()),
+                                                      true, tap_s, &anchors[s], nullptr, &err)) return 1;
+                    }
+                    DistinctExpertStats u16;
+                    for (int r = 0; r < 48; ++r) {
+                        bool all_live = true;
+                        for (int s = 0; s < 4; ++s) if (anchors[s] == cfg.eos_token_id) all_live = false;
+                        if (!all_live) break;
+                        std::vector<int32_t> ems[4];
+                        DSparkDrafter::SpeculativeStreamItem items[4]{};
+                        for (int s = 0; s < 4; ++s) {
+                            items[s].seq = &seqs[s];
+                            items[s].dseq = &dseqs[s];
+                            items[s].anchor = anchors[s];
+                            items[s].sp = greedy;
+                            items[s].out_emitted = &ems[s];
+                            items[s].stats = &sts[s];
+                        }
+                        if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
+                            std::fprintf(stderr, "U pass speculative_step_multi failed: %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (!runner.fetch_moe_trace(tids, trows, tk, &err)) return 1;
+                        if (trows == 16) u16.add(tids, nv, trows, tk);
+                        for (int s = 0; s < 4; ++s) {
+                            if (!ems[s].empty()) anchors[s] = ems[s].back();
+                        }
+                    }
+                    for (int s = 0; s < 4; ++s) {
+                        drafter->release_seq(dseqs[s]);
+                        seqs[s].release_all(pool);
+                    }
+                    u16.print("4-way verify (16 rows)");
+                }
+                runner.set_moe_trace(false, &err);
+            }
         }
         return 0;
     }
 
-    if (!kld_dump_path.empty() || !kld_ref_path.empty()) {
-        return run_kld_eval(runner, pool, tok, kld_dump_path, kld_ref_path);
+    if (!kld_dump_path.empty() || !kld_ref_path.empty() || !kld_opt.corpus_path.empty() || kld_opt.prefix_tokens > 0) {
+        kld_opt.dump_path = kld_dump_path;
+        kld_opt.ref_path = kld_ref_path;
+        return run_kld_eval(runner, pool, tok, kld_opt);
     }
 
     if (test_needle_ctx > 0) {

@@ -6,6 +6,7 @@
 #include "core/config.hpp"
 #include "core/sampling.hpp"
 #include "engine/cuda_graph.hpp"
+#include "engine/round_profile.hpp"
 #include "engine/vision.hpp"
 #include "format/ik4060_loader.hpp"
 #include "kernels/ink4060_kernels.cuh"
@@ -196,6 +197,17 @@ public:
 
     const __nv_bfloat16* d_tap_buf() const { return d_tap_buf_; }
 
+    // Diagnostics (CLI --round-profile). Null/off by default: no effect on graphs or the hot path.
+    void set_round_profiler(RoundProfiler* p) { rprof_ = p; }
+    // MoE router trace: when enabled, every MoE visit with rows <= kMoeTraceMaxRows copies its top-k ids
+    // (D2D) into a trace buffer, and decode_step / verify_block / verify_block_multi bypass CUDA Graph replay
+    // so that no captured graph ever contains the trace copies.
+    static constexpr int kMoeTraceMaxRows = 16;
+    bool set_moe_trace(bool enabled, std::string* err = nullptr);
+    bool moe_trace_enabled() const { return d_moe_trace_ != nullptr; }
+    // After a traced call: host copy of the ids [num_visits][rows][top_k] of the last traced forward pass.
+    bool fetch_moe_trace(std::vector<int32_t>& out_ids, int& out_rows, int& out_top_k, std::string* err = nullptr);
+
     // Convenience: evaluate negative log-likelihood / teacher-forced logits over a sequence.
     bool eval_perplexity(SequenceKvState& seq,
                          const std::vector<int32_t>& tokens,
@@ -278,6 +290,12 @@ private:
     std::vector<std::unique_ptr<DecodeCudaGraph>> decode_graphs_;
     std::vector<std::array<std::unique_ptr<DecodeCudaGraph>, 9>> verify_graphs_;
     std::unordered_map<int, std::unique_ptr<DecodeCudaGraph>> verify_multi_graphs_;
+
+    // Diagnostics (see set_round_profiler / set_moe_trace)
+    RoundProfiler* rprof_ = nullptr;
+    int32_t* d_moe_trace_ = nullptr;   // [num_visits, kMoeTraceMaxRows, top_k], cudaMalloc'd only when tracing
+    int moe_trace_rows_ = 0;
+    void trace_moe_pick(int visit, int rows, cudaStream_t stream);
 
     // Device scratch slab & typed pointers
     uint8_t* scratch_slab_ = nullptr;

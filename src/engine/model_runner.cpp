@@ -22,11 +22,39 @@ inline bool check_cuda(cudaError_t ce, const char* what, std::string* err) {
     return false;
 }
 
+// --round-profile helpers (no-ops when the profiler pointer is null)
+void prof_launch_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, cudaStream_t stream) {
+    if (!p) return;
+    p->add_host(RoundProfiler::VerifyPrep, RoundProfiler::ms_since(t0));
+    p->gpu_begin(RoundProfiler::VerifyGpu, stream);
+}
+
+// Adds VerifyWait (launch end -> sync return) when armed, and VerifyPost (sync return -> scope exit).
+struct ProfPostTimer {
+    RoundProfiler* p = nullptr;
+    RoundProfiler::Clock::time_point t_sync{};
+    bool armed = false;
+    void arm(RoundProfiler::Clock::time_point t_launch_end) {
+        if (!p) return;
+        t_sync = RoundProfiler::Clock::now();
+        p->add_host(RoundProfiler::VerifyWait,
+                    std::chrono::duration<double, std::milli>(t_sync - t_launch_end).count());
+        armed = true;
+    }
+    ~ProfPostTimer() {
+        if (p && armed) p->add_host(RoundProfiler::VerifyPost, RoundProfiler::ms_since(t_sync));
+    }
+};
+
 }  // namespace
 
 ModelRunner::~ModelRunner() { shutdown(); }
 
 void ModelRunner::shutdown() {
+    if (d_moe_trace_) {
+        cudaFree(d_moe_trace_);
+        d_moe_trace_ = nullptr;
+    }
     decode_graphs_.clear();
     verify_graphs_.clear();
     verify_multi_graphs_.clear();
@@ -428,6 +456,53 @@ void ModelRunner::set_cuda_graph(bool enabled) {
     }
 }
 
+bool ModelRunner::set_moe_trace(bool enabled, std::string* err) {
+    if (!enabled) {
+        if (d_moe_trace_) {
+            cudaStreamSynchronize(stream_);
+            cudaFree(d_moe_trace_);
+        }
+        d_moe_trace_ = nullptr;
+        moe_trace_rows_ = 0;
+        return true;
+    }
+    if (d_moe_trace_) return true;
+    const size_t bytes = static_cast<size_t>(cfg_.num_visits()) * kMoeTraceMaxRows *
+                         static_cast<size_t>(cfg_.num_experts_per_tok) * sizeof(int32_t);
+    return check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_moe_trace_), bytes), "moe trace alloc", err);
+}
+
+void ModelRunner::trace_moe_pick(int visit, int rows, cudaStream_t stream) {
+    if (rows > kMoeTraceMaxRows) return;
+    const int ktop = cfg_.num_experts_per_tok;
+    cudaMemcpyAsync(d_moe_trace_ + static_cast<size_t>(visit) * kMoeTraceMaxRows * ktop, d_moe_pick_,
+                    static_cast<size_t>(rows) * ktop * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+    moe_trace_rows_ = rows;
+}
+
+bool ModelRunner::fetch_moe_trace(std::vector<int32_t>& out_ids, int& out_rows, int& out_top_k, std::string* err) {
+    out_ids.clear();
+    out_rows = moe_trace_rows_;
+    out_top_k = cfg_.num_experts_per_tok;
+    if (!d_moe_trace_ || out_rows <= 0) {
+        if (err) *err = "MoE trace is not enabled or empty";
+        return false;
+    }
+    const int nv = cfg_.num_visits();
+    std::vector<int32_t> full(static_cast<size_t>(nv) * kMoeTraceMaxRows * out_top_k);
+    if (!check_cuda(cudaMemcpy(full.data(), d_moe_trace_, full.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                    "moe trace fetch", err)) {
+        return false;
+    }
+    out_ids.resize(static_cast<size_t>(nv) * out_rows * out_top_k);
+    for (int v = 0; v < nv; ++v) {
+        std::copy_n(full.begin() + static_cast<size_t>(v) * kMoeTraceMaxRows * out_top_k,
+                    static_cast<size_t>(out_rows) * out_top_k,
+                    out_ids.begin() + static_cast<size_t>(v) * out_rows * out_top_k);
+    }
+    return true;
+}
+
 size_t ModelRunner::graph_num_nodes() const {
     for (const auto& g : decode_graphs_) {
         if (g && g->is_captured()) return g->num_nodes();
@@ -826,6 +901,7 @@ void ModelRunner::enqueue_48_visits(int rows,
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
                         d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+        if (d_moe_trace_) trace_moe_pick(v, rows, stream);
 
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
         if (rows == 1) {
@@ -1160,7 +1236,7 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
     cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
     upload_block_table(seq, stream_);
 
-    if (rcfg_.use_cuda_graph && slot->slot_id >= 0 &&
+    if (rcfg_.use_cuda_graph && !d_moe_trace_ && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < decode_graphs_.size()) {
         DecodeCudaGraph& graph = *decode_graphs_[static_cast<size_t>(slot->slot_id)];
         if (!graph.is_captured() || graph.captured_slot_id() != slot->slot_id) {
@@ -1234,6 +1310,9 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
         if (err) *err = "ModelRunner::verify_block requires 1 <= count <= 8";
         return false;
     }
+    RoundProfiler::Clock::time_point prof_t0{};
+    if (rprof_) prof_t0 = RoundProfiler::Clock::now();
+    ProfPostTimer prof_post{rprof_};
     ActiveLocalSlot* slot = seq.pin_active_slot(*kv_pool_);
     if (!slot) {
         if (err) *err = "ModelRunner::verify_block requires an active slot";
@@ -1271,7 +1350,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
         enqueue_48_visits(count, pos0, false, true, true, true, slot, stream_, use_meta, false);
     };
 
-    if (rcfg_.use_cuda_graph && count >= 2 && count <= 8 && slot->slot_id >= 0 &&
+    if (rcfg_.use_cuda_graph && !d_moe_trace_ && count >= 2 && count <= 8 && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < verify_graphs_.size()) {
         DecodeCudaGraph& vgraph = *verify_graphs_[static_cast<size_t>(slot->slot_id)][static_cast<size_t>(count)];
         if (!vgraph.is_captured() || vgraph.captured_slot_id() != slot->slot_id) {
@@ -1279,10 +1358,18 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
             if (!vgraph.begin_capture(stream_, err)) return false;
             enqueue_verify_body(true);
             if (!vgraph.end_capture(stream_, slot->slot_id, err)) return false;
+            if (rprof_) rprof_->note_capture();
         }
+        prof_launch_begin(rprof_, prof_t0, stream_);
         if (!vgraph.launch(stream_, err)) return false;
     } else {
+        prof_launch_begin(rprof_, prof_t0, stream_);
         enqueue_verify_body(false);
+    }
+    RoundProfiler::Clock::time_point prof_t1{};
+    if (rprof_) {
+        rprof_->gpu_end(RoundProfiler::VerifyGpu, stream_);
+        prof_t1 = RoundProfiler::Clock::now();
     }
 
     const int vocab = cfg_.unpadded_vocab_size;
@@ -1296,6 +1383,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
                         static_cast<size_t>(count) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     }
     if (!check_cuda(cudaStreamSynchronize(stream_), "verify_block sync", err)) return false;
+    prof_post.arm(prof_t1);
 
     // 3. Verify draft tokens [1..count-1] against target predictions [0..count-2] + bonus token!
     std::vector<int32_t> emitted;
@@ -1715,6 +1803,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
                         d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+        if (d_moe_trace_) trace_moe_pick(v, rows, stream);
 
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
         launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
@@ -1847,6 +1936,9 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         return verify_block(*slices[0].seq, slices[0].tokens, slices[0].count, slices[0].sp,
                             slices[0].draft_probs, slices[0].out_accepted_kv_count, slices[0].out_emitted_tokens, err);
     }
+    RoundProfiler::Clock::time_point prof_t0{};
+    if (rprof_) prof_t0 = RoundProfiler::Clock::now();
+    ProfPostTimer prof_post{rprof_};
 
     int counts[4] = {};
     int pos0s[4] = {};
@@ -1940,7 +2032,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         enqueue_48_visits_multi(num_streams, counts, pos0s, slots, stream_, use_meta);
     };
 
-    if (rcfg_.use_cuda_graph && all_count_4) {
+    if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_4) {
         auto& gptr = verify_multi_graphs_[slot_key];
         if (!gptr) gptr = std::make_unique<DecodeCudaGraph>();
         if (!gptr->is_captured() || gptr->captured_slot_id() != slot_key) {
@@ -1948,10 +2040,18 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
             if (!gptr->begin_capture(stream_, err)) return false;
             enqueue_multi_body(true);
             if (!gptr->end_capture(stream_, slot_key, err)) return false;
+            if (rprof_) rprof_->note_capture();
         }
+        prof_launch_begin(rprof_, prof_t0, stream_);
         if (!gptr->launch(stream_, err)) return false;
     } else {
+        prof_launch_begin(rprof_, prof_t0, stream_);
         enqueue_multi_body(false);
+    }
+    RoundProfiler::Clock::time_point prof_t1{};
+    if (rprof_) {
+        rprof_->gpu_end(RoundProfiler::VerifyGpu, stream_);
+        prof_t1 = RoundProfiler::Clock::now();
     }
 
     const int vocab = cfg_.unpadded_vocab_size;
@@ -1968,6 +2068,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     cudaMemcpyAsync(h_verify_top1_ids_, d_verify_top1_id_,
                     static_cast<size_t>(total_rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     if (!check_cuda(cudaStreamSynchronize(stream_), "verify_block_multi sync", err)) return false;
+    prof_post.arm(prof_t1);
 
     // 4. Verify & rewind each sequence slice independently
     for (int s = 0; s < num_streams; ++s) {
