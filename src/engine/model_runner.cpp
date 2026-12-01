@@ -3,10 +3,37 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
 #include <unordered_set>
+
+
+// 16-row joint verify MoE kernel choice, read once per process from INK4060_MOE16:
+//   "m16" (default): grouped warp-per-n8-tile tensor-core kernels (NVFP4 and NF3; bit-identical to "prefill"),
+//   "prefill": 64x64-tile tensor-core prefill kernels, "verify": grouped CUDA-core verify kernels.
+enum class Moe16Mode { M16, Prefill, Verify };
+static Moe16Mode moe16_mode() {
+    static const Moe16Mode v = [] {
+        const char* e = std::getenv("INK4060_MOE16");
+        if (e && std::strcmp(e, "verify") == 0) return Moe16Mode::Verify;
+        if (e && std::strcmp(e, "prefill") == 0) return Moe16Mode::Prefill;
+        return Moe16Mode::M16;
+    }();
+    return v;
+}
+static bool moe16_use_verify() { return moe16_mode() == Moe16Mode::Verify; }
+// Smallest row count (2..16) that uses the "m16" MoE kernels in multi-row verify; INK4060_MOE_M16_MIN_ROWS.
+static int moe_m16_min_rows() {
+    static const int v = [] {
+        const char* e = std::getenv("INK4060_MOE_M16_MIN_ROWS");
+        const int r = e ? std::atoi(e) : 16;
+        return (r >= 2 && r <= 16) ? r : 16;
+    }();
+    return v;
+}
+static bool moe_use_m16(int rows) { return moe16_mode() == Moe16Mode::M16 && rows >= moe_m16_min_rows(); }
 
 namespace ink4060 {
 
@@ -947,7 +974,35 @@ void ModelRunner::enqueue_48_visits(int rows,
             launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
                             rows, KTOP, E, 16, stream);
             const int max_items = std::min(rows * KTOP, E);
-            if (moe_qt == QuantType::NVFP4) {
+            if (moe_qt == QuantType::NVFP4 && moe_use_m16(rows)) {
+                launch_moe_nvfp4_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nvfp4_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (moe_qt == QuantType::NF3_G32_E4M3 && moe_use_m16(rows)) {
+                launch_moe_nf3_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(1)),
+                    lw.moe_w13->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nf3_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
+                    lw.moe_w2->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (moe_qt == QuantType::NVFP4) {
                 launch_moe_nvfp4_w13_swiglu_verify(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
@@ -1810,7 +1865,20 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                         rows, KTOP, E, 16, stream);
         const int max_items = std::min(rows * KTOP, E);
         if (moe_qt == QuantType::NVFP4) {
-            if (rows >= 16) {
+            if (moe_use_m16(rows)) {
+                launch_moe_nvfp4_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nvfp4_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (rows >= 16 && !moe16_use_verify()) {
                 launch_moe_nvfp4_w13_swiglu_prefill(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
@@ -1847,7 +1915,22 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
                 d_moe_w2_, max_items, C, M, stream);
         } else {
-            if (rows >= 16) {
+            if (moe_use_m16(rows)) {
+                launch_moe_nf3_w13_swiglu_m16(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(1)),
+                    lw.moe_w13->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nf3_w2_m16(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
+                    lw.moe_w2->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (rows >= 16 && !moe16_use_verify()) {
                 launch_moe_nf3_w13_swiglu_prefill(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
@@ -2554,7 +2637,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                         d_moe_w2_, d_moe_out_, KTOP, C, M, stream_);
                 }
             });
-        } else if (rows <= 12) {
+        } else if (rows <= (moe16_use_verify() ? 16 : 12)) {
             const int max_items = std::min(rows * KTOP, E);
             measure(t_moe_plan_comb, [&] {
                 launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_, rows, KTOP, E, 16, stream_);

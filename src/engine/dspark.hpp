@@ -207,6 +207,12 @@ private:
     bool bind_weights(std::string* err);
     bool init_derived_weights(std::string* err);
     bool alloc_kv_and_scratch(int max_total_context_tokens, int max_prefill_chunk, int resident_local_slots, std::string* err);
+    static constexpr int kDraftBatchStreams = 4;
+    static bool draft_batch_layers();
+    void enqueue_multi_layers_batched(int num_streams, bool use_meta,
+                                      __nv_bfloat16* const* local_rings, const int* pos_starts,
+                                      const int* eff_ns, const int* row_offs,
+                                      DSparkSeqState* const* dseqs);
     void launch_linear(const __nv_bfloat16* x, const LoadedTensor* w,
                        __nv_bfloat16* out_bf16, float* out_fp32,
                        int rows, int N, int K) const;

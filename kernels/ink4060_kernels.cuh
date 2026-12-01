@@ -449,6 +449,29 @@ void launch_moe_nvfp4_w2_prefill(
     int max_items, int N, int K,
     cudaStream_t stream);
 
+// Grouped NVFP4 MoE for items of <= 16 rows (plan tile 16); bit-identical to the prefill kernels for such items.
+void launch_moe_nvfp4_w13_swiglu_m16(
+    const __nv_bfloat16* x, const int32_t* items, const int32_t* item_count, const int32_t* members,
+    const uint8_t* codes, const uint8_t* scales, const float* amax, const float* outer_den,
+    __nv_bfloat16* act_out, int max_items, int top_k, int M, int K, float gate_cap, float up_cap,
+    cudaStream_t stream);
+
+void launch_moe_nvfp4_w2_m16(
+    const __nv_bfloat16* act, const int32_t* items, const int32_t* item_count, const int32_t* members,
+    const uint8_t* codes, const uint8_t* scales, const float* amax, const float* outer_den,
+    __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream);
+
+void launch_moe_nf3_w13_swiglu_m16(
+    const __nv_bfloat16* x, const int32_t* items, const int32_t* item_count, const int32_t* members,
+    const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales, const float* outer,
+    __nv_bfloat16* act_out, int max_items, int top_k, int M, int K, float gate_cap, float up_cap,
+    cudaStream_t stream);
+
+void launch_moe_nf3_w2_m16(
+    const __nv_bfloat16* act, const int32_t* items, const int32_t* item_count, const int32_t* members,
+    const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales, const float* outer,
+    __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream);
+
 void launch_moe_nf3_w13_swiglu_prefill(
     const __nv_bfloat16* x,           // [rows, K]
     const int32_t* items,
