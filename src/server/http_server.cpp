@@ -659,10 +659,16 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         sched_legacy_ = true;
         std::printf("[SCHED] INK4060_SCHED_LEGACY=1: legacy fused-path rules\n");
     }
+    if (const char* e = std::getenv("INK4060_ROUND_PROFILE"); e && std::string(e) == "1" && drafter_) {
+        rprof_ = std::make_unique<RoundProfiler>();
+        runner_.set_round_profiler(rprof_.get());
+        drafter_->set_round_profiler(rprof_.get());
+        std::printf("[SCHED] INK4060_ROUND_PROFILE=1: per-round profile (adds one event sync per round)\n");
+    }
     if (const char* e = std::getenv("INK4060_SCHED_TRACE"); e && *e) {
         sched_trace_ = std::fopen(e, "w");
         if (sched_trace_) {
-            std::fprintf(sched_trace_, "t_ms kind ways gpu_ms post_ms prefill_ms single_ms finish_ms admit_ms iter_ms emitted active prefilling captures\n");
+            std::fprintf(sched_trace_, "t_ms kind ways gpu_ms post_ms prefill_ms single_ms finish_ms admit_ms iter_ms emitted active prefilling captures ctx_tokens\n");
             std::printf("[SCHED] per-iteration trace -> %s\n", e);
         }
     }
@@ -670,6 +676,10 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
 
 ContinuousScheduler::~ContinuousScheduler() {
     stop();
+    if (rprof_) {
+        runner_.set_round_profiler(nullptr);
+        if (drafter_) drafter_->set_round_profiler(nullptr);
+    }
     if (sched_trace_) {
         std::fclose(sched_trace_);
         sched_trace_ = nullptr;
@@ -1587,7 +1597,7 @@ void ContinuousScheduler::worker_loop() {
     double it_gpu_ms = 0.0, it_post_ms = 0.0, it_prefill_ms = 0.0, it_finish_ms = 0.0, it_admit_ms = 0.0;
     double it_single_ms = 0.0;
     uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0;
-    size_t it_active = 0, it_prefilling = 0;
+    size_t it_active = 0, it_prefilling = 0, it_ctx = 0;
     int it_rr_reason = 0;  // 0 none, 1 prefill, 2 ineligible, 3 blocks, 4 width
     bool it_interleaved = false;
 
@@ -1623,11 +1633,11 @@ void ContinuousScheduler::worker_loop() {
         const Clk::time_point now_t0 = Clk::now();
         const double prev_iter_ms = have_prev ? std::chrono::duration<double, std::milli>(now_t0 - it_t0).count() : 0.0;
         if (have_prev && sched_trace_) {
-            std::fprintf(sched_trace_, "%.3f %c %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %llu %zu %zu %llu\n",
+            std::fprintf(sched_trace_, "%.3f %c %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %llu %zu %zu %llu %zu\n",
                          std::chrono::duration<double, std::milli>(it_t0 - loop_t0).count(), it_kind, it_ways,
                          it_gpu_ms, it_post_ms, it_prefill_ms, it_single_ms, it_finish_ms, it_admit_ms, prev_iter_ms,
                          static_cast<unsigned long long>(it_emitted), it_active, it_prefilling,
-                         static_cast<unsigned long long>(DecodeCudaGraph::total_captures()));
+                         static_cast<unsigned long long>(DecodeCudaGraph::total_captures()), it_ctx);
             if ((sched_.iterations & 63ULL) == 0) std::fflush(sched_trace_);
         }
         it_t0 = now_t0;
@@ -1640,6 +1650,7 @@ void ContinuousScheduler::worker_loop() {
         {
             size_t tot_toks = 0;
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
+            it_ctx = tot_toks;
             std::lock_guard<std::mutex> mlk(metrics_mu_);
             active_requests_ = active.size();
             active_context_tokens_ = tot_toks;
@@ -1750,6 +1761,10 @@ void ContinuousScheduler::worker_loop() {
                 last_multi_gpu_ms_ = last_multi_post_ms_ = 0.0;
                 last_multi_emitted_ = 0;
                 (void)step_decode_multi(batch_jobs, fins, rsns, errs);
+                if (rprof_ && ++rprof_rounds_ % 300 == 0) {
+                    rprof_->print("server");
+                    rprof_->reset();
+                }
                 it_kind = 'F';
                 it_ways = static_cast<int>(batch_jobs.size());
                 it_gpu_ms = last_multi_gpu_ms_;

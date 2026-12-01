@@ -362,7 +362,7 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     }
 
     // 3. Scratch workspace (~15 MiB with disjoint phase union between ingest_context_taps and draft_block!)
-    constexpr int kMaxMultiNS = 12;  // max(7 single-stream, 4 * 3 multi-stream)
+    constexpr int kMaxMultiNS = std::max(7, 4 * kMaxMultiDraftsPerStream);  // single-stream 7, multi 4 x drafts
     size_t off = 0;
     auto plan_at = [](size_t& cursor, size_t bytes) -> size_t {
         const size_t cur = cursor;
@@ -1381,7 +1381,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     bool all_ns3 = true;
 
     for (int s = 0; s < num_streams; ++s) {
-        eff_ns[s] = std::clamp(ns_arr[s], 1, 3);
+        eff_ns[s] = std::clamp(ns_arr[s], 1, kMaxMultiDraftsPerStream);
         if (eff_ns[s] != 3) all_ns3 = false;
         row_offs[s] = total_ns;
         total_ns += eff_ns[s];
@@ -1592,7 +1592,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     if (use_cuda_graph_ && distinct_slots) {
         // Graph key = slot tuple + per-stream draft length (1..3).
         int graph_key = slot_key;
-        for (int s = 0; s < num_streams; ++s) graph_key |= ((eff_ns[s] - 1) & 3) << (12 + 2 * s);
+        for (int s = 0; s < num_streams; ++s) graph_key |= ((eff_ns[s] - 1) & 7) << (12 + 3 * s);
         static uint64_t s_draft_graph_tick = 0;
         if (!draft_multi_graphs_[graph_key] || !draft_multi_graphs_[graph_key]->is_captured() ||
             draft_multi_graphs_[graph_key]->captured_slot_id() != graph_key) {
@@ -1670,12 +1670,20 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     int pos0s[4] = {};
     int ns_arr[4] = {};
     bool all_greedy = true;
+    // Drafts per stream in the fused path: kDefaultMultiNs[width], or INK4060_MULTI_NS=1..kMaxMultiDraftsPerStream.
+    static const int s_ns_env = [] {
+        const char* e = std::getenv("INK4060_MULTI_NS");
+        const int v = e ? std::atoi(e) : 0;
+        return (v >= 1 && v <= kMaxMultiDraftsPerStream) ? v : 0;
+    }();
+    static constexpr int kDefaultMultiNs[5] = {3, 3, 3, 3, 3};
+    const int base_ns = s_ns_env ? s_ns_env : kDefaultMultiNs[num_streams];
 
     for (int s = 0; s < num_streams; ++s) {
         dseqs[s] = items[s].dseq;
         anchors[s] = items[s].anchor;
         pos0s[s] = items[s].seq->num_tokens;
-        ns_arr[s] = 3;  // 3 draft tokens -> 4 verify rows per stream (N * 4 <= 16 rows!)
+        ns_arr[s] = base_ns;  // drafts per stream -> base_ns + 1 verify rows per stream
         if (items[s].sp.temperature > 0.0f) all_greedy = false;
     }
 
@@ -1701,9 +1709,9 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
                 const int target = multi_ns_for_p(use_ng[s] ? std::max(p_ng, p_ds) : p_ds);
                 d.multi_ns = use_ng[s] ? std::max(target, ng_k[s]) : target;
             } else {
-                d.multi_ns = 3;
+                d.multi_ns = base_ns;
             }
-            ns_arr[s] = std::clamp(d.multi_ns, 1, 3);
+            ns_arr[s] = std::clamp(d.multi_ns, 1, base_ns);
         }
     }
 
@@ -1731,7 +1739,7 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         prof_t = RoundProfiler::Clock::now();
     }
 
-    int32_t verify_toks[4][4] = {};
+    int32_t verify_toks[4][kMaxMultiRowsPerStream] = {};
     int acc_kvs[4] = {};
     ModelRunner::VerifyStreamSlice vslices[4] = {};
     for (int s = 0; s < num_streams; ++s) {
