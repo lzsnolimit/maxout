@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace ink4060 {
 
@@ -74,6 +78,79 @@ bool L2PersistController::apply(cudaStream_t stream, void* base_ptr, size_t byte
     return true;
 }
 
+// INK4060_GRAPH_AUDIT=1 diagnostic: print node types, roots, leaves and fan-in/fan-out of each captured graph, and
+// every memcpy/memset node whose source or destination is not device memory. INK4060_GRAPH_DOT=<prefix> also
+// writes a verbose DOT file per capture.
+static void audit_graph(cudaGraph_t g, int slot_id) {
+    static const bool on = [] {
+        const char* e = std::getenv("INK4060_GRAPH_AUDIT");
+        return e && e[0] == '1';
+    }();
+    if (!on) return;
+    static int capture_no = 0;
+    ++capture_no;
+    size_t n = 0;
+    cudaGraphGetNodes(g, nullptr, &n);
+    std::vector<cudaGraphNode_t> nodes(n);
+    cudaGraphGetNodes(g, nodes.data(), &n);
+    size_t n_edges = 0;
+    cudaGraphGetEdges(g, nullptr, nullptr, nullptr, &n_edges);
+    int odd_edges = 0;
+    if (n_edges > 0) {
+        std::vector<cudaGraphNode_t> ef(n_edges), et(n_edges);
+        std::vector<cudaGraphEdgeData> ed(n_edges);
+        if (cudaGraphGetEdges(g, ef.data(), et.data(), ed.data(), &n_edges) == cudaSuccess) {
+            for (size_t i = 0; i < n_edges; ++i) {
+                if (ed[i].type != cudaGraphDependencyTypeDefault || ed[i].from_port != 0 || ed[i].to_port != 0) ++odd_edges;
+            }
+        }
+    }
+    size_t roots = 0;
+    cudaGraphGetRootNodes(g, nullptr, &roots);
+    int by_type[16] = {};
+    int multi_in = 0, multi_out = 0, no_in = 0, no_out = 0, host_mem_nodes = 0;
+    for (size_t i = 0; i < n; ++i) {
+        cudaGraphNodeType t{};
+        cudaGraphNodeGetType(nodes[i], &t);
+        by_type[static_cast<int>(t) & 15]++;
+        size_t din = 0, dout = 0;
+        cudaGraphNodeGetDependencies(nodes[i], nullptr, nullptr, &din);
+        cudaGraphNodeGetDependentNodes(nodes[i], nullptr, nullptr, &dout);
+        if (din > 1) ++multi_in;
+        if (dout > 1) ++multi_out;
+        if (din == 0) ++no_in;
+        if (dout == 0) ++no_out;
+        if (t == cudaGraphNodeTypeMemcpy) {
+            cudaMemcpy3DParms p{};
+            cudaGraphMemcpyNodeGetParams(nodes[i], &p);
+            const void* ptrs[2] = {p.srcPtr.ptr, p.dstPtr.ptr};
+            for (int k = 0; k < 2; ++k) {
+                cudaPointerAttributes a{};
+                if (ptrs[k] && cudaPointerGetAttributes(&a, ptrs[k]) == cudaSuccess && a.type != cudaMemoryTypeDevice) {
+                    ++host_mem_nodes;
+                    std::printf("[GRAPH-AUDIT] capture %d node %zu memcpy %s ptr %p type %d kind %d bytes %zu\n", capture_no, i,
+                                k == 0 ? "src" : "dst", ptrs[k], static_cast<int>(a.type), static_cast<int>(p.kind),
+                                p.extent.width * p.extent.height * p.extent.depth);
+                }
+            }
+        }
+    }
+    (void)cudaGetLastError();
+    std::printf("[GRAPH-AUDIT] capture %d key %#x nodes %zu edges %zu roots %zu leaves %d multi_in %d multi_out %d "
+                "kernel %d memcpy %d memset %d host %d event %d other %d host_mem_memcpy %d non_default_edges %d\n",
+                capture_no, slot_id, n, n_edges, roots, no_out, multi_in, multi_out,
+                by_type[cudaGraphNodeTypeKernel], by_type[cudaGraphNodeTypeMemcpy], by_type[cudaGraphNodeTypeMemset],
+                by_type[cudaGraphNodeTypeHost], by_type[cudaGraphNodeTypeEventRecord] + by_type[cudaGraphNodeTypeWaitEvent],
+                static_cast<int>(n) - by_type[cudaGraphNodeTypeKernel] - by_type[cudaGraphNodeTypeMemcpy] -
+                    by_type[cudaGraphNodeTypeMemset],
+                host_mem_nodes, odd_edges);
+    if (const char* dot = std::getenv("INK4060_GRAPH_DOT")) {
+        const std::string path = std::string(dot) + "_" + std::to_string(capture_no) + ".dot";
+        cudaGraphDebugDotPrint(g, path.c_str(), cudaGraphDebugDotFlagsVerbose);
+    }
+    std::fflush(stdout);
+}
+
 DecodeCudaGraph::~DecodeCudaGraph() { reset(); }
 
 void DecodeCudaGraph::reset() {
@@ -111,6 +188,7 @@ bool DecodeCudaGraph::end_capture(cudaStream_t stream, int slot_id, std::string*
     if (cudaGraphGetNodes(graph_, nullptr, &n) == cudaSuccess) {
         num_nodes_ = n;
     }
+    audit_graph(graph_, slot_id);
     ce = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
     if (ce != cudaSuccess || !exec_) {
         if (err) *err = std::string("cudaGraphInstantiate failed: ") + cudaGetErrorString(ce);

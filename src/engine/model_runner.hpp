@@ -95,7 +95,7 @@ struct LayerWeights {
 // INK4060_MULTI_PROF=1: eager 4-way verify rounds with cudaEvent marks between kernel classes (diagnostic only).
 struct MultiProf {
     enum Class { kPreAttn, kDense, kStreamKvSconv, kKvWriteLocal, kStreamRel, kStreamAttn, kStreamAttnSconv,
-                 kPreMlp, kRouter, kMoe, kCombine, kStreamMlpSconv, kFinal, kNumClasses };
+                 kPreMlp, kRouter, kMoe, kCombine, kStreamMlpSconv, kFinal, kMoeNf3, kNumClasses };
     static constexpr int kMaxMarks = 4096;
     static MultiProf* from_env();
     void begin(cudaStream_t stream);
@@ -109,7 +109,16 @@ struct MultiProf {
     double total_ms_ = 0.0;
     double sum_ms_[kNumClasses] = {};
     long long count_[kNumClasses] = {};
+    // MoE bytes: distinct items (≈ distinct experts) per visit, copied D2H during profiled rounds.
+    int32_t* h_items_ = nullptr;        // pinned [64]
+    int item_fmt_[64] = {};             // 0 = NVFP4, 1 = NF3
+    int n_items_ = 0;
+    double moe_bytes_[2] = {};
+    void note_items(int fmt, const int32_t* d_item_count, cudaStream_t stream);
 };
+
+// INK4060_HASH_TRACE diagnostic: write a run marker record into the hash trace file (no-op when off).
+void hash_trace_mark(int run);
 
 class ModelRunner {
 public:
@@ -324,6 +333,11 @@ private:
     // Diagnostics (see set_round_profiler / set_moe_trace)
     RoundProfiler* rprof_ = nullptr;
     MultiProf* mprof_ = MultiProf::from_env();
+    // INK4060_HASH_TRACE=<file> diagnostic: per (visit, site, stream) buffer hashes of every multi verify round.
+    static constexpr int kHashSites = 12;
+    static constexpr int kHashSlots = (48 + 1) * kHashSites * 4;
+    unsigned long long* d_hash_ = nullptr;
+    unsigned long long* h_hash_ = nullptr;
     int32_t* d_moe_trace_ = nullptr;   // [num_visits, kMoeTraceMaxRows, top_k], cudaMalloc'd only when tracing
     int moe_trace_rows_ = 0;
     void trace_moe_pick(int visit, int rows, cudaStream_t stream);

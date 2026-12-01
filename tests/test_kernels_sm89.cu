@@ -1475,13 +1475,19 @@ static int test_small_m_bit_identity(cudaStream_t stream) {
         return 0;
     };
     bool same = false;
+    // Any non-NaN E4M3 scale byte (zero, subnormal, negative and the largest values included), so the table
+    // decode of the m16 kernels is checked over the full scale range.
+    auto any_e4m3 = [&]() -> uint8_t {
+        const uint8_t b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        return (b & 0x7fu) == 0x7fu ? static_cast<uint8_t>(b - 1u) : b;
+    };
     {
         std::vector<uint8_t> c13(static_cast<size_t>(E) * 2 * M * (C / 2)), s13(static_cast<size_t>(E) * 2 * M * (C / 16));
         std::vector<uint8_t> c2(static_cast<size_t>(E) * C * (M / 2)), s2(static_cast<size_t>(E) * C * (M / 16));
         for (auto& b : c13) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
-        for (auto& b : s13) b = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
+        for (auto& b : s13) b = any_e4m3();
         for (auto& b : c2) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
-        for (auto& b : s2) b = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
+        for (auto& b : s2) b = any_e4m3();
         std::vector<float> amax(E);
         for (int e = 0; e < E; ++e) amax[e] = 0.5f + 0.05f * e;
         const float den = 16.0f;
@@ -1521,8 +1527,8 @@ static int test_small_m_bit_identity(cudaStream_t stream) {
         for (auto& v : hi13) v = rng.next_u32();
         for (auto& v : lo2) v = rng.next_u32();
         for (auto& v : hi2) v = rng.next_u32();
-        for (auto& v : sc13) v = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
-        for (auto& v : sc2) v = static_cast<uint8_t>(0x20u + (rng.next_u32() % 0x30u));
+        for (auto& v : sc13) v = any_e4m3();
+        for (auto& v : sc2) v = any_e4m3();
         std::vector<float> outer(E);
         for (int e = 0; e < E; ++e) outer[e] = 0.01f + 0.001f * e;
         uint32_t *d_lo13, *d_hi13, *d_lo2, *d_hi2;

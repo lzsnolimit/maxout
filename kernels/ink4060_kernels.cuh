@@ -497,8 +497,18 @@ void launch_attn_k8v4_local_multi(
     int visit_sub_idx, int num_global_visits, int window, int heads, int kv_heads, int rel_extent,
     float qk_clip, float floor_pos, float alpha, int kv_is_k4v4, cudaStream_t stream);
 
+// Diagnostic: print registers / local memory / occupancy of the m16 MoE kernels (INK4060_MULTI_PROF).
+void report_moe_m16_kernel_attrs();
+
 // Diagnostic spin kernel (INK4060_MULTI_PROF).
 void launch_gpu_spin_us(int us, cudaStream_t stream);
+
+// Diagnostic (INK4060_HASH_TRACE): out[s] = order-independent hash of bytes[s] bytes at p[s] (bytes % 4 == 0).
+struct HashJob4 {
+    const void* p[4];
+    size_t bytes[4];
+};
+void launch_hash4(const HashJob4& j, int n, unsigned long long* out, cudaStream_t stream);
 
 // Grouped NVFP4 MoE for items of <= 16 rows (plan tile 16); bit-identical to the prefill kernels for such items.
 void launch_moe_nvfp4_w13_swiglu_m16(

@@ -1821,6 +1821,12 @@ int main(int argc, char** argv) {
                 multi_prompts[3]
             };
 
+            // Determinism check: per-stream output hash for every N-way bench; INK4060_MULTI_REPEAT=N reruns the
+            // 4-way code bench N times and reports the first differing output token per stream vs the first run.
+            std::vector<int32_t> ref_gens[4];
+            std::vector<uint64_t> ref_drafted(4, 0), ref_acc(4, 0);
+            bool have_ref = false;
+            int repeat_run = 0;
             auto run_multi_bench = [&](int n_ways, const char* label, const char* const* p_list, const std::string& eff) -> bool {
                 std::vector<int32_t> pids[4];
                 SequenceKvState seqs[4]{};
@@ -1923,6 +1929,32 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 if (round_profile) rprof.print(label);
                 for (int s = 0; s < n_ways; ++s) {
+                    uint64_t hsh = 1469598103934665603ULL;
+                    for (int32_t t : gens[s]) { hsh ^= static_cast<uint32_t>(t); hsh *= 1099511628211ULL; }
+                    std::printf("    [MULTI-HASH] %s run=%d stream=%d len=%zu hash=%016llx drafted=%llu accepted=%llu\n", label,
+                                repeat_run, s, gens[s].size(), static_cast<unsigned long long>(hsh),
+                                static_cast<unsigned long long>(sts[s].total_drafted),
+                                static_cast<unsigned long long>(sts[s].total_accepted_drafts));
+                }
+                if (n_ways == 4 && std::strncmp(label, "4-Way code", 10) == 0) {
+                    if (!have_ref) {
+                        for (int s = 0; s < 4; ++s) { ref_gens[s] = gens[s]; ref_drafted[s] = sts[s].total_drafted; ref_acc[s] = sts[s].total_accepted_drafts; }
+                        have_ref = true;
+                    } else {
+                        for (int s = 0; s < 4; ++s) {
+                            size_t d = 0;
+                            while (d < gens[s].size() && d < ref_gens[s].size() && gens[s][d] == ref_gens[s][d]) ++d;
+                            const bool same = (d == gens[s].size() && d == ref_gens[s].size());
+                            std::printf("    [MULTI-REPEAT] run=%d stream=%d output=%s first_diff=%lld drafts %s (acc %llu vs %llu)\n",
+                                        repeat_run, s, same ? "SAME" : "DIFF", same ? -1LL : static_cast<long long>(d),
+                                        (sts[s].total_drafted == ref_drafted[s] && sts[s].total_accepted_drafts == ref_acc[s]) ? "same" : "DIFF",
+                                        static_cast<unsigned long long>(sts[s].total_accepted_drafts),
+                                        static_cast<unsigned long long>(ref_acc[s]));
+                        }
+                    }
+                }
+                std::fflush(stdout);
+                for (int s = 0; s < n_ways; ++s) {
                     drafter->release_seq(dseqs[s]);
                     seqs[s].release_all(pool);
                 }
@@ -1934,7 +1966,18 @@ int main(int argc, char** argv) {
             if (!run_multi_bench(3, "3-Way mixed x3 ", mixed_prompts, effort)) return 1;
             if (!run_multi_bench(3, "3-Way code x3  ", multi_prompts, effort)) return 1;
             if (!run_multi_bench(4, "4-Way mixed x4 ", mixed_prompts, effort)) return 1;
+            hash_trace_mark(0);
             if (!run_multi_bench(4, "4-Way code x4  ", multi_prompts, effort)) return 1;
+            {
+                const char* e = std::getenv("INK4060_MULTI_REPEAT");
+                const int nrep = e ? std::atoi(e) : 0;
+                for (int r = 1; r <= nrep; ++r) {
+                    repeat_run = r;
+                    hash_trace_mark(r);
+                    if (!run_multi_bench(4, "4-Way code x4  ", multi_prompts, effort)) return 1;
+                }
+                repeat_run = 0;
+            }
 
             if (round_profile) {
                 // Distinct-expert counter U. Tracing copies the router top-k ids after every MoE visit (D2D,

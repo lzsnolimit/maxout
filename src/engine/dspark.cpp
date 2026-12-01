@@ -1122,7 +1122,11 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
             }
         };
 
-        if (use_cuda_graph_ && res_slot >= 0 && static_cast<size_t>(res_slot) < draft_graphs_.size() &&
+        static const bool single_graph_env = [] {
+            const char* e = std::getenv("INK4060_SINGLE_GRAPH");
+            return !(e && e[0] == '0');
+        }();
+        if (use_cuda_graph_ && single_graph_env && res_slot >= 0 && static_cast<size_t>(res_slot) < draft_graphs_.size() &&
             NS >= 1 && NS <= 7) {
             DecodeCudaGraph& dgraph = *draft_graphs_[static_cast<size_t>(res_slot)][static_cast<size_t>(NS)];
             if (!dgraph.is_captured() || dgraph.captured_slot_id() != res_slot) {
@@ -1402,6 +1406,19 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     const int R = mtp_.markov_rank;
     const int V = cfg_.unpadded_vocab_size;
 
+    {
+        // INK4060_POISON=<byte>: diagnostic. Fill the draft-phase scratch (block buffers, logits, Markov) before
+        // every multi-stream draft so that reads of memory not written in this round change the drafts.
+        static const int poison = [] {
+            const char* e = std::getenv("INK4060_POISON");
+            return e ? std::atoi(e) : -1;
+        }();
+        if (poison >= 0) {
+            auto* b = reinterpret_cast<uint8_t*>(d_blk_resid_);
+            cudaMemsetAsync(b, poison & 0xff, static_cast<size_t>(scratch_slab_ + scratch_bytes_ - b), stream_);
+        }
+    }
+
     int eff_ns[4] = {};
     int row_offs[4] = {};
     int total_ns = 0;
@@ -1618,7 +1635,12 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     }
 
     (void)all_ns3;
-    if (use_cuda_graph_ && distinct_slots) {
+    // INK4060_DRAFT_MULTI_GRAPH=0 runs the multi-stream draft eagerly (diagnostic / fallback switch).
+    static const bool multi_graph_env = [] {
+        const char* e = std::getenv("INK4060_DRAFT_MULTI_GRAPH");
+        return !(e && e[0] == '0');
+    }();
+    if (use_cuda_graph_ && multi_graph_env && distinct_slots) {
         // Graph key = slot tuple + per-stream draft length (1..3).
         int graph_key = slot_key;
         for (int s = 0; s < num_streams; ++s) graph_key |= ((eff_ns[s] - 1) & 7) << (12 + 3 * s);
