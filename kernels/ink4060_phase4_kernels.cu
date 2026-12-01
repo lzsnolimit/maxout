@@ -4938,6 +4938,36 @@ void launch_gpu_spin_us(int us, cudaStream_t stream) {
     gpu_spin_kernel<<<1, 1, 0, stream>>>(static_cast<unsigned long long>(us) * 1000ULL);
 }
 
+// Diagnostic (INK4060_HASH_TRACE): order-independent 64-bit hash of up to 4 byte ranges (one block each).
+__global__ void __launch_bounds__(256) hash4_kernel(HashJob4 j, unsigned long long* __restrict__ out) {
+    const int s = static_cast<int>(blockIdx.x);
+    const uint32_t* p = static_cast<const uint32_t*>(j.p[s]);
+    const size_t n = j.bytes[s] / 4;
+    unsigned long long acc = 0;
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
+        unsigned long long x = static_cast<unsigned long long>(p[i]) ^ ((i + 1) * 0x9E3779B97F4A7C15ULL);
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ULL;
+        x ^= x >> 29;
+        acc += x;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    __shared__ unsigned long long sh[8];
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long t = 0;
+        for (int w = 0; w < 8; ++w) t += sh[w];
+        out[s] = t;
+    }
+}
+
+void launch_hash4(const HashJob4& j, int n, unsigned long long* out, cudaStream_t stream) {
+    if (n <= 0) return;
+    hash4_kernel<<<n, 256, 0, stream>>>(j, out);
+}
+
 void launch_gemm_q6_g32_prefill(
     const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
     __nv_bfloat16* out_bf16, float* out_fp32, int rows, int N, int K, cudaStream_t stream) {
