@@ -81,6 +81,25 @@ struct LayerWeights {
     ControllerWeights ctrl_mlp;
 };
 
+// INK4060_MULTI_PROF=1: eager 4-way verify rounds with cudaEvent marks between kernel classes (diagnostic only).
+struct MultiProf {
+    enum Class { kPreAttn, kDense, kStreamKvSconv, kKvWriteLocal, kStreamRel, kStreamAttn, kStreamAttnSconv,
+                 kPreMlp, kRouter, kMoe, kCombine, kStreamMlpSconv, kFinal, kNumClasses };
+    static constexpr int kMaxMarks = 4096;
+    static MultiProf* from_env();
+    void begin(cudaStream_t stream);
+    void mark(int cls, cudaStream_t stream);
+    void end_round(cudaStream_t stream);
+    void print() const;
+    std::vector<cudaEvent_t> events_;
+    int cls_[kMaxMarks] = {};
+    int n_ = 0;
+    int rounds_ = 0;
+    double total_ms_ = 0.0;
+    double sum_ms_[kNumClasses] = {};
+    long long count_[kNumClasses] = {};
+};
+
 class ModelRunner {
 public:
     ModelRunner() = default;
@@ -293,6 +312,7 @@ private:
 
     // Diagnostics (see set_round_profiler / set_moe_trace)
     RoundProfiler* rprof_ = nullptr;
+    MultiProf* mprof_ = MultiProf::from_env();
     int32_t* d_moe_trace_ = nullptr;   // [num_visits, kMoeTraceMaxRows, top_k], cudaMalloc'd only when tracing
     int moe_trace_rows_ = 0;
     void trace_moe_pick(int visit, int rows, cudaStream_t stream);
