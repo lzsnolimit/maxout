@@ -329,8 +329,8 @@ bool ModelRunner::alloc_scratch(std::string* err) {
 
     // Sub-phase C (post-visit unembed logits): only used after all 48 visits complete!
     constexpr size_t kMaxVerifySingle = 8;
-    constexpr size_t kMaxVerifyMulti = 4;
-    constexpr size_t kMaxVerifyTotal = 16;
+    constexpr size_t kMaxVerifyMulti = static_cast<size_t>(kMaxMultiRowsPerStream);
+    constexpr size_t kMaxVerifyTotal = static_cast<size_t>(std::max(16, kMaxMultiVerifyRows));
     size_t cur_c = after_ukv;
     const size_t o_logits = plan_at(cur_c, VOCAB * sizeof(float));
     const size_t o_vlogits = rcfg_.enable_dspark ? plan_at(cur_c, kMaxVerifyTotal * VOCAB * sizeof(float)) : 0;
@@ -2010,7 +2010,9 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
         launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
                         rows, KTOP, E, 16, stream);
-        const int max_items = std::min(rows * KTOP, E);
+        // Items hold <= 16 rows (plan tile 16). Above 16 rows an expert can need several items, so the grid
+        // bound is E + ceil(rows * KTOP / 16) (identical to min(rows * KTOP, E) for rows <= 16).
+        const int max_items = std::min(rows * KTOP, E + (rows * KTOP + 15) / 16);
         if (moe_qt == QuantType::NVFP4) {
             if (moe_use_m16(rows)) {
                 launch_moe_nvfp4_w13_swiglu_m16(
@@ -2203,7 +2205,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
             return false;
         }
         counts[s] = slices[s].count;
-        if (counts[s] > 4) all_count_le4 = false;
+        if (counts[s] > kMaxMultiRowsPerStream) all_count_le4 = false;
         row_offs[s] = total_rows;
         total_rows += counts[s];
         pos0s[s] = slices[s].seq->num_tokens;
@@ -2218,8 +2220,8 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         }
         slots[s] = slices[s].seq->pin_active_slot(*kv_pool_);
     }
-    if (total_rows > 16) {
-        if (err) *err = "ModelRunner::verify_block_multi requires total_rows <= 16";
+    if (total_rows > kMaxMultiVerifyRows) {
+        if (err) *err = "ModelRunner::verify_block_multi requires total_rows <= kMaxMultiVerifyRows";
         return false;
     }
 
@@ -2249,7 +2251,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     const int kv_is_k4v4 = kv_pool_->layout().k4v4 ? 1 : 0;
 
     // 1. Upload step meta, block tables, and stacked embeddings [total_rows, C]
-    int32_t combined_tokens[16];
+    int32_t combined_tokens[kMaxMultiVerifyRows];
     for (int s = 0; s < num_streams; ++s) {
         h_meta_stage_[s].pos = pos0s[s];
         h_meta_stage_[s].seq_len = target_totals[s];
@@ -2291,7 +2293,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_le4) {
         // Graph key = slot tuple + per-stream row count (1..4), so adaptive draft lengths reuse their graphs.
         int graph_key = slot_key;
-        for (int s = 0; s < num_streams; ++s) graph_key |= ((counts[s] - 1) & 3) << (12 + 2 * s);
+        for (int s = 0; s < num_streams; ++s) graph_key |= ((counts[s] - 1) & 7) << (12 + 3 * s);
         static uint64_t s_verify_graph_tick = 0;
         if (!verify_multi_graphs_[graph_key] || !verify_multi_graphs_[graph_key]->is_captured() ||
             verify_multi_graphs_[graph_key]->captured_slot_id() != graph_key) {

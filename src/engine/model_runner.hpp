@@ -21,6 +21,17 @@
 
 namespace ink4060 {
 
+// Fused 2-4 way speculative path limits: up to kMaxMultiDraftsPerStream drafts per stream, i.e. up to
+// kMaxMultiRowsPerStream verify rows per stream (<= 8: the ShortConv save stride, HANDOFF 6.2-2) and
+// kMaxMultiVerifyRows rows per fused verify. All row-dependent buffers (verify logits/top-1, SWA backups,
+// drafter Markov logits/context) follow these constants. 3 drafts (16 rows at 4-way) is the measured best
+// (S4 round 3 CLI sweep: 4-way mixed 3/4/5/6 drafts = 139.2/117.3/108.2/113.9 tok/s, round 75.9/99.0/104.4/110.4 ms);
+// raising it to 6 costs +9.3 MiB drafter scratch (not in the AUTO-CTX reserve) and is only for such sweeps.
+constexpr int kMaxMultiDraftsPerStream = 3;
+constexpr int kMaxMultiRowsPerStream = kMaxMultiDraftsPerStream + 1;
+constexpr int kMaxMultiVerifyRows = 4 * kMaxMultiRowsPerStream;
+static_assert(kMaxMultiRowsPerStream <= 8, "multi verify ShortConv save stride is 8 rows per stream");
+
 struct RunnerConfig {
     int max_prefill_chunk = 1024;  // Compact aliased scratch keeps chunk=1024 at ~153-192 MiB!
     int max_seq_len = 131072;      // max block_table entries = max_seq_len / 16
@@ -208,7 +219,7 @@ public:
         std::vector<int32_t>* out_emitted_tokens = nullptr;
     };
 
-    // N-Way (2 <= num_streams <= 4) Fused Joint Verification (sum(count) <= 16, typically N x 4 rows).
+    // N-Way (2 <= num_streams <= 4) Fused Joint Verification (sum(count) <= kMaxMultiVerifyRows).
     // Shares all 48-visit QKV/Rel/Gate/Wo/MoE/Unembed weight loads across all active sequences!
     bool verify_block_multi(VerifyStreamSlice* slices,
                             int num_streams,
