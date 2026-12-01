@@ -28,7 +28,15 @@ struct KvLayout {
     int sliding_window = 1024;
     int block_tokens = kKvBlockTokens;
     size_t conv_state_bytes = 0;
-    bool k4v4 = false;
+    bool k4v4 = false;          // local SWA rings format (and global paged KV unless global_k3v3)
+    bool global_k3v3 = false;   // global paged KV: Hadamard-rotated K/V 3-bit codes + E4M3 group-32 scales (104 B/head/tok)
+
+    // Format code passed to the KV kernels: bit 0 = k4v4 (local), bit 1 = global k3v3.
+    int kernel_code() const { return (k4v4 ? 1 : 0) | (global_k3v3 ? 2 : 0); }
+    const char* label() const {
+        if (global_k3v3) return k4v4 ? "k4v4-g3" : "k8v4-g3";
+        return k4v4 ? "k4v4" : "k8v4";
+    }
 
     size_t bytes_per_head_per_token() const {
         return k4v4 ? 144ULL : 208ULL;
@@ -42,8 +50,14 @@ struct KvLayout {
         return k_bytes + v_bytes;
     }
 
+    // Global paged KV bytes per token per visit: k3v3 = per head K lo2 32 + K hi1 16 + V lo2 32 + V hi1 16
+    // + 4 K and 4 V E4M3 scales = 104 B.
+    size_t global_bytes_per_token_per_visit() const {
+        return global_k3v3 ? static_cast<size_t>(kv_heads) * 104ULL : bytes_per_token_per_visit();
+    }
+
     size_t global_block_bytes() const {
-        return static_cast<size_t>(num_global_visits) * static_cast<size_t>(block_tokens) * bytes_per_token_per_visit();
+        return static_cast<size_t>(num_global_visits) * static_cast<size_t>(block_tokens) * global_bytes_per_token_per_visit();
     }
 
     size_t local_ring_bytes_for_len(int len) const {
@@ -55,7 +69,7 @@ struct KvLayout {
         return local_ring_bytes_for_len(sliding_window);
     }
 
-    static KvLayout from_config(const InklingConfig& cfg, bool use_k4v4 = false) {
+    static KvLayout from_config(const InklingConfig& cfg, bool use_k4v4 = false, bool global_k3v3 = false) {
         KvLayout l;
         l.num_global_visits = cfg.num_global_visits;
         l.num_local_visits = cfg.num_local_visits;
@@ -65,6 +79,7 @@ struct KvLayout {
         l.block_tokens = kKvBlockTokens;
         l.conv_state_bytes = cfg.conv_state_bytes_total();
         l.k4v4 = use_k4v4;
+        l.global_k3v3 = global_k3v3;
         return l;
     }
 };
