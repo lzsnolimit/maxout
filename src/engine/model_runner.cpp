@@ -2247,6 +2247,16 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
 
 // INK4060_HASH_TRACE: binary records. Marker: int32 -1, int32 run. Round: int32 round, int32 slot_key,
 // int32 num_streams, int32 tokens[16], int32 top1[16], uint64 hashes[kHashSlots].
+// INK4060_MULTI_VERIFY_GRAPH: 1 (default) replays a CUDA graph for 4x4-row multi verify rounds; 0 runs them eagerly
+// with device step meta; 2 runs them eagerly with host positions (as the non-graph path).
+static int multi_verify_graph_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("INK4060_MULTI_VERIFY_GRAPH");
+        return e ? std::atoi(e) : 1;
+    }();
+    return v;
+}
+
 static FILE* hash_trace_file() {
     static FILE* f = [] () -> FILE* {
         const char* e = std::getenv("INK4060_HASH_TRACE");
@@ -2414,7 +2424,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         mprof_->begin(stream_);
         enqueue_multi_body(true);
         mprof_->end_round(stream_);
-    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_4) {
+    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_4 && multi_verify_graph_mode() == 1) {
         auto& gptr = verify_multi_graphs_[slot_key];
         if (!gptr) gptr = std::make_unique<DecodeCudaGraph>();
         if (!gptr->is_captured() || gptr->captured_slot_id() != slot_key) {
@@ -2428,7 +2438,9 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         if (!gptr->launch(stream_, err)) return false;
     } else {
         prof_launch_begin(rprof_, prof_t0, stream_);
-        enqueue_multi_body(false);
+        // INK4060_MULTI_VERIFY_GRAPH=0: eager rounds still read positions from the uploaded step meta (the same
+        // kernel paths as the graph); the eager default (and =2) passes host positions.
+        enqueue_multi_body(multi_verify_graph_mode() == 0 && all_count_4);
     }
     RoundProfiler::Clock::time_point prof_t1{};
     if (rprof_) {
