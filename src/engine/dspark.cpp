@@ -1592,7 +1592,12 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         }
     }
 
-    if (use_cuda_graph_ && all_ns3 && distinct_slots) {
+    // INK4060_DRAFT_MULTI_GRAPH=0 runs the multi-stream draft eagerly (diagnostic / fallback switch).
+    static const bool multi_graph_env = [] {
+        const char* e = std::getenv("INK4060_DRAFT_MULTI_GRAPH");
+        return !(e && e[0] == '0');
+    }();
+    if (use_cuda_graph_ && multi_graph_env && all_ns3 && distinct_slots) {
         auto& gptr = draft_multi_graphs_[slot_key];
         if (!gptr) gptr = std::make_unique<DecodeCudaGraph>();
         if (!gptr->is_captured() || gptr->captured_slot_id() != slot_key) {
