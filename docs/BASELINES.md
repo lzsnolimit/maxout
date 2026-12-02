@@ -511,3 +511,96 @@ All 7 stages **100% PASS**:
   7. **Web UI polish (`src/server/web_ui.hpp`)**: renders historical `reasoning_content` in expanded multi-turn logs and adds `execCommand('copy')` fallback + `"Copied!"` feedback.
   8. **Launcher & Portable Packaging (`scripts/package_release_win.ps1`, `start.bat`, `tools/ink4060_server.cpp`)**: included `ink4060-12g-tight.ik4060` SHA-256 (`702296d2...`) in Release ZIP `SHA256SUMS.txt` so `start.bat` auto-verifies real downloads out of the box; hardened `start.bat` mirror timing parser for locale `,` and variable fractional digits + `certutil` space-stripping; replaced UTF-8 em-dash in `--help` with ASCII `-` and added sibling `tokenizer.json` fallback for older `.ik4060` files.
 - **Post-Fix Verification**: All **7 existing C++/CUDA regression binaries** (`tests/` untouched) + expanded **7-stage `scripts/test_v1_e2e_win.ps1`** (incl. 2 consecutive chunked SSE streams on 1 keep-alive socket, Anthropic streaming `tool_use` + `input_json_delta`, mixed user+`tool_result` images, `stop_sequences`, and log restart rehydration with JSON-key poison) + rebuilt Portable Release ZIP (`5.68 MiB`, 3 files, 4 OS DLLs) + `start.bat` mock mirror-fallback/resume/SHA-256 + zero-CUDA-PATH live smoke test: **100% PASS**.
+
+## Step 10 — 300K Context (`k4v4-g3` + DSpark KV Window + Q6 Drafter) & Fused 4-Way Verify (`perf/integ` 2ca53d6)
+
+Measured on RTX 4060 Ti 16 GB (`sm_89`, Windows, CUDA 13.2, MSVC 14.44), 2026-12-01/02. Build `D:\ink4060\build-integ`
+(clean, `CMAKE_CUDA_ARCHITECTURES=89;120a`) from `perf/integ` 2ca53d6 = merge of `perf/s3-verify` (m16 tensor-core
+verify kernels, batched drafter layers, fused per-stream ShortConv / rel table / local attention, m16 MoE table
+decode, up to 9adfcb0), `perf/s4-server` (fused rounds during prefill, scheduler profile, shape-keyed multi graphs)
+and `perf/s5-context` (3-bit Hadamard-rotated global KV with q/output rotation, `--dspark-kv-window`, Q6 drafter
+quantizer, KLD tools). Exe SHA-256: server `93DC23E8...8155C`, cli `6C8209BB...5361C`.
+
+**Final served configuration:** `--model weights\ink4060-12g-tight-dq6.ik4060 --kv-quant k4v4-g3 --chunk 512
+--dspark-kv-window 8192`, environment `INK4060_MULTI_FUSE=0` (deterministic per-stream launches; see 10.3).
+**Baseline today:** live `build-release` exe (pre-S3/S4/S5), `--model weights\ink4060-12g-tight.ik4060` (k4v4,
+chunk 1024, Q8 drafter, full DSpark layer-1 KV).
+
+### 10.1 Quality gate (definition from main, relative to the served baseline)
+Gate: on >= 10K tokens of `tests/data/realistic_mixed_corpus.txt` vs the `sq15-lossless` reference dump:
+KLD <= 0.0365, Top-1 >= 94.9%, Top-5 >= 99.8% (the first absolute gate KLD <= 0.030 / Top-1 >= 96.0% was replaced
+after the served baseline itself measured 95.80% Top-1 on this corpus); long-context KLD at about 205K tokens
+<= baseline 0.0088 + 0.0084; needle EXACT at >= 290K; drafted paths match plain decode within the documented
+tie-flip behaviour (no token-for-token requirement).
+
+| Check | Baseline (k4v4, served) | New (final config) | Gate |
+|---|---:|---:|---|
+| 10K corpus KLD / Top-1 / Top-5 | 0.0281 / 95.80% / 99.95% | **0.0336 / 95.80% / 99.92%** (p99 0.472, PPL 2.0912) | pass |
+| 205K long context (205,315-token prefix, 512 scored) KLD / Top-1 / Top-5 | 0.0088 / 98.63% / 100.0% | **0.0112 / 98.63% / 99.80%** | pass (<= 0.0172) |
+| Needle 293,483 tokens (DSpark on) | n/a (pool 201K) | **EXACT PASS**, cold prefill 807.7 tok/s, decode 16.0 tok/s, warm reuse logit_diff 0 (bit-exact) | pass |
+| Multi-row (verify-path) forward vs plain decode, `--kld-chunk-rows R`, 4096 tokens, KLD / Top-1 | R=4: 0.0111 / 98.93%; R=12: 0.0203 / 98.24% (S3, k4v4) | R=4: **0.0150 / 98.34%**; R=12: **0.0107 / 99.41%**; R=16: **0.0248 / 99.22%** | within tie-flip range |
+
+### 10.2 Context pool
+| | Baseline | New |
+|---|---:|---:|
+| `/api/status` max_context_tokens | 199,072 - 201,536 | **327,616** (server), 326,976 (CLI) |
+| Free VRAM after weights | 2,675 MiB | 2,741 MiB (Q6 drafter 260 MiB vs 323 MiB) |
+| DSpark layer-1 KV | 221 MiB (full context) | 48.1 MiB (window 8192) |
+| Global KV per token | 9.0 KiB (k4v4) | 6.5 KiB (k3v3 global, k4v4 local) |
+
+### 10.3 Speed
+CLI `--test-dspark --round-profile`, final config, 3 repeats each (all repeats within 0.1 tok/s; token-stream
+hashes of every 2/3/4-way stream identical in all 6 runs and between the two modes):
+
+| Path | Baseline bd26a10 (k4v4) | New, `MULTI_FUSE=0` | New, fused default |
+|---|---:|---:|---:|
+| 4-way mixed tok/s (ms/round) | 94.84 (111.4) | **140.4** (78.9) | 162.0 (68.3) |
+| 4-way code tok/s (ms/round) | 105.63 (105.1) | **144.4** (74.2) | 166.5 (64.3) |
+| 4-way emitted tokens mixed / code | 951 / 933 | 886 / 857 | 886 / 857 |
+
+The fused default (`INK4060_MULTI_FUSE` bit mask = 31) has a rare run-to-run nondeterminism under investigation
+(S3); `MULTI_FUSE=0` is the deploy setting.
+
+Server `bench_realistic.py` on a test port (final config, `MULTI_FUSE=0`, greedy, 512 tokens unless noted):
+
+| Bench | Baseline (live build, same script) | New `MULTI_FUSE=0` | New fused |
+|---|---:|---:|---:|
+| 4-way short, all-4-ways decode tok/s (>= 3 min run) | 66-69 (C3) | **92.4 / 92.8** (194 s / 196 s, SSD on) | 114.2 (166 s) |
+| 4-way short 256 tok, same 20 prompts | 73.7 | **105.3** (new build + old flags: 106.5) | |
+| 4-way server round (fused4 iter) / tok per round per stream | ~135 ms / 2.22 | 94.5 ms / 2.19 | |
+| 4-way `--long` (4-8K prompts) all-4-ways | | 74.9 (round 156 ms, 2.92 tok/rnd/stream) | |
+| 1-way, same 20 short prompts, per-request median | 50.9 | **51.2** (new build + old flags 53.9) | |
+| 4 streams, contexts 60.9K+52.5K+54.7K+55.8K = 223.9K (cache hit), total decode | | **46.8 tok/s** (12.0-13.4 per stream), 0 failed, 0 evicted | |
+| 1 stream, 288,345-token prompt | | decode **19.6 tok/s**, prefill 794 tok/s | |
+
+Note: C3's earlier "1-way 67.9 tok/s" was a single prompt (`code-py-intervals`); on that prompt the new build gives
+67.3 (old build 60.6). There is no single-stream regression (bisect: old flags, Q8 drafter, `INK4060_SCHED_LEGACY=1`
+all within 50.8-53.9 tok/s on the 20 prompts).
+
+### 10.4 Output text (greedy) vs the baseline
+| Comparison (20 short prompts, 256 tokens) | Identical | Note |
+|---|---:|---|
+| 1-way, old exe vs new exe, both old flags (kernel change only) | 19/20 | 1 diff at ~token 33 |
+| 1-way, new exe final config vs old flags | 0/20 | KV format change (judged by 10.1), first diff token 0-129 |
+| 1-way, final config Q6 vs Q8 drafter | 10/20 | late diffs (token 66-247): verify row counts change numerics |
+| 1-way, final config repeated | 20/20 | deterministic |
+| 4-way server, same requests twice: old exe / new exe `MULTI_FUSE=0` | 1/17 / 5/20 | server 4-way output depends on batch composition in the old build too |
+| 1-way vs 4-way, old exe | 0/20 | same cause |
+Logit margins at the divergence points were not measured (the server API has no logprobs).
+
+### 10.5 Stability and tests
+- Soak, 4-way full load, final config + `MULTI_FUSE=0` + SSD cache on (exact deploy exe): 2 x ~16 min (946 s + 968 s),
+  184/184 requests ok, server failed_requests 0, no OOM / illegal memory access; nvidia-smi peak 16,041 / 15,895 MiB.
+- Restart-restore (exact exe, final config, `MULTI_FUSE=0`, own SSD dir): 10,866-token prompt; cold run wrote 679
+  prefix blocks + 1 hybrid + 1 DSpark checkpoint; after a full process restart: restored 679 blocks / 1 / 1,
+  cached_tokens 10,864, ssd_hits 1, ssd_dspark_hits 1, DSpark rounds 55, output text identical to the cold run.
+- `scripts/test_v1_e2e_win.ps1` (exact exe, env `MULTI_FUSE=0`, script's own flags): phases 1-3 PASS, phase 4 stops at
+  the stale LAN-403 assertion (LAN access is allowed since 1990e89; UI=200, cfg=200). A temporary copy with only that
+  assertion turned into a report line: `[7/7] ALL v1.0 E2E CHECKS PASSED`. `scripts/test_server_adversarial_win.ps1`:
+  ALL ADVERSARIAL SERVER TESTS PASSED (16-way saturation 16/16, 0 OOM).
+- Test suites (build-integ): test_kernels_sm89 ALL PASS (incl. small-M bit identity and 4-way fusion bit identity),
+  test_cuda_cache, test_tokenizer, test_server_http, test_protocols PASS; test_e2e_mini GATE 4a and test_core_cache
+  `legacy.max_active_requests` fail with the same values as the base commit (pre-existing); the S5 unit test
+  `test_k4v4_g3_layout_and_windowed_dspark_ckpt` runs after that check, so its macpro CPU run (S5) is the accepted evidence.
+- The live old build stalled 3 of 20 streams in one 4-way run during this work (client timeout, server counted them
+  as completed); the new build had 0 failed or stalled requests in all runs.
