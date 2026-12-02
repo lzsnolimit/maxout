@@ -604,3 +604,18 @@ Logit margins at the divergence points were not measured (the server API has no 
   `test_k4v4_g3_layout_and_windowed_dspark_ckpt` runs after that check, so its macpro CPU run (S5) is the accepted evidence.
 - The live old build stalled 3 of 20 streams in one 4-way run during this work (client timeout, server counted them
   as completed); the new build had 0 failed or stalled requests in all runs.
+
+### 10.6 Live server after the deploy (2026-12-02 04:31Z, port 18080)
+Deployed with `deploy.ps1` (one-shot SYSTEM task, backup `D:\ink4060\backup-deploy-20261202T042958Z\`): the
+build-integ exes above, `run-18080.cmd` with `INK4060_MULTI_FUSE=0` and the final flags. Read-back: status ok,
+max_context_tokens **327,616**, kv_quant k4v4-g3, prefill_chunk 512; log `[ENV] INK4060_MULTI_FUSE=0`,
+`DSpark KV=48.1 MiB`, `Drafter=260.2` MiB. Post-deploy check (`postcheck.sh`, RC8 criteria): OK.
+
+| Live bench (`bench_realistic.py`, greedy) | Before (old live build) | After deploy |
+|---|---:|---:|
+| 4-way short, 512 tok, 195 s: all-4-ways decode tok/s (dashboard median) | 66-69 (C3); 73.7 on the 256-tok text set | **93.9** (95.9), 32/32 ok |
+| 4-way `--long` (4-8K prompts): all-4-ways tok/s | | **75.4** (dashboard 73.8), 8/8 ok |
+| 1-way, 20 short prompts, per-request median (server timings) | 50.9 (50.6) | **50.2** (51.0), 20/20 ok |
+| server failed_requests during the benches | | 0 |
+Target status: context >= 300K met (327,616); quality gate met; 4-way >= 150 tok/s NOT met live (93.9 at
+`MULTI_FUSE=0`; the fused default reaches 162-167 tok/s only in the fixed-batch CLI test and 114 tok/s on the server).
