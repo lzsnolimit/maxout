@@ -644,6 +644,10 @@ Note: the base is the local `unbound-src` copy of `nokeepai/Inkling-2-Mini-Unbou
 adapter was trained on `thinkingmachines/Inkling-2-Mini`. In 6 sampled attention tensors the two bases differ by more
 than the adapter delta, so the trained adapter behaviour can be different on this base.
 
+Note (T2 owner): the metric in `vercheck2.out` is ||X - Y||_F / ||W_official||_F per tensor. The local source differs from the
+official weights in `wq_du`/`wk_dv` of layer 0 and 11 and in `wo_ud` of layer 2. The Unbound v1.0 edit changes only `wo_ud` of
+layers 4..23 (its MANIFEST), so the local source is NOT v1.0; it is a later (fine-tuned) Unbound version, close to but not equal to HEAD 6966abf.
+
 ### 11.1 Quality gate (relative, 10K tokens of `tests/data/realistic_mixed_corpus.txt`, KV k4v4-g3, DSpark on, `INK4060_MULTI_FUSE=0`)
 Limits: T1 served result (Step 10.1: KLD 0.0336, Top-1 95.80%) + 0.0084 KLD / - 0.9 pp Top-1; Top-5 as Step 10.1.
 
