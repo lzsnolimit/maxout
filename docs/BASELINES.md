@@ -619,3 +619,73 @@ max_context_tokens **327,616**, kv_quant k4v4-g3, prefill_chunk 512; log `[ENV] 
 | server failed_requests during the benches | | 0 |
 Target status: context >= 300K met (327,616); quality gate met; 4-way >= 150 tok/s NOT met live (93.9 at
 `MULTI_FUSE=0`; the fused default reaches 162-167 tok/s only in the fixed-batch CLI test and 114 tok/s on the server).
+
+## Step 11 (T2) — pi-adapted LoRA merged into the served dq6 weights
+
+Measured on the same host and exes as Step 10 (server `93DC23E8...8155C`, cli `6C8209BB...5361C`), 2026-12-02.
+Adapter: HF `harness-hub/Inkling-2-Mini-pi-adapted` @ `4e7750385d9c` (PEFT LoRA, r=32, alpha=64, attention q/k/v/o
+of all 24 language-model layers only; no expert, router, embedding or unembed weights).
+
+**Method.**
+1. Merge in the bf16 source: W' = bf16_rne(W + 2*B@A) (scale alpha/r = 2) for 96 tensors, 24 layers x
+   `attn.wq_du` / `wk_dv` / `wv_dv` / `wo_ud`. The sum is in float64 and rounds once to bf16 (round to nearest even).
+   Two independent implementations (numpy, C#) gave bit-identical output. The new source directory
+   `D:\ink4060\weights\pi-merged-src` is `unbound-src` with only these 96 byte ranges replaced.
+2. Re-quantize with the same converter that made the dq6 file (`build-s5-context\ink4060_quantize.exe`, SHA-256
+   `A0A60FE4...6A55`, `--profile 12g-tight --drafter-q6`). The 96 tensors stay Q6_G32.
+3. Result `ink4060-12g-tight-dq6-pi.ik4060`: 14,682,033,040 B (same size as dq6), SHA-256 `601C1198...670B`.
+   Against `ink4060-12g-tight-dq6.ik4060`: only the 96 merged payloads and their table fields sqnr_db / cosine_sim
+   differ. The other 1074 payloads, the header, the config and the tokenizer are byte-identical. A numpy emulation of
+   `quantize_rows_q6_g32` on the merged bf16 gives the same Q6 bytes (8 of 8 sampled tensors).
+4. Reference: `ink4060-sq15-lossless-pi.ik4060` (same source, `--profile sq15-lossless`) and its 10K-token logits
+   dump `D:\ink4060\swarm-eval\t2\ref_sq15lpi_mixed10k.bin` (KV k8v4, no DSpark; avg NLL 0.71551, PPL 2.0452).
+
+Note: the base is the local `unbound-src` copy of `nokeepai/Inkling-2-Mini-Unbound` (revision not recorded). The
+adapter was trained on `thinkingmachines/Inkling-2-Mini`. In 6 sampled attention tensors the two bases differ by more
+than the adapter delta, so the trained adapter behaviour can be different on this base.
+
+### 11.1 Quality gate (relative, 10K tokens of `tests/data/realistic_mixed_corpus.txt`, KV k4v4-g3, DSpark on, `INK4060_MULTI_FUSE=0`)
+Limits: T1 served result (Step 10.1: KLD 0.0336, Top-1 95.80%) + 0.0084 KLD / - 0.9 pp Top-1; Top-5 as Step 10.1.
+
+| Check | KLD (p99) | Top-1 | Top-5 | Limit |
+|---|---:|---:|---:|---|
+| A2: dq6-pi vs pi reference (sq15-lossless-pi) | **0.032229** (0.4218) | **95.65%** | **99.95%** | <= 0.0420 / >= 94.90% / >= 99.8%: pass |
+| B1: dq6-pi vs base reference (sq15-lossless) | 0.034371 (0.4451) | 95.41% | 99.88% | adapter check |
+| B2: old dq6 vs pi reference | 0.036019 (0.4792) | 95.63% | 99.96% | adapter check |
+| B3: old dq6 vs base reference | 0.033384 (0.4685) | 95.77% | 99.93% | T1 measured 0.033610 / 95.80% / 99.92% |
+
+- The adapter changes the output: for each reference, the matching file is closer (pi reference: A2 < B2; base
+  reference: B3 < B1).
+- B3 vs T1 (0.033384 vs 0.033610) is run-to-run variation. B2 and B3 use the same model and flags, but their avg NLL
+  is different (0.73774 vs 0.73740). This setup is not bit-identical to T1 (build-integ, `MULTI_FUSE=0` set).
+- Needle, dq6-pi, 293,483-token prompt (`--test-needle 295000`, DSpark on): **EXACT PASS**; cold prefill 790.0 tok/s,
+  decode 20.33 tok/s, DSpark accept 49.3%; warm reuse of 293,424 tokens: logit_diff 0, output bit-exact.
+- CLI `--test-dspark` (build-integ, fused default, `MULTI_FUSE` not set):
+
+| `--test-dspark` | old dq6 | dq6-pi |
+|---|---:|---:|
+| code Adapt-K: DSpark tok/s / accept | 66.76 / 47.8% | 67.28 / 49.3% |
+| math Adapt-K: DSpark tok/s / accept | 56.43 / 38.0% | 65.64 / 47.1% |
+| 4-way mixed x4, fused tok/s | 159.40 | 161.31 |
+
+- Staging server (port 18081, final flags): max_context_tokens 319,216. Tool call through the API parses:
+  OpenAI `tool_calls` (finish_reason `tool_calls`) and Anthropic `tool_use` (stop_reason `tool_use`).
+
+### 11.2 Live server after the deploy (2026-12-02 11:05-11:16Z, port 18080)
+Deployed with the T2 `deploy.ps1` (one-shot SYSTEM task, backup `D:\ink4060\backup-deploy-t2-20261202T110527Z\`).
+Only `--model` changed in `run-18080.cmd`. The exes, the flags (`--kv-quant k4v4-g3 --chunk 512 --dspark-kv-window
+8192`) and `INK4060_MULTI_FUSE=0` stay as Step 10. Result: `DEPLOY RESULT: SUCCESS`, post-deploy check OK.
+Read-back: status ok, kv_quant k4v4-g3, prefill_chunk 512, process command line `--model ...dq6-pi.ik4060`,
+max_context_tokens **312,224**. The old dq6 read 312,336 just before the deploy, and T1 read 327,616 after its
+deploy. The pool is sized from the free VRAM at server start, so this value changes with the desktop VRAM use.
+The SSD prompt-cache namespace changed (`c911217b...` to `21bbb656...`), so no KV entry of the base model is reused.
+
+| Live bench (`bench_realistic.py`, greedy) | dq6 (Step 10.6, n=1) | dq6-pi |
+|---|---:|---:|
+| 4-way short, 512 tok: all-4-ways decode tok/s (dashboard median) | 93.9 (95.9) | **92.2** (93.1); repeats 93.0 / 92.0 |
+| 4-way `--long`: all-4-ways tok/s | 75.4 | **78.1** |
+| 1-way, 20 short prompts, per-request median | 50.2 | **50.8** |
+| DSpark accept rate, 4-way short / long | 0.393 / 0.631 | 0.394 / 0.672 |
+| failed requests | 0 | 0 (32 + 8 + 20 ok) |
+| tool call (OpenAI tools, Anthropic tool_use) | | both parse |
+The three 4-way short runs are 0.9-1.9 tok/s (1.0-2.0%) below the single T1 run. The spread of dq6 is not known (one run).
