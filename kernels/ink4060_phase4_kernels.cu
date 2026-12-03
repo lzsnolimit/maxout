@@ -3415,6 +3415,9 @@ __global__ void __launch_bounds__(256) moe_plan_kernel(
         if (e >= 0 && e < E && (m & below) == 0) {
             wc[warp * E + e] += static_cast<uint16_t>(__popc(m));
         }
+        // Order this iteration's wc updates before the next iteration's read-modify-write of the same counter by
+        // another lane (__match_any_sync gives no memory ordering; racecheck reports the hazard without it).
+        __syncwarp();
     }
     __syncthreads();
 
