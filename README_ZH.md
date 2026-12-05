@@ -2,25 +2,25 @@
 
 # ink4060ti
 
-**专为 Windows + 16 GB 甜品卡（RTX 4060 Ti / 5060 Ti）打造的零配置本地 CUDA C++20 推理引擎（26.4B MoE + 视觉 + DSpark）**
+**专为 16 GB 甜品卡（RTX 4060 Ti / 5060 Ti）打造的零配置本地 CUDA C++20 推理引擎（Inkling-2-Mini-Unbound 26.4B MoE + 视觉 + DSpark）**
 
 [![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-0969da?style=flat-square&logo=github)](https://github.com/lzsnolimit/ink4060ti/releases/tag/v1.0.0)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-nv4060ti%2013.7%20GiB-ffcc00?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-已实测通过-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-仅理论支持%20未实测-d97706?style=flat-square&logo=nvidia)](#1-支持设备)
-[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-快速上手)
+[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#8-编译快速上手与-cli-参考)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
-[English](README.md) · [简体中文](README_ZH.md) | [快速上手](#5-快速上手) · [支持设备](#1-支持设备) · [性能实测](#2-性能表现rtx-4060-ti-16-gb) · [量化损失](#3-量化精度与原版损失对比) · [安全防投毒](#4-安全与供应链防投毒)
+[English](README.md) · [简体中文](README_ZH.md) | [支持设备](#1-支持设备) · [性能实测](#2-性能表现rtx-4060-ti-16-gb) · [已知问题](#3-已知问题) · [架构概览](#4-架构概览) · [分支说明](#5-分支布局) · [量化损失](#6-量化精度与原版损失对比) · [安全防投毒](#7-安全与供应链防投毒) · [编译与 CLI](#8-编译快速上手与-cli-参考)
 
 </div>
 
-| `204,560 tok` 纯显存上下文 | `89.1–111.6 tok/s` 4 路并发 Decode | `1,956 → 1,136 tok/s` Prefill | `KLD 0.0216 / 96.9%` 保真度 |
+| `204K–322K+ tok` 纯显存上下文 | `95–175.8 tok/s` 4 路并发 Decode | `1.30×` 299K Prefill 加速 | `KLD 0.0216 / 96.9%` 保真度 |
 | :---: | :---: | :---: | :---: |
-| 默认 `k4v4` 全显存、`0` 专家溢出 | `1~4` 路自适应联合投机批处理 | Prefill 超 Strata `SQ-10` `+25%`~`+67%` | 循环核心层 **100% 无损原生 NVFP4** |
+| 全显存 `k4v4` / `k4v4-g3` 池、`0` 专家溢出 | `1~4` 路自适应联合投机批处理（`perf/integ`、`perf/decfix`） | `cp.async` 分级全局注意力 + LUT MoE Prefill（逐比特一致） | 循环核心层 **100% 无损原生 NVFP4** |
 
 <div align="center">
-  <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI 管理页 — 204,560 tok 纯显存上下文池 & 89.1 tok/s 4 路联合投机解码实测" width="100%" />
+  <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI 管理页 — 全显存上下文池 & 4 路联合投机解码实测" width="100%" />
 </div>
 
 > [!WARNING]
@@ -35,66 +35,126 @@
 | 项目 | 状态 | 说明 |
 | :--- | :---: | :--- |
 | **RTX 4060 Ti 16 GB**（`sm_89`） | ✅ 已实测 | 物理显卡全量跑通（权重+草稿占 `12,553 MiB`，`0` 专家溢出） |
-| **RTX 5060 Ti 16 GB**（`sm_120a`） | 🧪 仅理论支持 | 已编入可执行文件，**尚未在实体 5060 Ti 显卡测试** |
-| **Windows 10 / 11（64 位）** | ✅ 已实测 | 仅需新版 NVIDIA 驱动 — **无需安装 CUDA Toolkit、Python 或 VC++ 运行库** |
-| **单文件自包含模型** | 📦 [`nv4060ti`](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) | `ink4060-12g-tight.ik4060`（`13.735 GiB`，去审查版，内置分词器 + 视觉塔 + DSpark） |
+| **RTX 5060 Ti 16 GB**（`sm_120a`） | 🧪 仅理论支持 | 已编入双架构 fatbin（`89;120a`），**尚未在实体 5060 Ti 显卡测试** |
+| **Windows 10 / 11（64 位）** | ✅ 已实测 | 便携发布包仅需新版 NVIDIA 驱动 — **无需安装 CUDA Toolkit、Python 或 VC++ 运行库** |
+| **Linux x64（CUDA `sm_89`）** | ✅ 编译/开发 | CMake C++20 + CUDA Toolkit（`CMAKE_CUDA_ARCHITECTURES=89`） |
+| **单文件一体化权重** | 📦 [`nv4060ti`](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) | `ink4060-12g-tight.ik4060`（`13.735 GiB`，无审查版，内置分词器 + 视觉 + DSpark） |
 
 ---
 
 ## 2. 性能表现（RTX 4060 Ti 16 GB）
 
-默认黄金配置（Windows 11 WDDM）：`k4v4` 自动吃满显存 + DSpark Block-8 常开 + `0 MiB` 常驻显存视觉 + `显存 ↔ 25% 内存 ↔ 200 GiB SSD` 三级缓存（无固定 `--parallel` 上限）。
+### 2.1 最新内核与多路并发实测（2026-12-05，RTX 4060 Ti）
 
-| 指标 | `ink4060`（默认 `12g-tight + k4v4`） | Strata `SQ-10` (`0.1.67`) | Strata `SQ-15` (`0.1.67`) |
+以下所有内核加速均与参考内核保持**逐比特一致（bit-identical）**（通过 FNV-1a logits/token 哈希及单元测试验证）：
+
+| 测试项目 | 分支 / 测试入口 | 优化前（参考 / 基线） | 优化后 | 加速比 / 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| **分级全局注意力微基准**（`rows=512`，`P=75K / 131K / 299K`） | `perf/prefill` / `perf/integ`（`pf_bench`） | `23.60 / 41.20 / 93.14 ms`（`~20.1 TF`） | **`15.31 / 26.72 / 60.16 ms`**（`30.9–31.3 TF`） | **`1.54×–1.55×`**，逐比特一致（`diff=0`，哈希相同） |
+| **端到端 Prefill（`75K` tokens）** | `perf/prefill2` / `perf/integ`（`--profile-at 75000`） | `60.35 s`（`1,242.7 tok/s`） | **`51.53 s`**（`1,455.5 tok/s`） | **`1.17×`**，logits FNV 逐比特一致（`integ3` 复测：`60.47s → 51.72s`） |
+| **端到端 Prefill（`299K` tokens）** | `perf/prefill2` / `perf/integ`（`--profile-at 299000`） | `403.20 s`（`741.6 tok/s`） | **`310.78 s`**（`962.1 tok/s`） | **`1.30×`**，logits FNV 逐比特一致 |
+| **HTTP 服务 4 路 × `~74.1K`**（总 prompt `296,487 tok`，`k4v4-g3`） | `perf/integ`（`integ3` A/B，`0` 主机 KV 溢出） | Prefill `245.0–245.7 s` · Decode `77.4–77.6 tok/s`（早期基线 `~74.6`） | Prefill **`210.6–210.8 s`** · Decode **`95.2–95.3 tok/s`** | `170.2 → 137.7 ms/轮`，4 路输出 SHA 逐比特一致 |
+| **CLI 联合 4 路 × `74K`**（`--multi-ctx 74000`） | `perf/decfix` p3（`--test-dspark --multi-ctx 74000`） | `105.00 tok/s`（`decfix` p1 CLI；旧版服务 S4 约 `~75 tok/s`） | Prefill **`204.80 s`**（`1,445.3 tok/s`）· Decode **`115.40 tok/s`** | `128.96 ms/轮`，`14.88 tok/轮`，逐比特一致 |
+| **CLI 联合 4 路 × `2K`**（`--multi-ctx 2000`） | `perf/decfix` p3（`INK4060_DECFIX=0` vs 全开） | `149.13 tok/s`（`87.99 ms/轮`） | **`175.83 tok/s`**（`74.62 ms/轮`） | **`1.18×`**（仅开 local-attn 为 `177.04 tok/s`），逐比特一致 |
+
+### 2.2 生产基线对比（v1.0 / `perf/300k-150tps`）
+
+**Windows 11 WDDM** 默认配置：`k4v4` 全显存自适应 + DSpark Block-8 投机解码 + 视觉 `0 MiB` 常驻显存 + `显存 ↔ 25% 内存 ↔ 200 GiB SSD` 三级缓存。
+
+| 指标 | `ink4060`（`12g-tight + k4v4`） | Strata `SQ-10`（`0.1.67`） | Strata `SQ-15`（`0.1.67`） |
 | :--- | :---: | :---: | :---: |
-| **GPU 权重 + 草稿显存** | **`12,553 MiB`**（`0` 溢出） | `13,322 MiB` | 溢出 189 专家（`942 MB` PCIe） |
-| **16 GB 卡最大全显存上下文** | **`201,536–204,560 tok`**（自动、`0` 溢出） | `100K`（需手动设置） | `16K`（更大爆显存） |
+| **显卡权重+草稿占用** | **`12,553 MiB`**（`0` 溢出） | `13,322 MiB` | 溢出 189 个专家（`942 MB` 走 PCIe） |
+| **最大纯显存上下文** | **`201,536–204,560 tok`**（`k4v4-g3` 下 `~322K`，`0` 溢出） | `100K`（需手动 `--ctx-size`） | `16K`（再大即 OOM） |
 | **Prefill（`2K / 16K / 64K / 100K / 150K`）** | **`1,956 / 1,810 / 1,497 / 1,316 / 1,136`** tok/s | `1,563 / 1,378 / 970 / 790 / —` | `962` / OOM |
-| **单流 Decode（DSpark ON）** | `53–68` 短代码 · `46–55`（`16K–64K`） · `28.6`（`150K`） | **`79–95`** 短代码 · `56.8`（`64K`） | `39.5–42.0` tok/s |
-| **1~4 路自适应联合投机 Decode** | **`80–87`（2-Way）· `90–96`（3-Way）· `89–111.6 tok/s`（4-Way）** | 单流或无投机批处理 | — |
-| **前缀复用 & SSD 重启恢复** | **`99%+` 复用 · `4.9s`（`64K`）/ `9.2s`（`150K`）** | 不支持（`reused=0`） | 不支持 |
-| **视觉多模态（截图 / 4K 图）** | **`0 MiB` 常驻显存（热编 `~200 ms`）** | 常驻占显存 | 支持 |
+| **单路 Decode（DSpark 开）** | 短文本 `53–68` · `16K–64K` 跑 `46–55` · `150K` 跑 `28.6` | **短文本 `79–95`** · `64K` 跑 `56.8` | `39.5–42.0` tok/s |
+| **1–4 路自适应联合 Decode** | **2 路 `80–87` · 3 路 `90–96` · 4 路 `89–111.6 tok/s`** | 单路或非投机批处理 | — |
+| **前缀复用与重启秒恢复** | **`99%+` 命中 · `64K` 仅 `4.9s` / `150K` 仅 `9.2s`** | 不支持（`reused=0`） | 不支持 |
+| **多模态识图（截图 / 4K）** | **`0 MiB` 常驻显存（热态 `~200 ms`）** | 常驻显存 | 支持 |
 
-> [!NOTE]
-> **最新核心升级（1~4 路自适应联合投机批处理 + 20.4 万纯显存上下文池）**：
-> - **1~4 路自适应联合投机解码（`N × 4 <= 16` 验证行）**：调度器在 `1`、`2`、`3`、`4` 路并发请求之间零配置无缝切换；草稿阶段（`draft_block_multi`）多流共享 `340 MiB` 输出头与 `3 × 51 MiB` 折叠 Markov Q8 头显存带宽，验证阶段（`verify_block_multi`）将最多 `4 × 4 = 16` 行打包进单个 WDDM CUDA Graph 一次走完 48 个 visit 的 Q6 密集层与 NVFP4/NF3 MoE 专家，在单张 RTX 4060 Ti 16GB 上将总解码吞吐推高至 **`89.1 ~ 111.6 tok/s`**（并在 Dashboard 实时持久化显示总吞吐与单流速度）。
-> - **204,560 Tokens 纯显存动态上下文池（`0` 主机溢出 / `0` Offload）**：通过 `ModelRunner` 与 `DSparkDrafter` 跨阶段生命周期工作区联合体复用（Disjoint Phase Union）、提前释放 `18.6 MiB` 草稿初始化临时权重，以及将草稿器第 1 层全局 KV Cache 升级为 `Q4_0`（`18.0 KiB/block`，总块成本从 `178 KiB` 降至 `162 KiB/block`），将纯显存上下文上限从 `152.9K` 提升至 **`201.5K ~ 204.5K tokens`（`12,596 ~ 12,785 blocks`）**。完整测试见 [`docs/BASELINES.md`](docs/BASELINES.md)。
+完整历史基线见 [`docs/BASELINES.md`](docs/BASELINES.md)。
 
 ---
 
-## 3. 量化精度与原版损失对比
+## 3. 已知问题
 
-衍生自 Apache-2.0 开源去审查模型 [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)。对每次推理执行 `3` 遍的循环核心层（`L6..17`）保持 **100% 无损原生 NVFP4**：
+- **200K 大海捞针（Needle-in-Haystack）在旧版（pre-integ）生产二进制上失败**：2026-12-05 压力测试中（`208,062` token 长上下文与 3 路短请求并发，旧版生产二进制），200K 大海捞针检索**未通过**（`ok=false`，生成 64 tokens 后答案为空，耗时 `278.3 s`）。新内核（`perf/integ`、`perf/decfix` 等）尚未合入生产分支 `perf/300k-150tps`，也尚未在其上重跑 200K 大海捞针测试。
+- **新优化内核尚未合入生产分支**：分级全局 Prefill 注意力、LUT MoE Prefill、快速 `k3v3` 全局 Decode/Verify 注意力及 `decfix` 本地 SWA 流水线内核目前位于各开发分支，尚未合入 `perf/300k-150tps`。
+- **`perf/decfix` p4 队列进行中**：`decfix` p4 后续实验正在排队/运行中。
 
-| 模块 | 量化格式与落位 | 体积 | 相对原版保真度 |
+---
+
+## 4. 架构概览
+
+### 目标模型（Inkling-2-Mini，26.4B MoE）
+详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：
+- **循环核心 Transformer**：`hidden_size = 2304`，`24` 个物理层按 `48` 次虚拟访问（visit）执行（`L0..5` 外层 1 次，`L6..17` 循环核心 × `3` 次并带 rank-64 循环控制器，`L18..23` 外层 1 次），每 6 层一次 `AttnRes`，并包含 `k=4` 的 `ShortConv`。
+- **混合 GQA 注意力**：`24` Query 头 / `8` KV 头（3:1 GQA），`head_dim = 128`，相对位置偏置（`d_rel = 16`, `rel_extent = 1024`），`4` 个全局物理层（`8` 次访问：`[5, 11, 17, 23]`）与 `20` 个本地 SWA-1024 层（`40` 次访问）。
+- **稀疏 MoE**：每层 `128` 专家、`Top-8` 路由、`intermediate_size = 1152`（循环核心采用无损原生 NVFP4，外层采用 `NF3_G32_E4M3`）。
+- **内置 DSpark Block-8 草稿模型（`mtp`）**：`3` 层（`L0/L2` SWA-1024，`L1` 全局 KV）+ rank-256 Markov RNN 头，采样主模型 visits `[5, 23, 41, 48]`。
+- **按需加载视觉编码器**：BF16 视觉权重按需使用（`0 MiB` 常驻显存）。
+
+### 代码结构
+- **`kernels/`** — 自定义 CUDA C++20 内核（`sm_89;120a`，严格 IEEE-754，禁用 `--use_fast_math`）：`ink4060_kernels.cu/.cuh`（核心量化 GEMV/GEMM、分页 KV 与基础算子）、`ink4060_phase4_kernels.cu`（`cp.async` 分级全局 `k3v3` Prefill 注意力、查表解码 NVFP4/NF3 MoE Prefill、共享内存分级 Q6 `m16` 稠密线性层、逐比特一致快速全局 `k3v3` Decode/Verify 注意力，以及 `perf/decfix` 上的本地 SWA Verify 流水线）、`ink4060_dspark_kernels.cu`、`ink4060_vision_kernels.cu`、`probe_sm89.cu`。
+- **`src/engine/`** — 推理运行时：`ModelRunner`（48-visit 执行、WDDM CUDA Graph 捕获/回放、L2 驻留固定、1–4 路联合 `verify_block_multi`）、`DSparkDrafter`（`draft_block_multi` / `speculative_step_multi`）、`CudaGraphCache`、`VisionEncoder`、`RoundProfiler`。
+- **`src/cache/`** — 三级 KV 与前缀缓存：`DynamicKvPool`（支持 `k8v4` / `k4v4` / `k4v4-g3` / `k8v4-g3` 分页显存及可选 GPU 映射锁页内存）、`PrefixCache`、`SsdCacheStore`、`cuda_backend.cu`。
+- **`src/format/` & `src/tokenizer/`** — 严格防尾追载荷的 `.ik4060` 加载器（`ik4060_loader.cpp`）与纯 C++20 BPE 分词器/硬编码对话模板（`bpe_tokenizer.cpp`）。
+- **`src/server/`** — 兼容 OpenAI 与 Anthropic 协议的 HTTP/SSE 服务（含内置 Web 管理页 `web_ui.hpp` 与请求日志）。
+- **`tools/`** — 可执行程序：`ink4060_cli`、`ink4060_server`、`quantize_ik4060`。
+
+---
+
+## 5. 分支布局
+
+| 分支 | 定位 / 内容 |
+| :--- | :--- |
+| **`perf/300k-150tps`** | **生产分支**（当前线上部署基线，新内核分支尚未合入）。 |
+| **`perf/integ`** | **主集成分支** — 集成 `perf/prefill` + `perf/longctx` 注意力 + warp barrier（`__syncwarp`）修复 + Prefill/快速注意力启动计数器 + CLI A/B 诊断（`--profile-at`、`--multi-ctx`、token 哈希）。 |
+| **`perf/decfix`** | **Decode 优化与多路分支** — 逐比特一致的本地 SWA Verify 流水线内核（`INK4060_DECFIX`）、`tests/test_decfix_round.cu` 及扩展后的 `MultiProf` 4 路分项耗时分析（p4 进行中）。 |
+| **`perf/prefill`** | `cp.async` 分级全局 `k3v3` Prefill 注意力、查表解码 NVFP4/NF3 MoE Prefill 与 `--profile-at` CLI 诊断。 |
+| **`perf/longctx`** | 逐比特一致的快速全局 `k3v3` Decode / Verify 注意力内核及 CLI 诊断（`--profile-at`、`[CTX-HASH]`）。 |
+| **`perf/attn2`** | 实验性每 dot warp 处理 4 query 行的分级全局 Verify 注意力内核及精确按行启动配置（`NT=128..384`）。 |
+| **`perf/prefill2`** | 查表解码 NVFP4/NF3 MoE Prefill 的转置尾块优化（`1..8` 余行，`INK4060_MOE_PF_TR`）。 |
+| **`perf/dense-q6-smem`** | 共享内存分级 Q6 `m16` 稠密线性层与 `q/k/v/rel/gate` 分组启动。 |
+| **`perf/moe-m16-cfg`** | `m16` Verify MoE 内核的按形状 UF/NT 默认配置。 |
+| **`perf/s3-verify`** | Scratch 保护检查、Verify Graph 回放对比及多路诊断开关。 |
+| **`t2/pi-adapter`** | Step 11 / 11.1（T2）pi-adapted LoRA 权重评估与 `moe_plan_kernel` `__syncwarp` 修复。 |
+
+---
+
+## 6. 量化精度与原版损失对比
+
+衍生自 [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)（Apache-2.0，无审查/去拒绝版）。推理中反复执行 3 遍的核心循环层（`L6..17`）**100% 保持原版原生 NVFP4 无损**：
+
+| 模块 | 量化格式与位置 | 体积 | 相对原版保真度 |
 | :--- | :--- | :---: | :--- |
-| **Loop-Core 循环核心（`L6..17`，`3×/token`）** | **100% 无损原生 NVFP4**（显存） | `6.407 GiB` | **`SQNR = ∞ dB` · `cos = 1.000000`** |
-| **外层专家（`L0..5, L18..23`，`1×/token`）** | `NF3_G32_E4M3` 3.25 bpw（显存） | `4.627 GiB` | `SQNR ≈ 15.8 dB` · `cos ≈ 0.987` |
-| **密集注意力 + 输出头（Unembed）** | `Q6_G32`（显存） | `0.836 GiB` | `SQNR ≈ 33.0 dB` · `cos = 0.9997` |
+| **循环核心 MoE（`L6..17`，`3×/token`）** | **原生无损 NVFP4**（显存） | `6.407 GiB` | **`SQNR = ∞ dB` · `cos = 1.000000`** |
+| **外围层 MoE（`L0..5, L18..23`，`1×/token`）** | `NF3_G32_E4M3` 3.25 bpw（显存） | `4.627 GiB` | `SQNR ≈ 15.8 dB` · `cos ≈ 0.987` |
+| **稠密注意力 + 输出头** | `Q6_G32`（显存） | `0.836 GiB` | `SQNR ≈ 33.0 dB` · `cos = 0.9997` |
 | **DSpark Block-8 草稿模型（`mtp`）** | `Q8_G32`（显存） | `0.315 GiB` | `SQNR = 45.8 dB` · `cos = 0.99999` |
-| **词表 + 视觉塔 + 控制/Norm** | **100% 无损 BF16/FP32**（内存/按需） | `1.525 GiB` | **无损** |
+| **词表嵌入 + 视觉编码器 + 控制/归一化** | **无损 BF16/FP32**（内存 / 按需） | `1.525 GiB` | **完全无损** |
 
-| 整模型对比全无损原版（`sq15-lossless`，420-tok 代码/数学/英文） | 上下文池 | KLD ↓ | Top-1 一致率 ↑ | Top-5 ↑ | 150K 大海捞针 |
+| 对比原生无损基线（`sq15-lossless`，420-tok 混合评测集） | 上下文池 | KLD ↓ | Top-1 ↑ | Top-5 ↑ | 150K 大海捞针 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`ink4060` 默认（`12g-tight + k4v4`）** | **`156,576 tok`** | **`0.0216`** | **`96.90%`** | **`100.00%`** | `EXACT PASS` |
 | **`ink4060` 高精度 KV（`--kv-quant k8v4`）** | `113,584 tok` | **`0.0138`** | **`97.38%`** | **`100.00%`** | `EXACT PASS` |
-| *对比参考：Strata `SQ-10` / `SQ-15`* | `100K` / `16K` | `0.0720` / `0.0107` | `92.35%` / `96.68%` | — | — |
+| *参考：Strata `SQ-10` / `SQ-15`* | `100K` / `16K` | `0.0720` / `0.0107` | `92.35%` / `96.68%` | — | — |
 
 ---
 
-## 4. 安全与供应链防投毒
+## 7. 安全与供应链防投毒
 
-针对近期流行的 GGUF 供应链木马（文件末尾塞入远控木马 + 篡改 `chat_template` 诱导 Coding Agent 执行恶意命令）做了架构级与代码级防御：
+针对 GGUF 生态出现的供应链攻击（文件末尾追加恶意载荷、以及在 `chat_template` 中注入恶意 Jinja2 提示词劫持 AI 编程助手）：
 
-- **无 `chat_template` / 无 Jinja2 解释器**：`.ik4060` 仅内嵌数值权重、`config.json` 与 BPE 词表（`tokenizer.json`），对话模板硬编码在纯 C++（[`bpe_tokenizer.cpp`](src/tokenizer/bpe_tokenizer.cpp)）中，权重文件无法注入任何指令或命令。
-- **严格防尾随夹带与越界校验**：[`ik4060_loader.cpp`](src/format/ik4060_loader.cpp) 在加载阶段强制校验所有段无重叠、无未映射空洞（`>= 64 B`），并**直接拒绝任何 EOF 尾随多余字节**，彻底堵死“文件末尾偷藏木马”的攻击面。
-- **零 Pickle / 零 Python**：纯 C++ 直接从原版 `safetensors` 转换量化，从不加载 `edit.pt` 或任何外部 Python 脚本。
-- **完整 SHA-256 强校验**：[`start.bat`](start.bat) 下载后会自动校验 `ink4060-12g-tight.ik4060` 的完整 SHA-256（`702296d234255fdcc64f8439d806037c683a3d69be1fb1479e94f91e6faca6ac`），不一致直接拒绝启动。
+- **无 `chat_template` / 无 Jinja2 引擎**：`.ik4060` 仅保存张量、纯数值 `config.json` 与 BPE 词表；对话模板硬编码在纯 C++ 代码中（[`bpe_tokenizer.cpp`](src/tokenizer/bpe_tokenizer.cpp)），权重文件无法注入任何模板逻辑或命令。
+- **严格防尾追载荷校验**：[`ik4060_loader.cpp`](src/format/ik4060_loader.cpp) 在加载时检查全部二进制区间，发现重叠、未映射空洞（`>= 64 B`）、越界或**文件末尾存在任何多余字节**即拒绝加载。
+- **零 Pickle / 零 Python**：量化转换器由纯 C++ 从 `safetensors` 直接转换，绝不加载 `edit.pt` 或 Python 脚本。
+- **SHA-256 强校验**：[`start.bat`](start.bat) 下载后会自动校验 `ink4060-12g-tight.ik4060` 的完整 SHA-256（`702296d234255fdcc64f8439d806037c683a3d69be1fb1479e94f91e6faca6ac`）。
 
 ---
 
-## 5. 快速上手
+## 8. 编译、快速上手与 CLI 参考
 
+### 快速上手（Windows 便携包）
 1. 从 [Releases](https://github.com/lzsnolimit/ink4060ti/releases) 下载 **`ink4060-v1.0.0-win-x64.zip`**（`~5.6 MiB`）。
 2. 解压到剩余空间 `≥ 30 GB` 的 SSD 目录（如 `D:\ink4060\`）。
 3. 双击 **`start.bat`**：自动测速选最快镜像（[HuggingFace](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) / `hf-mirror.com`）断点续传并校验 SHA-256，启动后自动打开管理页 **`http://127.0.0.1:18088/`**。
@@ -114,16 +174,41 @@
 
 </details>
 
-<details>
-<summary><b>从源码编译便携包（Windows）</b></summary>
+### 从源码编译（CMake + CUDA `sm_89`）
+需要 CMake ≥ 3.24、C++20 编译器（MSVC / GCC）和 CUDA Toolkit（`CMAKE_CUDA_ARCHITECTURES` 默认 `89;120a`，仅编 RTX 4060 Ti 可传 `89`）：
 
-```powershell
-.\scripts\build_win.ps1
-ctest --test-dir build --output-on-failure
-.\scripts\package_release_win.ps1 -Version v1.0.0
-```
+- **Windows（Visual Studio / 便携包）**：
+  ```powershell
+  .\scripts\build_win.ps1
+  ctest --test-dir build --output-on-failure
+  .\scripts\package_release_win.ps1 -Version v1.0.0
+  ```
+- **Linux / 通用 CMake（`sm_89`）**：
+  ```bash
+  cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+  cmake --build build -j
+  ctest --test-dir build --output-on-failure
+  ```
+  主要产物：`ink4060_server`、`ink4060_cli`、`ink4060_quantize`、`ink4060_probe` 及全套 CTest 单元测试（`perf/decfix` 分支额外包含 `ink4060_test_decfix`）。
 
-</details>
+### CLI 常用与诊断参数（`ink4060_cli`）
+详见 [`tools/ink4060_cli.cpp`](tools/ink4060_cli.cpp)：
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--model <path.ik4060>` | 指定模型权重路径（默认使用内嵌分词器，可用 `--tokenizer` 覆盖）。 |
+| `--kv-quant <mode>` | KV 缓存量化：`k8v4`、`k4v4`、`k4v4-g3` 或 `k8v4-g3`（`-g3` 启用 3-bit 全局 KV）。 |
+| `--max-total-ctx N` / `--kv-mib M` | KV 池容量（`0` 为自动显存 sizing）；可选 `--host-kv-mib`、`--ram-cache-mib`、`--ssd-cache-dir`、`--ssd-cache-gb`。 |
+| `--chunk B` | Prefill 分块大小（默认 `512`）；`--no-graph` / `--no-l2-pin` 关闭 CUDA Graph / L2 固定。 |
+| `--dspark` / `--test-dspark` | 启用 DSpark Block-8 投机解码 / 运行 DSpark 一致性与速度门禁测试。 |
+| `--profile-at N` | Prefill `N` 个合成 token，输出 `[HASH]`（耗时与最后一行原始 logits 的 FNV-1a 哈希），随后在位置 `N` 执行 `ModelRunner::profile_forward`（分项统计 `chunk` 行 Prefill 与 `1` 行 Decode，区分 local/global KV+Attn），最后贪心解码 32 个 token 并输出 `[HASH]` 与 `[LAUNCH-COUNT]`。 |
+| `--multi-ctx N` | 配合 `--test-dspark` 使用：固定调度 4 路联合长上下文基准测试——4 路依次 Prefill 至 `N` token（`--ctx-file` 足够长时切 4 段窗口，否则使用相移合成文本）并注入 DSpark context taps，随后同步执行 4 路 `speculative_step_multi` 轮次直到首路达到 `--ctx-gen` 或 EOS，输出每路 `[MULTI-CTX-HASH]` 与 `[LAUNCH-COUNT]`。 |
+| `--ctx-file <path>` / `--ctx-gen N` | `--multi-ctx` / `--ctx-only` 使用的语料文件与目标生成长度。 |
+| `--test-needle N` | 在上下文长度 `N` 下运行大海捞针与前缀/SSD 缓存一致性测试。 |
+| `--eval-kld-dump` / `--eval-kld-ref` | 导出或对比逐 token 对数概率（支持 `--kld-corpus`、`--kld-prefix`、`--kld-tokens`、`--kld-chunk-rows R`）。 |
+| `--round-profile` | 输出每轮 DSpark 分段耗时。 |
+
+内核 A/B 环境变量：`INK4060_PREFILL_REFERENCE=1`（强制使用参考 Prefill 内核）、`INK4060_ATTN_FAST=0`（关闭快速全局 `k3v3` Decode/Verify 内核）、`INK4060_DISABLE_SM120_FP4=1`（禁用 SM120 FP4 路径）；特性分支另支持 `INK4060_DECFIX=<mask>`（`perf/decfix`）与 `INK4060_MOE_PF_TR=<mask>`（`perf/prefill2`）。
 
 ---
 
