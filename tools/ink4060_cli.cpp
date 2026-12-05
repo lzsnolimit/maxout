@@ -1,17 +1,15 @@
-#include "cache/cuda_backend.hpp"
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "cache/ssd_cache.hpp"
 #include "core/config.hpp"
 #include "engine/dspark.hpp"
+#include "engine/ink4060_ops.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/round_profile.hpp"
 #include "engine/vision.hpp"
 #include "format/ik4060_loader.hpp"
 #include "server/http_server.hpp"
 #include "tokenizer/bpe_tokenizer.hpp"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -33,11 +31,11 @@ namespace {
 
 void query_vram_mib(double& used_mib, double& total_mib, double& free_mib) {
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    if (ops::query_device_memory(free_b, total_b)) {
         constexpr double MiB = 1024.0 * 1024.0;
         total_mib = total_b / MiB;
         free_mib = free_b / MiB;
-        used_mib = (total_b - free_b) / MiB;
+        used_mib = (total_b >= free_b ? (total_b - free_b) : 0ULL) / MiB;
     } else {
         used_mib = total_mib = free_mib = 0.0;
     }
@@ -832,7 +830,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
         auto tp0 = std::chrono::steady_clock::now();
         bool pre_ok = false;
         if (use_dspark) {
-            auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+            auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                 const bool is_last = (pos0 + cnt == ctx);
                 return drafter->ingest_context_taps(dseq, d_taps, pos0, cnt, is_last, cerr);
             };
@@ -1011,7 +1009,7 @@ int run_needle_and_cache_exactness(ModelRunner& runner, DynamicKvPool& pool, Pre
     auto t0 = std::chrono::steady_clock::now();
     bool pre1_ok = false;
     if (use_dspark) {
-        auto tap_cb1 = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+        auto tap_cb1 = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
             const bool is_last = (pos0 + cnt == ckpt_pos);
             return drafter->ingest_context_taps(d_cold, d_taps, pos0, cnt, is_last, cerr, is_last);
         };
@@ -1046,7 +1044,7 @@ int run_needle_and_cache_exactness(ModelRunner& runner, DynamicKvPool& pool, Pre
     std::vector<float> cold_logits;
     bool pre2_ok = false;
     if (use_dspark) {
-        auto tap_cb2 = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+        auto tap_cb2 = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
             const bool is_last = (pos0 + cnt == N);
             return drafter->ingest_context_taps(d_cold, d_taps, pos0, cnt, is_last, cerr, is_last);
         };
@@ -1419,11 +1417,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    auto cuda_be = std::make_shared<CudaMemoryBackend>();
+    auto cuda_be = ops::create_default_memory_backend();
     size_t max_gpu_weight_bytes = max_gpu_weights_mib * 1024ULL * 1024ULL;
     if (max_gpu_weight_bytes == 0) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        if (cuda_be->query_device_memory(free_b, total_b)) {
             const size_t min_reserve = (headroom_mib + 512ULL) * 1024ULL * 1024ULL;
             if (free_b > min_reserve) max_gpu_weight_bytes = free_b - min_reserve;
         }
@@ -1590,7 +1588,7 @@ int main(int argc, char** argv) {
             drafter->reset_seq(dseq, 0);
             int32_t nt_p = -1, nt_s = -1;
             runner.prefill(s_p, w_ids.data(), 1020, true, &nt_p, nullptr, &err);
-            auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+            auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                 return drafter->ingest_context_taps(dseq, d_taps, pos0, cnt, pos0 + cnt == 1020, cerr);
             };
             runner.prefill_with_taps(s_s, w_ids.data(), 1020, true, tap_cb, &nt_s, nullptr, &err);
@@ -1673,7 +1671,7 @@ int main(int argc, char** argv) {
                 DSparkSeqState dseq{};
                 drafter->reset_seq(dseq, 0);
                 int32_t anchor = -1;
-                auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+                auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                     const bool is_last = (pos0 + cnt == static_cast<int>(pids.size()));
                     return drafter->ingest_context_taps(dseq, d_taps, pos0, cnt, is_last, cerr);
                 };
@@ -1842,7 +1840,7 @@ int main(int argc, char** argv) {
                     pids[s] = tok.encode(pstr, true);
                     seqs[s].virtual_slot_id = pool.acquire_virtual_slot();
                     drafter->reset_seq(dseqs[s], 0);
-                    auto tap_s = [&, s](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+                    auto tap_s = [&, s](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                         return drafter->ingest_context_taps(dseqs[s], d_taps, pos0, cnt,
                                                             pos0 + cnt == static_cast<int>(pids[s].size()), cerr);
                     };
@@ -2028,7 +2026,7 @@ int main(int argc, char** argv) {
                         pids[s] = tok.encode(pstr, true);
                         seqs[s].virtual_slot_id = pool.acquire_virtual_slot();
                         drafter->reset_seq(dseqs[s], 0);
-                        auto tap_s = [&, s](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+                        auto tap_s = [&, s](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                             return drafter->ingest_context_taps(dseqs[s], d_taps, pos0, cnt,
                                                                 pos0 + cnt == static_cast<int>(pids[s].size()), cerr);
                         };
@@ -2308,7 +2306,7 @@ int main(int argc, char** argv) {
     if (prompt_aligned >= kKvBlockTokens && prompt_aligned < total_p && prefill_cursor < prompt_aligned) {
         const int part1 = prompt_aligned - prefill_cursor;
         if (run_dspark) {
-            auto tap_cb1 = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+            auto tap_cb1 = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                 const bool is_last = (pos0 + cnt == prompt_aligned);
                 return drafter->ingest_context_taps(dseq, d_taps, pos0, cnt, is_last, cerr);
             };
@@ -2337,7 +2335,7 @@ int main(int argc, char** argv) {
     if (pre_ok) {
         const int rem_p = total_p - prefill_cursor;
         if (run_dspark) {
-            auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+            auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                 const bool is_last = (pos0 + cnt == total_p);
                 return drafter->ingest_context_taps(dseq, d_taps, pos0, cnt, is_last, cerr);
             };

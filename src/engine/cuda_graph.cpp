@@ -1,5 +1,7 @@
 #include "engine/cuda_graph.hpp"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -20,7 +22,8 @@ double DecodeCudaGraph::total_capture_ms() {
     return static_cast<double>(g_graph_capture_us.load(std::memory_order_relaxed)) / 1000.0;
 }
 
-bool L2PersistController::apply(cudaStream_t stream, void* base_ptr, size_t bytes, bool enable, std::string* err) {
+bool L2PersistController::apply(DeviceStreamHandle stream_h, void* base_ptr, size_t bytes, bool enable, std::string* err) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_h);
     int dev = 0;
     cudaError_t ce = cudaGetDevice(&dev);
     if (ce != cudaSuccess) {
@@ -155,18 +158,19 @@ DecodeCudaGraph::~DecodeCudaGraph() { reset(); }
 
 void DecodeCudaGraph::reset() {
     if (exec_) {
-        cudaGraphExecDestroy(exec_);
+        cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec_));
         exec_ = nullptr;
     }
     if (graph_) {
-        cudaGraphDestroy(graph_);
+        cudaGraphDestroy(reinterpret_cast<cudaGraph_t>(graph_));
         graph_ = nullptr;
     }
     captured_slot_id_ = -1;
     num_nodes_ = 0;
 }
 
-bool DecodeCudaGraph::begin_capture(cudaStream_t stream, std::string* err) {
+bool DecodeCudaGraph::begin_capture(DeviceStreamHandle stream_h, std::string* err) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_h);
     reset();
     capture_t0_ = std::chrono::steady_clock::now();
     cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
@@ -177,24 +181,29 @@ bool DecodeCudaGraph::begin_capture(cudaStream_t stream, std::string* err) {
     return true;
 }
 
-bool DecodeCudaGraph::end_capture(cudaStream_t stream, int slot_id, std::string* err) {
-    cudaError_t ce = cudaStreamEndCapture(stream, &graph_);
-    if (ce != cudaSuccess || !graph_) {
+bool DecodeCudaGraph::end_capture(DeviceStreamHandle stream_h, int slot_id, std::string* err) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_h);
+    cudaGraph_t g = nullptr;
+    cudaError_t ce = cudaStreamEndCapture(stream, &g);
+    if (ce != cudaSuccess || !g) {
         if (err) *err = std::string("cudaStreamEndCapture failed: ") + cudaGetErrorString(ce);
         reset();
         return false;
     }
+    graph_ = g;
     size_t n = 0;
-    if (cudaGraphGetNodes(graph_, nullptr, &n) == cudaSuccess) {
+    if (cudaGraphGetNodes(g, nullptr, &n) == cudaSuccess) {
         num_nodes_ = n;
     }
-    audit_graph(graph_, slot_id);
-    ce = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
-    if (ce != cudaSuccess || !exec_) {
+    audit_graph(g, slot_id);
+    cudaGraphExec_t ex = nullptr;
+    ce = cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
+    if (ce != cudaSuccess || !ex) {
         if (err) *err = std::string("cudaGraphInstantiate failed: ") + cudaGetErrorString(ce);
         reset();
         return false;
     }
+    exec_ = ex;
     captured_slot_id_ = slot_id;
     g_graph_captures.fetch_add(1, std::memory_order_relaxed);
     g_graph_capture_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -203,12 +212,13 @@ bool DecodeCudaGraph::end_capture(cudaStream_t stream, int slot_id, std::string*
     return true;
 }
 
-bool DecodeCudaGraph::launch(cudaStream_t stream, std::string* err) const {
+bool DecodeCudaGraph::launch(DeviceStreamHandle stream_h, std::string* err) const {
     if (!exec_) {
         if (err) *err = "DecodeCudaGraph::launch called before capture";
         return false;
     }
-    cudaError_t ce = cudaGraphLaunch(exec_, stream);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_h);
+    cudaError_t ce = cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(exec_), stream);
     if (ce != cudaSuccess) {
         if (err) *err = std::string("cudaGraphLaunch failed: ") + cudaGetErrorString(ce);
         return false;

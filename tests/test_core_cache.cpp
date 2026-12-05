@@ -1643,7 +1643,7 @@ static int test_app_settings_max_active_requests_roundtrip() {
     CHECK(loaded.max_active_requests == 1);
     std::remove(p1.c_str());
 
-    // Omitting max_active_requests defaults to 0 (dynamic pool)
+    // Omitting max_active_requests retains AppSettings default (4 for 4-way joint speculative batching)
     const std::string p2 = "test_settings_legacy.json";
     {
         FILE* fp = std::fopen(p2.c_str(), "wb");
@@ -1655,10 +1655,10 @@ static int test_app_settings_max_active_requests_roundtrip() {
     AppSettings legacy{};
     CHECK(load_app_settings_file(p2, legacy, &err));
     CHECK(legacy.port == 18088);
-    CHECK(legacy.max_active_requests == 0);
+    CHECK(legacy.max_active_requests == 4);
     std::remove(p2.c_str());
 
-    std::printf("[PASS] test_app_settings_max_active_requests_roundtrip (cap=1 and legacy default=0 OK)\n");
+    std::printf("[PASS] test_app_settings_max_active_requests_roundtrip (cap=1 and legacy default=4 OK)\n");
     return 0;
 }
 

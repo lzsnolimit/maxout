@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cache/cuda_backend.hpp"
+#include "engine/ink4060_ops.hpp"
 #include "cache/ssd_cache.hpp"
 #include "core/config.hpp"
 #include "engine/cuda_graph.hpp"
@@ -92,7 +92,7 @@ public:
     // Bind mtp.* weights, fold hidden_out into target unembed (Q8_G32), split rnn_proj,
     // and allocate dynamic Layer-1 global KV pool + resident local SWA-1024 ring slots.
     bool init(const Ik4060ModelWeights& weights,
-              std::shared_ptr<CudaMemoryBackend> cuda_backend,
+              std::shared_ptr<MemoryBackend> cuda_backend,
               int max_total_context_tokens,
               int max_prefill_chunk,
               int resident_local_slots = 2,
@@ -148,7 +148,7 @@ public:
     // at absolute positions [pos0 .. pos0 + count - 1], storing context K/V into draft layers 0..2
     // and updating `dseq.f_rnn_bf16` from the final tap.
     bool ingest_context_taps(DSparkSeqState& dseq,
-                             const __nv_bfloat16* d_taps_bf16,
+                             const bf16_t* d_taps_bf16,
                              int pos0,
                              int count,
                              bool update_f_rnn,
@@ -243,23 +243,23 @@ private:
     static constexpr int kDraftBatchStreams = 4;
     static bool draft_batch_layers();
     void enqueue_multi_layers_batched(int num_streams, bool use_meta,
-                                      __nv_bfloat16* const* local_rings, const int* pos_starts,
+                                      bf16_t* const* local_rings, const int* pos_starts,
                                       const int* eff_ns, const int* row_offs,
                                       DSparkSeqState* const* dseqs);
-    void launch_linear(const __nv_bfloat16* x, const LoadedTensor* w,
-                       __nv_bfloat16* out_bf16, float* out_fp32,
+    void launch_linear(const bf16_t* x, const LoadedTensor* w,
+                       bf16_t* out_bf16, float* out_fp32,
                        int rows, int N, int K) const;
 
     bool ensure_global_blocks(DSparkSeqState& dseq, int rel_tokens);
-    __nv_bfloat16* pin_local_ring(DSparkSeqState& dseq);
+    bf16_t* pin_local_ring(DSparkSeqState& dseq);
     void upload_block_table(const DSparkSeqState& dseq);
 
     bool ready_ = false;
     const Ik4060ModelWeights* weights_ = nullptr;
-    std::shared_ptr<CudaMemoryBackend> cuda_backend_;
+    std::shared_ptr<MemoryBackend> cuda_backend_;
     InklingConfig cfg_;
     MtpConfig mtp_;
-    cudaStream_t stream_ = nullptr;
+    DeviceStreamHandle stream_ = nullptr;
     size_t total_vram_bytes_ = 0;
     int max_prefill_chunk_ = 256;
     int max_blocks_ = 0;
@@ -287,10 +287,10 @@ private:
     // Derived weights on GPU
     float* d_fuse_alpha_ = nullptr;         // [4, 4] FP32
     int8_t* d_fold_q8_codes_ = nullptr;     // [VOCAB, rank]
-    __half* d_fold_q8_sc_ = nullptr;        // [VOCAB, rank/32]
+    fp16_t* d_fold_q8_sc_ = nullptr;        // [VOCAB, rank/32]
     float* d_fold_bias_ = nullptr;          // [VOCAB] FP32
-    __nv_bfloat16* d_rnn_w_state_ = nullptr;// [3*rank, 2*rank] BF16
-    __nv_bfloat16* d_rnn_w_ctx_ = nullptr;  // [3*rank, 2*C] BF16
+    bf16_t* d_rnn_w_state_ = nullptr;// [3*rank, 2*rank] BF16
+    bf16_t* d_rnn_w_ctx_ = nullptr;  // [3*rank, 2*C] BF16
 
     // Dynamic Global KV Pool for Layer 1 (paged 16-token Q8_0 blocks)
     uint8_t* d_global_kv_slab_ = nullptr;
@@ -299,58 +299,58 @@ private:
 
     // Resident Local SWA-1024 Ring slots for Layers 0 & 2 (multiplexed across arbitrary sequences)
     size_t local_ring_bytes_ = 0;
-    std::vector<__nv_bfloat16*> resident_local_rings_;
+    std::vector<bf16_t*> resident_local_rings_;
     std::vector<DSparkSeqState*> resident_owners_;
     uint64_t lru_clock_ = 0;
 
     // Scratch slab & views
     uint8_t* scratch_slab_ = nullptr;
     size_t scratch_bytes_ = 0;
-    __nv_bfloat16* d_ctx_norm_ = nullptr;           // [max_chunk, C]
-    __nv_bfloat16* d_k_ctx_ = nullptr;              // [max_chunk, KV]
-    __nv_bfloat16* d_v_ctx_ = nullptr;              // [max_chunk, KV]
-    __nv_bfloat16* d_f_rnn_ = nullptr;              // alias for d_f_rnn_multi_[0]
-    __nv_bfloat16* d_f_rnn_multi_[4] = {};          // [4][C]
-    __nv_bfloat16* d_anchor_raw_ = nullptr;         // alias for d_anchor_raw_multi_[0]
-    __nv_bfloat16* d_anchor_raw_multi_[4] = {};     // [4][C]
-    __nv_bfloat16* d_blk_resid_ = nullptr;          // [8, C]
-    __nv_bfloat16* d_blk_h_ = nullptr;              // [8, C]
-    __nv_bfloat16* d_blk_q_ = nullptr;              // [8, Q]
-    __nv_bfloat16* d_blk_k_ = nullptr;              // [8, KV]
-    __nv_bfloat16* d_blk_v_ = nullptr;              // [8, KV]
-    __nv_bfloat16* d_blk_attn_ = nullptr;           // [8, Q]
-    __nv_bfloat16* d_blk_o_ = nullptr;              // [8, C]
-    __nv_bfloat16* d_blk_gate_ = nullptr;           // [8, IM]
-    __nv_bfloat16* d_blk_up_ = nullptr;             // [8, IM]
-    __nv_bfloat16* d_blk_mlp_mid_ = nullptr;        // [8, IM]
-    __nv_bfloat16* d_blk_mlp_out_ = nullptr;        // [8, C]
+    bf16_t* d_ctx_norm_ = nullptr;           // [max_chunk, C]
+    bf16_t* d_k_ctx_ = nullptr;              // [max_chunk, KV]
+    bf16_t* d_v_ctx_ = nullptr;              // [max_chunk, KV]
+    bf16_t* d_f_rnn_ = nullptr;              // alias for d_f_rnn_multi_[0]
+    bf16_t* d_f_rnn_multi_[4] = {};          // [4][C]
+    bf16_t* d_anchor_raw_ = nullptr;         // alias for d_anchor_raw_multi_[0]
+    bf16_t* d_anchor_raw_multi_[4] = {};     // [4][C]
+    bf16_t* d_blk_resid_ = nullptr;          // [8, C]
+    bf16_t* d_blk_h_ = nullptr;              // [8, C]
+    bf16_t* d_blk_q_ = nullptr;              // [8, Q]
+    bf16_t* d_blk_k_ = nullptr;              // [8, KV]
+    bf16_t* d_blk_v_ = nullptr;              // [8, KV]
+    bf16_t* d_blk_attn_ = nullptr;           // [8, Q]
+    bf16_t* d_blk_o_ = nullptr;              // [8, C]
+    bf16_t* d_blk_gate_ = nullptr;           // [8, IM]
+    bf16_t* d_blk_up_ = nullptr;             // [8, IM]
+    bf16_t* d_blk_mlp_mid_ = nullptr;        // [8, IM]
+    bf16_t* d_blk_mlp_out_ = nullptr;        // [8, C]
     float* d_part_o_ = nullptr;                     // [8 * H * kAttnMaxSplits * 128]
-    float2* d_part_ml_ = nullptr;                   // [8 * H * kAttnMaxSplits]
+    DeviceFloat2* d_part_ml_ = nullptr;                   // [8 * H * kAttnMaxSplits]
     float* d_base_logits_ = nullptr;                // [12, VOCAB]
-    __nv_bfloat16* d_markov_ctx_in_ = nullptr;      // [12, 2*C]
+    bf16_t* d_markov_ctx_in_ = nullptr;      // [12, 2*C]
     float* d_markov_ctx_ = nullptr;                 // [12, 3*r]
-    __nv_bfloat16* d_markov_in_ = nullptr;          // alias for d_markov_in_multi_[0]
-    __nv_bfloat16* d_markov_in_multi_[4] = {};      // [4][2*r] ([state, w1])
+    bf16_t* d_markov_in_ = nullptr;          // alias for d_markov_in_multi_[0]
+    bf16_t* d_markov_in_multi_[4] = {};      // [4][2*r] ([state, w1])
     float* d_markov_raw_ = nullptr;                 // alias for d_markov_raw_multi_[0]
     float* d_markov_raw_multi_[4] = {};             // [4][3*r]
-    __nv_bfloat16* d_markov_latent_ = nullptr;      // alias for d_markov_latent_multi_[0]
-    __nv_bfloat16* d_markov_latent_multi_[4] = {};  // [4][r]
+    bf16_t* d_markov_latent_ = nullptr;      // alias for d_markov_latent_multi_[0]
+    bf16_t* d_markov_latent_multi_[4] = {};  // [4][r]
     float* d_step_bias_ = nullptr;                  // [VOCAB]
     float* d_step_logits_ = nullptr;                // [VOCAB]
     float* d_top1_val_ = nullptr;                   // [1]
     int32_t* d_top1_id_ = nullptr;                  // [1]
     int32_t* d_draft_ids_ = nullptr;                // alias for d_draft_ids_multi_[0]
     int32_t* d_draft_ids_multi_[4] = {};            // [4][8] ([0]=anchor, [1..7]=Markov greedy outputs)
-    DecodeStepMeta* d_step_meta_ = nullptr;         // alias for d_step_meta_multi_[0]
-    DecodeStepMeta* d_step_meta_multi_[4] = {};     // [4][1] (pos=pos_start, seq_len=ctx_start)
+    ops::DecodeStepMeta* d_step_meta_ = nullptr;         // alias for d_step_meta_multi_[0]
+    ops::DecodeStepMeta* d_step_meta_multi_[4] = {};     // [4][1] (pos=pos_start, seq_len=ctx_start)
     int32_t* d_block_table_ = nullptr;              // alias for d_block_table_multi_[0]
     int32_t* d_block_table_multi_[4] = {};          // [4][max_blocks]
 
     // Host-pinned staging
-    __nv_bfloat16* h_anchor_stage_ = nullptr;       // [4 * C]
+    bf16_t* h_anchor_stage_ = nullptr;       // [4 * C]
     int32_t* h_top1_id_stage_ = nullptr;
     int32_t* h_draft_ids_stage_ = nullptr;          // [32]
-    DecodeStepMeta* h_meta_stage_ = nullptr;        // [4]
+    ops::DecodeStepMeta* h_meta_stage_ = nullptr;        // [4]
     int32_t* h_block_table_stage_ = nullptr;        // [4 * max_blocks]
 
     // WDDM CUDA Graph per (resident_local_slot, NS in 1..7) for zero-sync greedy draft_block!

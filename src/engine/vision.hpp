@@ -1,7 +1,8 @@
 #pragma once
 
-#include "cache/cuda_backend.hpp"
+#include "cache/kv_pool.hpp"
 #include "core/config.hpp"
+#include "engine/ink4060_ops.hpp"
 #include "engine/vision_cpu.hpp"
 #include "format/ik4060_loader.hpp"
 
@@ -26,7 +27,7 @@ public:
 
     // Bind model weights metadata & CUDA backend WITHOUT allocating any VRAM or loading vision weights yet!
     bool init(const Ik4060ModelWeights& weights,
-              std::shared_ptr<CudaMemoryBackend> cuda_backend,
+              std::shared_ptr<MemoryBackend> backend,
               std::string* err = nullptr);
 
     bool is_available() const { return weights_ != nullptr && weights_->has_vision() && vcfg_.enabled; }
@@ -80,7 +81,7 @@ private:
     const LoadedTensor* req_tensor(const std::string& name, std::string* err) const;
 
     const Ik4060ModelWeights* weights_ = nullptr;
-    std::shared_ptr<CudaMemoryBackend> cuda_backend_;
+    std::shared_ptr<MemoryBackend> cuda_backend_;
     VisionConfig vcfg_{};
     bool loaded_ = false;
 

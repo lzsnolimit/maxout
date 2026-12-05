@@ -27,6 +27,10 @@ public:
     void zero_vram(void* ptr, size_t bytes) override;
 
     void sync() override;
+    bool query_device_memory(size_t& free_bytes, size_t& total_bytes) const override;
+    std::string device_name() const override;
+    bool is_unified_memory() const override { return false; }
+    DeviceStreamHandle compute_stream() const override { return reinterpret_cast<DeviceStreamHandle>(stream_); }
     cudaStream_t stream() const { return stream_; }
 
 private:

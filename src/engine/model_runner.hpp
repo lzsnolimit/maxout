@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cache/cuda_backend.hpp"
+#include "engine/ink4060_ops.hpp"
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "core/config.hpp"
@@ -9,7 +9,6 @@
 #include "engine/round_profile.hpp"
 #include "engine/vision.hpp"
 #include "format/ik4060_loader.hpp"
-#include "kernels/ink4060_kernels.cuh"
 
 #include <array>
 #include <cstddef>
@@ -98,11 +97,11 @@ struct MultiProf {
                  kPreMlp, kRouter, kMoe, kCombine, kStreamMlpSconv, kFinal, kMoeNf3, kNumClasses };
     static constexpr int kMaxMarks = 4096;
     static MultiProf* from_env();
-    void begin(cudaStream_t stream);
-    void mark(int cls, cudaStream_t stream);
-    void end_round(cudaStream_t stream);
+    void begin(DeviceStreamHandle stream);
+    void mark(int cls, DeviceStreamHandle stream);
+    void end_round(DeviceStreamHandle stream);
     void print() const;
-    std::vector<cudaEvent_t> events_;
+    std::vector<DeviceEventHandle> events_;
     int cls_[kMaxMarks] = {};
     int n_ = 0;
     int rounds_ = 0;
@@ -114,7 +113,7 @@ struct MultiProf {
     int item_fmt_[64] = {};             // 0 = NVFP4, 1 = NF3
     int n_items_ = 0;
     double moe_bytes_[2] = {};
-    void note_items(int fmt, const int32_t* d_item_count, cudaStream_t stream);
+    void note_items(int fmt, const int32_t* d_item_count, DeviceStreamHandle stream);
 };
 
 // INK4060_HASH_TRACE diagnostic: write a run marker record into the hash trace file (no-op when off).
@@ -131,7 +130,7 @@ public:
     // Bind loaded .ik4060 weights + DynamicKvPool + CUDA stream and allocate scratch workspaces.
     bool init(const Ik4060ModelWeights& weights,
               DynamicKvPool& kv_pool,
-              std::shared_ptr<CudaMemoryBackend> cuda_backend,
+              std::shared_ptr<MemoryBackend> cuda_backend,
               const RunnerConfig& rcfg,
               std::string* err = nullptr);
 
@@ -148,7 +147,7 @@ public:
     size_t graph_num_nodes() const;
     size_t verify_graph_num_nodes(int count = 5) const;
     void set_prefix_cache(PrefixCache* pc) { prefix_cache_ = pc; }
-    cudaStream_t stream() const { return stream_; }
+    DeviceStreamHandle stream() const { return stream_; }
 
     // Prefill `tokens[0..tokens.size()-1]` starting at `seq.num_tokens`.
     // Advances `seq.num_tokens` and `slot->current_pos`.
@@ -165,7 +164,7 @@ public:
                  const std::vector<ImageEmbedSpan>* image_embeds = nullptr);
 
     // Prefill with per-chunk DSpark tap callback: cb(d_taps_bf16 [chunk, 4, C], pos0, chunk).
-    using TapChunkCallback = std::function<bool(const __nv_bfloat16*, int, int, std::string*)>;
+    using TapChunkCallback = std::function<bool(const bf16_t*, int, int, std::string*)>;
     bool prefill_with_taps(SequenceKvState& seq,
                            const int32_t* tokens,
                            int num_tokens,
@@ -234,7 +233,7 @@ public:
                             int num_streams,
                             std::string* err = nullptr);
 
-    const __nv_bfloat16* d_tap_buf() const { return d_tap_buf_; }
+    const bf16_t* d_tap_buf() const { return d_tap_buf_; }
 
     // Diagnostics (CLI --round-profile). Null/off by default: no effect on graphs or the hot path.
     void set_round_profiler(RoundProfiler* p) { rprof_ = p; }
@@ -275,12 +274,12 @@ private:
     bool alloc_scratch(std::string* err);
     void free_scratch();
 
-    void launch_linear(const __nv_bfloat16* x,
+    void launch_linear(const bf16_t* x,
                        const LoadedTensor* w,
-                       __nv_bfloat16* out_bf16,
+                       bf16_t* out_bf16,
                        float* out_fp32,
                        int rows, int N, int K,
-                       cudaStream_t stream) const;
+                       DeviceStreamHandle stream) const;
 
     void enqueue_48_visits(int rows,
                            int pos0,
@@ -289,7 +288,7 @@ private:
                            bool collect_taps,
                            bool verify_all_rows,
                            ActiveLocalSlot* slot,
-                           cudaStream_t stream,
+                           DeviceStreamHandle stream,
                            bool use_verify_meta = false,
                            bool skip_embed_norm = false);
 
@@ -297,20 +296,20 @@ private:
                                  const int* counts,
                                  const int* pos0s,
                                  ActiveLocalSlot* const* slots,
-                                 cudaStream_t stream,
+                                 DeviceStreamHandle stream,
                                  bool use_verify_meta = false);
 
     bool ensure_seq_blocks(SequenceKvState& seq, int target_tokens);
-    void upload_block_table(const SequenceKvState& seq, cudaStream_t stream);
-    void lookup_embed_to_device(const int32_t* tokens, int rows, cudaStream_t stream);
+    void upload_block_table(const SequenceKvState& seq, DeviceStreamHandle stream);
+    void lookup_embed_to_device(const int32_t* tokens, int rows, DeviceStreamHandle stream);
 
     const Ik4060ModelWeights* weights_ = nullptr;
     DynamicKvPool* kv_pool_ = nullptr;
     PrefixCache* prefix_cache_ = nullptr;
-    std::shared_ptr<CudaMemoryBackend> cuda_backend_;
+    std::shared_ptr<MemoryBackend> cuda_backend_;
     InklingConfig cfg_;
     RunnerConfig rcfg_;
-    cudaStream_t stream_ = nullptr;
+    DeviceStreamHandle stream_ = nullptr;
 
     // Bound global weights
     const LoadedTensor* t_embed_ = nullptr;
@@ -340,74 +339,74 @@ private:
     unsigned long long* h_hash_ = nullptr;
     int32_t* d_moe_trace_ = nullptr;   // [num_visits, kMoeTraceMaxRows, top_k], cudaMalloc'd only when tracing
     int moe_trace_rows_ = 0;
-    void trace_moe_pick(int visit, int rows, cudaStream_t stream);
+    void trace_moe_pick(int visit, int rows, DeviceStreamHandle stream);
 
     // Device scratch slab & typed pointers
     uint8_t* scratch_slab_ = nullptr;
     size_t scratch_bytes_ = 0;
 
     // Host-pinned tiny staging buffers for zero-stall decode H2D/D2H
-    __nv_bfloat16* h_embed_stage_ = nullptr;
-    DecodeStepMeta* h_meta_stage_ = nullptr;
+    bf16_t* h_embed_stage_ = nullptr;
+    ops::DecodeStepMeta* h_meta_stage_ = nullptr;
     int32_t* h_top1_id_stage_ = nullptr;
     int32_t* h_verify_top1_ids_ = nullptr;
     int32_t* h_block_table_stage_ = nullptr;
     int max_blocks_ = 0;
 
     // Scratch views inside scratch_slab_
-    __nv_bfloat16* d_embed_in_ = nullptr;        // [B, C] (aliased with d_uq_)
-    __nv_bfloat16* d_blocks_[8] = {};            // max_phys_blocks * [B, C]
-    __nv_bfloat16* d_partial_bf16_ = nullptr;    // [B, C]
+    bf16_t* d_embed_in_ = nullptr;        // [B, C] (aliased with d_uq_)
+    bf16_t* d_blocks_[8] = {};            // max_phys_blocks * [B, C]
+    bf16_t* d_partial_bf16_ = nullptr;    // [B, C]
     float* d_resid_fp32_ = nullptr;              // [B, C]
-    __nv_bfloat16* d_msg_bank0_ = nullptr;       // [B, C] snapshot of core bank 0
-    __nv_bfloat16* d_msg_bank1_ = nullptr;       // [B, C] snapshot of core bank 1
+    bf16_t* d_msg_bank0_ = nullptr;       // [B, C] snapshot of core bank 0
+    bf16_t* d_msg_bank1_ = nullptr;       // [B, C] snapshot of core bank 1
     float* d_ar_out_ = nullptr;                  // [3, B, C]
     float* d_msg_single_ = nullptr;              // [B, C] on-the-fly single-role message (L2-hot!)
     float* d_gated_tmp_ = nullptr;               // [B, C] single controller gate output
-    __nv_bfloat16* d_zeta_ = nullptr;            // [B, rank]
-    __nv_bfloat16* d_ctrl_in_ = nullptr;         // [B, 2 * C] normalized concat for TC gate_down
-    __nv_bfloat16* d_uq_ = nullptr;              // [B, C]
-    __nv_bfloat16* d_uk_ = nullptr;              // [B, C]
-    __nv_bfloat16* d_uv_ = nullptr;              // [B, C]
-    __nv_bfloat16* d_q_raw_ = nullptr;           // [B, q_width]
-    __nv_bfloat16* d_k_raw_ = nullptr;           // [B, kv_width]
-    __nv_bfloat16* d_v_raw_ = nullptr;           // [B, kv_width]
-    __nv_bfloat16* d_k_conv_ = nullptr;          // [B, kv_width]
-    __nv_bfloat16* d_v_conv_ = nullptr;          // [B, kv_width]
+    bf16_t* d_zeta_ = nullptr;            // [B, rank]
+    bf16_t* d_ctrl_in_ = nullptr;         // [B, 2 * C] normalized concat for TC gate_down
+    bf16_t* d_uq_ = nullptr;              // [B, C]
+    bf16_t* d_uk_ = nullptr;              // [B, C]
+    bf16_t* d_uv_ = nullptr;              // [B, C]
+    bf16_t* d_q_raw_ = nullptr;           // [B, q_width]
+    bf16_t* d_k_raw_ = nullptr;           // [B, kv_width]
+    bf16_t* d_v_raw_ = nullptr;           // [B, kv_width]
+    bf16_t* d_k_conv_ = nullptr;          // [B, kv_width]
+    bf16_t* d_v_conv_ = nullptr;          // [B, kv_width]
     float* d_k_dyn_ = nullptr;                   // [B, kv_heads * 4]
     float* d_v_dyn_ = nullptr;                   // [B, kv_heads * 4]
-    __nv_bfloat16* d_rel_raw_ = nullptr;         // [B, heads * d_rel]
-    __nv_bfloat16* d_rel_tab_ = nullptr;         // [B, heads * rel_extent]
-    __nv_bfloat16* d_gate_buf_ = nullptr;        // [B, q_width]
-    __nv_bfloat16* d_sink_buf_ = nullptr;        // [B, heads]
-    __nv_bfloat16* d_attn_out_ = nullptr;        // [B, q_width]
-    __nv_bfloat16* d_proj_out_ = nullptr;        // [B, C]
+    bf16_t* d_rel_raw_ = nullptr;         // [B, heads * d_rel]
+    bf16_t* d_rel_tab_ = nullptr;         // [B, heads * rel_extent]
+    bf16_t* d_gate_buf_ = nullptr;        // [B, q_width]
+    bf16_t* d_sink_buf_ = nullptr;        // [B, heads]
+    bf16_t* d_attn_out_ = nullptr;        // [B, q_width]
+    bf16_t* d_proj_out_ = nullptr;        // [B, C]
     float* d_attn_part_o_ = nullptr;             // [heads, kAttnMaxSplits, 128]
-    float2* d_attn_part_ml_ = nullptr;           // [heads, kAttnMaxSplits]
+    DeviceFloat2* d_attn_part_ml_ = nullptr;           // [heads, kAttnMaxSplits]
     float* d_router_scores_ = nullptr;           // [B, E]
     int32_t* d_moe_pick_ = nullptr;              // [B, top_k]
     float* d_moe_wts_ = nullptr;                 // [B, top_k]
     int32_t* d_moe_items_ = nullptr;             // [3 * max_items]
     int32_t* d_moe_members_ = nullptr;           // [B * top_k]
     int32_t* d_moe_item_count_ = nullptr;        // [1]
-    __nv_bfloat16* d_moe_act_ = nullptr;         // [B * top_k, M]
-    __nv_bfloat16* d_moe_w2_ = nullptr;          // [B * top_k, C]
-    __nv_bfloat16* d_moe_out_ = nullptr;         // [B, C]
+    bf16_t* d_moe_act_ = nullptr;         // [B * top_k, M]
+    bf16_t* d_moe_w2_ = nullptr;          // [B * top_k, C]
+    bf16_t* d_moe_out_ = nullptr;         // [B, C]
     float* d_logits_ = nullptr;                  // [unpadded_vocab_size]
     float* d_top1_val_ = nullptr;                // [1]
     int32_t* d_top1_id_ = nullptr;               // [1]
-    DecodeStepMeta* d_step_meta_ = nullptr;      // [1]
+    ops::DecodeStepMeta* d_step_meta_ = nullptr;      // [1]
     int32_t* d_block_table_ = nullptr;           // [max_blocks]
     uint8_t* d_swa_chunk_kv_ = nullptr;          // [B, kv_heads * 208] linear staging for SWA prefill
 
     // Optional DSpark tap & Block-8/16 verify rewind scratch (allocated only when rcfg_.enable_dspark)
-    __nv_bfloat16* d_tap_buf_ = nullptr;                 // [B, 4, C] target taps at visits 5, 23, 41, 48
+    bf16_t* d_tap_buf_ = nullptr;                 // [B, 4, C] target taps at visits 5, 23, 41, 48
     uint8_t* d_swa_backup_ = nullptr;                    // alias for d_swa_backup_multi_[0]
     uint8_t* d_swa_backup_multi_[4] = {};                // [4][40, 8, kv_heads * 208] SWA backup per stream 0..3
-    __nv_bfloat16* d_verify_sconv_x_ = nullptr;          // alias for d_verify_sconv_x_multi_[0]
-    __nv_bfloat16* d_verify_sconv_x_multi_[4] = {};      // [4][48, 8 * (2*C + 2*KV)] pre-conv inputs per stream 0..3
+    bf16_t* d_verify_sconv_x_ = nullptr;          // alias for d_verify_sconv_x_multi_[0]
+    bf16_t* d_verify_sconv_x_multi_[4] = {};      // [4][48, 8 * (2*C + 2*KV)] pre-conv inputs per stream 0..3
     int32_t* d_block_table_multi_[4] = {};               // [4][max_blocks] per stream 0..3 ([0] aliases d_block_table_)
-    DecodeStepMeta* d_step_meta_multi_[4] = {};          // [4][1] per stream 0..3 ([0] aliases d_step_meta_)
+    ops::DecodeStepMeta* d_step_meta_multi_[4] = {};          // [4][1] per stream 0..3 ([0] aliases d_step_meta_)
     float* d_verify_logits_ = nullptr;                   // [16, VOCAB] FP32 verify logits
     float* d_verify_top1_val_ = nullptr;                 // [16]
     int32_t* d_verify_top1_id_ = nullptr;                // [16]
