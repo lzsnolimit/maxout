@@ -45,20 +45,17 @@ static bool moe_use_m16(int rows) { return moe16_mode() == Moe16Mode::M16 && row
 
 namespace ink4060 {
 
+using namespace ink4060::ops;
+
 namespace {
 
 inline size_t align_up_256(size_t n) {
     return (n + 255ULL) & ~255ULL;
 }
 
-inline bool check_cuda(cudaError_t ce, const char* what, std::string* err) {
-    if (ce == cudaSuccess) return true;
-    if (err) *err = std::string(what) + ": " + cudaGetErrorString(ce);
-    return false;
-}
 
 // --round-profile helpers (no-ops when the profiler pointer is null)
-void prof_launch_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, cudaStream_t stream) {
+void prof_launch_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, DeviceStreamHandle stream) {
     if (!p) return;
     p->add_host(RoundProfiler::VerifyPrep, RoundProfiler::ms_since(t0));
     p->gpu_begin(RoundProfiler::VerifyGpu, stream);
@@ -87,7 +84,7 @@ ModelRunner::~ModelRunner() { shutdown(); }
 
 void ModelRunner::shutdown() {
     if (d_moe_trace_) {
-        cudaFree(d_moe_trace_);
+        ops::free_device(d_moe_trace_);
         d_moe_trace_ = nullptr;
     }
     decode_graphs_.clear();
@@ -260,6 +257,7 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     const size_t KTOP = static_cast<size_t>(cfg_.num_experts_per_tok);
     const size_t M = static_cast<size_t>(cfg_.intermediate_size);
     const size_t CORE = static_cast<size_t>(cfg_.loop.core_end - cfg_.loop.core_start);
+    (void)CORE;
     const size_t RANK = static_cast<size_t>(cfg_.loop.gate_rank);
     const size_t VOCAB = static_cast<size_t>(cfg_.unpadded_vocab_size);
     const size_t MAX_ITEMS = std::min(B * KTOP, (B * KTOP + 31) / 32 + E);
@@ -276,13 +274,13 @@ bool ModelRunner::alloc_scratch(std::string* err) {
 
     // 1. Persistent across visits within a chunk
     size_t o_blocks[8] = {};
-    for (int i = 0; i < n_phys_blocks; ++i) o_blocks[i] = plan(B * C * sizeof(__nv_bfloat16));
-    const size_t o_partial = plan(B * C * sizeof(__nv_bfloat16));
+    for (int i = 0; i < n_phys_blocks; ++i) o_blocks[i] = plan(B * C * sizeof(bf16_t));
+    const size_t o_partial = plan(B * C * sizeof(bf16_t));
     const size_t o_resid = plan(B * C * sizeof(float));
-    const size_t o_msg_b0 = plan(B * C * sizeof(__nv_bfloat16));
-    const size_t o_msg_b1 = plan(B * C * sizeof(__nv_bfloat16));
+    const size_t o_msg_b0 = plan(B * C * sizeof(bf16_t));
+    const size_t o_msg_b1 = plan(B * C * sizeof(bf16_t));
     const size_t o_part_o = plan(16ULL * H * kAttnMaxSplits * 128 * sizeof(float));
-    const size_t o_part_ml = plan(16ULL * H * kAttnMaxSplits * sizeof(float2));
+    const size_t o_part_ml = plan(16ULL * H * kAttnMaxSplits * sizeof(DeviceFloat2));
     const size_t o_top1_val = plan(sizeof(float));
     const size_t o_top1_id = plan(sizeof(int32_t));
     const size_t o_meta = plan(4ULL * sizeof(DecodeStepMeta));
@@ -292,10 +290,10 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     //    Sub-phase A1 (AttnRes + Controllers), Sub-phase A2 (Attention), Sub-phase B (MoE),
     //    and Post-Visit Logits (d_logits / d_verify_logits) have completely disjoint lifetimes
     //    and share the exact same VRAM footprint (~95 MiB at B=1024)!
-    const size_t o_uq = plan(B * C * sizeof(__nv_bfloat16));
+    const size_t o_uq = plan(B * C * sizeof(bf16_t));
     const size_t o_embed_in = o_uq;
-    const size_t o_uk = plan(B * C * sizeof(__nv_bfloat16));
-    const size_t o_uv = plan(B * C * sizeof(__nv_bfloat16));
+    const size_t o_uk = plan(B * C * sizeof(bf16_t));
+    const size_t o_uv = plan(B * C * sizeof(bf16_t));
     const size_t after_ukv = off;
 
     // Sub-phase A1: AttnRes + on-the-fly single-role message + controller gate
@@ -303,24 +301,24 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     const size_t o_ar_out = plan_at(cur_a1, 3 * B * C * sizeof(float));
     const size_t o_msg_single = plan_at(cur_a1, B * C * sizeof(float));
     const size_t o_gated_tmp = plan_at(cur_a1, B * C * sizeof(float));
-    const size_t o_zeta = plan_at(cur_a1, B * RANK * sizeof(__nv_bfloat16));
-    const size_t o_ctrl_in = plan_at(cur_a1, B * 2 * C * sizeof(__nv_bfloat16));
+    const size_t o_zeta = plan_at(cur_a1, B * RANK * sizeof(bf16_t));
+    const size_t o_ctrl_in = plan_at(cur_a1, B * 2 * C * sizeof(bf16_t));
 
     // Sub-phase A2: QKV + RelTab + SWA staging + Wo
     size_t cur_a2 = after_ukv;
-    const size_t o_q_raw = plan_at(cur_a2, B * Q * sizeof(__nv_bfloat16));
-    const size_t o_k_raw = plan_at(cur_a2, B * KV * sizeof(__nv_bfloat16));
-    const size_t o_v_raw = plan_at(cur_a2, B * KV * sizeof(__nv_bfloat16));
-    const size_t o_k_conv = plan_at(cur_a2, B * KV * sizeof(__nv_bfloat16));
-    const size_t o_v_conv = plan_at(cur_a2, B * KV * sizeof(__nv_bfloat16));
+    const size_t o_q_raw = plan_at(cur_a2, B * Q * sizeof(bf16_t));
+    const size_t o_k_raw = plan_at(cur_a2, B * KV * sizeof(bf16_t));
+    const size_t o_v_raw = plan_at(cur_a2, B * KV * sizeof(bf16_t));
+    const size_t o_k_conv = plan_at(cur_a2, B * KV * sizeof(bf16_t));
+    const size_t o_v_conv = plan_at(cur_a2, B * KV * sizeof(bf16_t));
     const size_t o_k_dyn = plan_at(cur_a2, B * KVH * 4 * sizeof(float));
     const size_t o_v_dyn = plan_at(cur_a2, B * KVH * 4 * sizeof(float));
-    const size_t o_rel_raw = plan_at(cur_a2, B * H * DREL * sizeof(__nv_bfloat16));
-    const size_t o_rel_tab = plan_at(cur_a2, B * H * REXT * sizeof(__nv_bfloat16));
-    const size_t o_gate = plan_at(cur_a2, B * Q * sizeof(__nv_bfloat16));
-    const size_t o_sink = plan_at(cur_a2, B * H * sizeof(__nv_bfloat16));
-    const size_t o_attn_out = plan_at(cur_a2, B * Q * sizeof(__nv_bfloat16));
-    const size_t o_proj_out = plan_at(cur_a2, B * C * sizeof(__nv_bfloat16));
+    const size_t o_rel_raw = plan_at(cur_a2, B * H * DREL * sizeof(bf16_t));
+    const size_t o_rel_tab = plan_at(cur_a2, B * H * REXT * sizeof(bf16_t));
+    const size_t o_gate = plan_at(cur_a2, B * Q * sizeof(bf16_t));
+    const size_t o_sink = plan_at(cur_a2, B * H * sizeof(bf16_t));
+    const size_t o_attn_out = plan_at(cur_a2, B * Q * sizeof(bf16_t));
+    const size_t o_proj_out = plan_at(cur_a2, B * C * sizeof(bf16_t));
     const size_t o_swa_chunk = plan_at(cur_a2, B * KVH * 208ULL);
 
     // Sub-phase B: MoE Router + Plan + W13/W2 + Combine
@@ -331,9 +329,9 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     const size_t o_items = plan_at(cur_b, 3 * MAX_ITEMS * sizeof(int32_t));
     const size_t o_members = plan_at(cur_b, B * KTOP * sizeof(int32_t));
     const size_t o_item_cnt = plan_at(cur_b, sizeof(int32_t));
-    const size_t o_moe_act = plan_at(cur_b, B * KTOP * M * sizeof(__nv_bfloat16));
-    const size_t o_moe_w2 = plan_at(cur_b, B * KTOP * C * sizeof(__nv_bfloat16));
-    const size_t o_moe_out = plan_at(cur_b, B * C * sizeof(__nv_bfloat16));
+    const size_t o_moe_act = plan_at(cur_b, B * KTOP * M * sizeof(bf16_t));
+    const size_t o_moe_w2 = plan_at(cur_b, B * KTOP * C * sizeof(bf16_t));
+    const size_t o_moe_out = plan_at(cur_b, B * C * sizeof(bf16_t));
 
     // Sub-phase C (post-visit unembed logits): only used after all 48 visits complete!
     constexpr size_t kMaxVerifySingle = 8;
@@ -347,11 +345,11 @@ bool ModelRunner::alloc_scratch(std::string* err) {
 
     size_t o_taps = 0, o_swa_bak[4] = {}, o_vsconv[4] = {}, o_vval = 0, o_vid = 0;
     if (rcfg_.enable_dspark) {
-        o_taps = plan(B * 4ULL * C * sizeof(__nv_bfloat16));
+        o_taps = plan(B * 4ULL * C * sizeof(bf16_t));
         for (int s = 0; s < 4; ++s) {
             const size_t kSwaRows = (s == 0) ? kMaxVerifySingle : kMaxVerifyMulti;
             o_swa_bak[s] = plan(static_cast<size_t>(cfg_.num_local_visits) * kSwaRows * KVH * 208ULL);
-            o_vsconv[s] = plan(static_cast<size_t>(cfg_.num_visits()) * kMaxVerifySingle * (2ULL * C + 2ULL * KV) * sizeof(__nv_bfloat16));
+            o_vsconv[s] = plan(static_cast<size_t>(cfg_.num_visits()) * kMaxVerifySingle * (2ULL * C + 2ULL * KV) * sizeof(bf16_t));
         }
         o_vval = plan(kMaxVerifyTotal * sizeof(float));
         o_vid = plan(kMaxVerifyTotal * sizeof(int32_t));
@@ -366,44 +364,44 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     cuda_backend_->zero_vram(scratch_slab_, scratch_bytes_);
 
     auto ptr_at = [&](size_t o) -> void* { return scratch_slab_ + o; };
-    d_embed_in_ = static_cast<__nv_bfloat16*>(ptr_at(o_embed_in));
-    for (int i = 0; i < 8; ++i) d_blocks_[i] = (i < n_phys_blocks) ? static_cast<__nv_bfloat16*>(ptr_at(o_blocks[i])) : nullptr;
-    d_partial_bf16_ = static_cast<__nv_bfloat16*>(ptr_at(o_partial));
+    d_embed_in_ = static_cast<bf16_t*>(ptr_at(o_embed_in));
+    for (int i = 0; i < 8; ++i) d_blocks_[i] = (i < n_phys_blocks) ? static_cast<bf16_t*>(ptr_at(o_blocks[i])) : nullptr;
+    d_partial_bf16_ = static_cast<bf16_t*>(ptr_at(o_partial));
     d_resid_fp32_ = static_cast<float*>(ptr_at(o_resid));
-    d_msg_bank0_ = static_cast<__nv_bfloat16*>(ptr_at(o_msg_b0));
-    d_msg_bank1_ = static_cast<__nv_bfloat16*>(ptr_at(o_msg_b1));
+    d_msg_bank0_ = static_cast<bf16_t*>(ptr_at(o_msg_b0));
+    d_msg_bank1_ = static_cast<bf16_t*>(ptr_at(o_msg_b1));
     d_ar_out_ = static_cast<float*>(ptr_at(o_ar_out));
     d_msg_single_ = static_cast<float*>(ptr_at(o_msg_single));
     d_gated_tmp_ = static_cast<float*>(ptr_at(o_gated_tmp));
-    d_zeta_ = static_cast<__nv_bfloat16*>(ptr_at(o_zeta));
-    d_ctrl_in_ = static_cast<__nv_bfloat16*>(ptr_at(o_ctrl_in));
-    d_uq_ = static_cast<__nv_bfloat16*>(ptr_at(o_uq));
-    d_uk_ = static_cast<__nv_bfloat16*>(ptr_at(o_uk));
-    d_uv_ = static_cast<__nv_bfloat16*>(ptr_at(o_uv));
-    d_q_raw_ = static_cast<__nv_bfloat16*>(ptr_at(o_q_raw));
-    d_k_raw_ = static_cast<__nv_bfloat16*>(ptr_at(o_k_raw));
-    d_v_raw_ = static_cast<__nv_bfloat16*>(ptr_at(o_v_raw));
-    d_k_conv_ = static_cast<__nv_bfloat16*>(ptr_at(o_k_conv));
-    d_v_conv_ = static_cast<__nv_bfloat16*>(ptr_at(o_v_conv));
+    d_zeta_ = static_cast<bf16_t*>(ptr_at(o_zeta));
+    d_ctrl_in_ = static_cast<bf16_t*>(ptr_at(o_ctrl_in));
+    d_uq_ = static_cast<bf16_t*>(ptr_at(o_uq));
+    d_uk_ = static_cast<bf16_t*>(ptr_at(o_uk));
+    d_uv_ = static_cast<bf16_t*>(ptr_at(o_uv));
+    d_q_raw_ = static_cast<bf16_t*>(ptr_at(o_q_raw));
+    d_k_raw_ = static_cast<bf16_t*>(ptr_at(o_k_raw));
+    d_v_raw_ = static_cast<bf16_t*>(ptr_at(o_v_raw));
+    d_k_conv_ = static_cast<bf16_t*>(ptr_at(o_k_conv));
+    d_v_conv_ = static_cast<bf16_t*>(ptr_at(o_v_conv));
     d_k_dyn_ = static_cast<float*>(ptr_at(o_k_dyn));
     d_v_dyn_ = static_cast<float*>(ptr_at(o_v_dyn));
-    d_rel_raw_ = static_cast<__nv_bfloat16*>(ptr_at(o_rel_raw));
-    d_rel_tab_ = static_cast<__nv_bfloat16*>(ptr_at(o_rel_tab));
-    d_gate_buf_ = static_cast<__nv_bfloat16*>(ptr_at(o_gate));
-    d_sink_buf_ = static_cast<__nv_bfloat16*>(ptr_at(o_sink));
-    d_attn_out_ = static_cast<__nv_bfloat16*>(ptr_at(o_attn_out));
-    d_proj_out_ = static_cast<__nv_bfloat16*>(ptr_at(o_proj_out));
+    d_rel_raw_ = static_cast<bf16_t*>(ptr_at(o_rel_raw));
+    d_rel_tab_ = static_cast<bf16_t*>(ptr_at(o_rel_tab));
+    d_gate_buf_ = static_cast<bf16_t*>(ptr_at(o_gate));
+    d_sink_buf_ = static_cast<bf16_t*>(ptr_at(o_sink));
+    d_attn_out_ = static_cast<bf16_t*>(ptr_at(o_attn_out));
+    d_proj_out_ = static_cast<bf16_t*>(ptr_at(o_proj_out));
     d_attn_part_o_ = static_cast<float*>(ptr_at(o_part_o));
-    d_attn_part_ml_ = static_cast<float2*>(ptr_at(o_part_ml));
+    d_attn_part_ml_ = static_cast<DeviceFloat2*>(ptr_at(o_part_ml));
     d_router_scores_ = static_cast<float*>(ptr_at(o_scores));
     d_moe_pick_ = static_cast<int32_t*>(ptr_at(o_pick));
     d_moe_wts_ = static_cast<float*>(ptr_at(o_wts));
     d_moe_items_ = static_cast<int32_t*>(ptr_at(o_items));
     d_moe_members_ = static_cast<int32_t*>(ptr_at(o_members));
     d_moe_item_count_ = static_cast<int32_t*>(ptr_at(o_item_cnt));
-    d_moe_act_ = static_cast<__nv_bfloat16*>(ptr_at(o_moe_act));
-    d_moe_w2_ = static_cast<__nv_bfloat16*>(ptr_at(o_moe_w2));
-    d_moe_out_ = static_cast<__nv_bfloat16*>(ptr_at(o_moe_out));
+    d_moe_act_ = static_cast<bf16_t*>(ptr_at(o_moe_act));
+    d_moe_w2_ = static_cast<bf16_t*>(ptr_at(o_moe_w2));
+    d_moe_out_ = static_cast<bf16_t*>(ptr_at(o_moe_out));
     d_logits_ = static_cast<float*>(ptr_at(o_logits));
     d_top1_val_ = static_cast<float*>(ptr_at(o_top1_val));
     d_top1_id_ = static_cast<int32_t*>(ptr_at(o_top1_id));
@@ -415,10 +413,10 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     }
     d_swa_chunk_kv_ = static_cast<uint8_t*>(ptr_at(o_swa_chunk));
     if (rcfg_.enable_dspark) {
-        d_tap_buf_ = static_cast<__nv_bfloat16*>(ptr_at(o_taps));
+        d_tap_buf_ = static_cast<bf16_t*>(ptr_at(o_taps));
         for (int s = 0; s < 4; ++s) {
             d_swa_backup_multi_[s] = static_cast<uint8_t*>(ptr_at(o_swa_bak[s]));
-            d_verify_sconv_x_multi_[s] = static_cast<__nv_bfloat16*>(ptr_at(o_vsconv[s]));
+            d_verify_sconv_x_multi_[s] = static_cast<bf16_t*>(ptr_at(o_vsconv[s]));
         }
         d_swa_backup_ = d_swa_backup_multi_[0];
         d_verify_sconv_x_ = d_verify_sconv_x_multi_[0];
@@ -427,7 +425,7 @@ bool ModelRunner::alloc_scratch(std::string* err) {
         d_verify_top1_id_ = static_cast<int32_t*>(ptr_at(o_vid));
     }
 
-    h_embed_stage_ = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_pinned_ram(B * C * sizeof(__nv_bfloat16)));
+    h_embed_stage_ = static_cast<bf16_t*>(cuda_backend_->alloc_pinned_ram(B * C * sizeof(bf16_t)));
     h_meta_stage_ = static_cast<DecodeStepMeta*>(cuda_backend_->alloc_pinned_ram(4ULL * sizeof(DecodeStepMeta)));
     h_top1_id_stage_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(sizeof(int32_t)));
     h_verify_top1_ids_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(kMaxVerifyTotal * sizeof(int32_t)));
@@ -442,7 +440,7 @@ bool ModelRunner::alloc_scratch(std::string* err) {
 
 bool ModelRunner::init(const Ik4060ModelWeights& weights,
                        DynamicKvPool& kv_pool,
-                       std::shared_ptr<CudaMemoryBackend> cuda_backend,
+                       std::shared_ptr<MemoryBackend> cuda_backend,
                        const RunnerConfig& rcfg,
                        std::string* err) {
     shutdown();
@@ -451,7 +449,8 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     cuda_backend_ = std::move(cuda_backend);
     cfg_ = weights.config();
     rcfg_ = rcfg;
-    stream_ = cuda_backend_->stream();
+    rcfg_.use_cuda_graph = rcfg.use_cuda_graph && ops::supports_graph_capture();
+    stream_ = cuda_backend_->compute_stream();
 
     if (!bind_weights(err)) return false;
     if (!alloc_scratch(err)) return false;
@@ -475,7 +474,7 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
 }
 
 void ModelRunner::set_cuda_graph(bool enabled) {
-    rcfg_.use_cuda_graph = enabled;
+    rcfg_.use_cuda_graph = enabled && ops::supports_graph_capture();
     if (!enabled) {
         for (auto& g : decode_graphs_) {
             if (g) g->reset();
@@ -494,8 +493,8 @@ void ModelRunner::set_cuda_graph(bool enabled) {
 bool ModelRunner::set_moe_trace(bool enabled, std::string* err) {
     if (!enabled) {
         if (d_moe_trace_) {
-            cudaStreamSynchronize(stream_);
-            cudaFree(d_moe_trace_);
+            ops::stream_sync(stream_);
+            ops::free_device(d_moe_trace_);
         }
         d_moe_trace_ = nullptr;
         moe_trace_rows_ = 0;
@@ -504,14 +503,19 @@ bool ModelRunner::set_moe_trace(bool enabled, std::string* err) {
     if (d_moe_trace_) return true;
     const size_t bytes = static_cast<size_t>(cfg_.num_visits()) * kMoeTraceMaxRows *
                          static_cast<size_t>(cfg_.num_experts_per_tok) * sizeof(int32_t);
-    return check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_moe_trace_), bytes), "moe trace alloc", err);
+    d_moe_trace_ = static_cast<int32_t*>(ops::alloc_device(bytes));
+    if (!d_moe_trace_) {
+        if (err) *err = "moe trace alloc failed";
+        return false;
+    }
+    return true;
 }
 
-void ModelRunner::trace_moe_pick(int visit, int rows, cudaStream_t stream) {
+void ModelRunner::trace_moe_pick(int visit, int rows, DeviceStreamHandle stream) {
     if (rows > kMoeTraceMaxRows) return;
     const int ktop = cfg_.num_experts_per_tok;
-    cudaMemcpyAsync(d_moe_trace_ + static_cast<size_t>(visit) * kMoeTraceMaxRows * ktop, d_moe_pick_,
-                    static_cast<size_t>(rows) * ktop * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+    ops::memcpy_d2d_async(d_moe_trace_ + static_cast<size_t>(visit) * kMoeTraceMaxRows * ktop, d_moe_pick_,
+                    static_cast<size_t>(rows) * ktop * sizeof(int32_t), stream);
     moe_trace_rows_ = rows;
 }
 
@@ -525,8 +529,7 @@ bool ModelRunner::fetch_moe_trace(std::vector<int32_t>& out_ids, int& out_rows, 
     }
     const int nv = cfg_.num_visits();
     std::vector<int32_t> full(static_cast<size_t>(nv) * kMoeTraceMaxRows * out_top_k);
-    if (!check_cuda(cudaMemcpy(full.data(), d_moe_trace_, full.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
-                    "moe trace fetch", err)) {
+    if (!ops::memcpy_d2h_sync(full.data(), d_moe_trace_, full.size() * sizeof(int32_t), err)) {
         return false;
     }
     out_ids.resize(static_cast<size_t>(nv) * out_rows * out_top_k);
@@ -565,16 +568,16 @@ bool ModelRunner::set_l2_pinning(bool enabled, std::string* err) {
     return l2_ctrl_.apply(stream_, weights_->l2_persist_base(), weights_->l2_persist_bytes(), enabled, err);
 }
 
-void ModelRunner::launch_linear(const __nv_bfloat16* x,
+void ModelRunner::launch_linear(const bf16_t* x,
                                 const LoadedTensor* w,
-                                __nv_bfloat16* out_bf16,
+                                bf16_t* out_bf16,
                                 float* out_fp32,
                                 int rows, int N, int K,
-                                cudaStream_t stream) const {
+                                DeviceStreamHandle stream) const {
     if (w->meta.qtype == QuantType::Q6_G32) {
         const auto* lo4 = w->sub_ptr(0);
         const auto* hi2 = w->sub_ptr(1);
-        const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(2));
+        const auto* sc = reinterpret_cast<const fp16_t*>(w->sub_ptr(2));
         if (rows >= 2 && rows <= 8) {
             launch_gemv_batch_q6_g32(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream);
         } else {
@@ -582,40 +585,38 @@ void ModelRunner::launch_linear(const __nv_bfloat16* x,
         }
     } else if (w->meta.qtype == QuantType::Q8_G32) {
         const auto* codes = reinterpret_cast<const int8_t*>(w->sub_ptr(0));
-        const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(1));
+        const auto* sc = reinterpret_cast<const fp16_t*>(w->sub_ptr(1));
         if (rows >= 2 && rows <= 8) {
             launch_gemv_batch_q8_g32(x, codes, sc, out_bf16, out_fp32, rows, N, K, stream);
         } else {
             launch_gemm_q8_g32_prefill(x, codes, sc, out_bf16, out_fp32, rows, N, K, stream);
         }
     } else {
-        const auto* wf = reinterpret_cast<const __nv_bfloat16*>(w->ptr);
+        const auto* wf = reinterpret_cast<const bf16_t*>(w->ptr);
         launch_gemm_bf16_prefill(x, wf, out_bf16, out_fp32, rows, N, K, stream);
     }
 }
 
-void ModelRunner::upload_block_table(const SequenceKvState& seq, cudaStream_t stream) {
+void ModelRunner::upload_block_table(const SequenceKvState& seq, DeviceStreamHandle stream) {
     const int n = static_cast<int>(seq.global_blocks.size());
     if (n <= 0) return;
     std::memcpy(h_block_table_stage_, seq.global_blocks.data(), static_cast<size_t>(n) * sizeof(int32_t));
-    cudaMemcpyAsync(d_block_table_, h_block_table_stage_, static_cast<size_t>(n) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, stream);
+    ops::memcpy_h2d_async(d_block_table_, h_block_table_stage_, static_cast<size_t>(n) * sizeof(int32_t), stream);
 }
 
-void ModelRunner::lookup_embed_to_device(const int32_t* tokens, int rows, cudaStream_t stream) {
+void ModelRunner::lookup_embed_to_device(const int32_t* tokens, int rows, DeviceStreamHandle stream) {
     const size_t C = static_cast<size_t>(cfg_.hidden_size);
     const size_t vocab_rows = static_cast<size_t>(t_embed_->meta.shape[0]);
-    const auto* emb_table = reinterpret_cast<const __nv_bfloat16*>(t_embed_->ptr);
+    const auto* emb_table = reinterpret_cast<const bf16_t*>(t_embed_->ptr);
     for (int r = 0; r < rows; ++r) {
         int32_t tid = tokens[r];
         if (tid < 0 || static_cast<size_t>(tid) >= vocab_rows) tid = 0;
         std::memcpy(h_embed_stage_ + static_cast<size_t>(r) * C,
                     emb_table + static_cast<size_t>(tid) * C,
-                    C * sizeof(__nv_bfloat16));
+                    C * sizeof(bf16_t));
     }
-    cudaMemcpyAsync(d_embed_in_, h_embed_stage_,
-                    static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16),
-                    cudaMemcpyHostToDevice, stream);
+    ops::memcpy_h2d_async(d_embed_in_, h_embed_stage_,
+                    static_cast<size_t>(rows) * C * sizeof(bf16_t), stream);
 }
 
 void ModelRunner::enqueue_48_visits(int rows,
@@ -625,10 +626,11 @@ void ModelRunner::enqueue_48_visits(int rows,
                                     bool collect_taps,
                                     bool verify_all_rows,
                                     ActiveLocalSlot* slot,
-                                    cudaStream_t stream,
+                                    DeviceStreamHandle stream,
                                     bool use_verify_meta,
                                     bool skip_embed_norm) {
     const int C = cfg_.hidden_size;
+    ops::ScopedStepBatch step_batch(stream);
     const int Q = cfg_.q_width();
     const int KV = cfg_.kv_width();
     const int H = cfg_.num_attention_heads;
@@ -639,6 +641,7 @@ void ModelRunner::enqueue_48_visits(int rows,
     const int KTOP = cfg_.num_experts_per_tok;
     const int M = cfg_.intermediate_size;
     const int CORE = cfg_.loop.core_end - cfg_.loop.core_start;
+    (void)CORE;
     const int RANK = cfg_.loop.gate_rank;
     const int WIN = cfg_.sliding_window_size;
     const int VOCAB = cfg_.unpadded_vocab_size;
@@ -655,7 +658,7 @@ void ModelRunner::enqueue_48_visits(int rows,
     // 0. Embed RMSNorm -> blocks[0] (skipped when caller already normalized + injected multimodal image embeddings)
     if (!skip_embed_norm) {
         launch_rms_norm_bf16(d_embed_in_, nullptr,
-                             reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                             reinterpret_cast<const bf16_t*>(t_embed_norm_->ptr),
                              d_blocks_[0], rows, C, EPS, stream);
     }
 
@@ -680,9 +683,9 @@ void ModelRunner::enqueue_48_visits(int rows,
         if (vs.uses_controller && vs.physical_layer == cfg_.loop.core_start) {
             const int b0 = core_start_blk + 1;
             const int b1 = (core_blks >= 2) ? (core_start_blk + 2) : b0;
-            const size_t bank_bytes = static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16);
-            cudaMemcpyAsync(d_msg_bank0_, d_blocks_[b0], bank_bytes, cudaMemcpyDeviceToDevice, stream);
-            cudaMemcpyAsync(d_msg_bank1_, d_blocks_[b1], bank_bytes, cudaMemcpyDeviceToDevice, stream);
+            const size_t bank_bytes = static_cast<size_t>(rows) * C * sizeof(bf16_t);
+            ops::memcpy_d2d_async(d_msg_bank0_, d_blocks_[b0], bank_bytes, stream);
+            ops::memcpy_d2d_async(d_msg_bank1_, d_blocks_[b1], bank_bytes, stream);
         }
 
         // Pre-attention Block AttnRes `ar`
@@ -703,7 +706,7 @@ void ModelRunner::enqueue_48_visits(int rows,
         }
         // DSpark tap capture: visits 5, 23, 41 tap the input partial block (exact match to vLLM loop.py)
         if (collect_taps && d_tap_buf_ && vs.drafter_tap_idx >= 0) {
-            launch_dspark_scatter_tap(static_cast<const __nv_bfloat16*>(part_ptr), d_tap_buf_,
+            launch_dspark_scatter_tap(static_cast<const bf16_t*>(part_ptr), d_tap_buf_,
                                       rows, vs.drafter_tap_idx, 4, C, stream);
         }
         const float* attn_q = (vs.physical_layer == 0)
@@ -713,9 +716,9 @@ void ModelRunner::enqueue_48_visits(int rows,
         launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
 
         // Optional loop controllers (attn, k, v) + pre-attention RMSNorms
-        const __nv_bfloat16* uq_ptr = d_uq_;
-        const __nv_bfloat16* uk_ptr = d_uk_;
-        const __nv_bfloat16* uv_ptr = d_uv_;
+        const bf16_t* uq_ptr = d_uq_;
+        const bf16_t* uk_ptr = d_uk_;
+        const bf16_t* uv_ptr = d_uv_;
         const size_t rc = static_cast<size_t>(rows) * C;
 
         if (vs.uses_controller) {
@@ -726,17 +729,17 @@ void ModelRunner::enqueue_48_visits(int rows,
             const float* hk_in = vs.is_global ? (d_ar_out_ + rc) : d_ar_out_;
             const float* hv_in = vs.is_global ? (d_ar_out_ + 2 * rc) : d_ar_out_;
 
-            const auto* nq_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
-            const auto* nk_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
-            const auto* nv_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nq_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nk_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nv_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
 
             // Role 0 (attn/q) -> d_uq_
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(hq_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_attn.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_attn.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_attn.gain->ptr),
                              d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream);
 
@@ -744,9 +747,9 @@ void ModelRunner::enqueue_48_visits(int rows,
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(hk_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_k.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_k.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_k.gain->ptr),
                              d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream);
 
@@ -754,21 +757,21 @@ void ModelRunner::enqueue_48_visits(int rows,
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(hv_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_v.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_v.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_v.gain->ptr),
                              d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream);
         } else if (vs.is_global) {
             launch_rms_norm_bf16(nullptr, d_ar_out_,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream);
             launch_rms_norm_bf16(nullptr, d_ar_out_ + rc,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.k_input_norm->ptr), d_uk_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.k_input_norm->ptr), d_uk_, rows, C, EPS, stream);
             launch_rms_norm_bf16(nullptr, d_ar_out_ + 2 * rc,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.v_input_norm->ptr), d_uv_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.v_input_norm->ptr), d_uv_, rows, C, EPS, stream);
         } else {
             launch_rms_norm_bf16(nullptr, d_ar_out_,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.attn_norm->ptr), d_uq_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.attn_norm->ptr), d_uq_, rows, C, EPS, stream);
             uk_ptr = d_uq_;
             uv_ptr = d_uq_;
         }
@@ -779,7 +782,7 @@ void ModelRunner::enqueue_48_visits(int rows,
         launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
         launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
         launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
-        launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
+        launch_rowdot_bf16(uq_ptr, reinterpret_cast<const bf16_t*>(lw.attn_sink_proj->ptr),
                            d_sink_buf_, nullptr, rows, H, C, 0, stream);
 
         // Visit ShortConv state pointers
@@ -791,42 +794,42 @@ void ModelRunner::enqueue_48_visits(int rows,
 
         // If verifying a speculative block, record pre-conv inputs for bit-exact ShortConv rewind!
         constexpr size_t kMaxVerify = 8;
-        __nv_bfloat16* v_saved_x =
+        bf16_t* v_saved_x =
             (verify_all_rows && d_verify_sconv_x_)
                 ? (d_verify_sconv_x_ + static_cast<size_t>(v) * kMaxVerify * (2ULL * C + 2ULL * KV))
                 : nullptr;
         if (v_saved_x) {
-            cudaMemcpyAsync(v_saved_x + 2ULL * kMaxVerify * C, d_k_raw_,
-                            static_cast<size_t>(rows) * KV * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
-            cudaMemcpyAsync(v_saved_x + 2ULL * kMaxVerify * C + kMaxVerify * KV, d_v_raw_,
-                            static_cast<size_t>(rows) * KV * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
+            ops::memcpy_d2d_async(v_saved_x + 2ULL * kMaxVerify * C, d_k_raw_,
+                            static_cast<size_t>(rows) * KV * sizeof(bf16_t), stream);
+            ops::memcpy_d2d_async(v_saved_x + 2ULL * kMaxVerify * C + kMaxVerify * KV, d_v_raw_,
+                            static_cast<size_t>(rows) * KV * sizeof(bf16_t), stream);
         }
 
         // K/V ShortConv (dynamic on global, static on local)
         if (vs.is_global) {
-            launch_rowdot_bf16(uk_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_proj->ptr),
+            launch_rowdot_bf16(uk_ptr, reinterpret_cast<const bf16_t*>(lw.k_sconv_proj->ptr),
                                nullptr, d_k_dyn_, rows, KVH * 4, C, 2, stream);
-            launch_rowdot_bf16(uv_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_proj->ptr),
+            launch_rowdot_bf16(uv_ptr, reinterpret_cast<const bf16_t*>(lw.v_sconv_proj->ptr),
                                nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream);
             launch_sconv_batch(d_k_raw_, k_conv_st,
-                               reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
+                               reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
                                d_k_dyn_, nullptr, nullptr, d_k_conv_, rows, KVH, KV, 0, stream);
             launch_sconv_batch(d_v_raw_, v_conv_st,
-                               reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+                               reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                d_v_dyn_, nullptr, nullptr, d_v_conv_, rows, KVH, KV, 0, stream);
         } else {
             launch_sconv_batch(d_k_raw_, k_conv_st,
-                               reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
+                               reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
                                nullptr, nullptr, nullptr, d_k_conv_, rows, KVH, KV, 0, stream);
             launch_sconv_batch(d_v_raw_, v_conv_st,
-                               reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+                               reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                nullptr, nullptr, nullptr, d_v_conv_, rows, KVH, KV, 0, stream);
         }
 
         // Rel table + KV write + Attention
-        const auto* q_scale = reinterpret_cast<const __nv_bfloat16*>(lw.q_l2_clip_scale->ptr);
-        const auto* rel_scale = reinterpret_cast<const __nv_bfloat16*>(lw.rel_l2_clip_scale->ptr);
-        const auto* rel_proj = reinterpret_cast<const __nv_bfloat16*>(lw.rel_logits_proj->ptr);
+        const auto* q_scale = reinterpret_cast<const bf16_t*>(lw.q_l2_clip_scale->ptr);
+        const auto* rel_scale = reinterpret_cast<const bf16_t*>(lw.rel_l2_clip_scale->ptr);
+        const auto* rel_proj = reinterpret_cast<const bf16_t*>(lw.rel_logits_proj->ptr);
 
         if (use_decode_meta) {
             launch_rel_table_decode_meta(d_rel_raw_, rel_scale, rel_proj, d_step_meta_, d_rel_tab_,
@@ -899,12 +902,12 @@ void ModelRunner::enqueue_48_visits(int rows,
         // Output projection + attn_sconv (mode 1 -> resid_fp32)
         launch_linear(d_attn_out_, lw.wo_ud, d_proj_out_, nullptr, rows, C, Q, stream);
         if (v_saved_x) {
-            cudaMemcpyAsync(v_saved_x, d_proj_out_,
-                            static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
+            ops::memcpy_d2d_async(v_saved_x, d_proj_out_,
+                            static_cast<size_t>(rows) * C * sizeof(bf16_t), stream);
         }
-        const __nv_bfloat16* sconv_base = (pos_in_blk == 0) ? nullptr : d_partial_bf16_;
+        const bf16_t* sconv_base = (pos_in_blk == 0) ? nullptr : d_partial_bf16_;
         launch_sconv_batch(d_proj_out_, attn_conv_st,
-                           reinterpret_cast<const __nv_bfloat16*>(lw.attn_sconv_w->ptr),
+                           reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr),
                            nullptr, sconv_base, d_resid_fp32_, nullptr, rows, 0, C, 1, stream);
 
         // Pre-MLP Block AttnRes `ar` (blocks[0..blk_idx] + FP32 resid)
@@ -921,17 +924,17 @@ void ModelRunner::enqueue_48_visits(int rows,
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(d_ar_out_, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.gain->ptr),
                              d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream, d_ctrl_in_);
         }
         launch_rms_norm_bf16(nullptr, d_ar_out_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.mlp_norm->ptr),
                              d_uq_, rows, C, EPS, stream);
 
         // MoE Router + Top-K + Experts
-        launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
+        launch_rowdot_bf16(d_uq_, reinterpret_cast<const bf16_t*>(lw.moe_gate_w->ptr),
                            nullptr, d_router_scores_, rows, E, C, 1, stream);
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
@@ -1096,14 +1099,14 @@ void ModelRunner::enqueue_48_visits(int rows,
 
         // mlp_sconv (mode 2): write directly to blocks[blk_idx+1] when closing a non-final physical block!
         if (v_saved_x) {
-            cudaMemcpyAsync(v_saved_x + kMaxVerify * C, d_moe_out_,
-                            static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
+            ops::memcpy_d2d_async(v_saved_x + kMaxVerify * C, d_moe_out_,
+                            static_cast<size_t>(rows) * C * sizeof(bf16_t), stream);
         }
-        __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
+        bf16_t* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
                                      ? d_blocks_[blk_idx + 1]
                                      : d_partial_bf16_;
         launch_sconv_batch(d_moe_out_, mlp_conv_st,
-                           reinterpret_cast<const __nv_bfloat16*>(lw.mlp_sconv_w->ptr),
+                           reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
                            nullptr, nullptr, d_resid_fp32_, mlp_dst, rows, 0, C, 2, stream);
     }
 
@@ -1116,7 +1119,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                            reinterpret_cast<const float*>(t_output_query_->ptr),
                            d_ar_out_, 1, rows, C, EPS, stream);
         launch_rms_norm_bf16(nullptr, d_ar_out_,
-                             reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr),
+                             reinterpret_cast<const bf16_t*>(t_final_norm_->ptr),
                              d_uq_, rows, C, EPS, stream);
         if (collect_taps && d_tap_buf_) {
             launch_dspark_scatter_tap(d_uq_, d_tap_buf_, rows, 3, 4, C, stream);
@@ -1141,12 +1144,12 @@ void ModelRunner::enqueue_48_visits(int rows,
         AttnResBlocks fin_arb{};
         const int fin_n = std::min(8, max_phys_blocks);
         for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b] + last_off;
-        const __nv_bfloat16* fin_part = d_partial_bf16_ + last_off;
+        const bf16_t* fin_part = d_partial_bf16_ + last_off;
         launch_attn_res_ar(fin_arb, fin_n, fin_part, 1,
                            reinterpret_cast<const float*>(t_output_query_->ptr),
                            d_ar_out_, 1, 1, C, EPS, stream);
         launch_rms_norm_bf16(nullptr, d_ar_out_,
-                             reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr),
+                             reinterpret_cast<const bf16_t*>(t_final_norm_->ptr),
                              d_uq_, 1, C, EPS, stream);
         launch_linear(d_uq_, t_unembed_, nullptr, d_logits_, 1, VOCAB, C, stream);
         if (cfg_.final_logit_softcapping > 0.0f) {
@@ -1221,17 +1224,16 @@ bool ModelRunner::prefill_with_taps(SequenceKvState& seq,
                 if (ov0 < ov1) {
                     if (!chunk_has_img) {
                         launch_rms_norm_bf16(d_embed_in_, nullptr,
-                                             reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                                             reinterpret_cast<const bf16_t*>(t_embed_norm_->ptr),
                                              d_blocks_[0], chunk, C, cfg_.rms_norm_eps, stream_);
                         chunk_has_img = true;
                     }
                     const int dst_row = ov0 - pos0;
                     const int src_row = ov0 - sp.start_pos;
                     const int cnt = ov1 - ov0;
-                    cudaMemcpyAsync(d_blocks_[0] + static_cast<size_t>(dst_row) * C,
+                    ops::memcpy_h2d_async(d_blocks_[0] + static_cast<size_t>(dst_row) * C,
                                     sp.bf16_embeds.data() + static_cast<size_t>(src_row) * C,
-                                    static_cast<size_t>(cnt) * C * sizeof(uint16_t),
-                                    cudaMemcpyHostToDevice, stream_);
+                                    static_cast<size_t>(cnt) * C * sizeof(uint16_t), stream_);
                 }
             }
         }
@@ -1243,7 +1245,7 @@ bool ModelRunner::prefill_with_taps(SequenceKvState& seq,
         }
         // Sync between chunks because h_embed_stage_ is reused on the next chunk
         if (!is_last) {
-            if (!check_cuda(cudaStreamSynchronize(stream_), "prefill chunk sync", err)) return false;
+            if (!ops::stream_sync(stream_, err)) return false;
         }
         done += chunk;
     }
@@ -1252,17 +1254,16 @@ bool ModelRunner::prefill_with_taps(SequenceKvState& seq,
     slot->current_pos = target_total;
 
     if (compute_logits) {
-        cudaMemcpyAsync(h_top1_id_stage_, d_top1_id_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        ops::memcpy_d2h_async(h_top1_id_stage_, d_top1_id_, sizeof(int32_t), stream_);
         if (out_last_logits) {
             out_last_logits->resize(static_cast<size_t>(cfg_.unpadded_vocab_size));
-            cudaMemcpyAsync(out_last_logits->data(), d_logits_,
-                            static_cast<size_t>(cfg_.unpadded_vocab_size) * sizeof(float),
-                            cudaMemcpyDeviceToHost, stream_);
+            ops::memcpy_d2h_async(out_last_logits->data(), d_logits_,
+                            static_cast<size_t>(cfg_.unpadded_vocab_size) * sizeof(float), stream_);
         }
-        if (!check_cuda(cudaStreamSynchronize(stream_), "prefill final sync", err)) return false;
+        if (!ops::stream_sync(stream_, err)) return false;
         if (out_next_token) *out_next_token = *h_top1_id_stage_;
     } else {
-        if (!check_cuda(cudaStreamSynchronize(stream_), "prefill sync", err)) return false;
+        if (!ops::stream_sync(stream_, err)) return false;
         if (out_next_token) *out_next_token = -1;
     }
     return true;
@@ -1296,14 +1297,14 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
     lookup_embed_to_device(&token_id, 1, stream_);
     h_meta_stage_->pos = pos;
     h_meta_stage_->seq_len = next_total;
-    cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
+    ops::memcpy_h2d_async(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), stream_);
     upload_block_table(seq, stream_);
 
     if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < decode_graphs_.size()) {
         DecodeCudaGraph& graph = *decode_graphs_[static_cast<size_t>(slot->slot_id)];
         if (!graph.is_captured() || graph.captured_slot_id() != slot->slot_id) {
-            if (!check_cuda(cudaStreamSynchronize(stream_), "pre-capture sync", err)) return false;
+            if (!ops::stream_sync(stream_, err)) return false;
             if (!graph.begin_capture(stream_, err)) return false;
             enqueue_48_visits(1, 0, true, true, false, false, slot, stream_);
             if (!graph.end_capture(stream_, slot->slot_id, err)) return false;
@@ -1327,14 +1328,13 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
             tmp_logits.resize(static_cast<size_t>(cfg_.unpadded_vocab_size));
             logits_dst = tmp_logits.data();
         }
-        cudaMemcpyAsync(logits_dst, d_logits_,
-                        static_cast<size_t>(cfg_.unpadded_vocab_size) * sizeof(float),
-                        cudaMemcpyDeviceToHost, stream_);
+        ops::memcpy_d2h_async(logits_dst, d_logits_,
+                        static_cast<size_t>(cfg_.unpadded_vocab_size) * sizeof(float), stream_);
     } else {
-        cudaMemcpyAsync(h_top1_id_stage_, d_top1_id_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        ops::memcpy_d2h_async(h_top1_id_stage_, d_top1_id_, sizeof(int32_t), stream_);
     }
 
-    if (!check_cuda(cudaStreamSynchronize(stream_), "decode sync", err)) return false;
+    if (!ops::stream_sync(stream_, err)) return false;
 
     if (out_next_token) {
         if (sp.needs_host_sampling()) {
@@ -1398,14 +1398,14 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
     // 1. Upload per-round dynamic inputs outside CUDA Graph (pos0, block_table, token embeddings)
     h_meta_stage_->pos = pos0;
     h_meta_stage_->seq_len = target_total;
-    cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
+    ops::memcpy_h2d_async(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), stream_);
     upload_block_table(seq, stream_);
     lookup_embed_to_device(tokens, count, stream_);
 
     // 2. Run Snapshot (ShortConv + SWA backup) + 48-visit target verify + taps + logits via WDDM CUDA Graph!
     auto enqueue_verify_body = [&](bool use_meta) {
-        cudaMemcpyAsync(slot->conv_backup_vram, slot->conv_state_vram,
-                        cfg_.conv_state_bytes_total(), cudaMemcpyDeviceToDevice, stream_);
+        ops::memcpy_d2d_async(slot->conv_backup_vram, slot->conv_state_vram,
+                        cfg_.conv_state_bytes_total(), stream_);
         launch_swa_backup_slots(static_cast<const uint8_t*>(slot->swa_rings_vram),
                                 d_swa_backup_, pos0, count,
                                 cfg_.num_local_visits, cfg_.sliding_window_size, cfg_.num_key_value_heads,
@@ -1417,7 +1417,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
         static_cast<size_t>(slot->slot_id) < verify_graphs_.size()) {
         DecodeCudaGraph& vgraph = *verify_graphs_[static_cast<size_t>(slot->slot_id)][static_cast<size_t>(count)];
         if (!vgraph.is_captured() || vgraph.captured_slot_id() != slot->slot_id) {
-            if (!check_cuda(cudaStreamSynchronize(stream_), "verify pre-capture sync", err)) return false;
+            if (!ops::stream_sync(stream_, err)) return false;
             if (!vgraph.begin_capture(stream_, err)) return false;
             enqueue_verify_body(true);
             if (!vgraph.end_capture(stream_, slot->slot_id, err)) return false;
@@ -1439,13 +1439,13 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
     std::vector<float> host_logits;
     if (sp.temperature > 0.0f) {
         host_logits.resize(static_cast<size_t>(count) * vocab);
-        cudaMemcpyAsync(host_logits.data(), d_verify_logits_,
-                        host_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        ops::memcpy_d2h_async(host_logits.data(), d_verify_logits_,
+                        host_logits.size() * sizeof(float), stream_);
     } else {
-        cudaMemcpyAsync(h_verify_top1_ids_, d_verify_top1_id_,
-                        static_cast<size_t>(count) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        ops::memcpy_d2h_async(h_verify_top1_ids_, d_verify_top1_id_,
+                        static_cast<size_t>(count) * sizeof(int32_t), stream_);
     }
-    if (!check_cuda(cudaStreamSynchronize(stream_), "verify_block sync", err)) return false;
+    if (!ops::stream_sync(stream_, err)) return false;
     prof_post.arm(prof_t1);
 
     // 3. Verify draft tokens [1..count-1] against target predictions [0..count-2] + bonus token!
@@ -1545,7 +1545,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
                                          d_verify_sconv_x_, accepted_kv, 8,
                                          cfg_.num_visits(), cfg_.hidden_size, cfg_.kv_width(),
                                          stream_);
-        if (!check_cuda(cudaGetLastError(), "verify_block rewind launch", err)) return false;
+        if (!ops::check_last_error("verify_block rewind launch", err)) return false;
     }
 
     if (out_accepted_kv_count) *out_accepted_kv_count = accepted_kv;
@@ -1559,38 +1559,38 @@ MultiProf* MultiProf::from_env() {
     if (!(e && e[0] == '1')) return nullptr;
     auto* p = new MultiProf();
     p->events_.resize(kMaxMarks + 1);
-    for (auto& ev : p->events_) cudaEventCreate(&ev);
-    cudaHostAlloc(reinterpret_cast<void**>(&p->h_items_), 64 * sizeof(int32_t), cudaHostAllocDefault);
+    for (auto& ev : p->events_) ev = ops::event_create();
+    p->h_items_ = static_cast<int32_t*>(std::calloc(64, sizeof(int32_t)));
     report_moe_m16_kernel_attrs();
     return p;
 }
 
-void MultiProf::note_items(int fmt, const int32_t* d_item_count, cudaStream_t stream) {
+void MultiProf::note_items(int fmt, const int32_t* d_item_count, DeviceStreamHandle stream) {
     if (n_items_ >= 64) return;
     item_fmt_[n_items_] = fmt;
-    cudaMemcpyAsync(h_items_ + n_items_, d_item_count, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    ops::memcpy_d2h_async(h_items_ + n_items_, d_item_count, sizeof(int32_t), stream);
     ++n_items_;
 }
 
-void MultiProf::begin(cudaStream_t stream) {
+void MultiProf::begin(DeviceStreamHandle stream) {
     n_items_ = 0;
     n_ = 0;
-    cudaEventRecord(events_[0], stream);
+    ops::event_record(events_[0], stream);
 }
 
-void MultiProf::mark(int cls, cudaStream_t stream) {
+void MultiProf::mark(int cls, DeviceStreamHandle stream) {
     if (n_ >= kMaxMarks) return;
     cls_[n_] = cls;
     ++n_;
-    cudaEventRecord(events_[n_], stream);
+    ops::event_record(events_[n_], stream);
 }
 
-void MultiProf::end_round(cudaStream_t stream) {
-    cudaStreamSynchronize(stream);
+void MultiProf::end_round(DeviceStreamHandle stream) {
+    ops::stream_sync(stream);
     double round_ms = 0.0;
     for (int i = 0; i < n_; ++i) {
         float ms = 0.0f;
-        cudaEventElapsedTime(&ms, events_[i], events_[i + 1]);
+        ops::event_elapsed_ms(events_[i], events_[i + 1], ms);
         sum_ms_[cls_[i]] += ms;
         ++count_[cls_[i]];
         round_ms += ms;
@@ -1632,7 +1632,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                           const int* counts,
                                           const int* pos0s,
                                           ActiveLocalSlot* const* slots,
-                                          cudaStream_t stream,
+                                          DeviceStreamHandle stream,
                                           bool use_verify_meta) {
     int rows = 0;
     int row_offs[4] = {};
@@ -1641,6 +1641,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         rows += counts[s];
     }
     const int C = cfg_.hidden_size;
+    ops::ScopedStepBatch step_batch_multi(stream);
     const int Q = cfg_.q_width();
     const int KV = cfg_.kv_width();
     const int H = cfg_.num_attention_heads;
@@ -1709,7 +1710,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
 
     // 0. Embed RMSNorm -> blocks[0] across all `rows`
     launch_rms_norm_bf16(d_embed_in_, nullptr,
-                         reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                         reinterpret_cast<const bf16_t*>(t_embed_norm_->ptr),
                          d_blocks_[0], rows, C, EPS, stream);
 
     const int block_sz = cfg_.n_layers_per_attn_res_block;
@@ -1728,9 +1729,9 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         if (vs.uses_controller && vs.physical_layer == cfg_.loop.core_start) {
             const int b0 = core_start_blk + 1;
             const int b1 = (core_blks >= 2) ? (core_start_blk + 2) : b0;
-            const size_t bank_bytes = static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16);
-            cudaMemcpyAsync(d_msg_bank0_, d_blocks_[b0], bank_bytes, cudaMemcpyDeviceToDevice, stream);
-            cudaMemcpyAsync(d_msg_bank1_, d_blocks_[b1], bank_bytes, cudaMemcpyDeviceToDevice, stream);
+            const size_t bank_bytes = static_cast<size_t>(rows) * C * sizeof(bf16_t);
+            ops::memcpy_d2d_async(d_msg_bank0_, d_blocks_[b0], bank_bytes, stream);
+            ops::memcpy_d2d_async(d_msg_bank1_, d_blocks_[b1], bank_bytes, stream);
         }
 
         // Pre-attention Block AttnRes `ar` (per-row across `rows`)
@@ -1750,7 +1751,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             part_ptr = d_partial_bf16_;
         }
         if (d_tap_buf_ && vs.drafter_tap_idx >= 0) {
-            launch_dspark_scatter_tap(static_cast<const __nv_bfloat16*>(part_ptr), d_tap_buf_,
+            launch_dspark_scatter_tap(static_cast<const bf16_t*>(part_ptr), d_tap_buf_,
                                       rows, vs.drafter_tap_idx, 4, C, stream);
         }
         const float* attn_q = (vs.physical_layer == 0)
@@ -1760,9 +1761,9 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
 
         // Optional loop controllers (attn, k, v) + pre-attention RMSNorms
-        const __nv_bfloat16* uq_ptr = d_uq_;
-        const __nv_bfloat16* uk_ptr = d_uk_;
-        const __nv_bfloat16* uv_ptr = d_uv_;
+        const bf16_t* uq_ptr = d_uq_;
+        const bf16_t* uk_ptr = d_uk_;
+        const bf16_t* uv_ptr = d_uv_;
         const size_t rc = static_cast<size_t>(rows) * C;
 
         if (vs.uses_controller) {
@@ -1773,46 +1774,46 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             const float* hk_in = vs.is_global ? (d_ar_out_ + rc) : d_ar_out_;
             const float* hv_in = vs.is_global ? (d_ar_out_ + 2 * rc) : d_ar_out_;
 
-            const auto* nq_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
-            const auto* nk_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
-            const auto* nv_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nq_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nk_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nv_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
 
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(hq_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_attn.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_attn.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_attn.gain->ptr),
                              d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream);
 
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(hk_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_k.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_k.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_k.gain->ptr),
                              d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream);
 
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(hv_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_v.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_v.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_v.gain->ptr),
                              d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream);
         } else if (vs.is_global) {
             launch_rms_norm_bf16(nullptr, d_ar_out_,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream);
             launch_rms_norm_bf16(nullptr, d_ar_out_ + rc,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.k_input_norm->ptr), d_uk_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.k_input_norm->ptr), d_uk_, rows, C, EPS, stream);
             launch_rms_norm_bf16(nullptr, d_ar_out_ + 2 * rc,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.v_input_norm->ptr), d_uv_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.v_input_norm->ptr), d_uv_, rows, C, EPS, stream);
         } else {
             launch_rms_norm_bf16(nullptr, d_ar_out_,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.attn_norm->ptr), d_uq_, rows, C, EPS, stream);
+                                 reinterpret_cast<const bf16_t*>(lw.attn_norm->ptr), d_uq_, rows, C, EPS, stream);
             uk_ptr = d_uq_;
             uv_ptr = d_uq_;
         }
@@ -1824,14 +1825,14 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
         launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
         launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
-        launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
+        launch_rowdot_bf16(uq_ptr, reinterpret_cast<const bf16_t*>(lw.attn_sink_proj->ptr),
                            d_sink_buf_, nullptr, rows, H, C, 0, stream);
 
         constexpr size_t kMaxVerifyPerSeq = 8;
         if (vs.is_global) {
-            launch_rowdot_bf16(uk_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_proj->ptr),
+            launch_rowdot_bf16(uk_ptr, reinterpret_cast<const bf16_t*>(lw.k_sconv_proj->ptr),
                                nullptr, d_k_dyn_, rows, KVH * 4, C, 2, stream);
-            launch_rowdot_bf16(uv_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_proj->ptr),
+            launch_rowdot_bf16(uv_ptr, reinterpret_cast<const bf16_t*>(lw.v_sconv_proj->ptr),
                                nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream);
         }
         mark(MultiProf::kDense);
@@ -1844,7 +1845,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             for (int s = 0; s < num_streams; ++s) {
                 const size_t roff = static_cast<size_t>(row_offs[s]);
                 float* v_conv = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
-                __nv_bfloat16* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
                 ka.x[s] = d_k_raw_ + roff * KV;
                 ka.state[s] = v_conv + 6 * C;
                 ka.dyn[s] = vs.is_global ? d_k_dyn_ + roff * KVH * 4 : nullptr;
@@ -1858,8 +1859,8 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 va.save[s] = v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV;
                 va.rows[s] = counts[s];
             }
-            launch_sconv_multi(ka, &va, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
-                               reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+            launch_sconv_multi(ka, &va, reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                               reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                num_streams, KVH, KV, 0, stream);
         } else
         for (int s = 0; s < num_streams; ++s) {
@@ -1868,28 +1869,28 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             float* v_conv = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
             float* k_conv_st = v_conv + 6 * C;
             float* v_conv_st = v_conv + 6 * C + 3 * KV;
-            __nv_bfloat16* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+            bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
 
-            cudaMemcpyAsync(v_saved + 2ULL * kMaxVerifyPerSeq * C, d_k_raw_ + roff * KV,
-                            static_cast<size_t>(ns) * KV * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
-            cudaMemcpyAsync(v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV, d_v_raw_ + roff * KV,
-                            static_cast<size_t>(ns) * KV * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
+            ops::memcpy_d2d_async(v_saved + 2ULL * kMaxVerifyPerSeq * C, d_k_raw_ + roff * KV,
+                            static_cast<size_t>(ns) * KV * sizeof(bf16_t), stream);
+            ops::memcpy_d2d_async(v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV, d_v_raw_ + roff * KV,
+                            static_cast<size_t>(ns) * KV * sizeof(bf16_t), stream);
 
             if (vs.is_global) {
                 launch_sconv_batch(d_k_raw_ + roff * KV, k_conv_st,
-                                   reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
+                                   reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
                                    d_k_dyn_ + roff * KVH * 4, nullptr, nullptr,
                                    d_k_conv_ + roff * KV, ns, KVH, KV, 0, stream);
                 launch_sconv_batch(d_v_raw_ + roff * KV, v_conv_st,
-                                   reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+                                   reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                    d_v_dyn_ + roff * KVH * 4, nullptr, nullptr,
                                    d_v_conv_ + roff * KV, ns, KVH, KV, 0, stream);
             } else {
                 launch_sconv_batch(d_k_raw_ + roff * KV, k_conv_st,
-                                   reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
+                                   reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
                                    nullptr, nullptr, nullptr, d_k_conv_ + roff * KV, ns, KVH, KV, 0, stream);
                 launch_sconv_batch(d_v_raw_ + roff * KV, v_conv_st,
-                                   reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+                                   reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                    nullptr, nullptr, nullptr, d_v_conv_ + roff * KV, ns, KVH, KV, 0, stream);
             }
         }
@@ -1898,9 +1899,9 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         hrows(v, 0, d_k_conv_, static_cast<size_t>(KV) * 2);
         hrows(v, 1, d_v_conv_, static_cast<size_t>(KV) * 2);
         // Rel table + KV write + Attention (split per stream 0..num_streams-1)
-        const auto* q_scale = reinterpret_cast<const __nv_bfloat16*>(lw.q_l2_clip_scale->ptr);
-        const auto* rel_scale = reinterpret_cast<const __nv_bfloat16*>(lw.rel_l2_clip_scale->ptr);
-        const auto* rel_proj = reinterpret_cast<const __nv_bfloat16*>(lw.rel_logits_proj->ptr);
+        const auto* q_scale = reinterpret_cast<const bf16_t*>(lw.q_l2_clip_scale->ptr);
+        const auto* rel_scale = reinterpret_cast<const bf16_t*>(lw.rel_l2_clip_scale->ptr);
+        const auto* rel_proj = reinterpret_cast<const bf16_t*>(lw.rel_logits_proj->ptr);
 
         if (!vs.is_global) {
             launch_kv_write_linear_k8v4_prefill(d_k_conv_, d_v_conv_, d_swa_chunk_kv_, rows, KVH,
@@ -2028,19 +2029,19 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 aa.save[s] = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
                 aa.rows[s] = counts[s];
             }
-            launch_sconv_multi(aa, nullptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sconv_w->ptr), nullptr,
+            launch_sconv_multi(aa, nullptr, reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr), nullptr,
                                num_streams, 0, C, 1, stream);
         } else
         for (int s = 0; s < num_streams; ++s) {
             const int ns = counts[s];
             const size_t roff = static_cast<size_t>(row_offs[s]);
             float* attn_conv_st = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
-            __nv_bfloat16* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
-            cudaMemcpyAsync(v_saved, d_proj_out_ + roff * C,
-                            static_cast<size_t>(ns) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
-            const __nv_bfloat16* sconv_base = (pos_in_blk == 0) ? nullptr : (d_partial_bf16_ + roff * C);
+            bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+            ops::memcpy_d2d_async(v_saved, d_proj_out_ + roff * C,
+                            static_cast<size_t>(ns) * C * sizeof(bf16_t), stream);
+            const bf16_t* sconv_base = (pos_in_blk == 0) ? nullptr : (d_partial_bf16_ + roff * C);
             launch_sconv_batch(d_proj_out_ + roff * C, attn_conv_st,
-                               reinterpret_cast<const __nv_bfloat16*>(lw.attn_sconv_w->ptr),
+                               reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr),
                                nullptr, sconv_base, d_resid_fp32_ + roff * C, nullptr, ns, 0, C, 1, stream);
         }
 
@@ -2060,18 +2061,18 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(d_ar_out_, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.down->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.forget->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.gain->ptr),
                              d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream, d_ctrl_in_);
         }
         launch_rms_norm_bf16(nullptr, d_ar_out_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
+                             reinterpret_cast<const bf16_t*>(lw.mlp_norm->ptr),
                              d_uq_, rows, C, EPS, stream);
 
         mark(MultiProf::kPreMlp);
         // Fused MoE Router + Top-K + Experts across all `rows` (pools expert weights across all active streams!)
-        launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
+        launch_rowdot_bf16(d_uq_, reinterpret_cast<const bf16_t*>(lw.moe_gate_w->ptr),
                            nullptr, d_router_scores_, rows, E, C, 1, stream);
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
@@ -2193,7 +2194,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         mark(MultiProf::kCombine);
         hrows(v, 6, d_moe_out_, static_cast<size_t>(C) * 2);
         // mlp_sconv (mode 2) split per stream 0..num_streams-1
-        __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
+        bf16_t* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
                                      ? d_blocks_[blk_idx + 1]
                                      : d_partial_bf16_;
         if (fuse_mlp) {
@@ -2208,18 +2209,18 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                              kMaxVerifyPerSeq * C;
                 ma.rows[s] = counts[s];
             }
-            launch_sconv_multi(ma, nullptr, reinterpret_cast<const __nv_bfloat16*>(lw.mlp_sconv_w->ptr), nullptr,
+            launch_sconv_multi(ma, nullptr, reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr), nullptr,
                                num_streams, 0, C, 2, stream);
         } else
         for (int s = 0; s < num_streams; ++s) {
             const int ns = counts[s];
             const size_t roff = static_cast<size_t>(row_offs[s]);
             float* mlp_conv_st = conv_base_s[s] + static_cast<size_t>(v) * conv_stride + 3 * C;
-            __nv_bfloat16* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
-            cudaMemcpyAsync(v_saved + kMaxVerifyPerSeq * C, d_moe_out_ + roff * C,
-                            static_cast<size_t>(ns) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
+            bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+            ops::memcpy_d2d_async(v_saved + kMaxVerifyPerSeq * C, d_moe_out_ + roff * C,
+                            static_cast<size_t>(ns) * C * sizeof(bf16_t), stream);
             launch_sconv_batch(d_moe_out_ + roff * C, mlp_conv_st,
-                               reinterpret_cast<const __nv_bfloat16*>(lw.mlp_sconv_w->ptr),
+                               reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
                                nullptr, nullptr, d_resid_fp32_ + roff * C,
                                mlp_dst + roff * C, ns, 0, C, 2, stream);
         }
@@ -2240,7 +2241,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                        reinterpret_cast<const float*>(t_output_query_->ptr),
                        d_ar_out_, 1, rows, C, EPS, stream);
     launch_rms_norm_bf16(nullptr, d_ar_out_,
-                         reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr),
+                         reinterpret_cast<const bf16_t*>(t_final_norm_->ptr),
                          d_uq_, rows, C, EPS, stream);
     if (d_tap_buf_) {
         launch_dspark_scatter_tap(d_uq_, d_tap_buf_, rows, 3, 4, C, stream);
@@ -2292,7 +2293,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         const char* e = std::getenv("INK4060_POISON");
         return e ? std::atoi(e) : -1;
     }();
-    if (poison >= 0) cudaMemsetAsync(scratch_slab_, poison & 0xff, scratch_bytes_, stream_);
+    if (poison >= 0) ops::memset_async(scratch_slab_, poison & 0xff, scratch_bytes_, stream_);
     if (!rcfg_.enable_dspark || !d_tap_buf_ || !d_swa_backup_multi_[0] ||
         !d_verify_sconv_x_multi_[0] || !d_verify_logits_) {
         if (err) *err = "ModelRunner::verify_block_multi requires RunnerConfig::enable_dspark = true";
@@ -2374,14 +2375,12 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     for (int s = 0; s < num_streams; ++s) {
         h_meta_stage_[s].pos = pos0s[s];
         h_meta_stage_[s].seq_len = target_totals[s];
-        cudaMemcpyAsync(d_step_meta_multi_[s], &h_meta_stage_[s], sizeof(DecodeStepMeta),
-                        cudaMemcpyHostToDevice, stream_);
+        ops::memcpy_h2d_async(d_step_meta_multi_[s], &h_meta_stage_[s], sizeof(DecodeStepMeta), stream_);
         const int nblk = static_cast<int>(slices[s].seq->global_blocks.size());
         if (nblk > 0) {
             int32_t* h_bt = h_block_table_stage_ + static_cast<size_t>(s) * max_blocks_;
             std::memcpy(h_bt, slices[s].seq->global_blocks.data(), static_cast<size_t>(nblk) * sizeof(int32_t));
-            cudaMemcpyAsync(d_block_table_multi_[s], h_bt, static_cast<size_t>(nblk) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream_);
+            ops::memcpy_h2d_async(d_block_table_multi_[s], h_bt, static_cast<size_t>(nblk) * sizeof(int32_t), stream_);
         }
         for (int i = 0; i < counts[s]; ++i) {
             combined_tokens[row_offs[s] + i] = slices[s].tokens[i];
@@ -2391,12 +2390,12 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
 
     // 2. Snapshot ShortConv + SWA rings for all slots + Fused 48-visit target verification via WDDM CUDA Graph!
     if (hash_trace_file() && !d_hash_) {
-        cudaMalloc(&d_hash_, kHashSlots * sizeof(unsigned long long));
-        cudaMallocHost(&h_hash_, kHashSlots * sizeof(unsigned long long));
+        d_hash_ = static_cast<unsigned long long*>(ops::alloc_device(kHashSlots * sizeof(unsigned long long)));
+        h_hash_ = static_cast<unsigned long long*>(std::calloc(kHashSlots, sizeof(unsigned long long)));
     }
     auto enqueue_multi_body = [&](bool use_meta) {
         if (d_hash_) {
-            cudaMemsetAsync(d_hash_, 0, kHashSlots * sizeof(unsigned long long), stream_);
+            ops::memset_async(d_hash_, 0, kHashSlots * sizeof(unsigned long long), stream_);
             static const int start_mask = [] {
                 const char* e = std::getenv("INK4060_HASH_SITES");
                 return e ? std::atoi(e) : 0x1fff;
@@ -2417,8 +2416,8 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
             }
         }
         for (int s = 0; s < num_streams; ++s) {
-            cudaMemcpyAsync(slots[s]->conv_backup_vram, slots[s]->conv_state_vram,
-                            cfg_.conv_state_bytes_total(), cudaMemcpyDeviceToDevice, stream_);
+            ops::memcpy_d2d_async(slots[s]->conv_backup_vram, slots[s]->conv_state_vram,
+                            cfg_.conv_state_bytes_total(), stream_);
             launch_swa_backup_slots(static_cast<const uint8_t*>(slots[s]->swa_rings_vram),
                                     d_swa_backup_multi_[s], pos0s[s], counts[s],
                                     cfg_.num_local_visits, cfg_.sliding_window_size, cfg_.num_key_value_heads,
@@ -2441,7 +2440,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         static uint64_t s_verify_graph_tick = 0;
         if (!verify_multi_graphs_[graph_key] || !verify_multi_graphs_[graph_key]->is_captured() ||
             verify_multi_graphs_[graph_key]->captured_slot_id() != graph_key) {
-            if (!check_cuda(cudaStreamSynchronize(stream_), "verify_multi pre-capture sync", err)) return false;
+            if (!ops::stream_sync(stream_, err)) return false;
             evict_lru_graphs(verify_multi_graphs_, kMaxMultiGraphs, graph_key);
             auto& g = verify_multi_graphs_[graph_key];
             if (!g) g = std::make_unique<DecodeCudaGraph>();
@@ -2474,13 +2473,13 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     std::vector<float> host_logits;
     if (any_temp) {
         host_logits.resize(static_cast<size_t>(total_rows) * vocab);
-        cudaMemcpyAsync(host_logits.data(), d_verify_logits_,
-                        host_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        ops::memcpy_d2h_async(host_logits.data(), d_verify_logits_,
+                        host_logits.size() * sizeof(float), stream_);
     }
-    cudaMemcpyAsync(h_verify_top1_ids_, d_verify_top1_id_,
-                    static_cast<size_t>(total_rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-    if (d_hash_) cudaMemcpyAsync(h_hash_, d_hash_, kHashSlots * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream_);
-    if (!check_cuda(cudaStreamSynchronize(stream_), "verify_block_multi sync", err)) return false;
+    ops::memcpy_d2h_async(h_verify_top1_ids_, d_verify_top1_id_,
+                    static_cast<size_t>(total_rows) * sizeof(int32_t), stream_);
+    if (d_hash_) ops::memcpy_d2h_async(h_hash_, d_hash_, kHashSlots * sizeof(unsigned long long), stream_);
+    if (!ops::stream_sync(stream_, err)) return false;
     if (d_hash_) {
         static int32_t hash_round = 0;
         int32_t head[3 + 16 + 16] = {};
@@ -2605,7 +2604,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         if (slices[s].out_accepted_kv_count) *slices[s].out_accepted_kv_count = accepted_kv;
         if (slices[s].out_emitted_tokens) *slices[s].out_emitted_tokens = std::move(emitted);
     }
-    if (!check_cuda(cudaGetLastError(), "verify_block_multi rewind launch", err)) return false;
+    if (!ops::check_last_error("verify_block_multi rewind launch", err)) return false;
     return true;
 }
 
@@ -2685,19 +2684,18 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
     if (use_decode_meta) {
         h_meta_stage_->pos = pos0;
         h_meta_stage_->seq_len = target_total;
-        cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
+        ops::memcpy_h2d_async(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), stream_);
     }
 
-    cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    DeviceEventHandle ev0 = ops::event_create();
+    DeviceEventHandle ev1 = ops::event_create();
     auto measure = [&](double& accum_ms, auto&& fn) {
-        cudaEventRecord(ev0, stream_);
+        ops::event_record(ev0, stream_);
         fn();
-        cudaEventRecord(ev1, stream_);
-        cudaEventSynchronize(ev1);
+        ops::event_record(ev1, stream_);
+        ops::event_sync(ev1);
         float ms = 0.0f;
-        cudaEventElapsedTime(&ms, ev0, ev1);
+        ops::event_elapsed_ms(ev0, ev1, ms);
         accum_ms += ms;
     };
 
@@ -2716,6 +2714,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
     const int KTOP = cfg_.num_experts_per_tok;
     const int M = cfg_.intermediate_size;
     const int CORE = cfg_.loop.core_end - cfg_.loop.core_start;
+    (void)CORE;
     const int RANK = cfg_.loop.gate_rank;
     const int WIN = cfg_.sliding_window_size;
     const int VOCAB = cfg_.unpadded_vocab_size;
@@ -2732,7 +2731,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
 
     measure(t_norm, [&] {
         launch_rms_norm_bf16(d_embed_in_, nullptr,
-                             reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                             reinterpret_cast<const bf16_t*>(t_embed_norm_->ptr),
                              d_blocks_[0], rows, C, EPS, stream_);
     });
 
@@ -2750,10 +2749,10 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
         if (vs.uses_controller && vs.physical_layer == cfg_.loop.core_start) {
             const int b0 = core_start_blk + 1;
             const int b1 = (core_blks >= 2) ? (core_start_blk + 2) : b0;
-            const size_t bank_bytes = static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16);
+            const size_t bank_bytes = static_cast<size_t>(rows) * C * sizeof(bf16_t);
             measure(t_msg, [&] {
-                cudaMemcpyAsync(d_msg_bank0_, d_blocks_[b0], bank_bytes, cudaMemcpyDeviceToDevice, stream_);
-                cudaMemcpyAsync(d_msg_bank1_, d_blocks_[b1], bank_bytes, cudaMemcpyDeviceToDevice, stream_);
+                ops::memcpy_d2d_async(d_msg_bank0_, d_blocks_[b0], bank_bytes, stream_);
+                ops::memcpy_d2d_async(d_msg_bank1_, d_blocks_[b1], bank_bytes, stream_);
             });
         }
 
@@ -2777,9 +2776,9 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream_);
         });
 
-        const __nv_bfloat16* uq_ptr = d_uq_;
-        const __nv_bfloat16* uk_ptr = d_uk_;
-        const __nv_bfloat16* uv_ptr = d_uv_;
+        const bf16_t* uq_ptr = d_uq_;
+        const bf16_t* uk_ptr = d_uk_;
+        const bf16_t* uv_ptr = d_uv_;
         if (vs.uses_controller) {
             const int j = vs.physical_layer - cfg_.loop.core_start;
             const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
@@ -2787,30 +2786,30 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             const float* hq_in = d_ar_out_;
             const float* hk_in = vs.is_global ? (d_ar_out_ + rc) : d_ar_out_;
             const float* hv_in = vs.is_global ? (d_ar_out_ + 2 * rc) : d_ar_out_;
-            const auto* nq_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
-            const auto* nk_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
-            const auto* nv_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nq_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nk_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nv_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
 
             measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C, d_msg_single_, rows, C, EPS, stream_); });
-            measure(t_ctrl, [&] { launch_loop_gate(hq_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
+            measure(t_ctrl, [&] { launch_loop_gate(hq_in, d_msg_single_, reinterpret_cast<const bf16_t*>(lw.ctrl_attn.down->ptr), reinterpret_cast<const bf16_t*>(lw.ctrl_attn.forget->ptr), reinterpret_cast<const bf16_t*>(lw.ctrl_attn.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
             measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream_); });
 
             measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C, d_msg_single_, rows, C, EPS, stream_); });
-            measure(t_ctrl, [&] { launch_loop_gate(hk_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
+            measure(t_ctrl, [&] { launch_loop_gate(hk_in, d_msg_single_, reinterpret_cast<const bf16_t*>(lw.ctrl_k.down->ptr), reinterpret_cast<const bf16_t*>(lw.ctrl_k.forget->ptr), reinterpret_cast<const bf16_t*>(lw.ctrl_k.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
             measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream_); });
 
             measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C, d_msg_single_, rows, C, EPS, stream_); });
-            measure(t_ctrl, [&] { launch_loop_gate(hv_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
+            measure(t_ctrl, [&] { launch_loop_gate(hv_in, d_msg_single_, reinterpret_cast<const bf16_t*>(lw.ctrl_v.down->ptr), reinterpret_cast<const bf16_t*>(lw.ctrl_v.forget->ptr), reinterpret_cast<const bf16_t*>(lw.ctrl_v.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
             measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream_); });
         } else if (vs.is_global) {
             measure(t_norm, [&] {
-                launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream_);
-                launch_rms_norm_bf16(nullptr, d_ar_out_ + rc, reinterpret_cast<const __nv_bfloat16*>(lw.k_input_norm->ptr), d_uk_, rows, C, EPS, stream_);
-                launch_rms_norm_bf16(nullptr, d_ar_out_ + 2 * rc, reinterpret_cast<const __nv_bfloat16*>(lw.v_input_norm->ptr), d_uv_, rows, C, EPS, stream_);
+                launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const bf16_t*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream_);
+                launch_rms_norm_bf16(nullptr, d_ar_out_ + rc, reinterpret_cast<const bf16_t*>(lw.k_input_norm->ptr), d_uk_, rows, C, EPS, stream_);
+                launch_rms_norm_bf16(nullptr, d_ar_out_ + 2 * rc, reinterpret_cast<const bf16_t*>(lw.v_input_norm->ptr), d_uv_, rows, C, EPS, stream_);
             });
         } else {
             measure(t_norm, [&] {
-                launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(lw.attn_norm->ptr), d_uq_, rows, C, EPS, stream_);
+                launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const bf16_t*>(lw.attn_norm->ptr), d_uq_, rows, C, EPS, stream_);
             });
             uk_ptr = d_uq_;
             uv_ptr = d_uq_;
@@ -2822,7 +2821,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream_);
             launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream_);
             launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream_);
-            launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
+            launch_rowdot_bf16(uq_ptr, reinterpret_cast<const bf16_t*>(lw.attn_sink_proj->ptr),
                                d_sink_buf_, nullptr, rows, H, C, 0, stream_);
         });
 
@@ -2834,25 +2833,25 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
 
         measure(t_sconv, [&] {
             if (vs.is_global) {
-                launch_rowdot_bf16(uk_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_proj->ptr),
+                launch_rowdot_bf16(uk_ptr, reinterpret_cast<const bf16_t*>(lw.k_sconv_proj->ptr),
                                    nullptr, d_k_dyn_, rows, KVH * 4, C, 2, stream_);
-                launch_rowdot_bf16(uv_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_proj->ptr),
+                launch_rowdot_bf16(uv_ptr, reinterpret_cast<const bf16_t*>(lw.v_sconv_proj->ptr),
                                    nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream_);
-                launch_sconv_batch(d_k_raw_, k_conv_st, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
+                launch_sconv_batch(d_k_raw_, k_conv_st, reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
                                    d_k_dyn_, nullptr, nullptr, d_k_conv_, rows, KVH, KV, 0, stream_);
-                launch_sconv_batch(d_v_raw_, v_conv_st, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+                launch_sconv_batch(d_v_raw_, v_conv_st, reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                    d_v_dyn_, nullptr, nullptr, d_v_conv_, rows, KVH, KV, 0, stream_);
             } else {
-                launch_sconv_batch(d_k_raw_, k_conv_st, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_w->ptr),
+                launch_sconv_batch(d_k_raw_, k_conv_st, reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
                                    nullptr, nullptr, nullptr, d_k_conv_, rows, KVH, KV, 0, stream_);
-                launch_sconv_batch(d_v_raw_, v_conv_st, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_w->ptr),
+                launch_sconv_batch(d_v_raw_, v_conv_st, reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                    nullptr, nullptr, nullptr, d_v_conv_, rows, KVH, KV, 0, stream_);
             }
         });
 
-        const auto* q_scale = reinterpret_cast<const __nv_bfloat16*>(lw.q_l2_clip_scale->ptr);
-        const auto* rel_scale = reinterpret_cast<const __nv_bfloat16*>(lw.rel_l2_clip_scale->ptr);
-        const auto* rel_proj = reinterpret_cast<const __nv_bfloat16*>(lw.rel_logits_proj->ptr);
+        const auto* q_scale = reinterpret_cast<const bf16_t*>(lw.q_l2_clip_scale->ptr);
+        const auto* rel_scale = reinterpret_cast<const bf16_t*>(lw.rel_l2_clip_scale->ptr);
+        const auto* rel_proj = reinterpret_cast<const bf16_t*>(lw.rel_logits_proj->ptr);
 
         if (use_decode_meta) {
             measure(t_rel, [&] {
@@ -2913,9 +2912,9 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
         measure(t_wo, [&] {
             launch_linear(d_attn_out_, lw.wo_ud, d_proj_out_, nullptr, rows, C, Q, stream_);
         });
-        const __nv_bfloat16* sconv_base = (pos_in_blk == 0) ? nullptr : d_partial_bf16_;
+        const bf16_t* sconv_base = (pos_in_blk == 0) ? nullptr : d_partial_bf16_;
         measure(t_sconv, [&] {
-            launch_sconv_batch(d_proj_out_, attn_conv_st, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sconv_w->ptr),
+            launch_sconv_batch(d_proj_out_, attn_conv_st, reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr),
                                nullptr, sconv_base, d_resid_fp32_, nullptr, rows, 0, C, 1, stream_);
         });
 
@@ -2936,18 +2935,18 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             });
             measure(t_ctrl, [&] {
                 launch_loop_gate(d_ar_out_, d_msg_single_,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
+                                 reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.down->ptr),
+                                 reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.forget->ptr),
+                                 reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.gain->ptr),
                                  d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream_, d_ctrl_in_);
             });
         }
         measure(t_norm, [&] {
-            launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
+            launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const bf16_t*>(lw.mlp_norm->ptr),
                                  d_uq_, rows, C, EPS, stream_);
         });
         measure(t_router, [&] {
-            launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
+            launch_rowdot_bf16(d_uq_, reinterpret_cast<const bf16_t*>(lw.moe_gate_w->ptr),
                                nullptr, d_router_scores_, rows, E, C, 1, stream_);
             launch_moe_topk(d_router_scores_, cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
                             d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream_);
@@ -3055,9 +3054,9 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             });
         }
 
-        __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks)) ? d_blocks_[blk_idx + 1] : d_partial_bf16_;
+        bf16_t* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks)) ? d_blocks_[blk_idx + 1] : d_partial_bf16_;
         measure(t_sconv, [&] {
-            launch_sconv_batch(d_moe_out_, mlp_conv_st, reinterpret_cast<const __nv_bfloat16*>(lw.mlp_sconv_w->ptr),
+            launch_sconv_batch(d_moe_out_, mlp_conv_st, reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
                                nullptr, nullptr, d_resid_fp32_, mlp_dst, rows, 0, C, 2, stream_);
         });
     }
@@ -3069,7 +3068,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b];
             launch_attn_res_ar(fin_arb, fin_n, d_partial_bf16_, 1,
                                reinterpret_cast<const float*>(t_output_query_->ptr), d_ar_out_, 1, rows, C, EPS, stream_);
-            launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr), d_uq_, rows, C, EPS, stream_);
+            launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const bf16_t*>(t_final_norm_->ptr), d_uq_, rows, C, EPS, stream_);
             launch_linear(d_uq_, t_unembed_, nullptr, d_verify_logits_, rows, VOCAB, C, stream_);
             if (cfg_.final_logit_softcapping > 0.0f) launch_softcap_fp32(d_verify_logits_, static_cast<int64_t>(rows) * VOCAB, cfg_.final_logit_softcapping, stream_);
             launch_top1_fp32(d_verify_logits_, VOCAB, VOCAB, rows, d_verify_top1_val_, d_verify_top1_id_, stream_);
@@ -3080,15 +3079,15 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b] + last_off;
             launch_attn_res_ar(fin_arb, fin_n, d_partial_bf16_ + last_off, 1,
                                reinterpret_cast<const float*>(t_output_query_->ptr), d_ar_out_, 1, 1, C, EPS, stream_);
-            launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr), d_uq_, 1, C, EPS, stream_);
+            launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const bf16_t*>(t_final_norm_->ptr), d_uq_, 1, C, EPS, stream_);
             launch_linear(d_uq_, t_unembed_, nullptr, d_logits_, 1, VOCAB, C, stream_);
             if (cfg_.final_logit_softcapping > 0.0f) launch_softcap_fp32(d_logits_, VOCAB, cfg_.final_logit_softcapping, stream_);
             launch_top1_fp32(d_logits_, VOCAB, VOCAB, 1, d_top1_val_, d_top1_id_, stream_);
         }
     });
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    ops::event_destroy(ev0);
+    ops::event_destroy(ev1);
     seq.num_tokens = target_total;
     slot->current_pos = target_total;
 

@@ -84,7 +84,11 @@ struct KvLayout {
     }
 };
 
-// Storage abstraction: host memory for CPU tests, CUDA VRAM + pinned host RAM in GPU builds.
+// Opaque compute stream handle (CUDA cudaStream_t on CUDA, MetalStreamContext* on Metal, nullptr on CPU/Stub).
+struct DeviceStream;
+using DeviceStreamHandle = DeviceStream*;
+
+// Storage abstraction: host memory for CPU tests, CUDA VRAM + pinned host RAM, or Metal unified memory.
 class MemoryBackend {
 public:
     virtual ~MemoryBackend() = default;
@@ -103,6 +107,16 @@ public:
     virtual void copy_d2d(void* dst_vram, const void* src_vram, size_t bytes) = 0;
     virtual void zero_vram(void* ptr, size_t bytes) = 0;
     virtual void sync() {}
+
+    // Device introspection & compute stream access (portable across CUDA / Metal / Host).
+    virtual bool query_device_memory(size_t& free_bytes, size_t& total_bytes) const {
+        free_bytes = 0;
+        total_bytes = 0;
+        return false;
+    }
+    virtual std::string device_name() const { return "CPU Host"; }
+    virtual bool is_unified_memory() const { return true; }
+    virtual DeviceStreamHandle compute_stream() const { return nullptr; }
 };
 
 class HostMemoryBackend final : public MemoryBackend {

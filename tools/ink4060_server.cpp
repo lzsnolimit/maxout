@@ -1,10 +1,10 @@
-#include "cache/cuda_backend.hpp"
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "cache/ssd_cache.hpp"
 #include "core/config.hpp"
 #include "core/path_utils.hpp"
 #include "engine/dspark.hpp"
+#include "engine/ink4060_ops.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/vision.hpp"
 #include "format/ik4060_loader.hpp"
@@ -19,7 +19,6 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <cuda_runtime.h>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -35,6 +34,11 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <unistd.h>
+extern char** environ;
 #else
 #include <unistd.h>
 #endif
@@ -82,6 +86,18 @@ fs::path get_app_dir() {
     if (len > 0 && len < wbuf.size()) {
         wbuf.resize(len);
         return fs::path(wbuf).parent_path();
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            std::error_code ec;
+            fs::path resolved = fs::canonical(fs::path(buf.c_str()), ec);
+            if (!ec && !resolved.empty()) return resolved.parent_path();
+            return fs::path(buf.c_str()).parent_path();
+        }
     }
 #elif defined(__linux__)
     char buf[4096] = {};
@@ -140,6 +156,12 @@ std::string auto_discover_model(const fs::path& app_dir) {
 void open_browser_url(const std::string& url) {
 #if defined(_WIN32)
     ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+    pid_t pid = 0;
+    char arg0[] = "/usr/bin/open";
+    std::string url_copy = url;
+    char* argv_open[] = {arg0, url_copy.data(), nullptr};
+    (void)posix_spawn(&pid, "/usr/bin/open", nullptr, nullptr, argv_open, environ);
 #else
     (void)url;
 #endif
@@ -288,18 +310,22 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
+#if !defined(_WIN32)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 #if defined(_WIN32)
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 #endif
 
     // Query GPU info
     {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-            char gbuf[256];
-            std::snprintf(gbuf, sizeof(gbuf), "%s (sm_%d%d)", prop.name, prop.major, prop.minor);
-            scfg.gpu_name = gbuf;
-            std::printf("[GPU] %s | Total VRAM=%.0f MiB\n", gbuf, prop.totalGlobalMem / (1024.0 * 1024.0));
+        scfg.gpu_name = ops::query_device_name();
+        size_t free_b = 0, total_b = 0;
+        if (ops::query_device_memory(free_b, total_b)) {
+            std::printf("[GPU] %s | Total GPU Memory=%.0f MiB (Free=%.0f MiB)\n",
+                        scfg.gpu_name.c_str(), total_b / (1024.0 * 1024.0), free_b / (1024.0 * 1024.0));
+        } else {
+            std::printf("[GPU] %s\n", scfg.gpu_name.c_str());
         }
     }
 
@@ -336,11 +362,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto cuda_be = std::make_shared<CudaMemoryBackend>();
+    auto cuda_be = ops::create_default_memory_backend();
     size_t max_gpu_weight_bytes = max_gpu_weights_mib * 1024ULL * 1024ULL;
     if (max_gpu_weight_bytes == 0) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        if (cuda_be->query_device_memory(free_b, total_b)) {
             const size_t min_reserve = (headroom_mib + 512ULL) * 1024ULL * 1024ULL;
             if (free_b > min_reserve) max_gpu_weight_bytes = free_b - min_reserve;
         }

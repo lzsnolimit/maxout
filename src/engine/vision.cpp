@@ -1,5 +1,4 @@
 #include "engine/vision.hpp"
-#include "kernels/ink4060_kernels.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -10,20 +9,17 @@
 
 namespace ink4060 {
 
+using namespace ink4060::ops;
+
 namespace {
 
 inline size_t align_up_256(size_t n) { return (n + 255ULL) & ~255ULL; }
 
-inline bool check_cuda_v(cudaError_t ce, const char* what, std::string* err) {
-    if (ce == cudaSuccess) return true;
-    if (err) *err = std::string(what) + ": " + cudaGetErrorString(ce);
-    return false;
-}
 
 }  // namespace
 
 bool VisionEncoder::init(const Ik4060ModelWeights& weights,
-                         std::shared_ptr<CudaMemoryBackend> cuda_backend,
+                         std::shared_ptr<MemoryBackend> cuda_backend,
                          std::string* err) {
     weights_ = &weights;
     cuda_backend_ = std::move(cuda_backend);
@@ -154,13 +150,13 @@ bool VisionEncoder::encode_image(const RgbImage& img,
     //   work_a [max(T*4*D, n_patches*PATCH_DIM, n_merged*PROJ_H)] (holds Q,K,V,attn_out OR mlp_mid OR raw patches OR proj_mid+proj_out!)
     //   meta_rc [T, 2] int32
     //   w_stage [34 MiB] (holds largest single weight tensor: proj_in = 32 MiB, or single ViT layer weights <= 25 MiB!)
-    const size_t x_bytes = align_up_256(static_cast<size_t>(T) * D * sizeof(__nv_bfloat16));
-    const size_t h_bytes = align_up_256(static_cast<size_t>(T) * D * sizeof(__nv_bfloat16));
-    const size_t qkv_out_bytes = align_up_256(static_cast<size_t>(T) * D * sizeof(__nv_bfloat16)) * 4ULL;
-    const size_t mlp_mid_bytes = align_up_256(static_cast<size_t>(T) * MLP * sizeof(__nv_bfloat16));
-    const size_t raw_patch_bytes = align_up_256(static_cast<size_t>(n_patches) * PATCH_DIM * sizeof(__nv_bfloat16));
-    const size_t proj_buf_bytes = align_up_256(static_cast<size_t>(n_merged) * PROJ_H * sizeof(__nv_bfloat16)) +
-                                  align_up_256(static_cast<size_t>(n_merged) * TEXT_D * sizeof(__nv_bfloat16));
+    const size_t x_bytes = align_up_256(static_cast<size_t>(T) * D * sizeof(bf16_t));
+    const size_t h_bytes = align_up_256(static_cast<size_t>(T) * D * sizeof(bf16_t));
+    const size_t qkv_out_bytes = align_up_256(static_cast<size_t>(T) * D * sizeof(bf16_t)) * 4ULL;
+    const size_t mlp_mid_bytes = align_up_256(static_cast<size_t>(T) * MLP * sizeof(bf16_t));
+    const size_t raw_patch_bytes = align_up_256(static_cast<size_t>(n_patches) * PATCH_DIM * sizeof(bf16_t));
+    const size_t proj_buf_bytes = align_up_256(static_cast<size_t>(n_merged) * PROJ_H * sizeof(bf16_t)) +
+                                  align_up_256(static_cast<size_t>(n_merged) * TEXT_D * sizeof(bf16_t));
     const size_t work_bytes = std::max({qkv_out_bytes, mlp_mid_bytes, raw_patch_bytes, proj_buf_bytes});
     const size_t meta_bytes = align_up_256(static_cast<size_t>(T) * 2ULL * sizeof(int32_t));
     // Largest weight staged at once: proj_in [4096, 4096] BF16 = 32 MiB (+ 2 MiB margin for vectors/biases)
@@ -189,25 +185,26 @@ bool VisionEncoder::encode_image(const RgbImage& img,
     };
 
     size_t off = 0;
-    auto* d_x = reinterpret_cast<__nv_bfloat16*>(slab + off); off += x_bytes;
-    auto* d_h = reinterpret_cast<__nv_bfloat16*>(slab + off); off += h_bytes;
+    auto* d_x = reinterpret_cast<bf16_t*>(slab + off); off += x_bytes;
+    auto* d_h = reinterpret_cast<bf16_t*>(slab + off); off += h_bytes;
     uint8_t* d_work = slab + off; off += work_bytes;
     auto* d_meta = reinterpret_cast<int32_t*>(slab + off); off += meta_bytes;
     uint8_t* d_wstage = slab + off;
 
-    const size_t q_stride_b = align_up_256(static_cast<size_t>(T) * D * sizeof(__nv_bfloat16));
-    auto* d_q = reinterpret_cast<__nv_bfloat16*>(d_work);
-    auto* d_k = reinterpret_cast<__nv_bfloat16*>(d_work + q_stride_b);
-    auto* d_v = reinterpret_cast<__nv_bfloat16*>(d_work + 2 * q_stride_b);
-    auto* d_attn = reinterpret_cast<__nv_bfloat16*>(d_work + 3 * q_stride_b);
-    auto* d_mlp_mid = reinterpret_cast<__nv_bfloat16*>(d_work);
+    const size_t q_stride_b = align_up_256(static_cast<size_t>(T) * D * sizeof(bf16_t));
+    auto* d_q = reinterpret_cast<bf16_t*>(d_work);
+    auto* d_k = reinterpret_cast<bf16_t*>(d_work + q_stride_b);
+    auto* d_v = reinterpret_cast<bf16_t*>(d_work + 2 * q_stride_b);
+    auto* d_attn = reinterpret_cast<bf16_t*>(d_work + 3 * q_stride_b);
+    auto* d_mlp_mid = reinterpret_cast<bf16_t*>(d_work);
 
-    cudaStream_t stream = cuda_backend_->stream();
+    DeviceStreamHandle stream = cuda_backend_->compute_stream();
+    ops::ScopedStepBatch step_batch_vision(stream);
 
     // Helper: stage one or more host vision tensors into d_wstage (cursor reset per stage)
     size_t w_cursor = 0;
     auto reset_w = [&]() { w_cursor = 0; };
-    auto stage_w = [&](const std::string& name) -> const __nv_bfloat16* {
+    auto stage_w = [&](const std::string& name) -> const bf16_t* {
         const LoadedTensor* lt = req_tensor(name, err);
         if (!lt) return nullptr;
         const size_t nb = static_cast<size_t>(lt->meta.data_bytes);
@@ -217,15 +214,13 @@ bool VisionEncoder::encode_image(const RgbImage& img,
         }
         uint8_t* dst = d_wstage + w_cursor;
         w_cursor += align_up_256(nb);
-        cudaMemcpyAsync(dst, lt->ptr, nb, cudaMemcpyHostToDevice, stream);
-        return reinterpret_cast<const __nv_bfloat16*>(dst);
+        ops::memcpy_h2d_async(dst, lt->ptr, nb, stream);
+        return reinterpret_cast<const bf16_t*>(dst);
     };
 
     // 1. Upload patch pixels & meta_rc, compute patch_embedding + CLS + interpolated 2D posemb + ln_pre
-    if (!check_cuda_v(cudaMemcpyAsync(d_work, h_patches.data(), h_patches.size() * sizeof(uint16_t),
-                                      cudaMemcpyHostToDevice, stream), "vision copy patches", err) ||
-        !check_cuda_v(cudaMemcpyAsync(d_meta, h_meta_rc.data(), h_meta_rc.size() * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice, stream), "vision copy meta", err)) {
+    if (!ops::memcpy_h2d_async(d_work, h_patches.data(), h_patches.size() * sizeof(uint16_t), stream, err) ||
+        !ops::memcpy_h2d_async(d_meta, h_meta_rc.data(), h_meta_rc.size() * sizeof(int32_t), stream, err)) {
         cleanup_slab();
         return false;
     }
@@ -243,13 +238,13 @@ bool VisionEncoder::encode_image(const RgbImage& img,
     }
 
     // d_h[0..n_patches-1, D] = patches @ w_patch^T
-    launch_gemm_bf16_prefill(reinterpret_cast<const __nv_bfloat16*>(d_work), w_patch,
+    launch_gemm_bf16_prefill(reinterpret_cast<const bf16_t*>(d_work), w_patch,
                              d_h, nullptr, n_patches, D, PATCH_DIM, stream);
     // d_x[0..T-1, D] = [CLS + cls_pos ; patch_emb + bilinear_interp(pos_grid)]
     launch_vision_add_posemb_and_cls(d_h, w_cls, w_cls_pos, w_pos, d_meta, d_x, T, D, G, gh, gw, stream);
     // d_x = ln_pre(d_x)  (use d_h as temp then swap copy or write into d_h -> copy back, or run directly to d_x via d_h)
     launch_vision_layernorm_bf16(d_x, w_ln_pre, b_ln_pre, d_h, T, D, EPS, stream);
-    cudaMemcpyAsync(d_x, d_h, static_cast<size_t>(T) * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
+    ops::memcpy_d2d_async(d_x, d_h, static_cast<size_t>(T) * D * sizeof(bf16_t), stream);
 
     // 2. 23 ViT Transformer Layers (streamed layer-by-layer: ~24.1 MiB/layer!)
     for (int l = 0; l < vcfg_.num_hidden_layers; ++l) {
@@ -309,7 +304,7 @@ bool VisionEncoder::encode_image(const RgbImage& img,
         launch_vision_layerscale_residual_bf16(d_x, d_h, g_ls2, T, D, stream);
 
         // Sync before reusing d_wstage for next layer (keeps H2D safe on pageable host_slab_)
-        if (!check_cuda_v(cudaStreamSynchronize(stream), "vision layer sync", err)) {
+        if (!ops::stream_sync(stream, err)) {
             cleanup_slab();
             return false;
         }
@@ -318,17 +313,17 @@ bool VisionEncoder::encode_image(const RgbImage& img,
     // 3. Spatial 2x2 Merge & MLP Projector (proj_in [4096, 4096] -> GELU -> proj_out [2304, 4096])
     // Because patches are already in (my, mx, dy, dx) block-major order right after CLS at d_x + D,
     // d_x + D is ALREADY [n_merged, 4 * 1024] = [n_merged, 4096] with zero copy!
-    const __nv_bfloat16* d_merged = d_x + D;
-    const size_t proj_mid_b = align_up_256(static_cast<size_t>(n_merged) * PROJ_H * sizeof(__nv_bfloat16));
-    auto* d_proj_mid = reinterpret_cast<__nv_bfloat16*>(d_work);
-    auto* d_proj_out = reinterpret_cast<__nv_bfloat16*>(d_work + proj_mid_b);
+    const bf16_t* d_merged = d_x + D;
+    const size_t proj_mid_b = align_up_256(static_cast<size_t>(n_merged) * PROJ_H * sizeof(bf16_t));
+    auto* d_proj_mid = reinterpret_cast<bf16_t*>(d_work);
+    auto* d_proj_out = reinterpret_cast<bf16_t*>(d_work + proj_mid_b);
 
     reset_w();
     const auto* w_pin = stage_w("model.visual.proj_in.weight");
     if (!w_pin) { cleanup_slab(); return false; }
     launch_gemm_bf16_prefill(d_merged, w_pin, d_proj_mid, nullptr, n_merged, PROJ_H, M * M * D, stream);
     launch_vision_gelu_bf16(d_proj_mid, static_cast<int64_t>(n_merged) * PROJ_H, stream);
-    if (!check_cuda_v(cudaStreamSynchronize(stream), "vision proj_in sync", err)) {
+    if (!ops::stream_sync(stream, err)) {
         cleanup_slab();
         return false;
     }
@@ -343,10 +338,8 @@ bool VisionEncoder::encode_image(const RgbImage& img,
     out.num_tokens = n_merged;
     out.content_hash = img.content_hash;
     out.bf16_embeds.resize(static_cast<size_t>(n_merged) * static_cast<size_t>(TEXT_D));
-    if (!check_cuda_v(cudaMemcpyAsync(out.bf16_embeds.data(), d_proj_out,
-                                      out.bf16_embeds.size() * sizeof(uint16_t),
-                                      cudaMemcpyDeviceToHost, stream), "vision copy out", err) ||
-        !check_cuda_v(cudaStreamSynchronize(stream), "vision final sync", err)) {
+    if (!ops::memcpy_d2h_async(out.bf16_embeds.data(), d_proj_out, out.bf16_embeds.size() * sizeof(uint16_t), stream, err) ||
+        !ops::stream_sync(stream, err)) {
         cleanup_slab();
         return false;
     }

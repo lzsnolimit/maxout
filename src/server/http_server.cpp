@@ -1,7 +1,6 @@
 #include "server/http_server.hpp"
 #include "server/web_ui.hpp"
-
-#include <cuda_runtime.h>
+#include "engine/ink4060_ops.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -34,9 +33,11 @@ static bool sock_would_block() {
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -150,18 +151,23 @@ void set_sock_recv_timeout_ms(SockType s, int ms) {
 }
 
 bool is_client_socket_disconnected(SockType s) {
+#if defined(_WIN32)
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(s, &rfds);
     struct timeval tv{};
     tv.tv_sec = 0;
     tv.tv_usec = 0;
-#if defined(_WIN32)
     int sel = select(0, &rfds, nullptr, nullptr, &tv);
-#else
-    int sel = select(s + 1, &rfds, nullptr, nullptr, &tv);
-#endif
     if (sel <= 0) return false;
+#else
+    struct pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+    int pr = ::poll(&pfd, 1, 0);
+    if (pr <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+#endif
     char peek_byte = 0;
 #if defined(_WIN32)
     int n = recv(s, &peek_byte, 1, MSG_PEEK);
@@ -297,6 +303,7 @@ bool read_http_request_keepalive(SockType s,
 
 std::vector<std::string> detect_lan_ipv4_addrs() {
     std::vector<std::string> out;
+#if defined(_WIN32)
     char host[256] = {};
     if (gethostname(host, sizeof(host) - 1) != 0) return out;
     addrinfo hints{};
@@ -317,15 +324,34 @@ std::vector<std::string> detect_lan_ipv4_addrs() {
         }
     }
     freeaddrinfo(res);
+#else
+    struct ifaddrs* ifa_list = nullptr;
+    if (getifaddrs(&ifa_list) == 0 && ifa_list) {
+        for (struct ifaddrs* ifa = ifa_list; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            auto* sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
+            char ipbuf[64] = {};
+            if (inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf))) {
+                std::string ip(ipbuf);
+                if (ip.rfind("127.", 0) != 0 && ip != "0.0.0.0" && ip.rfind("169.254.", 0) != 0) {
+                    if (std::find(out.begin(), out.end(), ip) == out.end()) {
+                        out.push_back(std::move(ip));
+                    }
+                }
+            }
+        }
+        freeifaddrs(ifa_list);
+    }
+#endif
     return out;
 }
 
 void query_gpu_vram_mib(double& used_mib, double& total_mib) {
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    if (ops::query_device_memory(free_b, total_b)) {
         constexpr double MiB = 1024.0 * 1024.0;
         total_mib = total_b / MiB;
-        used_mib = (total_b - free_b) / MiB;
+        used_mib = (total_b >= free_b ? (total_b - free_b) : 0ULL) / MiB;
     } else {
         used_mib = total_mib = 0.0;
     }
@@ -526,7 +552,7 @@ AutoContextBudget compute_auto_context_budget(
     int dspark_window_seqs) {
     AutoContextBudget res{};
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+    if (!ops::query_device_memory(free_b, total_b)) {
         free_b = 2048ULL * 1024ULL * 1024ULL;
         total_b = 16384ULL * 1024ULL * 1024ULL;
     }
@@ -549,7 +575,10 @@ AutoContextBudget compute_auto_context_budget(
         enable_dspark ? (50ULL * 1024ULL * 1024ULL +
                          static_cast<size_t>(std::max(1, resident_local_slots)) * 8ULL * 1024ULL * 1024ULL +
                          static_cast<size_t>(std::max(1, max_prefill_chunk)) * 4ULL * 1024ULL) : 0ULL;
-    const size_t eff_headroom_mib = (wddm_headroom_mib == 512) ? 215ULL : wddm_headroom_mib;
+    const size_t eff_headroom_mib =
+        (wddm_headroom_mib == 512)
+            ? (ops::is_unified_memory() ? 5120ULL : 215ULL)
+            : wddm_headroom_mib;
     const size_t wddm_headroom = eff_headroom_mib * 1024ULL * 1024ULL;
 
     res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom;
@@ -1096,7 +1125,7 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
             }
         }
         if (job.use_dspark && drafter_) {
-            auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+            auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                 const bool is_last_sub = (pos0 + cnt == target_end);
                 return drafter_->ingest_context_taps(job.dseq, d_taps, pos0, cnt, is_last_sub, cerr);
             };
@@ -1188,7 +1217,7 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
 
     bool ok = false;
     if (job.use_dspark) {
-        auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+        auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
             // Always update f_rnn at chunk end (~0.01ms) so even mid-prefill cancel preserves DSpark checkpoint!
             const bool need_f_rnn = (pos0 + cnt == target_end);
             return drafter_->ingest_context_taps(job.dseq, d_taps, pos0, cnt, need_f_rnn, cerr);
@@ -2056,6 +2085,10 @@ void HttpServer::accept_loop() {
 
         int nodelay = 1;
         setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+        int nosigpipe = 1;
+        setsockopt(cs, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+#endif
         set_sock_recv_timeout_ms(cs, 30000);  // 30s idle keep-alive timeout
 
         {

@@ -296,7 +296,7 @@ std::string default_ssd_cache_dir() {
 #if defined(_WIN32)
     return ".\\kv_cache";
 #else
-    return "";
+    return "./kv_cache";
 #endif
 }
 

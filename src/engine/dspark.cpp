@@ -1,6 +1,5 @@
 #include "engine/dspark.hpp"
 #include "engine/draft_policy.hpp"
-#include "kernels/ink4060_kernels.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -12,15 +11,12 @@
 
 namespace ink4060 {
 
+using namespace ink4060::ops;
+
 namespace {
 
 inline size_t align_up_256(size_t n) { return (n + 255ULL) & ~255ULL; }
 
-inline bool check_cuda(cudaError_t ce, const char* what, std::string* err) {
-    if (ce == cudaSuccess) return true;
-    if (err) *err = std::string(what) + ": " + cudaGetErrorString(ce);
-    return false;
-}
 
 inline float bf16_to_f32_host(uint16_t u) {
     uint32_t bits = static_cast<uint32_t>(u) << 16;
@@ -38,7 +34,7 @@ bool env_switch_on(const char* name) {
 }
 
 // --round-profile helper (no-op when the profiler pointer is null)
-inline void prof_draft_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, cudaStream_t stream) {
+inline void prof_draft_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, DeviceStreamHandle stream) {
     if (!p) return;
     p->add_host(RoundProfiler::DraftPrep, RoundProfiler::ms_since(t0));
     p->gpu_begin(RoundProfiler::DraftGpu, stream);
@@ -209,10 +205,10 @@ bool DSparkDrafter::init_derived_weights(std::string* err) {
     total_vram_bytes_ += alpha.size() * sizeof(float);
 
     // 2. Split rnn_proj.weight [3*R, 2*R + 2*C] into BF16 w_state [3*R, 2*R] and w_ctx [3*R, 2*C]
-    const size_t w_state_bytes = static_cast<size_t>(3 * R) * (2 * R) * sizeof(__nv_bfloat16);
-    const size_t w_ctx_bytes = static_cast<size_t>(3 * R) * (2 * C) * sizeof(__nv_bfloat16);
-    d_rnn_w_state_ = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_vram(w_state_bytes));
-    d_rnn_w_ctx_ = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_vram(w_ctx_bytes));
+    const size_t w_state_bytes = static_cast<size_t>(3 * R) * (2 * R) * sizeof(bf16_t);
+    const size_t w_ctx_bytes = static_cast<size_t>(3 * R) * (2 * C) * sizeof(bf16_t);
+    d_rnn_w_state_ = static_cast<bf16_t*>(cuda_backend_->alloc_vram(w_state_bytes));
+    d_rnn_w_ctx_ = static_cast<bf16_t*>(cuda_backend_->alloc_vram(w_ctx_bytes));
     if (!d_rnn_w_state_ || !d_rnn_w_ctx_) {
         if (err) *err = "Failed allocating split rnn_proj weights";
         return false;
@@ -221,21 +217,19 @@ bool DSparkDrafter::init_derived_weights(std::string* err) {
     if (t_mh_rnn_proj_w_->meta.qtype == QuantType::Q8_G32) {
         launch_dspark_split_rnn_proj_q8(
             reinterpret_cast<const int8_t*>(t_mh_rnn_proj_w_->sub_ptr(0)),
-            reinterpret_cast<const __half*>(t_mh_rnn_proj_w_->sub_ptr(1)),
+            reinterpret_cast<const fp16_t*>(t_mh_rnn_proj_w_->sub_ptr(1)),
             d_rnn_w_state_, d_rnn_w_ctx_, 3 * R, 2 * R, 2 * C, stream_);
     } else {
         // BF16 fallback: split row-by-row
-        const auto* src = reinterpret_cast<const __nv_bfloat16*>(t_mh_rnn_proj_w_->ptr);
+        const auto* src = reinterpret_cast<const bf16_t*>(t_mh_rnn_proj_w_->ptr);
         const int tot_k = 2 * R + 2 * C;
         for (int row = 0; row < 3 * R; ++row) {
-            cudaMemcpyAsync(d_rnn_w_state_ + static_cast<size_t>(row) * (2 * R),
+            ops::memcpy_d2d_async(d_rnn_w_state_ + static_cast<size_t>(row) * (2 * R),
                             src + static_cast<size_t>(row) * tot_k,
-                            static_cast<size_t>(2 * R) * sizeof(__nv_bfloat16),
-                            cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(d_rnn_w_ctx_ + static_cast<size_t>(row) * (2 * C),
+                            static_cast<size_t>(2 * R) * sizeof(bf16_t), stream_);
+            ops::memcpy_d2d_async(d_rnn_w_ctx_ + static_cast<size_t>(row) * (2 * C),
                             src + static_cast<size_t>(row) * tot_k + 2 * R,
-                            static_cast<size_t>(2 * C) * sizeof(__nv_bfloat16),
-                            cudaMemcpyDeviceToDevice, stream_);
+                            static_cast<size_t>(2 * C) * sizeof(bf16_t), stream_);
         }
     }
 
@@ -243,10 +237,10 @@ bool DSparkDrafter::init_derived_weights(std::string* err) {
     //    fold_weight = unembed [V, C] @ hidden_out.weight [C, R] -> Q8_G32 [V, R] (~51 MiB!)
     //    fold_bias   = unembed [V, C] @ hidden_out.bias [C]      -> FP32 [V]     (~0.8 MiB)
     const size_t fold_codes_bytes = static_cast<size_t>(V) * R;
-    const size_t fold_sc_bytes = static_cast<size_t>(V) * (R / 32) * sizeof(__half);
+    const size_t fold_sc_bytes = static_cast<size_t>(V) * (R / 32) * sizeof(fp16_t);
     const size_t fold_bias_bytes = static_cast<size_t>(V) * sizeof(float);
     d_fold_q8_codes_ = static_cast<int8_t*>(cuda_backend_->alloc_vram(fold_codes_bytes));
-    d_fold_q8_sc_ = static_cast<__half*>(cuda_backend_->alloc_vram(fold_sc_bytes));
+    d_fold_q8_sc_ = static_cast<fp16_t*>(cuda_backend_->alloc_vram(fold_sc_bytes));
     d_fold_bias_ = static_cast<float*>(cuda_backend_->alloc_vram(fold_bias_bytes));
     if (!d_fold_q8_codes_ || !d_fold_q8_sc_ || !d_fold_bias_) {
         if (err) *err = "Failed allocating folded Markov LM head";
@@ -256,8 +250,8 @@ bool DSparkDrafter::init_derived_weights(std::string* err) {
 
     // Temporary chunk buffers (~12 MiB, freed right after folding!)
     constexpr int kFoldChunk = 1024;
-    auto* tmp_ho_t = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_vram(static_cast<size_t>(R) * C * sizeof(__nv_bfloat16)));
-    auto* tmp_u_bf = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_vram(static_cast<size_t>(kFoldChunk) * C * sizeof(__nv_bfloat16)));
+    auto* tmp_ho_t = static_cast<bf16_t*>(cuda_backend_->alloc_vram(static_cast<size_t>(R) * C * sizeof(bf16_t)));
+    auto* tmp_u_bf = static_cast<bf16_t*>(cuda_backend_->alloc_vram(static_cast<size_t>(kFoldChunk) * C * sizeof(bf16_t)));
     auto* tmp_fold_fp32 = static_cast<float*>(cuda_backend_->alloc_vram(static_cast<size_t>(kFoldChunk) * R * sizeof(float)));
     if (!tmp_ho_t || !tmp_u_bf || !tmp_fold_fp32) {
         cuda_backend_->free_vram(tmp_ho_t);
@@ -268,11 +262,11 @@ bool DSparkDrafter::init_derived_weights(std::string* err) {
     }
 
     // Transpose hidden_out.weight [C, R] -> [R, C] BF16
-    launch_dspark_transpose_bf16(reinterpret_cast<const __nv_bfloat16*>(t_mh_hidden_out_w_->ptr),
+    launch_dspark_transpose_bf16(reinterpret_cast<const bf16_t*>(t_mh_hidden_out_w_->ptr),
                                  tmp_ho_t, C, R, stream_);
 
     // fold_bias = unembed @ hidden_out.bias (single GEMV!)
-    launch_linear(reinterpret_cast<const __nv_bfloat16*>(t_mh_hidden_out_b_->ptr),
+    launch_linear(reinterpret_cast<const bf16_t*>(t_mh_hidden_out_b_->ptr),
                   t_unembed_, nullptr, d_fold_bias_, 1, V, C);
 
     // Chunked fold_weight = unembed[r0..r1] @ tmp_ho_t^T -> Q8_G32
@@ -281,18 +275,17 @@ bool DSparkDrafter::init_derived_weights(std::string* err) {
         if (t_unembed_->meta.qtype == QuantType::Q6_G32) {
             launch_dspark_dequant_q6_rows(
                 t_unembed_->sub_ptr(0), t_unembed_->sub_ptr(1),
-                reinterpret_cast<const __half*>(t_unembed_->sub_ptr(2)),
+                reinterpret_cast<const fp16_t*>(t_unembed_->sub_ptr(2)),
                 tmp_u_bf, r0, nr, C, stream_);
         } else if (t_unembed_->meta.qtype == QuantType::Q8_G32) {
             launch_dspark_dequant_q8_rows(
                 reinterpret_cast<const int8_t*>(t_unembed_->sub_ptr(0)),
-                reinterpret_cast<const __half*>(t_unembed_->sub_ptr(1)),
+                reinterpret_cast<const fp16_t*>(t_unembed_->sub_ptr(1)),
                 tmp_u_bf, r0, nr, C, stream_);
         } else if (t_unembed_->meta.qtype == QuantType::BF16) {
-            cudaMemcpyAsync(tmp_u_bf,
-                            reinterpret_cast<const __nv_bfloat16*>(t_unembed_->ptr) + static_cast<size_t>(r0) * C,
-                            static_cast<size_t>(nr) * C * sizeof(__nv_bfloat16),
-                            cudaMemcpyDeviceToDevice, stream_);
+            ops::memcpy_d2d_async(tmp_u_bf,
+                            reinterpret_cast<const bf16_t*>(t_unembed_->ptr) + static_cast<size_t>(r0) * C,
+                            static_cast<size_t>(nr) * C * sizeof(bf16_t), stream_);
         } else {
             cuda_backend_->free_vram(tmp_ho_t);
             cuda_backend_->free_vram(tmp_u_bf);
@@ -304,7 +297,7 @@ bool DSparkDrafter::init_derived_weights(std::string* err) {
         launch_dspark_quant_fp32_to_q8_rows(tmp_fold_fp32, d_fold_q8_codes_, d_fold_q8_sc_, r0, nr, R, stream_);
     }
 
-    if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark fold sync", err)) {
+    if (!ops::stream_sync(stream_, err)) {
         cuda_backend_->free_vram(tmp_ho_t);
         cuda_backend_->free_vram(tmp_u_bf);
         cuda_backend_->free_vram(tmp_fold_fp32);
@@ -327,6 +320,7 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     const int IM = mtp_.intermediate_size;
     const int B = mtp_.block_size;
     const int NS = B - 1;
+    (void)NS;
     const int R = mtp_.markov_rank;
     const int V = cfg_.unpadded_vocab_size;
 
@@ -352,12 +346,12 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     // 2. Resident Local SWA-1024 Ring slots for Layers 0 & 2 (BF16, 8.0 MiB per resident slot)
     const int n_local_layers = static_cast<int>(mtp_.local_layer_ids.size());
     local_ring_bytes_ = static_cast<size_t>(n_local_layers) * static_cast<size_t>(mtp_.sliding_window_size) *
-                        2ULL * static_cast<size_t>(KV) * sizeof(__nv_bfloat16);
+                        2ULL * static_cast<size_t>(KV) * sizeof(bf16_t);
     const int n_res = std::max(1, resident_local_slots);
     resident_local_rings_.assign(static_cast<size_t>(n_res), nullptr);
     resident_owners_.assign(static_cast<size_t>(n_res), nullptr);
     for (int i = 0; i < n_res; ++i) {
-        resident_local_rings_[i] = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_vram(local_ring_bytes_));
+        resident_local_rings_[i] = static_cast<bf16_t*>(cuda_backend_->alloc_vram(local_ring_bytes_));
         if (!resident_local_rings_[i]) {
             if (err) *err = "Failed allocating DSpark local SWA ring slot";
             return false;
@@ -380,11 +374,11 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     size_t o_f_rnn[4] = {}, o_anchor[4] = {}, o_min[4] = {}, o_mraw[4] = {}, o_mlat[4] = {};
     size_t o_dids[4] = {}, o_meta[4] = {}, o_btab[4] = {};
     for (int s = 0; s < 4; ++s) {
-        o_f_rnn[s] = plan(static_cast<size_t>(C) * sizeof(__nv_bfloat16));
-        o_anchor[s] = plan(static_cast<size_t>(C) * sizeof(__nv_bfloat16));
-        o_min[s] = plan(static_cast<size_t>(2 * R) * sizeof(__nv_bfloat16));
+        o_f_rnn[s] = plan(static_cast<size_t>(C) * sizeof(bf16_t));
+        o_anchor[s] = plan(static_cast<size_t>(C) * sizeof(bf16_t));
+        o_min[s] = plan(static_cast<size_t>(2 * R) * sizeof(bf16_t));
         o_mraw[s] = plan(static_cast<size_t>(3 * R) * sizeof(float));
-        o_mlat[s] = plan(static_cast<size_t>(R) * sizeof(__nv_bfloat16));
+        o_mlat[s] = plan(static_cast<size_t>(R) * sizeof(bf16_t));
         o_dids[s] = plan(8ULL * sizeof(int32_t));
         o_meta[s] = plan(sizeof(DecodeStepMeta));
         o_btab[s] = plan(static_cast<size_t>(max_blocks_) * sizeof(int32_t));
@@ -392,35 +386,35 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     const size_t o_tval = plan(sizeof(float));
     const size_t o_tid = plan(sizeof(int32_t));
     // d_ctx_norm_ is used in ingest_context_taps (max_prefill_chunk_ * C) and first 12*C rows in draft_block_multi
-    const size_t o_ctx_norm = plan(static_cast<size_t>(max_prefill_chunk_) * C * sizeof(__nv_bfloat16));
+    const size_t o_ctx_norm = plan(static_cast<size_t>(max_prefill_chunk_) * C * sizeof(bf16_t));
 
     // Disjoint Phase Union:
     //   Branch A (ingest_context_taps): d_k_ctx_ + d_v_ctx_ (4.0 MiB at chunk=1024)
     //   Branch B (draft_block / draft_block_multi): transformer block buffers + Markov head logits
     const size_t union_base = off;
     size_t cur_ingest = union_base;
-    const size_t o_k_ctx = plan_at(cur_ingest, static_cast<size_t>(max_prefill_chunk_) * KV * sizeof(__nv_bfloat16));
-    const size_t o_v_ctx = plan_at(cur_ingest, static_cast<size_t>(max_prefill_chunk_) * KV * sizeof(__nv_bfloat16));
+    const size_t o_k_ctx = plan_at(cur_ingest, static_cast<size_t>(max_prefill_chunk_) * KV * sizeof(bf16_t));
+    const size_t o_v_ctx = plan_at(cur_ingest, static_cast<size_t>(max_prefill_chunk_) * KV * sizeof(bf16_t));
 
     size_t cur_draft = union_base;
     // Block buffers hold up to 4 streams x B rows so draft_block_multi runs each drafter linear once for all
     // streams (weights read once per round instead of once per stream). Single-stream paths use the first B rows.
     const size_t BR = static_cast<size_t>(kDraftBatchStreams) * static_cast<size_t>(B);
-    const size_t o_resid = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
-    const size_t o_h = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
-    const size_t o_q = plan_at(cur_draft, BR * Q * sizeof(__nv_bfloat16));
-    const size_t o_k = plan_at(cur_draft, BR * KV * sizeof(__nv_bfloat16));
-    const size_t o_v = plan_at(cur_draft, BR * KV * sizeof(__nv_bfloat16));
-    const size_t o_attn = plan_at(cur_draft, BR * Q * sizeof(__nv_bfloat16));
-    const size_t o_o = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
-    const size_t o_gate = plan_at(cur_draft, BR * IM * sizeof(__nv_bfloat16));
-    const size_t o_up = plan_at(cur_draft, BR * IM * sizeof(__nv_bfloat16));
-    const size_t o_mmid = plan_at(cur_draft, BR * IM * sizeof(__nv_bfloat16));
-    const size_t o_mout = plan_at(cur_draft, BR * C * sizeof(__nv_bfloat16));
+    const size_t o_resid = plan_at(cur_draft, BR * C * sizeof(bf16_t));
+    const size_t o_h = plan_at(cur_draft, BR * C * sizeof(bf16_t));
+    const size_t o_q = plan_at(cur_draft, BR * Q * sizeof(bf16_t));
+    const size_t o_k = plan_at(cur_draft, BR * KV * sizeof(bf16_t));
+    const size_t o_v = plan_at(cur_draft, BR * KV * sizeof(bf16_t));
+    const size_t o_attn = plan_at(cur_draft, BR * Q * sizeof(bf16_t));
+    const size_t o_o = plan_at(cur_draft, BR * C * sizeof(bf16_t));
+    const size_t o_gate = plan_at(cur_draft, BR * IM * sizeof(bf16_t));
+    const size_t o_up = plan_at(cur_draft, BR * IM * sizeof(bf16_t));
+    const size_t o_mmid = plan_at(cur_draft, BR * IM * sizeof(bf16_t));
+    const size_t o_mout = plan_at(cur_draft, BR * C * sizeof(bf16_t));
     const size_t o_po = plan_at(cur_draft, static_cast<size_t>(B) * H * kAttnMaxSplits * 128 * sizeof(float));
-    const size_t o_pml = plan_at(cur_draft, static_cast<size_t>(B) * H * kAttnMaxSplits * sizeof(float2));
+    const size_t o_pml = plan_at(cur_draft, static_cast<size_t>(B) * H * kAttnMaxSplits * sizeof(DeviceFloat2));
     const size_t o_base_lg = plan_at(cur_draft, static_cast<size_t>(kMaxMultiNS) * V * sizeof(float));
-    const size_t o_mctx_in = plan_at(cur_draft, static_cast<size_t>(kMaxMultiNS) * 2 * C * sizeof(__nv_bfloat16));
+    const size_t o_mctx_in = plan_at(cur_draft, static_cast<size_t>(kMaxMultiNS) * 2 * C * sizeof(bf16_t));
     const size_t o_mctx = plan_at(cur_draft, static_cast<size_t>(kMaxMultiNS) * 3 * R * sizeof(float));
     const size_t o_sbias = plan_at(cur_draft, static_cast<size_t>(V) * sizeof(float));
     const size_t o_slg = plan_at(cur_draft, static_cast<size_t>(V) * sizeof(float));
@@ -436,15 +430,15 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     total_vram_bytes_ += scratch_bytes_;
 
     auto at = [&](size_t o) -> void* { return scratch_slab_ + o; };
-    d_ctx_norm_ = static_cast<__nv_bfloat16*>(at(o_ctx_norm));
-    d_k_ctx_ = static_cast<__nv_bfloat16*>(at(o_k_ctx));
-    d_v_ctx_ = static_cast<__nv_bfloat16*>(at(o_v_ctx));
+    d_ctx_norm_ = static_cast<bf16_t*>(at(o_ctx_norm));
+    d_k_ctx_ = static_cast<bf16_t*>(at(o_k_ctx));
+    d_v_ctx_ = static_cast<bf16_t*>(at(o_v_ctx));
     for (int s = 0; s < 4; ++s) {
-        d_f_rnn_multi_[s] = static_cast<__nv_bfloat16*>(at(o_f_rnn[s]));
-        d_anchor_raw_multi_[s] = static_cast<__nv_bfloat16*>(at(o_anchor[s]));
-        d_markov_in_multi_[s] = static_cast<__nv_bfloat16*>(at(o_min[s]));
+        d_f_rnn_multi_[s] = static_cast<bf16_t*>(at(o_f_rnn[s]));
+        d_anchor_raw_multi_[s] = static_cast<bf16_t*>(at(o_anchor[s]));
+        d_markov_in_multi_[s] = static_cast<bf16_t*>(at(o_min[s]));
         d_markov_raw_multi_[s] = static_cast<float*>(at(o_mraw[s]));
-        d_markov_latent_multi_[s] = static_cast<__nv_bfloat16*>(at(o_mlat[s]));
+        d_markov_latent_multi_[s] = static_cast<bf16_t*>(at(o_mlat[s]));
         d_draft_ids_multi_[s] = static_cast<int32_t*>(at(o_dids[s]));
         d_step_meta_multi_[s] = static_cast<DecodeStepMeta*>(at(o_meta[s]));
         d_block_table_multi_[s] = static_cast<int32_t*>(at(o_btab[s]));
@@ -458,28 +452,28 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     d_step_meta_ = d_step_meta_multi_[0];
     d_block_table_ = d_block_table_multi_[0];
 
-    d_blk_resid_ = static_cast<__nv_bfloat16*>(at(o_resid));
-    d_blk_h_ = static_cast<__nv_bfloat16*>(at(o_h));
-    d_blk_q_ = static_cast<__nv_bfloat16*>(at(o_q));
-    d_blk_k_ = static_cast<__nv_bfloat16*>(at(o_k));
-    d_blk_v_ = static_cast<__nv_bfloat16*>(at(o_v));
-    d_blk_attn_ = static_cast<__nv_bfloat16*>(at(o_attn));
-    d_blk_o_ = static_cast<__nv_bfloat16*>(at(o_o));
-    d_blk_gate_ = static_cast<__nv_bfloat16*>(at(o_gate));
-    d_blk_up_ = static_cast<__nv_bfloat16*>(at(o_up));
-    d_blk_mlp_mid_ = static_cast<__nv_bfloat16*>(at(o_mmid));
-    d_blk_mlp_out_ = static_cast<__nv_bfloat16*>(at(o_mout));
+    d_blk_resid_ = static_cast<bf16_t*>(at(o_resid));
+    d_blk_h_ = static_cast<bf16_t*>(at(o_h));
+    d_blk_q_ = static_cast<bf16_t*>(at(o_q));
+    d_blk_k_ = static_cast<bf16_t*>(at(o_k));
+    d_blk_v_ = static_cast<bf16_t*>(at(o_v));
+    d_blk_attn_ = static_cast<bf16_t*>(at(o_attn));
+    d_blk_o_ = static_cast<bf16_t*>(at(o_o));
+    d_blk_gate_ = static_cast<bf16_t*>(at(o_gate));
+    d_blk_up_ = static_cast<bf16_t*>(at(o_up));
+    d_blk_mlp_mid_ = static_cast<bf16_t*>(at(o_mmid));
+    d_blk_mlp_out_ = static_cast<bf16_t*>(at(o_mout));
     d_part_o_ = static_cast<float*>(at(o_po));
-    d_part_ml_ = static_cast<float2*>(at(o_pml));
+    d_part_ml_ = static_cast<DeviceFloat2*>(at(o_pml));
     d_base_logits_ = static_cast<float*>(at(o_base_lg));
-    d_markov_ctx_in_ = static_cast<__nv_bfloat16*>(at(o_mctx_in));
+    d_markov_ctx_in_ = static_cast<bf16_t*>(at(o_mctx_in));
     d_markov_ctx_ = static_cast<float*>(at(o_mctx));
     d_step_bias_ = static_cast<float*>(at(o_sbias));
     d_step_logits_ = static_cast<float*>(at(o_slg));
     d_top1_val_ = static_cast<float*>(at(o_tval));
     d_top1_id_ = static_cast<int32_t*>(at(o_tid));
 
-    h_anchor_stage_ = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_pinned_ram(4ULL * static_cast<size_t>(C) * sizeof(__nv_bfloat16)));
+    h_anchor_stage_ = static_cast<bf16_t*>(cuda_backend_->alloc_pinned_ram(4ULL * static_cast<size_t>(C) * sizeof(bf16_t)));
     h_top1_id_stage_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(sizeof(int32_t)));
     h_draft_ids_stage_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(32ULL * sizeof(int32_t)));
     h_meta_stage_ = static_cast<DecodeStepMeta*>(cuda_backend_->alloc_pinned_ram(4ULL * sizeof(DecodeStepMeta)));
@@ -501,7 +495,7 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
 }
 
 bool DSparkDrafter::init(const Ik4060ModelWeights& weights,
-                         std::shared_ptr<CudaMemoryBackend> cuda_backend,
+                         std::shared_ptr<MemoryBackend> cuda_backend,
                          int max_total_context_tokens,
                          int max_prefill_chunk,
                          int resident_local_slots,
@@ -511,7 +505,8 @@ bool DSparkDrafter::init(const Ik4060ModelWeights& weights,
     cuda_backend_ = std::move(cuda_backend);
     cfg_ = weights.config();
     mtp_ = cfg_.mtp;
-    stream_ = cuda_backend_->stream();
+    stream_ = cuda_backend_->compute_stream();
+    use_cuda_graph_ = use_cuda_graph_ && ops::supports_graph_capture();
 
     if (!mtp_.enabled) {
         if (err) *err = "Model config has mtp.enabled = false (no DSpark drafter)";
@@ -534,13 +529,13 @@ bool DSparkDrafter::init(const Ik4060ModelWeights& weights,
     return true;
 }
 
-void DSparkDrafter::launch_linear(const __nv_bfloat16* x, const LoadedTensor* w,
-                                  __nv_bfloat16* out_bf16, float* out_fp32,
+void DSparkDrafter::launch_linear(const bf16_t* x, const LoadedTensor* w,
+                                  bf16_t* out_bf16, float* out_fp32,
                                   int rows, int N, int K) const {
     const int gemv_max = draft_batch_layers() ? 8 : 16;
     if (w->meta.qtype == QuantType::Q8_G32) {
         const auto* codes = reinterpret_cast<const int8_t*>(w->sub_ptr(0));
-        const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(1));
+        const auto* sc = reinterpret_cast<const fp16_t*>(w->sub_ptr(1));
         if (rows >= 2 && rows <= gemv_max) {
             launch_gemv_batch_q8_g32(x, codes, sc, out_bf16, out_fp32, rows, N, K, stream_);
         } else {
@@ -549,20 +544,20 @@ void DSparkDrafter::launch_linear(const __nv_bfloat16* x, const LoadedTensor* w,
     } else if (w->meta.qtype == QuantType::Q6_G32) {
         const auto* lo4 = w->sub_ptr(0);
         const auto* hi2 = w->sub_ptr(1);
-        const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(2));
+        const auto* sc = reinterpret_cast<const fp16_t*>(w->sub_ptr(2));
         if (rows >= 2 && rows <= gemv_max) {
             launch_gemv_batch_q6_g32(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream_);
         } else {
             launch_gemm_q6_g32_prefill(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream_);
         }
     } else {
-        launch_gemm_bf16_prefill(x, reinterpret_cast<const __nv_bfloat16*>(w->ptr),
+        launch_gemm_bf16_prefill(x, reinterpret_cast<const bf16_t*>(w->ptr),
                                  out_bf16, out_fp32, rows, N, K, stream_);
     }
 }
 
 void DSparkDrafter::set_cuda_graph(bool enabled) {
-    use_cuda_graph_ = enabled;
+    use_cuda_graph_ = enabled && ops::supports_graph_capture();
     if (!enabled) {
         for (auto& arr : draft_graphs_) {
             for (auto& g : arr) {
@@ -640,7 +635,7 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
     ckpt.total_bytes = entry_bytes;
 
     // Ensure GPU stream finished any async ingest before D2H snapshot
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    if (!ops::stream_sync(stream_)) return false;
     if (last_f_rnn_owner_ == &dseq && d_f_rnn_) {
         ckpt.f_rnn_bf16.resize(static_cast<size_t>(mtp_.hidden_size));
         cuda_backend_->copy_d2h(ckpt.f_rnn_bf16.data(), d_f_rnn_, f_rnn_bytes);
@@ -666,11 +661,11 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
     ckpt.global_blocks_data.resize(gbytes);
     for (size_t i = 0; i < need_blocks; ++i) {
         const int32_t b = dseq.global_blocks[i];
-        cudaMemcpyAsync(ckpt.global_blocks_data.data() + i * global_block_bytes_,
+        ops::memcpy_d2h_async(ckpt.global_blocks_data.data() + i * global_block_bytes_,
                         d_global_kv_slab_ + static_cast<size_t>(b) * global_block_bytes_,
-                        global_block_bytes_, cudaMemcpyDeviceToHost, stream_);
+                        global_block_bytes_, stream_);
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    if (!ops::stream_sync(stream_)) return false;
 
     // Persist to Tier-2 NVMe SSD so DSpark stays ON across RAM eviction and full server restarts!
     bool ssd_ok = false;
@@ -724,19 +719,18 @@ bool DSparkDrafter::upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSpar
         const int32_t b = free_global_blocks_.back();
         free_global_blocks_.pop_back();
         dseq.global_blocks.push_back(b);
-        cudaMemcpyAsync(d_global_kv_slab_ + static_cast<size_t>(b) * global_block_bytes_,
+        ops::memcpy_h2d_async(d_global_kv_slab_ + static_cast<size_t>(b) * global_block_bytes_,
                         ckpt.global_blocks_data.data() + (skip + i) * global_block_bytes_,
-                        global_block_bytes_, cudaMemcpyHostToDevice, stream_);
+                        global_block_bytes_, stream_);
     }
-    __nv_bfloat16* local_ring = pin_local_ring(dseq);
-    cudaMemcpyAsync(local_ring, ckpt.local_rings.data(), local_ring_bytes_,
-                    cudaMemcpyHostToDevice, stream_);
+    bf16_t* local_ring = pin_local_ring(dseq);
+    ops::memcpy_h2d_async(local_ring, ckpt.local_rings.data(), local_ring_bytes_, stream_);
     if (dseq.has_f_rnn) {
-        cudaMemcpyAsync(d_f_rnn_, dseq.f_rnn_bf16.data(),
-                        dseq.f_rnn_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
+        ops::memcpy_h2d_async(d_f_rnn_, dseq.f_rnn_bf16.data(),
+                        dseq.f_rnn_bf16.size() * sizeof(uint16_t), stream_);
         last_f_rnn_owner_ = &dseq;
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+    if (!ops::stream_sync(stream_)) {
         release_seq(dseq);
         return false;
     }
@@ -827,7 +821,7 @@ bool DSparkDrafter::ensure_global_blocks(DSparkSeqState& dseq, int rel_tokens) {
     return true;
 }
 
-__nv_bfloat16* DSparkDrafter::pin_local_ring(DSparkSeqState& dseq) {
+bf16_t* DSparkDrafter::pin_local_ring(DSparkSeqState& dseq) {
     dseq.last_use_tick = ++lru_clock_;
     if (dseq.resident_local_slot >= 0 &&
         resident_owners_[dseq.resident_local_slot] == &dseq) {
@@ -874,12 +868,11 @@ void DSparkDrafter::upload_block_table(const DSparkSeqState& dseq) {
     const int n = static_cast<int>(dseq.global_blocks.size());
     if (n <= 0) return;
     std::memcpy(h_block_table_stage_, dseq.global_blocks.data(), static_cast<size_t>(n) * sizeof(int32_t));
-    cudaMemcpyAsync(d_block_table_, h_block_table_stage_, static_cast<size_t>(n) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, stream_);
+    ops::memcpy_h2d_async(d_block_table_, h_block_table_stage_, static_cast<size_t>(n) * sizeof(int32_t), stream_);
 }
 
 bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
-                                        const __nv_bfloat16* d_taps_bf16,
+                                        const bf16_t* d_taps_bf16,
                                         int pos0,
                                         int count,
                                         bool update_f_rnn,
@@ -900,10 +893,11 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
         if (err) *err = "DSparkDrafter Layer-1 Global KV pool exhausted";
         return false;
     }
-    __nv_bfloat16* local_ring = pin_local_ring(dseq);
+    bf16_t* local_ring = pin_local_ring(dseq);
     upload_block_table(dseq);
 
     const int C = mtp_.hidden_size;
+    ops::ScopedStepBatch step_batch_ingest(stream_);
     const int KVH = mtp_.num_key_value_heads;
     const int KV = KVH * mtp_.head_dim;
     const int num_taps = static_cast<int>(mtp_.target_layer_ids.size());
@@ -911,12 +905,12 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
     for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
         const DSparkLayerWeights& lw = layers_[i];
         launch_dspark_mix_rmsnorm(d_taps_bf16, d_fuse_alpha_ + i * num_taps,
-                                  reinterpret_cast<const __nv_bfloat16*>(lw.dflare_norm->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.dflare_norm->ptr),
                                   d_ctx_norm_, count, num_taps, C, mtp_.rms_norm_eps, stream_);
         launch_linear(d_ctx_norm_, lw.k_proj_ctx, d_k_ctx_, nullptr, count, KV, C);
         launch_linear(d_ctx_norm_, lw.v_proj_ctx, d_v_ctx_, nullptr, count, KV, C);
         launch_dspark_qk_norm_rope(nullptr, d_k_ctx_, nullptr,
-                                   reinterpret_cast<const __nv_bfloat16*>(lw.k_norm_ctx->ptr),
+                                   reinterpret_cast<const bf16_t*>(lw.k_norm_ctx->ptr),
                                    pos0, count, 0, KVH, mtp_.head_dim,
                                    mtp_.rope_theta, mtp_.rms_norm_eps, stream_);
         if (lw.is_local) {
@@ -932,25 +926,25 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
     if (update_f_rnn) {
         if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_ != &dseq && last_f_rnn_owner_->has_f_rnn) {
             last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
-            cudaMemcpyAsync(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
-                            static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
-            cudaStreamSynchronize(stream_);
+            ops::memcpy_d2h_async(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
+                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            ops::stream_sync(stream_);
         }
-        const __nv_bfloat16* last_tap = d_taps_bf16 + static_cast<size_t>(count - 1) * num_taps * C;
+        const bf16_t* last_tap = d_taps_bf16 + static_cast<size_t>(count - 1) * num_taps * C;
         launch_dspark_mix_rmsnorm(last_tap, d_fuse_alpha_ + mtp_.num_hidden_layers * num_taps,
-                                  reinterpret_cast<const __nv_bfloat16*>(t_mh_dflare_norm_->ptr),
+                                  reinterpret_cast<const bf16_t*>(t_mh_dflare_norm_->ptr),
                                   d_f_rnn_, 1, num_taps, C, mtp_.rms_norm_eps, stream_);
         if (sync_after) {
             dseq.f_rnn_bf16.resize(static_cast<size_t>(C));
-            cudaMemcpyAsync(dseq.f_rnn_bf16.data(), d_f_rnn_,
-                            static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
+            ops::memcpy_d2h_async(dseq.f_rnn_bf16.data(), d_f_rnn_,
+                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
         }
         dseq.has_f_rnn = true;
         last_f_rnn_owner_ = &dseq;
     }
 
     if (sync_after) {
-        if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark ingest_context_taps sync", err)) return false;
+        if (!ops::stream_sync(stream_, err)) return false;
     }
     dseq.ctx_len = std::max(dseq.ctx_len, rel_pos0 + count);
     apply_global_window(dseq);
@@ -997,21 +991,21 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     const int R = mtp_.markov_rank;
     const int V = cfg_.unpadded_vocab_size;
 
-    __nv_bfloat16* local_ring = pin_local_ring(dseq);
+    bf16_t* local_ring = pin_local_ring(dseq);
     const int res_slot = dseq.resident_local_slot;
     upload_block_table(dseq);
     if (last_f_rnn_owner_ != &dseq) {
         if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_->has_f_rnn) {
             last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
-            cudaMemcpyAsync(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
-                            static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
-            cudaStreamSynchronize(stream_);
+            ops::memcpy_d2h_async(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
+                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            ops::stream_sync(stream_);
         }
         if (dseq.has_f_rnn && dseq.f_rnn_bf16.size() == static_cast<size_t>(C)) {
-            cudaMemcpyAsync(d_f_rnn_, dseq.f_rnn_bf16.data(),
-                            static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
+            ops::memcpy_h2d_async(d_f_rnn_, dseq.f_rnn_bf16.data(),
+                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
         } else {
-            cudaMemsetAsync(d_f_rnn_, 0, static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            ops::memset_async(d_f_rnn_, 0, static_cast<size_t>(C) * sizeof(uint16_t), stream_);
         }
         last_f_rnn_owner_ = &dseq;
     }
@@ -1019,45 +1013,45 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     // Upload per-round dynamic inputs outside CUDA Graph
     const size_t vocab_rows = static_cast<size_t>(t_embed_->meta.shape[0]);
     const int32_t tid = (anchor_token >= 0 && static_cast<size_t>(anchor_token) < vocab_rows) ? anchor_token : 0;
-    const auto* emb_table = reinterpret_cast<const __nv_bfloat16*>(t_embed_->ptr);
-    std::memcpy(h_anchor_stage_, emb_table + static_cast<size_t>(tid) * C, static_cast<size_t>(C) * sizeof(__nv_bfloat16));
-    cudaMemcpyAsync(d_anchor_raw_, h_anchor_stage_, static_cast<size_t>(C) * sizeof(__nv_bfloat16),
-                    cudaMemcpyHostToDevice, stream_);
+    const auto* emb_table = reinterpret_cast<const bf16_t*>(t_embed_->ptr);
+    std::memcpy(h_anchor_stage_, emb_table + static_cast<size_t>(tid) * C, static_cast<size_t>(C) * sizeof(bf16_t));
+    ops::memcpy_h2d_async(d_anchor_raw_, h_anchor_stage_, static_cast<size_t>(C) * sizeof(bf16_t), stream_);
 
     h_meta_stage_->pos = pos_start;
     h_meta_stage_->seq_len = dseq.ctx_start;
-    cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
+    ops::memcpy_h2d_async(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), stream_);
     h_draft_ids_stage_[0] = anchor_token;
-    cudaMemcpyAsync(d_draft_ids_, h_draft_ids_stage_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    ops::memcpy_h2d_async(d_draft_ids_, h_draft_ids_stage_, sizeof(int32_t), stream_);
 
     const bool w1_is_q8 = (t_mh_markov_w1_->meta.qtype == QuantType::Q8_G32);
     const int w1_vocab = static_cast<int>(t_mh_markov_w1_->meta.shape[0]);
 
     auto enqueue_transformer_and_ctx = [&](const DecodeStepMeta* meta_ptr) {
+        ops::ScopedStepBatch step_batch_dspark(stream_);
         launch_rms_norm_bf16(d_anchor_raw_, nullptr,
-                             reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                             reinterpret_cast<const bf16_t*>(t_embed_norm_->ptr),
                              d_blk_resid_, 1, C, cfg_.rms_norm_eps, stream_);
         for (int b = 1; b < B; ++b) {
-            cudaMemcpyAsync(d_blk_resid_ + static_cast<size_t>(b) * C, t_mask_embed_->ptr,
-                            static_cast<size_t>(C) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            ops::memcpy_d2d_async(d_blk_resid_ + static_cast<size_t>(b) * C, t_mask_embed_->ptr,
+                            static_cast<size_t>(C) * sizeof(bf16_t), stream_);
         }
         for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
             const DSparkLayerWeights& lw = layers_[i];
             if (i == 0) {
                 launch_rms_norm_bf16(d_blk_resid_, nullptr,
-                                     reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                     reinterpret_cast<const bf16_t*>(lw.input_layernorm->ptr),
                                      d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
             } else {
                 launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
-                                          reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                          reinterpret_cast<const bf16_t*>(lw.input_layernorm->ptr),
                                           d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
             }
             launch_linear(d_blk_h_, lw.q_proj, d_blk_q_, nullptr, B, Q, C);
             launch_linear(d_blk_h_, lw.k_proj, d_blk_k_, nullptr, B, KV, C);
             launch_linear(d_blk_h_, lw.v_proj, d_blk_v_, nullptr, B, KV, C);
             launch_dspark_qk_norm_rope(d_blk_q_, d_blk_k_,
-                                       reinterpret_cast<const __nv_bfloat16*>(lw.q_norm->ptr),
-                                       reinterpret_cast<const __nv_bfloat16*>(lw.k_norm->ptr),
+                                       reinterpret_cast<const bf16_t*>(lw.q_norm->ptr),
+                                       reinterpret_cast<const bf16_t*>(lw.k_norm->ptr),
                                        pos_start, B, H, KVH, mtp_.head_dim,
                                        mtp_.rope_theta, mtp_.rms_norm_eps, stream_, meta_ptr);
 
@@ -1072,7 +1066,7 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
 
             launch_linear(d_blk_attn_, lw.o_proj, d_blk_o_, nullptr, B, C, Q);
             launch_dspark_add_rmsnorm(d_blk_o_, d_blk_resid_,
-                                      reinterpret_cast<const __nv_bfloat16*>(lw.post_attention_layernorm->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.post_attention_layernorm->ptr),
                                       d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
 
             launch_linear(d_blk_h_, lw.gate_proj, d_blk_gate_, nullptr, B, IM, C);
@@ -1082,17 +1076,17 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
         }
 
         launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
-                                  reinterpret_cast<const __nv_bfloat16*>(t_norm_->ptr),
+                                  reinterpret_cast<const bf16_t*>(t_norm_->ptr),
                                   d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
 
-        const __nv_bfloat16* spec_hidden = d_blk_h_ + C;  // skip anchor row 0
+        const bf16_t* spec_hidden = d_blk_h_ + C;  // skip anchor row 0
         launch_linear(spec_hidden, t_unembed_, nullptr, d_base_logits_, NS, V, C);
         launch_dspark_build_markov_ctx_inputs(spec_hidden, d_f_rnn_, d_markov_ctx_in_, NS, C, stream_);
         launch_gemm_bf16_prefill(d_markov_ctx_in_, d_rnn_w_ctx_, nullptr, d_markov_ctx_, NS, 3 * R, 2 * C, stream_);
         launch_dspark_add_bias_bf16_to_fp32(d_markov_ctx_,
-                                            reinterpret_cast<const __nv_bfloat16*>(t_mh_rnn_proj_b_->ptr),
+                                            reinterpret_cast<const bf16_t*>(t_mh_rnn_proj_b_->ptr),
                                             NS, 3 * R, stream_);
-        cudaMemsetAsync(d_markov_in_, 0, static_cast<size_t>(R) * sizeof(__nv_bfloat16), stream_);
+        ops::memset_async(d_markov_in_, 0, static_cast<size_t>(R) * sizeof(bf16_t), stream_);
     };
 
     out_draft_tokens.resize(static_cast<size_t>(NS));
@@ -1109,8 +1103,8 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
             for (int s = 0; s < NS; ++s) {
                 launch_dspark_markov_w1_lookup(
                     w1_is_q8 ? reinterpret_cast<const int8_t*>(t_mh_markov_w1_->sub_ptr(0)) : nullptr,
-                    w1_is_q8 ? reinterpret_cast<const __half*>(t_mh_markov_w1_->sub_ptr(1)) : nullptr,
-                    w1_is_q8 ? nullptr : reinterpret_cast<const __nv_bfloat16*>(t_mh_markov_w1_->ptr),
+                    w1_is_q8 ? reinterpret_cast<const fp16_t*>(t_mh_markov_w1_->sub_ptr(1)) : nullptr,
+                    w1_is_q8 ? nullptr : reinterpret_cast<const bf16_t*>(t_mh_markov_w1_->ptr),
                     0, w1_vocab, R, d_markov_in_ + R, stream_, d_draft_ids_ + s);
                 launch_gemm_bf16_prefill(d_markov_in_, d_rnn_w_state_, nullptr, d_markov_raw_, 1, 3 * R, 2 * R, stream_);
                 launch_dspark_markov_gate(d_markov_raw_, d_markov_ctx_ + static_cast<size_t>(s) * (3 * R),
@@ -1130,7 +1124,7 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
             NS >= 1 && NS <= 7) {
             DecodeCudaGraph& dgraph = *draft_graphs_[static_cast<size_t>(res_slot)][static_cast<size_t>(NS)];
             if (!dgraph.is_captured() || dgraph.captured_slot_id() != res_slot) {
-                if (!check_cuda(cudaStreamSynchronize(stream_), "draft pre-capture sync", err)) return false;
+                if (!ops::stream_sync(stream_, err)) return false;
                 if (!dgraph.begin_capture(stream_, err)) return false;
                 enqueue_greedy_all(d_step_meta_);
                 if (!dgraph.end_capture(stream_, res_slot, err)) return false;
@@ -1144,9 +1138,9 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
         }
         if (rprof_) rprof_->gpu_end(RoundProfiler::DraftGpu, stream_);
 
-        cudaMemcpyAsync(h_draft_ids_stage_ + 1, d_draft_ids_ + 1,
-                        static_cast<size_t>(NS) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-        if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark greedy draft sync", err)) return false;
+        ops::memcpy_d2h_async(h_draft_ids_stage_ + 1, d_draft_ids_ + 1,
+                        static_cast<size_t>(NS) * sizeof(int32_t), stream_);
+        if (!ops::stream_sync(stream_, err)) return false;
         for (int s = 0; s < NS; ++s) out_draft_tokens[s] = h_draft_ids_stage_[s + 1];
         return true;
     }
@@ -1158,8 +1152,8 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     for (int s = 0; s < NS; ++s) {
         launch_dspark_markov_w1_lookup(
             w1_is_q8 ? reinterpret_cast<const int8_t*>(t_mh_markov_w1_->sub_ptr(0)) : nullptr,
-            w1_is_q8 ? reinterpret_cast<const __half*>(t_mh_markov_w1_->sub_ptr(1)) : nullptr,
-            w1_is_q8 ? nullptr : reinterpret_cast<const __nv_bfloat16*>(t_mh_markov_w1_->ptr),
+            w1_is_q8 ? reinterpret_cast<const fp16_t*>(t_mh_markov_w1_->sub_ptr(1)) : nullptr,
+            w1_is_q8 ? nullptr : reinterpret_cast<const bf16_t*>(t_mh_markov_w1_->ptr),
             prev, w1_vocab, R, d_markov_in_ + R, stream_);
 
         launch_gemm_bf16_prefill(d_markov_in_, d_rnn_w_state_, nullptr, d_markov_raw_, 1, 3 * R, 2 * R, stream_);
@@ -1172,9 +1166,9 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
                                        d_step_bias_, d_fold_bias_, d_step_logits_,
                                        V, cfg_.final_logit_softcapping, stream_);
 
-        cudaMemcpyAsync(step_logits_host.data(), d_step_logits_,
-                        static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-        if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark markov sample sync", err)) return false;
+        ops::memcpy_d2h_async(step_logits_host.data(), d_step_logits_,
+                        static_cast<size_t>(V) * sizeof(float), stream_);
+        if (!ops::stream_sync(stream_, err)) return false;
 
         std::vector<float> probs;
         ModelRunner::compute_sampling_probs(step_logits_host.data(), V, sp, probs);
@@ -1298,7 +1292,7 @@ bool DSparkDrafter::draft_batch_layers() {
 // draft_block_multi body with every drafter linear run once over num_streams x B rows. Row-wise kernels
 // (norms, SiLU) run over all rows; RoPE and block attention stay per stream (own position, KV and meta).
 void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
-                                                 __nv_bfloat16* const* local_rings, const int* pos_starts,
+                                                 bf16_t* const* local_rings, const int* pos_starts,
                                                  const int* eff_ns, const int* row_offs,
                                                  DSparkSeqState* const* dseqs) {
     const int C = mtp_.hidden_size;
@@ -1309,29 +1303,29 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
     const int IM = mtp_.intermediate_size;
     const int B = mtp_.block_size;
     const int NR = num_streams * B;
-    auto rows_of = [&](__nv_bfloat16* base, int s, int width) {
+    auto rows_of = [&](bf16_t* base, int s, int width) {
         return base + static_cast<size_t>(s) * B * width;
     };
 
     for (int s = 0; s < num_streams; ++s) {
-        __nv_bfloat16* resid_s = rows_of(d_blk_resid_, s, C);
+        bf16_t* resid_s = rows_of(d_blk_resid_, s, C);
         launch_rms_norm_bf16(d_anchor_raw_multi_[s], nullptr,
-                             reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                             reinterpret_cast<const bf16_t*>(t_embed_norm_->ptr),
                              resid_s, 1, C, cfg_.rms_norm_eps, stream_);
         for (int b = 1; b < B; ++b) {
-            cudaMemcpyAsync(resid_s + static_cast<size_t>(b) * C, t_mask_embed_->ptr,
-                            static_cast<size_t>(C) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            ops::memcpy_d2d_async(resid_s + static_cast<size_t>(b) * C, t_mask_embed_->ptr,
+                            static_cast<size_t>(C) * sizeof(bf16_t), stream_);
         }
     }
     for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
         const DSparkLayerWeights& lw = layers_[i];
         if (i == 0) {
             launch_rms_norm_bf16(d_blk_resid_, nullptr,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                 reinterpret_cast<const bf16_t*>(lw.input_layernorm->ptr),
                                  d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
         } else {
             launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
-                                      reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.input_layernorm->ptr),
                                       d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
         }
         launch_linear(d_blk_h_, lw.q_proj, d_blk_q_, nullptr, NR, Q, C);
@@ -1339,12 +1333,12 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
         launch_linear(d_blk_h_, lw.v_proj, d_blk_v_, nullptr, NR, KV, C);
         for (int s = 0; s < num_streams; ++s) {
             const DecodeStepMeta* meta_ptr = use_meta ? d_step_meta_multi_[s] : nullptr;
-            __nv_bfloat16* q_s = rows_of(d_blk_q_, s, Q);
-            __nv_bfloat16* k_s = rows_of(d_blk_k_, s, KV);
-            __nv_bfloat16* v_s = rows_of(d_blk_v_, s, KV);
+            bf16_t* q_s = rows_of(d_blk_q_, s, Q);
+            bf16_t* k_s = rows_of(d_blk_k_, s, KV);
+            bf16_t* v_s = rows_of(d_blk_v_, s, KV);
             launch_dspark_qk_norm_rope(q_s, k_s,
-                                       reinterpret_cast<const __nv_bfloat16*>(lw.q_norm->ptr),
-                                       reinterpret_cast<const __nv_bfloat16*>(lw.k_norm->ptr),
+                                       reinterpret_cast<const bf16_t*>(lw.q_norm->ptr),
+                                       reinterpret_cast<const bf16_t*>(lw.k_norm->ptr),
                                        pos_starts[s], B, H, KVH, mtp_.head_dim,
                                        mtp_.rope_theta, mtp_.rms_norm_eps, stream_, meta_ptr);
             const void* ctx_kv = lw.is_local ? static_cast<const void*>(local_rings[s])
@@ -1358,7 +1352,7 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
         }
         launch_linear(d_blk_attn_, lw.o_proj, d_blk_o_, nullptr, NR, C, Q);
         launch_dspark_add_rmsnorm(d_blk_o_, d_blk_resid_,
-                                  reinterpret_cast<const __nv_bfloat16*>(lw.post_attention_layernorm->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.post_attention_layernorm->ptr),
                                   d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
         launch_linear(d_blk_h_, lw.gate_proj, d_blk_gate_, nullptr, NR, IM, C);
         launch_linear(d_blk_h_, lw.up_proj, d_blk_up_, nullptr, NR, IM, C);
@@ -1366,13 +1360,13 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
         launch_linear(d_blk_mlp_mid_, lw.down_proj, d_blk_mlp_out_, nullptr, NR, C, IM);
     }
     launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
-                              reinterpret_cast<const __nv_bfloat16*>(t_norm_->ptr),
+                              reinterpret_cast<const bf16_t*>(t_norm_->ptr),
                               d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
     for (int s = 0; s < num_streams; ++s) {
-        const __nv_bfloat16* spec_hidden = rows_of(d_blk_h_, s, C) + C;
+        const bf16_t* spec_hidden = rows_of(d_blk_h_, s, C) + C;
         const int ns = eff_ns[s];
-        cudaMemcpyAsync(d_ctx_norm_ + static_cast<size_t>(row_offs[s]) * C, spec_hidden,
-                        static_cast<size_t>(ns) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+        ops::memcpy_d2d_async(d_ctx_norm_ + static_cast<size_t>(row_offs[s]) * C, spec_hidden,
+                        static_cast<size_t>(ns) * C * sizeof(bf16_t), stream_);
         launch_dspark_build_markov_ctx_inputs(spec_hidden, d_f_rnn_multi_[s],
                                               d_markov_ctx_in_ + static_cast<size_t>(row_offs[s]) * (2 * C),
                                               ns, C, stream_);
@@ -1415,14 +1409,14 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         }();
         if (poison >= 0) {
             auto* b = reinterpret_cast<uint8_t*>(d_blk_resid_);
-            cudaMemsetAsync(b, poison & 0xff, static_cast<size_t>(scratch_slab_ + scratch_bytes_ - b), stream_);
+            ops::memset_async(b, poison & 0xff, static_cast<size_t>(scratch_slab_ + scratch_bytes_ - b), stream_);
         }
     }
 
     int eff_ns[4] = {};
     int row_offs[4] = {};
     int total_ns = 0;
-    __nv_bfloat16* local_rings[4] = {};
+    bf16_t* local_rings[4] = {};
     int res_slots[4] = {};
     bool all_ns3 = true;
 
@@ -1438,14 +1432,14 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     // Sync any dirty GPU d_f_rnn_ back to its owner's host vector first so all streams have fresh f_rnn_bf16
     if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_->has_f_rnn) {
         last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
-        cudaMemcpyAsync(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
-                        static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
+        ops::memcpy_d2h_async(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
+                        static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+        ops::stream_sync(stream_);
         last_f_rnn_owner_ = nullptr;
     }
 
     const size_t vocab_rows = static_cast<size_t>(t_embed_->meta.shape[0]);
-    const auto* emb_table = reinterpret_cast<const __nv_bfloat16*>(t_embed_->ptr);
+    const auto* emb_table = reinterpret_cast<const bf16_t*>(t_embed_->ptr);
 
     // Upload per-round dynamic inputs outside CUDA Graph (block tables, f_rnn, anchors, step meta, initial draft_ids)
     for (int s = 0; s < num_streams; ++s) {
@@ -1453,30 +1447,27 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         if (nblk > 0) {
             int32_t* h_bt = h_block_table_stage_ + static_cast<size_t>(s) * max_blocks_;
             std::memcpy(h_bt, dseqs[s]->global_blocks.data(), static_cast<size_t>(nblk) * sizeof(int32_t));
-            cudaMemcpyAsync(d_block_table_multi_[s], h_bt, static_cast<size_t>(nblk) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream_);
+            ops::memcpy_h2d_async(d_block_table_multi_[s], h_bt, static_cast<size_t>(nblk) * sizeof(int32_t), stream_);
         }
         if (dseqs[s]->has_f_rnn && dseqs[s]->f_rnn_bf16.size() == static_cast<size_t>(C)) {
-            cudaMemcpyAsync(d_f_rnn_multi_[s], dseqs[s]->f_rnn_bf16.data(),
-                            static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
+            ops::memcpy_h2d_async(d_f_rnn_multi_[s], dseqs[s]->f_rnn_bf16.data(),
+                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
         } else {
-            cudaMemsetAsync(d_f_rnn_multi_[s], 0, static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            ops::memset_async(d_f_rnn_multi_[s], 0, static_cast<size_t>(C) * sizeof(uint16_t), stream_);
         }
         const int32_t tid = (anchors[s] >= 0 && static_cast<size_t>(anchors[s]) < vocab_rows) ? anchors[s] : 0;
         std::memcpy(h_anchor_stage_ + static_cast<size_t>(s) * C,
                     emb_table + static_cast<size_t>(tid) * C,
-                    static_cast<size_t>(C) * sizeof(__nv_bfloat16));
-        cudaMemcpyAsync(d_anchor_raw_multi_[s], h_anchor_stage_ + static_cast<size_t>(s) * C,
-                        static_cast<size_t>(C) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream_);
+                    static_cast<size_t>(C) * sizeof(bf16_t));
+        ops::memcpy_h2d_async(d_anchor_raw_multi_[s], h_anchor_stage_ + static_cast<size_t>(s) * C,
+                        static_cast<size_t>(C) * sizeof(bf16_t), stream_);
 
         h_meta_stage_[s].pos = pos_starts[s];
         h_meta_stage_[s].seq_len = dseqs[s]->ctx_start;
-        cudaMemcpyAsync(d_step_meta_multi_[s], &h_meta_stage_[s], sizeof(DecodeStepMeta),
-                        cudaMemcpyHostToDevice, stream_);
+        ops::memcpy_h2d_async(d_step_meta_multi_[s], &h_meta_stage_[s], sizeof(DecodeStepMeta), stream_);
 
         h_draft_ids_stage_[s * 8] = anchors[s];
-        cudaMemcpyAsync(d_draft_ids_multi_[s], &h_draft_ids_stage_[s * 8], sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream_);
+        ops::memcpy_h2d_async(d_draft_ids_multi_[s], &h_draft_ids_stage_[s * 8], sizeof(int32_t), stream_);
     }
     last_f_rnn_owner_ = dseqs[0];
 
@@ -1497,44 +1488,45 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     };
 
     auto enqueue_multi_all = [&](bool use_meta) {
+        ops::ScopedStepBatch step_batch_dspark_multi(stream_);
         if (draft_batch_layers()) {
             enqueue_multi_layers_batched(num_streams, use_meta, local_rings, pos_starts, eff_ns, row_offs, dseqs);
         } else
         for (int s = 0; s < num_streams; ++s) {
             const DSparkSeqState& dseq = *dseqs[s];
-            __nv_bfloat16* local_ring = local_rings[s];
+            bf16_t* local_ring = local_rings[s];
             const int32_t* d_btab = d_block_table_multi_[s];
-            const __nv_bfloat16* d_anc = d_anchor_raw_multi_[s];
-            const __nv_bfloat16* d_frnn = d_f_rnn_multi_[s];
+            const bf16_t* d_anc = d_anchor_raw_multi_[s];
+            const bf16_t* d_frnn = d_f_rnn_multi_[s];
             const int pos_start = pos_starts[s];
             const DecodeStepMeta* meta_ptr = use_meta ? d_step_meta_multi_[s] : nullptr;
             const int ns = eff_ns[s];
             const int dst_row_off = row_offs[s];
 
             launch_rms_norm_bf16(d_anc, nullptr,
-                                 reinterpret_cast<const __nv_bfloat16*>(t_embed_norm_->ptr),
+                                 reinterpret_cast<const bf16_t*>(t_embed_norm_->ptr),
                                  d_blk_resid_, 1, C, cfg_.rms_norm_eps, stream_);
             for (int b = 1; b < B; ++b) {
-                cudaMemcpyAsync(d_blk_resid_ + static_cast<size_t>(b) * C, t_mask_embed_->ptr,
-                                static_cast<size_t>(C) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+                ops::memcpy_d2d_async(d_blk_resid_ + static_cast<size_t>(b) * C, t_mask_embed_->ptr,
+                                static_cast<size_t>(C) * sizeof(bf16_t), stream_);
             }
             for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
                 const DSparkLayerWeights& lw = layers_[i];
                 if (i == 0) {
                     launch_rms_norm_bf16(d_blk_resid_, nullptr,
-                                         reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                         reinterpret_cast<const bf16_t*>(lw.input_layernorm->ptr),
                                          d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
                 } else {
                     launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
-                                              reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
+                                              reinterpret_cast<const bf16_t*>(lw.input_layernorm->ptr),
                                               d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
                 }
                 launch_linear(d_blk_h_, lw.q_proj, d_blk_q_, nullptr, B, Q, C);
                 launch_linear(d_blk_h_, lw.k_proj, d_blk_k_, nullptr, B, KV, C);
                 launch_linear(d_blk_h_, lw.v_proj, d_blk_v_, nullptr, B, KV, C);
                 launch_dspark_qk_norm_rope(d_blk_q_, d_blk_k_,
-                                           reinterpret_cast<const __nv_bfloat16*>(lw.q_norm->ptr),
-                                           reinterpret_cast<const __nv_bfloat16*>(lw.k_norm->ptr),
+                                           reinterpret_cast<const bf16_t*>(lw.q_norm->ptr),
+                                           reinterpret_cast<const bf16_t*>(lw.k_norm->ptr),
                                            pos_start, B, H, KVH, mtp_.head_dim,
                                            mtp_.rope_theta, mtp_.rms_norm_eps, stream_, meta_ptr);
 
@@ -1549,7 +1541,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
 
                 launch_linear(d_blk_attn_, lw.o_proj, d_blk_o_, nullptr, B, C, Q);
                 launch_dspark_add_rmsnorm(d_blk_o_, d_blk_resid_,
-                                          reinterpret_cast<const __nv_bfloat16*>(lw.post_attention_layernorm->ptr),
+                                          reinterpret_cast<const bf16_t*>(lw.post_attention_layernorm->ptr),
                                           d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
 
                 launch_linear(d_blk_h_, lw.gate_proj, d_blk_gate_, nullptr, B, IM, C);
@@ -1559,12 +1551,12 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
             }
 
             launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
-                                      reinterpret_cast<const __nv_bfloat16*>(t_norm_->ptr),
+                                      reinterpret_cast<const bf16_t*>(t_norm_->ptr),
                                       d_blk_h_, B, C, mtp_.rms_norm_eps, stream_);
 
-            const __nv_bfloat16* spec_hidden = d_blk_h_ + C;
-            cudaMemcpyAsync(d_ctx_norm_ + static_cast<size_t>(dst_row_off) * C, spec_hidden,
-                            static_cast<size_t>(ns) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            const bf16_t* spec_hidden = d_blk_h_ + C;
+            ops::memcpy_d2d_async(d_ctx_norm_ + static_cast<size_t>(dst_row_off) * C, spec_hidden,
+                            static_cast<size_t>(ns) * C * sizeof(bf16_t), stream_);
             launch_dspark_build_markov_ctx_inputs(spec_hidden, d_frnn,
                                                   d_markov_ctx_in_ + static_cast<size_t>(dst_row_off) * (2 * C),
                                                   ns, C, stream_);
@@ -1574,17 +1566,17 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         launch_linear(d_ctx_norm_, t_unembed_, nullptr, d_base_logits_, total_ns, V, C);
         launch_gemm_bf16_prefill(d_markov_ctx_in_, d_rnn_w_ctx_, nullptr, d_markov_ctx_, total_ns, 3 * R, 2 * C, stream_);
         launch_dspark_add_bias_bf16_to_fp32(d_markov_ctx_,
-                                            reinterpret_cast<const __nv_bfloat16*>(t_mh_rnn_proj_b_->ptr),
+                                            reinterpret_cast<const bf16_t*>(t_mh_rnn_proj_b_->ptr),
                                             total_ns, 3 * R, stream_);
 
         int max_step = 0;
         for (int s = 0; s < num_streams; ++s) {
-            cudaMemsetAsync(d_markov_in_multi_[s], 0, static_cast<size_t>(R) * sizeof(__nv_bfloat16), stream_);
+            ops::memset_async(d_markov_in_multi_[s], 0, static_cast<size_t>(R) * sizeof(bf16_t), stream_);
             max_step = std::max(max_step, eff_ns[s]);
         }
 
         for (int step = 0; step < max_step; ++step) {
-            const __nv_bfloat16* lat_act[4] = {};
+            const bf16_t* lat_act[4] = {};
             const float* base_act[4] = {};
             float* pval_act[4] = {};
             int32_t* pid_act[4] = {};
@@ -1595,8 +1587,8 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
                 if (step >= eff_ns[s]) continue;
                 launch_dspark_markov_w1_lookup(
                     w1_is_q8 ? reinterpret_cast<const int8_t*>(t_mh_markov_w1_->sub_ptr(0)) : nullptr,
-                    w1_is_q8 ? reinterpret_cast<const __half*>(t_mh_markov_w1_->sub_ptr(1)) : nullptr,
-                    w1_is_q8 ? nullptr : reinterpret_cast<const __nv_bfloat16*>(t_mh_markov_w1_->ptr),
+                    w1_is_q8 ? reinterpret_cast<const fp16_t*>(t_mh_markov_w1_->sub_ptr(1)) : nullptr,
+                    w1_is_q8 ? nullptr : reinterpret_cast<const bf16_t*>(t_mh_markov_w1_->ptr),
                     0, w1_vocab, R, d_markov_in_multi_[s] + R, stream_, d_draft_ids_multi_[s] + step);
                 launch_gemm_bf16_prefill(d_markov_in_multi_[s], d_rnn_w_state_, nullptr,
                                          d_markov_raw_multi_[s], 1, 3 * R, 2 * R, stream_);
@@ -1647,7 +1639,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         static uint64_t s_draft_graph_tick = 0;
         if (!draft_multi_graphs_[graph_key] || !draft_multi_graphs_[graph_key]->is_captured() ||
             draft_multi_graphs_[graph_key]->captured_slot_id() != graph_key) {
-            if (!check_cuda(cudaStreamSynchronize(stream_), "draft_multi pre-capture sync", err)) return false;
+            if (!ops::stream_sync(stream_, err)) return false;
             evict_lru_graphs(draft_multi_graphs_, kMaxMultiGraphs, graph_key);
             auto& g = draft_multi_graphs_[graph_key];
             if (!g) g = std::make_unique<DecodeCudaGraph>();
@@ -1667,10 +1659,10 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     if (rprof_) rprof_->gpu_end(RoundProfiler::DraftGpu, stream_);
 
     for (int s = 0; s < num_streams; ++s) {
-        cudaMemcpyAsync(h_draft_ids_stage_ + s * 8 + 1, d_draft_ids_multi_[s] + 1,
-                        static_cast<size_t>(eff_ns[s]) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        ops::memcpy_d2h_async(h_draft_ids_stage_ + s * 8 + 1, d_draft_ids_multi_[s] + 1,
+                        static_cast<size_t>(eff_ns[s]) * sizeof(int32_t), stream_);
     }
-    if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark greedy draft_block_multi sync", err)) return false;
+    if (!ops::stream_sync(stream_, err)) return false;
 
     for (int s = 0; s < num_streams; ++s) {
         out_draft_tokens[s].resize(static_cast<size_t>(eff_ns[s]));
@@ -1822,7 +1814,7 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     const int num_taps = static_cast<int>(mtp_.target_layer_ids.size());
     size_t tap_row_off = 0;
     for (int s = 0; s < num_streams; ++s) {
-        const __nv_bfloat16* taps_s = runner.d_tap_buf() + tap_row_off * num_taps * C;
+        const bf16_t* taps_s = runner.d_tap_buf() + tap_row_off * num_taps * C;
         tap_row_off += static_cast<size_t>(ns_arr[s] + 1);
         const bool sync_after = (s + 1 < num_streams);
         if (!ingest_context_taps(*dseqs[s], taps_s, pos0s[s], acc_kvs[s], true, err, sync_after)) {

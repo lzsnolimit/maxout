@@ -116,4 +116,18 @@ void CudaMemoryBackend::sync() {
     if (stream_) check_cuda(cudaStreamSynchronize(stream_), "sync");
 }
 
+bool CudaMemoryBackend::query_device_memory(size_t& free_bytes, size_t& total_bytes) const {
+    return cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
+}
+
+std::string CudaMemoryBackend::device_name() const {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "%s (sm_%d%d)", prop.name, prop.major, prop.minor);
+        return std::string(buf);
+    }
+    return "CUDA GPU";
+}
+
 }  // namespace ink4060

@@ -16,6 +16,10 @@
 #include <windows.h>
 #include <wincodec.h>
 #include <objbase.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
 #endif
 
 namespace ink4060 {
@@ -349,6 +353,57 @@ bool vision_decode_image_bytes(const uint8_t* data, size_t len, RgbImage& out, s
     if (!ok) {
         ok = decode_bmp_or_ppm_fallback(data, len, out);
         if (ok && err) err->clear();
+    }
+#elif defined(__APPLE__)
+    {
+        CFDataRef cf_data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault, data, static_cast<CFIndex>(len), kCFAllocatorNull);
+        if (cf_data) {
+            CGImageSourceRef src = CGImageSourceCreateWithData(cf_data, nullptr);
+            if (src) {
+                CGImageRef cg_img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+                if (cg_img) {
+                    const size_t w = CGImageGetWidth(cg_img);
+                    const size_t h = CGImageGetHeight(cg_img);
+                    if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                        std::vector<uint8_t> rgba(w * h * 4ULL, 0);
+                        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                        if (cs) {
+                            CGContextRef ctx = CGBitmapContextCreate(
+                                rgba.data(), w, h, 8, w * 4ULL, cs,
+                                static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+                                static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+                            if (ctx) {
+                                // Composite onto white background before drawing (matches WIC 24bppRGB flattening).
+                                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+                                CGContextFillRect(ctx, CGRectMake(0.0, 0.0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)));
+                                CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), cg_img);
+                                out.width = static_cast<int>(w);
+                                out.height = static_cast<int>(h);
+                                out.rgb.resize(w * h * 3ULL);
+                                for (size_t i = 0; i < w * h; ++i) {
+                                    out.rgb[3 * i + 0] = rgba[4 * i + 0];
+                                    out.rgb[3 * i + 1] = rgba[4 * i + 1];
+                                    out.rgb[3 * i + 2] = rgba[4 * i + 2];
+                                }
+                                ok = true;
+                                CGContextRelease(ctx);
+                            }
+                            CGColorSpaceRelease(cs);
+                        }
+                    }
+                    CGImageRelease(cg_img);
+                }
+                CFRelease(src);
+            }
+            CFRelease(cf_data);
+        }
+        if (!ok) {
+            ok = decode_bmp_or_ppm_fallback(data, len, out);
+            if (!ok && err) {
+                *err = "ImageIO failed to decode image buffer (unsupported or corrupt image)";
+            }
+        }
     }
 #else
     ok = decode_bmp_or_ppm_fallback(data, len, out);
