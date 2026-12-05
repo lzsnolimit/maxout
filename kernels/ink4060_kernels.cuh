@@ -374,6 +374,12 @@ void launch_attn_k8v4_prefill(
     const uint8_t* host_kv_slab = nullptr, int32_t vram_blocks = 0, int kv_is_k4v4 = 0,
     const DecodeStepMeta* d_meta = nullptr);
 
+// Global k3v3 attention (decode, and verify with 1..8 rows): -1 = INK4060_ATTN_FAST environment
+// (default on), 0 = reference kernels, 1 = fast kernels (bit-identical). For tests and A/B runs.
+void set_attn_global_fast_override(int mode);
+// Number of launches that used a fast kernel (tests check that a comparison is not reference against reference).
+uint64_t attn_global_fast_launches();
+
 void launch_attn_k8v4_global_verify_split(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,
     const __nv_bfloat16* sink, const __nv_bfloat16* gate,

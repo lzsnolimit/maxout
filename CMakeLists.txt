@@ -105,6 +105,10 @@ target_link_libraries(ink4060_test_inspect PRIVATE ink4060_core)
 add_executable(ink4060_test_kernels tests/test_kernels_sm89.cu)
 target_link_libraries(ink4060_test_kernels PRIVATE ink4060_cuda)
 
+# Step 3b: Bit-identity of the fast global k3v3 decode / verify attention kernels against the reference kernels
+add_executable(ink4060_test_attn_fast tests/test_attn_global_fast.cu)
+target_link_libraries(ink4060_test_attn_fast PRIVATE ink4060_cuda)
+
 # Step 4a: Native C++20 BPE Tokenizer & Chat Template verification suite
 add_executable(ink4060_test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(ink4060_test_tokenizer PRIVATE ink4060_core)
@@ -137,4 +141,5 @@ add_test(NAME protocols_and_logs COMMAND ink4060_test_protocols)
 add_test(NAME server_http COMMAND ink4060_test_server_http)
 add_test(NAME cuda_cache COMMAND ink4060_test_cuda_cache)
 add_test(NAME kernels_sm89 COMMAND ink4060_test_kernels)
+add_test(NAME attn_global_fast COMMAND ink4060_test_attn_fast)
 add_test(NAME e2e_mini COMMAND ink4060_test_e2e_mini)
