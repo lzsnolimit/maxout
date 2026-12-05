@@ -375,8 +375,10 @@ async def benchmark_endpoint(
             "Explain how paged k4v4-g3 KV caches handle non-contiguous block tables cleanly.",
         ]
 
+        pi_system = f"[pi-run-{run_id}] " + SHARED_PI_SYSTEM
+
         async def run_pi_agent(idx: int) -> dict[str, Any]:
-            msgs: list[dict[str, Any]] = [{"role": "system", "content": SHARED_PI_SYSTEM}]
+            msgs: list[dict[str, Any]] = [{"role": "system", "content": pi_system}]
             turns = []
             for turn in range(1, 4):
                 if turn == 1:
@@ -452,6 +454,7 @@ async def run_metal_server_bench(
     long_chars: int,
     max_active: int,
     run_68: bool,
+    dspark_kv_window: Optional[int] = None,
 ) -> dict[str, Any]:
     server_bin = build_dir / "ink4060_server"
     assert server_bin.exists(), f"ink4060_server not found at {server_bin}"
@@ -467,11 +470,12 @@ async def run_metal_server_bench(
         "--kv-quant", kv_quant,
         "--kv-mib", str(kv_mib),
         "--chunk", str(chunk),
-        "--dspark-kv-window", "8192",
         "--ssd-cache-dir", "off",
         "--log-dir", "off",
         "--no-open",
     ]
+    if dspark_kv_window is not None:
+        cmd.extend(["--dspark-kv-window", str(dspark_kv_window)])
     if max_active > 0:
         cmd.extend(["--max-active", str(max_active), "--resident-slots", str(max_active)])
     if no_dspark:
@@ -556,9 +560,10 @@ async def async_main() -> int:
     parser.add_argument("--target", choices=["both", "metal", "omlx"], default="both")
     parser.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
     parser.add_argument("--model", type=Path, default=DEFAULT_WEIGHTS)
-    parser.add_argument("--kv-quant", default="k4v4-g3")
+    parser.add_argument("--kv-quant", default="k4v4")
     parser.add_argument("--kv-mib", type=int, default=2048)
     parser.add_argument("--chunk", type=int, default=2048)
+    parser.add_argument("--dspark-kv-window", type=int, default=None, help="Optional override for --dspark-kv-window (default: server native default)")
     parser.add_argument("--max-active", type=int, default=8, help="Max concurrent active requests & resident slots for ink4060_server")
     parser.add_argument("--skip-68", action="store_true", help="Skip 6-way and 8-way concurrency scaling scenarios")
     parser.add_argument("--no-dspark", action="store_true")
@@ -580,6 +585,7 @@ async def async_main() -> int:
             args.long_chars,
             args.max_active,
             run_68,
+            args.dspark_kv_window,
         )
     if args.target in ("both", "omlx"):
         omlx_url, omlx_model, omlx_key = load_omlx_config()

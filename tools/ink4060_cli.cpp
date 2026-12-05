@@ -1450,12 +1450,21 @@ int main(int argc, char** argv) {
 
     const InklingConfig& cfg = weights.config();
     const bool dspark_active = use_dspark && cfg.mtp.enabled && (mr.gpu_drafter_bytes > 0);
+#if defined(INK4060_BACKEND_METAL)
+    const bool use_local_bf16 = [] {
+        const char* e = std::getenv("INK4060_LOCAL_BF16");
+        return !(e && e[0] == '0');
+    }();
+#else
+    const bool use_local_bf16 = false;
+#endif
     const AutoContextBudget budget = compute_auto_context_budget(
         cfg, dspark_active, slots, chunk, max_total_ctx, kv_mib, headroom_mib, use_k4v4, host_kv_mib,
-        kv_global_k3v3, dspark_kv_window, std::max(4, slots) + 1);
+        kv_global_k3v3, dspark_kv_window, std::max(4, slots) + 1, use_local_bf16);
+    KvLayout layout = KvLayout::from_config(cfg, use_k4v4, kv_global_k3v3, use_local_bf16);
     std::printf("[AUTO-CTX] Mode=%s | KV=%s | Free VRAM after weights=%.1f / %.1f MiB | Pool=%d tok (VRAM KV=%.1f MiB, HostMapped KV=%.1f MiB, DSpark KV=%.1f MiB)\n",
                 (max_total_ctx == 0 && kv_mib == 0) ? "AUTO-VRAM" : "EXPLICIT",
-                kv_global_k3v3 ? (use_k4v4 ? "k4v4-g3" : "k8v4-g3") : (use_k4v4 ? "k4v4" : "k8v4"),
+                layout.label(),
                 budget.free_vram_before_pool_bytes / (1024.0 * 1024.0),
                 budget.total_vram_bytes / (1024.0 * 1024.0),
                 budget.max_total_context_tokens,
@@ -1472,7 +1481,6 @@ int main(int argc, char** argv) {
                 ram_budget.budget_bytes / (1024.0 * 1024.0 * 1024.0),
                 ram_budget.clamped_by_avail ? " [clamped]" : "");
 
-    KvLayout layout = KvLayout::from_config(cfg, use_k4v4, kv_global_k3v3);
     DynamicKvPool pool(layout, budget.target_kv_vram_bytes, static_cast<size_t>(slots), cuda_be, budget.host_kv_bytes);
     PrefixCache pcache(pool, ram_budget.budget_bytes);
 

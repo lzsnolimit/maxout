@@ -238,7 +238,8 @@ private:
     bool step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
                            std::vector<bool>& fins,
                            std::vector<std::string>& rsns,
-                           std::vector<std::string>& errs);
+                           std::vector<std::string>& errs,
+                           int max_ns_override = 0);
     bool step_decode_plain_multi(std::vector<ActiveJob*>& batch_jobs,
                                  std::vector<bool>& fins,
                                  std::vector<std::string>& rsns,
@@ -291,6 +292,125 @@ private:
     double last_multi_post_ms_ = 0.0;
     uint64_t last_multi_emitted_ = 0;
     bool pending_async_ingest_ = false;  // true while an unsynced async DSpark ingest is in-flight on runner_.stream()
+    const ActiveJob* pending_async_ingest_owner_ = nullptr;  // non-null only for 1-way speculative_step (zero PendingD2H)
+#if defined(INK4060_BACKEND_METAL)
+    struct MetalCohortPolicy {
+        static constexpr int kMaxD = 3;
+        static constexpr int kWin = 5;
+        uint64_t cohort_sig = 0;
+        int max_d = 1;
+        int cur_d = 0;
+        int park_rem = 0;
+        int park_cooldown = 128;
+        int losing_streak = 0;
+        int winning_decisions = 0;
+        int rounds_since_probe = 0;
+        int cnt[kMaxD + 1] = {};
+        double tpm_ring[kMaxD + 1][kWin] = {};
+        int ring_pos[kMaxD + 1] = {};
+
+        void ensure_cohort(uint64_t sig, uint64_t clock_now, uint64_t park_until, int saved_cd) {
+            if (cohort_sig == sig && max_d > 0) return;
+            cohort_sig = sig;
+            max_d = 1;  // Start tight at d=1 (4..8 verify rows); only surge to d=2..3 if d=1 clearly beats Plain!
+            cur_d = 0;
+            losing_streak = 0;
+            winning_decisions = 0;
+            rounds_since_probe = 0;
+            for (int d = 0; d <= kMaxD; ++d) {
+                cnt[d] = 0;
+                ring_pos[d] = 0;
+            }
+            // Inherit active ParkMemory verdict across staggered cohort transitions (2->3->4->3->2).
+            if (park_until > clock_now) {
+                park_rem = static_cast<int>(std::min<uint64_t>(park_until - clock_now, 2048ULL));
+                park_cooldown = std::max(128, saved_cd);
+            } else {
+                park_rem = 0;
+                park_cooldown = std::max(128, saved_cd);
+            }
+        }
+        double median_tpm(int d) const {
+            const int n = std::min(cnt[d], kWin);
+            if (n <= 0) return 0.0;
+            double v[kWin];
+            for (int i = 0; i < n; ++i) v[i] = tpm_ring[d][i];
+            std::sort(v, v + n);
+            return v[n / 2];
+        }
+        int choose_depth() const {
+            if (park_rem > 0) return 0;
+            if (cnt[0] < 2) return 0;
+            for (int d = 1; d <= max_d; ++d) {
+                if (cnt[d] < 2) return d;
+            }
+            return cur_d;
+        }
+        // Returns true if this observation triggered a new park verdict (for ParkMemory recording).
+        bool observe(int d, uint64_t emitted, double round_ms, double avg_acc) {
+            if (round_ms <= 0.1 || emitted == 0) return false;
+            const double tpm = static_cast<double>(emitted) / round_ms;
+            if (park_rem > 0) {
+                tpm_ring[0][ring_pos[0] % kWin] = tpm;
+                ++ring_pos[0];
+                ++cnt[0];
+                if (--park_rem == 0) {
+                    for (int k = 1; k <= kMaxD; ++k) { cnt[k] = 0; ring_pos[k] = 0; }
+                    losing_streak = 0;
+                    rounds_since_probe = 0;
+                }
+                return false;
+            }
+            tpm_ring[d][ring_pos[d] % kWin] = tpm;
+            ++ring_pos[d];
+            ++cnt[d];
+
+            if (cnt[0] < 2) return false;
+            for (int k = 1; k <= max_d; ++k) {
+                if (cnt[k] < 2) return false;
+            }
+            const double s0 = median_tpm(0);
+            int best_d = 1;
+            double best_s = median_tpm(1);
+            for (int k = 2; k <= max_d; ++k) {
+                const double sk = median_tpm(k);
+                if (sk > best_s) { best_s = sk; best_d = k; }
+            }
+            // Only unlock max_d + 1 if current max_d ALREADY clearly beats Plain (> 8% win) AND saturates acceptance!
+            if (d == max_d && d >= 1 && max_d < kMaxD && best_s > s0 * 1.08 &&
+                avg_acc >= static_cast<double>(max_d) - 0.15) {
+                ++max_d;
+                return false;
+            }
+            if (best_s <= s0 * 1.03) {
+                if (best_s < s0 * 0.98 || ++losing_streak >= 2) {
+                    park_rem = park_cooldown;
+                    park_cooldown = std::min(2048, park_cooldown * 2);
+                    cur_d = 0;
+                    losing_streak = 0;
+                    winning_decisions = 0;
+                    return true;
+                }
+                cur_d = best_d;
+            } else {
+                cur_d = best_d;
+                losing_streak = 0;
+                ++winning_decisions;
+                park_cooldown = 128;
+                if (++rounds_since_probe >= 64) {
+                    rounds_since_probe = 0;
+                    cnt[0] = 0;
+                    ring_pos[0] = 0;
+                }
+            }
+            return false;
+        }
+    };
+    MetalCohortPolicy metal_policy_[5][3]{};  // [ways 2..4][ctx_bucket 0..2]
+    uint64_t metal_park_clock_ = 0;
+    uint64_t metal_park_until_[5][3]{};
+    int metal_park_cd_[5][3]{};
+#endif
     // Debug switches read once from the environment at construction.
     bool sched_legacy_ = false;        // INK4060_SCHED_LEGACY=1: old fused-path rules (A/B only)
     std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration
@@ -391,6 +511,7 @@ AutoContextBudget compute_auto_context_budget(
     size_t host_kv_mib = 0,
     bool global_k3v3 = false,          // global paged KV in k3v3 (local SWA stays k4v4)
     int dspark_kv_window = 0,          // >0: DSpark layer-1 KV is a per-sequence sliding window of this many tokens
-    int dspark_window_seqs = 0);       // sequences that can hold a window at once (pool size)
+    int dspark_window_seqs = 0,        // sequences that can hold a window at once (pool size)
+    bool use_local_bf16 = false);      // Metal M4 Pro: uncompressed BF16 local SWA rings (512 B/head/tok)
 
 }  // namespace ink4060

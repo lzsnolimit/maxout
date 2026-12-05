@@ -57,6 +57,22 @@ namespace {
 
 namespace fs = std::filesystem;
 
+#if defined(INK4060_BACKEND_METAL)
+// On Apple Silicon unified memory, Batched Plain strictly beats multi-way DSpark for ways >= 2
+// (zero calibration tax, zero tap-ingest drag). Set INK4060_MULTI_DSPARK=1 (or INK4060_MULTI_NS>0)
+// to re-enable multi-way DSpark + MetalCohortPolicy; 1-way always uses full DSpark + ContextCopy.
+static bool metal_multi_dspark_enabled() {
+    static const bool s_enabled = [] {
+        const char* e = std::getenv("INK4060_MULTI_DSPARK");
+        if (e && e[0] == '1' && e[1] == '\0') return true;
+        const char* ns = std::getenv("INK4060_MULTI_NS");
+        if (ns && std::atoi(ns) > 0) return true;
+        return false;
+    }();
+    return s_enabled;
+}
+#endif
+
 // =============================================================================
 // Socket & HTTP Framing Helpers (HTTP/1.1 Keep-Alive + Chunked SSE)
 // =============================================================================
@@ -549,7 +565,8 @@ AutoContextBudget compute_auto_context_budget(
     size_t host_kv_mib,
     bool global_k3v3,
     int dspark_kv_window,
-    int dspark_window_seqs) {
+    int dspark_window_seqs,
+    bool use_local_bf16) {
     AutoContextBudget res{};
     size_t free_b = 0, total_b = 0;
     if (!ops::query_device_memory(free_b, total_b)) {
@@ -559,7 +576,7 @@ AutoContextBudget compute_auto_context_budget(
     res.free_vram_before_pool_bytes = free_b;
     res.total_vram_bytes = total_b;
 
-    const KvLayout layout = KvLayout::from_config(cfg, use_k4v4, global_k3v3);
+    const KvLayout layout = KvLayout::from_config(cfg, use_k4v4, global_k3v3, use_local_bf16);
     const size_t per_local_slot = layout.local_ring_full_bytes() + 2ULL * layout.conv_state_bytes;
     const size_t local_slots_bytes = static_cast<size_t>(std::max(1, resident_local_slots)) * per_local_slot;
 
@@ -920,6 +937,11 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
         job->seq.seq_id = req->id;
         job->seq.virtual_slot_id = pool_.acquire_virtual_slot();
         job->use_dspark = req->use_dspark && (drafter_ != nullptr) && drafter_->is_ready();
+#if defined(INK4060_BACKEND_METAL)
+        if (job->use_dspark && !metal_multi_dspark_enabled() && (!active.empty() || !pending_.empty())) {
+            job->use_dspark = false;
+        }
+#endif
         job->timings.prompt_tokens = static_cast<int>(prompt_len);
         job->timings.used_dspark = job->use_dspark;
         job->all_tokens = req->prompt_ids;
@@ -1409,15 +1431,24 @@ bool ContinuousScheduler::step_prefill_multi(std::vector<ActiveJob*>& batch_jobs
         pos0s[s] = jb.prefill_cursor;
         counts[s] = cnt;
         if (jb.use_dspark && drafter_) {
-            const size_t dneed = static_cast<size_t>((cnt + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
-            if (free_dblks >= dneed) {
-                free_dblks -= dneed;
-                dseqs[s] = &jb.dseq;
-                any_dspark = true;
-            } else {
+#if defined(INK4060_BACKEND_METAL)
+            if (n_streams >= 2 && !metal_multi_dspark_enabled()) {
                 drafter_->release_seq(jb.dseq);
                 jb.use_dspark = false;
                 jb.timings.used_dspark = false;
+            } else
+#endif
+            {
+                const size_t dneed = static_cast<size_t>((cnt + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
+                if (free_dblks >= dneed) {
+                    free_dblks -= dneed;
+                    dseqs[s] = &jb.dseq;
+                    any_dspark = true;
+                } else {
+                    drafter_->release_seq(jb.dseq);
+                    jb.use_dspark = false;
+                    jb.timings.used_dspark = false;
+                }
             }
         }
         slices[s].seq = &jb.seq;
@@ -1545,12 +1576,12 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
 
     std::vector<int32_t> newly_emitted;
     const int rem_budget = job.req->max_tokens - job.timings.completion_tokens;
-    drain_pending_async_ingest();
     if (job.use_dspark && drafter_) {
         const size_t cur_rel = static_cast<size_t>(std::max(0, job.seq.num_tokens - job.dseq.ctx_start));
         const size_t need_tot = (cur_rel + 8 + kDsparkBlockTokens - 1) / kDsparkBlockTokens;
         if (need_tot > job.dseq.global_blocks.size() &&
             drafter_->free_global_blocks() < (need_tot - job.dseq.global_blocks.size())) {
+            drain_pending_async_ingest();
             drafter_->release_seq(job.dseq);
             job.use_dspark = false;
         }
@@ -1573,14 +1604,22 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
     const bool use_plain_skip_1w = s_adapt_plain_1w && can_dspark &&
                                    (job.seq.num_tokens < 1024) && (job.dseq.plain_skip_rounds > 0);
     if (can_dspark && !use_plain_skip_1w) {
+        // 1-way sync-bubble elimination: if the ONLY pending async ingest is THIS exact job's 1-way
+        // speculative_step (zero PendingD2H), let DSparkDrafter::draft_block decide whether to enqueue
+        // in FIFO order behind it without a 3rd stream_sync; otherwise drain unconditionally.
+        if (pending_async_ingest_ && pending_async_ingest_owner_ != &job) {
+            drain_pending_async_ingest();
+        }
         if (job.seq.num_tokens >= 1024) job.dseq.plain_skip_rounds = 0;
         DSparkStats step_st{};
         if (!drafter_->speculative_step(runner_, job.seq, job.dseq, job.next_token,
-                                        job.req->sampling, newly_emitted, &step_st, &err)) {
+                                        job.req->sampling, newly_emitted, &step_st, &err,
+                                        0, &job.all_tokens)) {
             return false;
         }
-        // speculative_step leaves 1-slot ingest_context_taps(..., sync_after=false) in flight.
+        // speculative_step leaves 1-slot ingest_context_taps(..., sync_after=false) in flight (no PendingD2H).
         pending_async_ingest_ = true;
+        pending_async_ingest_owner_ = &job;
         if (s_adapt_plain_1w && job.seq.num_tokens < 1024) {
             if (job.dseq.ema_accepted < 0.70f && step_st.total_accepted_drafts == 0) {
                 job.dseq.plain_skip_rounds = 8;
@@ -1598,6 +1637,7 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
             dspark_stats_.total_emitted += step_st.total_emitted;
         }
     } else {
+        drain_pending_async_ingest();
         const int pos0_plain = job.seq.num_tokens;
         int32_t nxt = -1;
         if (!runner_.decode_step(job.seq, job.next_token, job.req->sampling, &nxt, nullptr, &err,
@@ -1613,10 +1653,12 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
                                                &ing_err, /*sync_after=*/false)) {
                 (void)ops::stream_sync(runner_.stream());
                 pending_async_ingest_ = false;
+                pending_async_ingest_owner_ = nullptr;
                 drafter_->release_seq(job.dseq);
                 job.use_dspark = false;
             } else {
                 pending_async_ingest_ = true;
+                pending_async_ingest_owner_ = nullptr;
             }
         }
         newly_emitted.push_back(nxt);
@@ -1710,7 +1752,8 @@ bool ContinuousScheduler::can_plain_decode_job(const ActiveJob& job) const {
 bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
                                             std::vector<bool>& fins,
                                             std::vector<std::string>& rsns,
-                                            std::vector<std::string>& errs) {
+                                            std::vector<std::string>& errs,
+                                            int max_ns_override) {
     const int n_streams = static_cast<int>(batch_jobs.size());
     if (n_streams <= 0 || n_streams > 4) return false;
     drain_pending_async_ingest();
@@ -1735,7 +1778,7 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
 
     const auto round_t0 = std::chrono::steady_clock::now();
     std::string multi_err;
-    if (!drafter_->speculative_step_multi(runner_, items, n_streams, &multi_err)) {
+    if (!drafter_->speculative_step_multi(runner_, items, n_streams, &multi_err, max_ns_override)) {
         for (int s = 0; s < n_streams; ++s) errs[static_cast<size_t>(s)] = multi_err;
         return false;
     }
@@ -1885,13 +1928,13 @@ bool ContinuousScheduler::step_decode_plain_multi(std::vector<ActiveJob*>& batch
     }
     // decode_step_multi completed a full stream_sync(), draining any previous async ingest.
     pending_async_ingest_ = false;
+    pending_async_ingest_owner_ = nullptr;
     bool need_sync_ingest = sync_ingest;
     if (keep_dspark_synced && !need_sync_ingest) {
         for (int s = 0; s < n_streams; ++s) {
             const ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
             if (next_toks[s] == cfg_.eos_token_id ||
-                jb.timings.completion_tokens + 1 >= jb.req->max_tokens ||
-                (jb.seq.num_tokens % kKvBlockTokens) == 0) {
+                jb.timings.completion_tokens + 1 >= jb.req->max_tokens) {
                 need_sync_ingest = true;
                 break;
             }
@@ -1911,6 +1954,7 @@ bool ContinuousScheduler::step_decode_plain_multi(std::vector<ActiveJob*>& batch
             }
         } else if (!need_sync_ingest) {
             pending_async_ingest_ = true;
+            pending_async_ingest_owner_ = nullptr;
         }
     }
     const auto round_t1 = std::chrono::steady_clock::now();
@@ -1974,6 +2018,7 @@ bool ContinuousScheduler::step_decode_plain_multi(std::vector<ActiveJob*>& batch
         if (any_done) {
             (void)ops::stream_sync(runner_.stream());
             pending_async_ingest_ = false;
+            pending_async_ingest_owner_ = nullptr;
         }
     }
 
@@ -2021,6 +2066,7 @@ void ContinuousScheduler::drain_pending_async_ingest() {
     if (pending_async_ingest_) {
         (void)ops::stream_sync(runner_.stream());
         pending_async_ingest_ = false;
+        pending_async_ingest_owner_ = nullptr;
     }
 }
 
@@ -2207,11 +2253,16 @@ void ContinuousScheduler::worker_loop() {
         bool rest_only = false;
         std::vector<const ActiveJob*> fused_set;
         bool ran_wide_plain = false;
-        // Metal 5..8-Way Wide Batched Plain Decode fast path: when >= 5 concurrent requests are decode-ready
-        // on unified memory (kMaxPlainMultiStreams == 8), detach DSpark state and pack all 5..8 into ONE
-        // shared weight sweep with zero tap-ingest or mid-round sync overhead.
+        // Metal Wide Batched Plain Decode fast path: on unified memory (kMaxPlainMultiStreams == 8),
+        // default ways >= 2 directly to zero-overhead Batched Plain (5..8 when INK4060_MULTI_DSPARK=1),
+        // detaching DSpark state cleanly so multi-way batches pay zero calibration or tap-ingest tax.
         if constexpr (ModelRunner::kMaxPlainMultiStreams > 4) {
-            if (active.size() >= 5 && res_slots >= 5) {
+#if defined(INK4060_BACKEND_METAL)
+            const size_t min_wide_ways = metal_multi_dspark_enabled() ? 5 : 2;
+#else
+            const size_t min_wide_ways = 5;
+#endif
+            if (active.size() >= min_wide_ways && res_slots >= min_wide_ways) {
                 const size_t max_wide = std::min<size_t>(static_cast<size_t>(ModelRunner::kMaxPlainMultiStreams), res_slots);
                 std::vector<size_t> wide_idx;
                 std::vector<ActiveJob*> wide_jobs;
@@ -2233,7 +2284,7 @@ void ContinuousScheduler::worker_loop() {
                     wide_idx.push_back(idx);
                     wide_jobs.push_back(active[idx].get());
                 }
-                if (wide_jobs.size() >= 5 && pool_.stats().free_blocks() >= wide_need_blks) {
+                if (wide_jobs.size() >= min_wide_ways && pool_.stats().free_blocks() >= wide_need_blks) {
                     std::vector<std::pair<int, size_t>> order;
                     order.reserve(wide_jobs.size());
                     for (size_t k = 0; k < wide_jobs.size(); ++k) {
@@ -2362,6 +2413,85 @@ void ContinuousScheduler::worker_loop() {
 #endif
                     return e[0] == '1' && e[1] == '\0';
                 }();
+#if defined(INK4060_BACKEND_METAL)
+                static const int s_forced_multi_ns = [] {
+                    const char* e = std::getenv("INK4060_MULTI_NS");
+                    return e ? std::atoi(e) : 0;
+                }();
+                if (s_adapt_plain_multi && s_forced_multi_ns <= 0) {
+                    const int ways = static_cast<int>(batch_jobs.size());
+                    int batch_max_pos = 0;
+                    uint64_t cohort_sig = static_cast<uint64_t>(ways) * 0x9e3779b97f4a7c15ULL;
+                    for (ActiveJob* jb : batch_jobs) {
+                        batch_max_pos = std::max(batch_max_pos, jb->seq.num_tokens);
+                        cohort_sig ^= jb->req->id + 0x9e3779b97f4a7c15ULL + (cohort_sig << 6) + (cohort_sig >> 2);
+                    }
+                    const int ctx_bucket = (batch_max_pos < 1024) ? 0 : (batch_max_pos < 4096 ? 1 : 2);
+                    ++metal_park_clock_;
+                    // Seed ParkMemory: if any smaller-or-equal width k <= ways in this ctx_bucket is parked,
+                    // inherit its remaining park window (DSpark never gets cheaper per row as width grows).
+                    uint64_t inherited_until = 0;
+                    int inherited_cd = 128;
+                    for (int kw = 2; kw <= ways; ++kw) {
+                        if (metal_park_until_[kw][ctx_bucket] > inherited_until) {
+                            inherited_until = metal_park_until_[kw][ctx_bucket];
+                        }
+                        inherited_cd = std::max(inherited_cd, metal_park_cd_[kw][ctx_bucket]);
+                    }
+                    MetalCohortPolicy& pol = metal_policy_[ways][ctx_bucket];
+                    pol.ensure_cohort(cohort_sig, metal_park_clock_, inherited_until, inherited_cd);
+                    const int chosen_d = pol.choose_depth();
+                    bool newly_parked = false;
+                    if (chosen_d == 0) {
+                        const bool is_parked = (pol.park_rem > 0);
+                        if (is_parked && drafter_) {
+                            // Zero-overhead parked Plain: cleanly detach DSpark state so 2..4-way Plain runs
+                            // at full native speed (matching wide_jobs) with zero tap-ingest or sync overhead.
+                            drain_pending_async_ingest();
+                            for (ActiveJob* jb : batch_jobs) {
+                                if (jb->use_dspark) {
+                                    drafter_->release_seq(jb->dseq);
+                                    jb->use_dspark = false;
+                                }
+                            }
+                        }
+                        (void)step_decode_plain_multi(batch_jobs, fins, rsns, errs,
+                                                      /*keep_dspark_synced=*/!is_parked,
+                                                      /*sync_ingest=*/is_parked);
+                        newly_parked = pol.observe(0, last_multi_emitted_, last_multi_gpu_ms_, 0.0);
+                    } else {
+                        uint64_t prev_acc = 0;
+                        for (ActiveJob* jb : batch_jobs) prev_acc += jb->timings.draft_accepted;
+                        (void)step_decode_multi(batch_jobs, fins, rsns, errs, chosen_d);
+                        uint64_t now_acc = 0;
+                        for (ActiveJob* jb : batch_jobs) now_acc += jb->timings.draft_accepted;
+                        const double avg_acc = static_cast<double>(now_acc - prev_acc) /
+                                               static_cast<double>(ways);
+                        newly_parked = pol.observe(chosen_d, last_multi_emitted_, last_multi_gpu_ms_, avg_acc);
+                        if (pol.winning_decisions >= 16) {
+                            for (int kw = 2; kw <= ways; ++kw) {
+                                metal_park_until_[kw][ctx_bucket] = 0;
+                                metal_park_cd_[kw][ctx_bucket] = 128;
+                            }
+                        }
+                    }
+                    if (newly_parked) {
+                        metal_park_until_[ways][ctx_bucket] = metal_park_clock_ + static_cast<uint64_t>(pol.park_rem);
+                        metal_park_cd_[ways][ctx_bucket] = pol.park_cooldown;
+                        if (drafter_) {
+                            drain_pending_async_ingest();
+                            for (ActiveJob* jb : batch_jobs) {
+                                if (jb->use_dspark) {
+                                    drafter_->release_seq(jb->dseq);
+                                    jb->use_dspark = false;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    (void)step_decode_multi(batch_jobs, fins, rsns, errs);
+                }
+#else
                 int batch_max_pos = 0;
                 bool all_plain_skip = true;
                 for (ActiveJob* jb : batch_jobs) {
@@ -2389,13 +2519,12 @@ void ContinuousScheduler::worker_loop() {
                         for (ActiveJob* jb : batch_jobs) now_acc += jb->timings.draft_accepted;
                         const double avg_acc = static_cast<double>(now_acc - prev_acc) /
                                                static_cast<double>(batch_jobs.size());
-                        // M4 Pro empirical break-even: 2-way DSpark (~75ms) needs >1.25 acc/stream to beat
-                        // 2-way Batched Plain (~33.5ms); 3/4-way needs >0.90 acc/stream to beat 4-way Plain.
                         const double thresh = (batch_jobs.size() == 2) ? 1.25 : 0.90;
                         const int next_skip = (avg_acc < thresh) ? 24 : 0;
                         for (ActiveJob* jb : batch_jobs) jb->dseq.plain_skip_rounds = next_skip;
                     }
                 }
+#endif
                 if (rprof_ && ++rprof_rounds_ % 300 == 0) {
                     rprof_->print("server");
                     rprof_->reset();
@@ -2472,6 +2601,9 @@ void ContinuousScheduler::worker_loop() {
                     std::vector<std::string> rsns, errs;
                     last_multi_gpu_ms_ = last_multi_post_ms_ = 0.0;
                     last_multi_emitted_ = 0;
+#if defined(INK4060_BACKEND_METAL)
+                    ++metal_park_clock_;
+#endif
                     (void)step_decode_plain_multi(plain_jobs, fins, rsns, errs);
                     it_kind = 'F';
                     it_ways = static_cast<int>(plain_jobs.size());
@@ -2663,6 +2795,14 @@ void ContinuousScheduler::worker_loop() {
                 ActiveJob& cur_job = *active[i];
                 const Clk::time_point st0 = Clk::now();
                 if (!cur_job.prefill_done || cur_job.resuming_prefill) {
+#if defined(INK4060_BACKEND_METAL)
+                    if (active.size() >= 2 && !metal_multi_dspark_enabled() && cur_job.use_dspark && drafter_) {
+                        drain_pending_async_ingest();
+                        drafter_->release_seq(cur_job.dseq);
+                        cur_job.use_dspark = false;
+                        cur_job.timings.used_dspark = false;
+                    }
+#endif
                     ok = step_prefill(cur_job, err);
                     ++it_prefill_steps;
                     it_prefill_ms += ms_since(st0);

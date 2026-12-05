@@ -214,7 +214,16 @@ int main(int argc, char** argv) {
 #endif
     bool use_k4v4 = true;            // v1.0 golden default: k4v4 AUTO-VRAM (~155K 0-spill on 16GB!)
     bool kv_global_k3v3 = false;     // --kv-quant k4v4-g3: global paged KV k3v3 + E4M3 scales, local k4v4
+#if defined(INK4060_BACKEND_METAL)
+    bool use_local_bf16 = [] {
+        const char* e = std::getenv("INK4060_LOCAL_BF16");
+        return !(e && e[0] == '0');
+    }();
+    int dspark_kv_window = 1024;     // --dspark-kv-window N: match oMLX 1024-tok DSpark L1 window (0 = full context)
+#else
+    bool use_local_bf16 = false;
     int dspark_kv_window = 0;        // --dspark-kv-window N: DSpark layer-1 KV sliding window (0 = full context)
+#endif
     bool enable_dspark = true;
     bool use_graph = true;
     bool use_l2 = true;
@@ -241,7 +250,11 @@ int main(int argc, char** argv) {
             use_k4v4 = (q == "k4v4" || q == "4" || q == "q4" || q == "k4v4-g3");
         } else if (a == "--dspark-kv-window") {
             dspark_kv_window = std::max(0, std::atoi(next_val().c_str()));
+#if defined(INK4060_BACKEND_METAL)
+            if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 1024);
+#else
             if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 2048);
+#endif
         } else if (a == "--host-kv-mib") host_kv_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--max-gpu-weights-mib") max_gpu_weights_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--ram-cache-mib") {
@@ -311,7 +324,7 @@ int main(int argc, char** argv) {
 #endif
     }
     scfg.config_path = config_path;
-    scfg.kv_quant_label = KvLayout::from_config(InklingConfig{}, use_k4v4, kv_global_k3v3).label();
+    scfg.kv_quant_label = KvLayout::from_config(InklingConfig{}, use_k4v4, kv_global_k3v3, use_local_bf16).label();
 
     if (model_path.empty()) {
         model_path = auto_discover_model(app_dir);
@@ -417,13 +430,13 @@ int main(int argc, char** argv) {
     const AutoContextBudget budget = compute_auto_context_budget(
         cfg, use_dspark, resident_slots, scfg.prefill_chunk_tokens,
         explicit_max_ctx, explicit_kv_mib, headroom_mib, use_k4v4, host_kv_mib,
-        kv_global_k3v3, dspark_kv_window, std::max(4, scfg.max_active_requests) + 1);
+        kv_global_k3v3, dspark_kv_window, std::max(4, scfg.max_active_requests) + 1, use_local_bf16);
     scfg.max_total_context_tokens = budget.max_total_context_tokens;
 
+    KvLayout layout = KvLayout::from_config(cfg, use_k4v4, kv_global_k3v3, use_local_bf16);
     std::printf("[AUTO-CTX] Mode=%s | KV=%s | Free VRAM after weights=%.1f / %.1f MiB | Reserved=%.1f MiB\n",
                 (explicit_max_ctx == 0 && explicit_kv_mib == 0) ? "AUTO-VRAM" : "EXPLICIT-CAPPED",
-                kv_global_k3v3 ? (use_k4v4 ? "k4v4-g3 (global 6.5 KiB/tok)" : "k8v4-g3 (global 6.5 KiB/tok)")
-                               : (use_k4v4 ? "k4v4 (9.0 KiB/tok)" : "k8v4 (13.0 KiB/tok)"),
+                layout.label(),
                 budget.free_vram_before_pool_bytes / (1024.0 * 1024.0),
                 budget.total_vram_bytes / (1024.0 * 1024.0),
                 budget.reserved_headroom_bytes / (1024.0 * 1024.0));
@@ -443,8 +456,6 @@ int main(int argc, char** argv) {
                 ram_budget.budget_bytes / (1024.0 * 1024.0),
                 ram_budget.budget_bytes / (1024.0 * 1024.0 * 1024.0),
                 ram_budget.clamped_by_avail ? " [clamped to preserve OS headroom]" : "");
-
-    KvLayout layout = KvLayout::from_config(cfg, use_k4v4, kv_global_k3v3);
     DynamicKvPool pool(layout, budget.target_kv_vram_bytes, static_cast<size_t>(resident_slots), cuda_be, budget.host_kv_bytes);
     PrefixCache pcache(pool, ram_budget.budget_bytes);
 
