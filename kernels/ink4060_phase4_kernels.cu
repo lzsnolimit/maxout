@@ -3841,25 +3841,24 @@ __global__ void __launch_bounds__(64) attn_k3v3_global_decode_fast_kernel(
 }
 
 // ---- Verify with 2..8 rows: the tile pipeline of the 1-row kernel with 4 query rows per dot warp ----
-// A warp issues about one instruction per 7 cycles and an SM has one shared-memory port, so the arrangement must
-// keep the number of warps, the shared-memory loads and the shuffles per key small.
+// An SM issues about 4 warp instructions per cycle and has one shared-memory port; a warp runs in order, so an
+// instruction that waits for the result of the one before it stalls the warp. The arrangement keeps the number
+// of warps, the shared-memory loads, the shuffles and the dependent instruction pairs per key small.
 // Stages of tile n (kFaT keys), as in the 1-row kernel: fetch, decode K, dot, softmax, decode V, v-acc; step k
 // runs fetch(k + 2), decode K(k), dot(k - 1), softmax(k - 2), decode V(k - 2), v-acc(k - 3) between two barriers.
-// Warps (R = rows, NQD = row quads): [0, R) row warps: v-acc of row w with lanes = dims (all state in registers),
-// the softmax terms of row w (lane = q head * 8 + key), the fetch and the decode of the keys t = w, w + R, ... of K
-// and V (lanes = dims, the arithmetic of dequant_k3v3_lane<true>, one float4 row store per key);
-// [R, R + 2 NQD) dot of row quad (w - R) / 2 for 4 of the 8 keys.
-// Dot warps: lanes 8 r .. 8 r + 7 own row r of the quad, lane li owns the dims of reference lanes li, li + 8,
-// li + 16 and li + 24; the xor 16 and xor 8 levels of warp_sum are adds in registers and the xor 4, 2, 1 levels
-// are shuffles inside the 8 lanes.
-#ifndef FR_MASK
-#define FR_MASK 0
-#endif
+// Warps (R = rows, NQD = row quads):
+// [0, R) row warps. Row warp w has: the v-acc of row w with lanes = dims (all state in registers); the softmax
+//   terms of row w (lane = q head * 8 + key); the fetch and the decode of the keys t = w, w + R, ... of K and V
+//   (lanes = dims, the arithmetic of dequant_k3v3_lane<true>, one float4 row store per key).
+// [R, R + 2 NQD) dot warps: row quad (w - R) / 2, 4 of the 8 keys. Lanes 8 r .. 8 r + 7 own row r of the quad,
+//   lane li owns the dims of reference lanes li, li + 8, li + 16 and li + 24; the xor 16 and xor 8 levels of
+//   warp_sum are adds in registers and the xor 4, 2, 1 levels are shuffles inside the 8 lanes.
+// Plain tiles (the common case) have short paths with the same arithmetic: the dot path has no causal mask and no
+// rel table; the v-acc path is for a tile in which no chain max of the row moved (see there).
 static size_t fr_smem_bytes(int rows) {
     return 4ULL * 4 * kFaT * 128 + static_cast<size_t>(kFaRing) * kFaT * kFdRawTok + 24ULL * kFaT * rows * 3 + 12ULL * rows * 3 +
            32ULL * kFaT * rows;
 }
-static int fr_threads(int rows) { return 32 * (rows + 2 * ((rows + 3) / 4)); }
 
 // NT = threads, NB = min blocks per SM (register limit): 4 blocks per SM for 2..4 rows, 2 for 5..8 rows.
 template <int NT, int NB>
@@ -3974,7 +3973,7 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
         {
             const int t = warp + (lane >> 3) * rows;
             const int kp = k_lo + n * T + t;
-            if (!(FR_MASK & 16) && t < T && kp < k_hi) {
+            if (t < T && kp < k_hi) {
                 const int32_t phys_blk = __ldg(block_table + (kp >> 4));
                 const uint8_t* tok = kv_base +
                                      (static_cast<size_t>(phys_blk) * num_global_visits + visit_sub_idx) * visit_stride +
@@ -3989,29 +3988,48 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
-    // decode of K (which = 0) or V (which = 1) of tile n from ring slot rs, lanes = dims; v-acc warp w has the
-    // keys w, w + rows, ...
+    // decode of K of tile nk (ring slot rsk) and V of tile nv (ring slot rsv), lanes = dims; row warp w has the
+    // keys w, w + rows, ... The K chain and the V chain of a key are interleaved level by level.
     const int g_idx = lane >> 3;
-    auto decode = [&](int n, int rs, int which) {
-        if (n < 0 || (FR_MASK & 8)) return;
+    auto decode2 = [&](int nk, int rsk, int nv, int rsv) {
         for (int t = warp; t < T; t += rows) {
-            if (k_lo + n * T + t >= k_hi) break;
-            const uint8_t* raw = sRaw + (rs * T + t) * kFdRawTok + which * 48;
-            const float sc = e4m3_pos_decode(sRaw[(rs * T + t) * kFdRawTok + 96 + which * 4 + g_idx]);
-            const uint32_t lo8 = raw[lane];
-            const uint32_t hi4 = (static_cast<uint32_t>(raw[32 + (lane >> 1)]) >> ((lane & 1) * 4)) & 0xfu;
-            float x[4];
+            const bool ok_k = nk >= 0 && k_lo + nk * T + t < k_hi;
+            const bool ok_v = nv >= 0 && k_lo + nv * T + t < k_hi;
+            if (!ok_k && !ok_v) break;
+            const uint8_t* rk = sRaw + (rsk * T + t) * kFdRawTok;
+            const uint8_t* rv = sRaw + (rsv * T + t) * kFdRawTok;
+            const uint32_t sbk = rk[96 + g_idx], sbv = rv[100 + g_idx];
+            const uint32_t lk = rk[lane], lv = rv[48 + lane];
+            const uint32_t hk = (static_cast<uint32_t>(rk[32 + (lane >> 1)]) >> ((lane & 1) * 4)) & 0xfu;
+            const uint32_t hv = (static_cast<uint32_t>(rv[80 + (lane >> 1)]) >> ((lane & 1) * 4)) & 0xfu;
+            const float sck = e4m3_pos_decode(sbk), scv = e4m3_pos_decode(sbv);
+            uint32_t ck[4], cv[4];
+            float xk[4], xv[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                x[i] = (static_cast<float>(((lo8 >> (2 * i)) & 3u) | (((hi4 >> i) & 1u) << 2)) - 3.5f) * sc;
+                ck[i] = ((lk >> (2 * i)) & 3u) | (((hk >> i) & 1u) << 2);
+                cv[i] = ((lv >> (2 * i)) & 3u) | (((hv >> i) & 1u) << 2);
             }
-            *reinterpret_cast<float4*>(sKV + (((n & 1) * 2 + which) * T + t) * 128 + lane * 4) = make_float4(x[0], x[1], x[2], x[3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xk[i] = static_cast<float>(ck[i]);
+                xv[i] = static_cast<float>(cv[i]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xk[i] -= 3.5f;
+                xv[i] -= 3.5f;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xk[i] *= sck;
+                xv[i] *= scv;
+            }
+            if (ok_k) *reinterpret_cast<float4*>(sKV + ((nk & 1) * 2 * T + t) * 128 + lane * 4) = make_float4(xk[0], xk[1], xk[2], xk[3]);
+            if (ok_v) *reinterpret_cast<float4*>(sKV + (((nv & 1) * 2 + 1) * T + t) * 128 + lane * 4) = make_float4(xv[0], xv[1], xv[2], xv[3]);
         }
     };
 
-    if (FR_MASK & 8) for (int i = threadIdx.x; i < 4 * T * 128; i += blockDim.x) sKV[i] = 0.25f * static_cast<float>((i * 2654435761u >> 16) & 0xffu) / 256.0f - 0.03f;
-    if (FR_MASK & 2) for (int i = threadIdx.x; i < 2 * T * NQ; i += blockDim.x) sS[i] = 0.0f;
-    if (FR_MASK & 4) for (int i = threadIdx.x; i < 2 * T * NQ; i += blockDim.x) sAB[i] = make_float2(1.0f, 1.0f);
     if (is_acc) {
         fetch(0, 0);
         fetch(1, 1);
@@ -4019,131 +4037,72 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
     }
     __syncthreads();
 
-    int rs_k = 0, rs_v = kFaRing - 2, rs_f = kFaLead;
-    bool mv_prev = false;   // row warps: a chain max of the row moved in the tile of the last softmax stage
-    for (int k = 0; k < ntiles + 3; ++k) {
-        if (is_acc) {
-            // v-acc of tile k - 3 for the row of the warp, lanes = dims
-            const int n = k - 3;
-            if (!(FR_MASK & 1) && n >= 0 && n < ntiles) {
-                const int kt = k_lo + n * T;
-                const int t_end = min(min(T, k_hi - kt), pos - kt + 1);
-                const float* vrow = sKV + ((n & 1) * 2 + 1) * T * 128 + lane * 4;
-                const float2* ab = sAB + (n & 1) * T * NQ + row * G;
-                // Fast tile: no chain max of the row moved in the tile (all a = expf(0) = 1) and all l > 0. Then
-                // l * a + b = l + b and fma(b, v, o * a) = fma(b, v, o) exactly, and b comes from one load per key.
-                const bool plain = !mv_prev && l_w[0] > 0.0f && l_w[1] > 0.0f && l_w[2] > 0.0f;
-                if (plain) {
-                    const float* brow = sB + ((n & 1) * T * rows + row) * 4;
-                    for (int t = 0; t < t_end; ++t) {
-                        const float4 vv = *reinterpret_cast<const float4*>(vrow + t * 128);
-                        const float4 bb = *reinterpret_cast<const float4*>(brow + t * rows * 4);
-                        const float b3[3] = {bb.x, bb.y, bb.z};
-#pragma unroll
-                        for (int g = 0; g < G; ++g) {
-                            const float b = b3[g];
-                            l_w[g] += b;
-                            qd[g][0] = __fmaf_rn(b, vv.x, qd[g][0]);
-                            qd[g][1] = __fmaf_rn(b, vv.y, qd[g][1]);
-                            qd[g][2] = __fmaf_rn(b, vv.z, qd[g][2]);
-                            qd[g][3] = __fmaf_rn(b, vv.w, qd[g][3]);
-                        }
-                    }
-                } else {
-                    for (int t = 0; t < t_end; ++t) {
-                        const float4 vv = *reinterpret_cast<const float4*>(vrow + t * 128);
-#pragma unroll
-                        for (int g = 0; g < G; ++g) {
-                            const float2 e = ab[t * NQ + g];
-                            const float a = (l_w[g] > 0.0f) ? e.x : 0.0f;
-                            const float b = e.y;
-                            l_w[g] = l_w[g] * a + b;
-                            if (a == 1.0f) {
-                                qd[g][0] = __fmaf_rn(b, vv.x, qd[g][0]);
-                                qd[g][1] = __fmaf_rn(b, vv.y, qd[g][1]);
-                                qd[g][2] = __fmaf_rn(b, vv.z, qd[g][2]);
-                                qd[g][3] = __fmaf_rn(b, vv.w, qd[g][3]);
-                            } else {
-                                qd[g][0] = __fmaf_rn(b, vv.x, qd[g][0] * a);
-                                qd[g][1] = __fmaf_rn(b, vv.y, qd[g][1] * a);
-                                qd[g][2] = __fmaf_rn(b, vv.z, qd[g][2] * a);
-                                qd[g][3] = __fmaf_rn(b, vv.w, qd[g][3] * a);
-                            }
-                        }
-                    }
-                }
-            }
-            // softmax terms of tile k - 2 for the row of the warp; lane = g * T + key (24 lanes)
-            {
-                const int n = k - 2;
-                bool moved = false;
-                if (!(FR_MASK & 4) && n >= 0 && n < ntiles && lane < G * T) {
-                    const int kt = k_lo + n * T;
-                    const int t = lane & (T - 1);
-                    const int g = lane >> 3;
-                    const int qi = row * G + g;
-                    const int t_end = min(min(T, k_hi - kt), pos - kt + 1);
-                    if (t < t_end) {
-                        const float* sc = sS + (n & 1) * T * NQ + qi;
-                        float mp = (n == 0) ? -INFINITY : sMc[((n - 1) & 1) * NQ + qi];
-                        float s = 0.0f;
-#pragma unroll
-                        for (int j = 0; j < T; ++j) {   // the same control flow in all lanes: prefix max by select
-                            const float v = sc[j * NQ];
-                            mp = (j < t) ? fmaxf(mp, v) : mp;
-                            s = (j == t) ? v : s;
-                        }
-                        const float mn = fmaxf(mp, s);
-                        float ea = e0;
-                        if (mp != mn) {
-                            ea = expf(mp - mn);
-                            moved = true;
-                        }
-                        const float b = expf(s - mn);
-                        sAB[((n & 1) * T + t) * NQ + qi] = make_float2(ea, b);
-                        sB[(((n & 1) * T + t) * rows + row) * 4 + g] = b;
-                        if (t + 1 == t_end) {
-                            sMc[(n & 1) * NQ + qi] = mn;
-                            sMF[qi] = mn;
-                        }
-                    }
-                }
-                mv_prev = __any_sync(0xffffffffu, moved) != 0;
-            }
-            decode(k < ntiles ? k : -1, rs_k, 0);
-            decode((k - 2 < ntiles) ? k - 2 : -1, rs_v, 1);
-            fetch(k + kFaLead, rs_f);
-            asm volatile("cp.async.wait_group 1;\n" ::: "memory");   // tiles <= k + 1 have landed
-        } else {
+    // Two loops with the same barriers: the registers of one role are not live in the loop of the other role.
+    if (is_dot) {
+        for (int k = 0; k < ntiles + 3; ++k) {
             // scores of tile k - 1 for the 4 rows of the quad, keys 4 * sub .. 4 * sub + 3
             const int n = k - 1;
-            if (!(FR_MASK & 2) && n >= 0 && n < ntiles) {
+            if (n >= 0 && n < ntiles) {
                 const int kt = k_lo + n * T;
                 const int t0 = ((warp - rows) & 1) * 4;
                 // Plain tile: all 8 keys exist, are visible to all rows and are outside the rel table.
                 const bool plain = kt + T <= k_hi && kt + T - 1 <= eff_pos0 &&
                                    (!rel_tab || eff_pos0 - (kt + T - 1) >= rel_extent);
                 if (plain) {
+                    // Independent chains are interleaved level by level (a warp runs in order: an instruction that
+                    // waits for the result of the one before it stalls the warp).
 #pragma unroll 1
-                    for (int t = t0; t < t0 + 4; ++t) {
-                        const float* krow = sKV + ((n & 1) * 2 * T + t) * 128 + li * 4;
-                        float pj[G][4];
+                    for (int u0 = 0; u0 < 4; u0 += 2) {
+                        float sc2[2][G];
 #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const float4 kk = *reinterpret_cast<const float4*>(krow + j * 32);
+                        for (int u = 0; u < 2; ++u) {
+                            const float* krow = sKV + ((n & 1) * 2 * T + t0 + u0 + u) * 128 + li * 4;
+                            float pj[G][4];
 #pragma unroll
-                            for (int g = 0; g < G; ++g) {
-                                pj[g][j] = __fmaf_rn(qd[g][j * 4 + 0], kk.x,
-                                                     __fmaf_rn(qd[g][j * 4 + 1], kk.y,
-                                                               __fmaf_rn(qd[g][j * 4 + 2], kk.z, qd[g][j * 4 + 3] * kk.w)));
+                            for (int h = 0; h < 2; ++h) {   // reference lanes li + 8 j for j = 2 h and 2 h + 1
+                                const float4 ka = *reinterpret_cast<const float4*>(krow + (2 * h) * 32);
+                                const float4 kb = *reinterpret_cast<const float4*>(krow + (2 * h + 1) * 32);
+#pragma unroll
+                                for (int g = 0; g < G; ++g) {
+                                    pj[g][2 * h] = qd[g][8 * h + 3] * ka.w;
+                                    pj[g][2 * h + 1] = qd[g][8 * h + 7] * kb.w;
+                                }
+#pragma unroll
+                                for (int g = 0; g < G; ++g) {
+                                    pj[g][2 * h] = __fmaf_rn(qd[g][8 * h + 2], ka.z, pj[g][2 * h]);
+                                    pj[g][2 * h + 1] = __fmaf_rn(qd[g][8 * h + 6], kb.z, pj[g][2 * h + 1]);
+                                }
+#pragma unroll
+                                for (int g = 0; g < G; ++g) {
+                                    pj[g][2 * h] = __fmaf_rn(qd[g][8 * h + 1], ka.y, pj[g][2 * h]);
+                                    pj[g][2 * h + 1] = __fmaf_rn(qd[g][8 * h + 5], kb.y, pj[g][2 * h + 1]);
+                                }
+#pragma unroll
+                                for (int g = 0; g < G; ++g) {
+                                    pj[g][2 * h] = __fmaf_rn(qd[g][8 * h + 0], ka.x, pj[g][2 * h]);
+                                    pj[g][2 * h + 1] = __fmaf_rn(qd[g][8 * h + 4], kb.x, pj[g][2 * h + 1]);
+                                }
                             }
+#pragma unroll
+                            for (int g = 0; g < G; ++g) sc2[u][g] = (pj[g][0] + pj[g][2]) + (pj[g][1] + pj[g][3]);   // xor 16, then xor 8
                         }
 #pragma unroll
-                        for (int g = 0; g < G; ++g) {
-                            float score = (pj[g][0] + pj[g][2]) + (pj[g][1] + pj[g][3]);   // xor 16, then xor 8
+                        for (int o = 4; o > 0; o >>= 1) {
+                            float sh[2][G];
 #pragma unroll
-                            for (int o = 4; o > 0; o >>= 1) score += __shfl_xor_sync(0xffffffffu, score, o);
-                            if (row_ok && li == 0) sS[((n & 1) * T + t) * NQ + row * G + g] = score;
+                            for (int u = 0; u < 2; ++u)
+#pragma unroll
+                                for (int g = 0; g < G; ++g) sh[u][g] = __shfl_xor_sync(0xffffffffu, sc2[u][g], o);
+#pragma unroll
+                            for (int u = 0; u < 2; ++u)
+#pragma unroll
+                                for (int g = 0; g < G; ++g) sc2[u][g] += sh[u][g];
+                        }
+                        if (row_ok && li == 0) {
+#pragma unroll
+                            for (int u = 0; u < 2; ++u)
+#pragma unroll
+                                for (int g = 0; g < G; ++g) sS[((n & 1) * T + t0 + u0 + u) * NQ + row * G + g] = sc2[u][g];
                         }
                     }
                 } else {
@@ -4179,14 +4138,110 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
                     }
                 }
             }
+            __syncthreads();
         }
+        return;
+    }
+
+    int rs_k = 0, rs_v = kFaRing - 2, rs_f = kFaLead;
+    bool mv_prev = false;   // row warps: a chain max of the row moved in the tile of the last softmax stage
+    for (int k = 0; k < ntiles + 3; ++k) {
+        // v-acc of tile k - 3 for the row of the warp, lanes = dims
+        const int n = k - 3;
+        if (n >= 0 && n < ntiles) {
+            const int kt = k_lo + n * T;
+            const int t_end = min(min(T, k_hi - kt), pos - kt + 1);
+            const float* vrow = sKV + ((n & 1) * 2 + 1) * T * 128 + lane * 4;
+            const float2* ab = sAB + (n & 1) * T * NQ + row * G;
+            // Fast tile: no chain max of the row moved in the tile (all a = expf(0) = 1) and all l > 0. Then
+            // l * a + b = l + b and fma(b, v, o * a) = fma(b, v, o) exactly, and b comes from one load per key.
+            const bool plain = !mv_prev && l_w[0] > 0.0f && l_w[1] > 0.0f && l_w[2] > 0.0f;
+            if (plain) {
+                const float* brow = sB + ((n & 1) * T * rows + row) * 4;
+                for (int t = 0; t < t_end; ++t) {
+                    const float4 vv = *reinterpret_cast<const float4*>(vrow + t * 128);
+                    const float4 bb = *reinterpret_cast<const float4*>(brow + t * rows * 4);
+                    const float b3[3] = {bb.x, bb.y, bb.z};
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        const float b = b3[g];
+                        l_w[g] += b;
+                        qd[g][0] = __fmaf_rn(b, vv.x, qd[g][0]);
+                        qd[g][1] = __fmaf_rn(b, vv.y, qd[g][1]);
+                        qd[g][2] = __fmaf_rn(b, vv.z, qd[g][2]);
+                        qd[g][3] = __fmaf_rn(b, vv.w, qd[g][3]);
+                    }
+                }
+            } else {
+                for (int t = 0; t < t_end; ++t) {
+                    const float4 vv = *reinterpret_cast<const float4*>(vrow + t * 128);
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        const float2 e = ab[t * NQ + g];
+                        const float a = (l_w[g] > 0.0f) ? e.x : 0.0f;
+                        const float b = e.y;
+                        l_w[g] = l_w[g] * a + b;
+                        if (a == 1.0f) {
+                            qd[g][0] = __fmaf_rn(b, vv.x, qd[g][0]);
+                            qd[g][1] = __fmaf_rn(b, vv.y, qd[g][1]);
+                            qd[g][2] = __fmaf_rn(b, vv.z, qd[g][2]);
+                            qd[g][3] = __fmaf_rn(b, vv.w, qd[g][3]);
+                        } else {
+                            qd[g][0] = __fmaf_rn(b, vv.x, qd[g][0] * a);
+                            qd[g][1] = __fmaf_rn(b, vv.y, qd[g][1] * a);
+                            qd[g][2] = __fmaf_rn(b, vv.z, qd[g][2] * a);
+                            qd[g][3] = __fmaf_rn(b, vv.w, qd[g][3] * a);
+                        }
+                    }
+                }
+            }
+        }
+        // softmax terms of tile k - 2 for the row of the warp; lane = g * T + key (24 lanes)
+        {
+            const int n = k - 2;
+            bool moved = false;
+            if (n >= 0 && n < ntiles && lane < G * T) {
+                const int kt = k_lo + n * T;
+                const int t = lane & (T - 1);
+                const int g = lane >> 3;
+                const int qi = row * G + g;
+                const int t_end = min(min(T, k_hi - kt), pos - kt + 1);
+                if (t < t_end) {
+                    const float* sc = sS + (n & 1) * T * NQ + qi;
+                    float mp = (n == 0) ? -INFINITY : sMc[((n - 1) & 1) * NQ + qi];
+                    float s = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < T; ++j) {   // the same control flow in all lanes: prefix max by select
+                        const float v = sc[j * NQ];
+                        mp = (j < t) ? fmaxf(mp, v) : mp;
+                        s = (j == t) ? v : s;
+                    }
+                    const float mn = fmaxf(mp, s);
+                    float ea = e0;
+                    if (mp != mn) {
+                        ea = expf(mp - mn);
+                        moved = true;
+                    }
+                    const float b = expf(s - mn);
+                    sAB[((n & 1) * T + t) * NQ + qi] = make_float2(ea, b);
+                    sB[(((n & 1) * T + t) * rows + row) * 4 + g] = b;
+                    if (t + 1 == t_end) {
+                        sMc[(n & 1) * NQ + qi] = mn;
+                        sMF[qi] = mn;
+                    }
+                }
+            }
+            mv_prev = __any_sync(0xffffffffu, moved) != 0;
+        }
+        decode2(k < ntiles ? k : -1, rs_k, (k - 2 < ntiles) ? k - 2 : -1, rs_v);
+        fetch(k + kFaLead, rs_f);
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");   // tiles <= k + 1 have landed
         __syncthreads();
         rs_k = (rs_k == kFaRing - 1) ? 0 : rs_k + 1;
         rs_v = (rs_v == kFaRing - 1) ? 0 : rs_v + 1;
         rs_f = (rs_f == kFaRing - 1) ? 0 : rs_f + 1;
     }
-    if (is_acc) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    if (!is_acc) return;
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 
     // ---- epilogue of the reference (lanes = dims) ----
 #pragma unroll
@@ -6595,7 +6650,7 @@ void launch_attn_k8v4_global_verify_split(
     attn_k3v3_global_verify_rows_fast_kernel<NT, NB><<<grid, NT, fr_smem_bytes(rows), stream>>>(                     \
         q_raw, q_scale, rel_tab, global_kv_slab, block_table, part_o, part_ml, pos0, rows, num_splits,               \
         global_visit_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, d_meta)
-        switch (rows) {   // NT = fr_threads(rows)
+        switch (rows) {   // NT = 32 * (rows + 2 * ((rows + 3) / 4))
             case 2: INK_FR_LAUNCH(128, 4); break;
             case 3: INK_FR_LAUNCH(160, 4); break;
             case 4: INK_FR_LAUNCH(192, 4); break;
