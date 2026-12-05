@@ -7,6 +7,10 @@
 //   ink4060_test_attn_fast                    quick suite (CTest): context up to 20K keys
 //   ink4060_test_attn_fast --full [--mode M]  adds 75K / 150K / 299K contexts (about 0.6 GB VRAM); --mode 0..3
 //                                             runs one KV content mode only
+//   ink4060_test_attn_fast --big              production slab shape: 8 global visits, every visit index 0..7, a
+//                                             400K-key slab (2.66 GB VRAM) with shuffled blocks, so the compared
+//                                             keys have slab offsets below and above 2^31
+//   ink4060_test_attn_fast --repeat N         runs the selected suite N times (for runs beside another GPU load)
 //   ink4060_test_attn_fast --bench [visits] [--rows R] [--ctx P]   timing table reference vs fast
 //                                             (visits = slab stride, default 8)
 #include "ink4060_kernels.cuh"
@@ -467,6 +471,89 @@ int run_suite(bool full, int only_mode) {
     return bad ? 1 : 0;
 }
 
+// Production slab shape: 8 global visits, each visit index, slab offsets above 2^31 (run_suite uses 2 visits and
+// the last visit index only). KV mode 0 = random bytes in the whole slab, 1 = output of the k3v3 write kernel.
+int run_big() {
+    constexpr int kVisits = 8, kMaxKeys = 400000;
+    const bool sm89 = device_is_sm89();
+    Ctx c;
+    c.init(kMaxKeys + MAXR + 16, kVisits, 4061);
+    const std::vector<int> Ps = {4097, 75000, 150000, 299000, 399983};
+    size_t cases = 0, fast_cases = 0, path_errors = 0, bad_cases = 0, bad_words = 0, rows_with_weight = 0;
+    Snap a, b;
+    std::printf("big slab: %zu bytes, %d visits, %d keys\n", c.slab_bytes, kVisits, kMaxKeys);
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode == 0) c.fill_kv(0, 77);
+        for (int visit = 0; visit < kVisits; ++visit) {
+            c.visit = visit;
+            if (mode == 1) c.fill_kv(1, 1000 + visit);   // the write kernel writes the keys of this visit
+            c.describe_kv(mode, visit);
+            c.fill_inputs(static_cast<uint64_t>(mode) * 100 + visit + 1);
+            for (int P : Ps) {
+                // keys of this context whose token starts at or above 2^31 in the slab
+                size_t high = 0;
+                for (int kp = 0; kp <= P; kp += 16) {
+                    const size_t off = (static_cast<size_t>(c.h_bt[kp >> 4]) * kVisits + visit) * 16 * TOK;
+                    if (off >= (1ull << 31)) high += 16;
+                }
+                c.set_meta(P);
+                size_t bad_here = 0;
+                for (int kind = 0; kind < 3; ++kind) {
+                    for (int rows = 1; rows <= (kind == 0 ? 1 : MAXR); ++rows) {
+                        const bool use_rel = (visit & 1) == 0;
+                        const uint64_t n0 = attn_global_fast_launches();
+                        run_snap(c, 0, kind, P, rows, use_rel, a);
+                        const uint64_t n1 = attn_global_fast_launches();
+                        run_snap(c, 1, kind, P, rows, use_rel, b);
+                        const uint64_t n2 = attn_global_fast_launches();
+                        if (n1 != n0 || n2 - n1 != (sm89 ? 1u : 0u)) {
+                            if (++path_errors <= 5) {
+                                std::printf("PATH ERROR %s P=%d rows=%d visit=%d: fast launches %llu (reference mode), %llu (fast mode)\n",
+                                            kKind[kind], P, rows, visit, static_cast<unsigned long long>(n1 - n0),
+                                            static_cast<unsigned long long>(n2 - n1));
+                            }
+                        }
+                        if (sm89) ++fast_cases;
+                        size_t f0 = 0, f1 = 0, f2 = 0;
+                        const size_t d0 = diff_count(a.po, b.po, &f0);
+                        const size_t d1 = diff_count(a.pml, b.pml, &f1);
+                        const size_t d2 = diff_count(a.out, b.out, &f2);
+                        ++cases;
+                        for (size_t i = 0; i < static_cast<size_t>(rows) * H * kAttnMaxSplits; ++i) {
+                            float l;
+                            std::memcpy(&l, &a.pml[2 * i + 1], 4);
+                            if (l > 0.0f) ++rows_with_weight;
+                        }
+                        if (d0 + d1 + d2) {
+                            ++bad_cases;
+                            ++bad_here;
+                            bad_words += d0 + d1 + d2;
+                            if (bad_cases <= 20) {
+                                std::printf("MISMATCH big mode=%d visit=%d %s P=%d rows=%d rel=%d: part_o %zu part_ml %zu out %zu\n",
+                                            mode, visit, kKind[kind], P, rows, use_rel ? 1 : 0, d0, d1, d2);
+                            }
+                        }
+                    }
+                }
+                std::printf("big mode=%d visit=%d P=%d: keys at slab offset >= 2^31: %zu of %d, mismatching cases %zu\n", mode,
+                            visit, P, high, P + 1, bad_here);
+            }
+            std::fflush(stdout);
+        }
+    }
+    set_attn_global_fast_override(-1);
+    std::printf("attn_global_fast big-slab bit-identity: %zu cases (%zu fast kernel against reference), %zu mismatching cases, "
+                "%zu mismatching words, %zu kernel path errors, %zu weighted split entries\n",
+                cases, fast_cases, bad_cases, bad_words, path_errors, rows_with_weight);
+    if (rows_with_weight == 0 || (sm89 && fast_cases == 0)) {
+        std::printf("FAIL: nothing was compared\n");
+        return 1;
+    }
+    const bool bad = bad_cases != 0 || path_errors != 0;
+    std::printf(bad ? "FAIL\n" : "PASS\n");
+    return bad ? 1 : 0;
+}
+
 int run_bench(int visits, int only_rows, int only_ctx) {
     Ctx c;
     c.init(299000 + MAXR + 16, visits, 4060);
@@ -516,11 +603,13 @@ int run_bench(int visits, int only_rows, int only_ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool full = false, bench = false;
-    int visits = 8, only_mode = -1, only_rows = 0, only_ctx = 0;
+    bool full = false, bench = false, big = false;
+    int visits = 8, only_mode = -1, only_rows = 0, only_ctx = 0, repeat = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--full") full = true;
+        else if (a == "--big") big = true;
+        else if (a == "--repeat" && i + 1 < argc) repeat = std::max(1, std::atoi(argv[++i]));
         else if (a == "--mode" && i + 1 < argc) only_mode = std::atoi(argv[++i]);
         else if (a == "--rows" && i + 1 < argc) only_rows = std::atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) only_ctx = std::atoi(argv[++i]);
@@ -529,5 +618,11 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') visits = std::max(1, std::atoi(argv[++i]));
         }
     }
-    return bench ? run_bench(visits, only_rows, only_ctx) : run_suite(full, only_mode);
+    if (bench) return run_bench(visits, only_rows, only_ctx);
+    int rc = 0;
+    for (int r = 0; r < repeat && rc == 0; ++r) {
+        if (repeat > 1) std::printf("== repeat %d of %d\n", r + 1, repeat);
+        rc = big ? run_big() : run_suite(full, only_mode);
+    }
+    return rc;
 }

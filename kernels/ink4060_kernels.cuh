@@ -384,6 +384,10 @@ uint64_t attn_global_fast_launches();
 // the sm_89 NVFP4 / NF3 MoE prefill to the reference kernels (same output bits, slower). Default: false, or true
 // when INK4060_PREFILL_REFERENCE=1 is set. Returns the previous selection.
 bool set_prefill_reference_kernels(bool on);
+// Number of launches that used the cp.async-staged global k3v3 prefill attention kernel, and the table-decode
+// NVFP4 / NF3 MoE prefill kernels (W13 and W2 count separately). For tests and A/B evidence.
+uint64_t prefill_staged_attn_launches();
+uint64_t prefill_lut_moe_launches();
 
 void launch_attn_k8v4_global_verify_split(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,

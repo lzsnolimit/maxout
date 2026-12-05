@@ -1904,14 +1904,27 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                 CUDA_CHECK(cudaMemset(d_ref, 0x5a, on * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
                 const bool prev_sel = set_prefill_reference_kernels(true);
+                const uint64_t n0 = prefill_staged_attn_launches();
                 launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
                                          d_ref, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
                                          0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
+                const uint64_t n1 = prefill_staged_attn_launches();
                 set_prefill_reference_kernels(false);
                 launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
                                          d_new, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
                                          0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
+                const uint64_t n2 = prefill_staged_attn_launches();
                 set_prefill_reference_kernels(prev_sel);
+                // routing: the reference selection never uses the staged kernel; the default selection uses it for
+                // an even kv_heads count on a 16 B aligned slab only
+                const uint64_t want_staged = (KVH % 2 == 0 && kv_off == 0) ? 1u : 0u;
+                if (n1 != n0 || n2 - n1 != want_staged) {
+                    std::fprintf(stderr, "staged prefill routing error: H=%d KVH=%d rows=%d pos0=%d kv_off=%zu: staged launches %llu "
+                                         "(reference selection), %llu (default selection), expected 0 and %llu\n",
+                                 H, KVH, rows, pos0, kv_off, static_cast<unsigned long long>(n1 - n0),
+                                 static_cast<unsigned long long>(n2 - n1), static_cast<unsigned long long>(want_staged));
+                    return 1;
+                }
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 std::vector<__nv_bfloat16> a(on), b(on);
                 if (download(a, d_ref) || download(b, d_new)) return 1;
@@ -2019,6 +2032,7 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
                 CUDA_CHECK(cudaMemset(d_act[v], v ? 0x5a : 0xa5, act_n * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemset(d_w2[v], v ? 0x5a : 0xa5, w2_n * sizeof(__nv_bfloat16)));
                 const bool prev_sel = set_prefill_reference_kernels(v == 0);
+                const uint64_t lut0 = prefill_lut_moe_launches();
                 if (nf3) {
                     launch_moe_nf3_w13_swiglu_prefill(d_x, d_items, d_cnt, d_members, d_l13, d_h13, d_n13, d_outer,
                                                       d_act[v], max_items, KTOP, M, C, 6.0f, 9.0f, stream);
@@ -2031,6 +2045,13 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
                                                 d_w2[v], max_items, C, M, stream);
                 }
                 set_prefill_reference_kernels(prev_sel);
+                // routing: W13 and W2 use the table-decode kernels with the default selection only (the NVFP4
+                // launchers have another path on compute capability 12.x, so that case is not checked there)
+                const uint64_t lut_n = prefill_lut_moe_launches() - lut0;
+                int cc_major = 0, cc_dev = 0;
+                CUDA_CHECK(cudaGetDevice(&cc_dev));
+                CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev));
+                if (nf3 || cc_major < 12) CHECK(lut_n == (v == 0 ? 0u : 2u));
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
             std::vector<__nv_bfloat16> a0(act_n), a1(act_n), w0(w2_n), w1(w2_n);

@@ -3727,9 +3727,12 @@ __global__ void __launch_bounds__(64) attn_k3v3_global_decode_fast_kernel(
     int kp = t_lo + cw;
     for (int it = 0; it < n_iter; ++it, kp += 4) {
         fetch(kp + 4 * (kFdRing - 1), (slot + kFdRing - 1) & (kFdRing - 1));
-        // all but the kFdRing - 1 newest groups are complete: the group of this step has landed (the warp runs in
-        // step, and each ring is private to a half-warp)
+        // All but the kFdRing - 1 newest groups of this thread are complete. cp.async.wait_group waits for the
+        // groups of its own thread only, and lanes 8..15 of a half-warp read bytes that lanes 0..7 copied. The
+        // warp barrier makes that read correct by construction: no lane continues before every lane of the warp
+        // has passed its wait (each ring is private to a half-warp of this warp).
         asm volatile("cp.async.wait_group 7;\n" ::: "memory");
+        __syncwarp();
         const bool valid = kp < t_hi;
         const uint8_t* raw = ring + slot * kFdRawTok;
 
@@ -6587,6 +6590,13 @@ static bool prefill_reference_kernels() {
     return v != 0;
 }
 
+// Launch counters of the prefill routing (tests check that a comparison is not reference against reference). A
+// CUDA graph capture counts once; a graph replay does not count.
+static std::atomic<uint64_t> g_prefill_staged_attn_launches{0};
+static std::atomic<uint64_t> g_prefill_lut_moe_launches{0};
+uint64_t prefill_staged_attn_launches() { return g_prefill_staged_attn_launches.load(); }
+uint64_t prefill_lut_moe_launches() { return g_prefill_lut_moe_launches.load(); }
+
 bool set_prefill_reference_kernels(bool on) {
     const bool prev = prefill_reference_kernels();
     g_prefill_reference.store(on ? 1 : 0, std::memory_order_relaxed);
@@ -6612,6 +6622,7 @@ void launch_attn_k8v4_prefill(
                             (reinterpret_cast<uintptr_t>(kv_base) % 16 == 0) &&
                             (reinterpret_cast<uintptr_t>(host_kv_slab) % 16 == 0);
         if (staged) {
+            g_prefill_staged_attn_launches.fetch_add(1);
             if (G == 3) {
                 attn_g3_prefill_tc_kernel<3><<<tc_grid, 256, 0, stream>>>(
                     q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
@@ -7271,6 +7282,7 @@ void launch_moe_nvfp4_w13_swiglu_prefill(
             moe_nvfp4_w13_swiglu_prefill_kernel<false><<<grid, 128, 0, stream>>>(
                 x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
         } else {
+            g_prefill_lut_moe_launches.fetch_add(1);
             moe_nvfp4_w13_swiglu_prefill_kernel<true><<<grid, 128, 0, stream>>>(
                 x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
         }
@@ -7291,6 +7303,7 @@ void launch_moe_nvfp4_w2_prefill(
             moe_nvfp4_w2_prefill_kernel<false><<<grid, 128, 0, stream>>>(
                 act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
         } else {
+            g_prefill_lut_moe_launches.fetch_add(1);
             moe_nvfp4_w2_prefill_kernel<true><<<grid, 128, 0, stream>>>(
                 act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
         }
@@ -7308,6 +7321,7 @@ void launch_moe_nf3_w13_swiglu_prefill(
         moe_nf3_w13_swiglu_prefill_kernel<false><<<grid, 128, 0, stream>>>(
             x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
     } else {
+        g_prefill_lut_moe_launches.fetch_add(1);
         moe_nf3_w13_swiglu_prefill_kernel<true><<<grid, 128, 0, stream>>>(
             x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
     }
@@ -7323,6 +7337,7 @@ void launch_moe_nf3_w2_prefill(
         moe_nf3_w2_prefill_kernel<false><<<grid, 128, 0, stream>>>(
             act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
     } else {
+        g_prefill_lut_moe_launches.fetch_add(1);
         moe_nf3_w2_prefill_kernel<true><<<grid, 128, 0, stream>>>(
             act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
     }
