@@ -2198,7 +2198,7 @@ int main(int argc, char** argv) {
     }
 
     if (profile_at >= 0) {
-        auto ctx = make_synthetic_context(tok, profile_at + chunk + 4);
+        auto ctx = make_synthetic_context(tok, profile_at + 4 * chunk + 64);
         SequenceKvState seq{};
         seq.local_slot_id = pool.acquire_local_slot();
         int32_t nt = -1;
@@ -2240,6 +2240,20 @@ int main(int argc, char** argv) {
             std::printf("[HASH] greedy 32 tokens at pos %d: tokens_fnv=%016llx last=%d\n", seq.num_tokens,
                         static_cast<unsigned long long>(h), t);
             std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
+        }
+        {
+            // Wall time of plain (not profiled) chunks at this position: the difference to the profile total is the
+            // time between kernels that the per-component events do not see, minus the profile sync cost.
+            for (int rep_i = 0; rep_i < 2; ++rep_i) {
+                int32_t t2 = -1;
+                const auto tc0 = std::chrono::steady_clock::now();
+                if (!runner.prefill(seq, ctx.data() + profile_at + chunk + 1 + rep_i * chunk, chunk, true, &t2, nullptr, &err)) {
+                    std::fprintf(stderr, "plain chunk failed: %s\n", err.c_str());
+                    break;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+                std::printf("[CHUNK] plain %d-row chunk ending at pos %d: %.2f ms (%.1f tok/s)\n", chunk, seq.num_tokens, ms, chunk * 1000.0 / ms);
+            }
         }
         seq.release_all(pool);
         return 0;

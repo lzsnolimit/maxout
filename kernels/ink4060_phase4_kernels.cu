@@ -4954,6 +4954,53 @@ __device__ __forceinline__ void tc_store_w2_epilogue_64(
     }
 }
 
+// Epilogues of the transposed remainder tile of the MoE prefill kernels (see moe_*_prefill_kernel, TR): the
+// 16 output columns of the warp are the m16 side and the last 1..8 rows of the item the n8 side, so lane (g, t)
+// holds acc[0], acc[1] = column n_warp_base + g of rows row0 + 2t, row0 + 2t + 1 and acc[2], acc[3] = column
+// n_warp_base + 8 + g of the same rows. Same per-element math and stores as the 64-row epilogues.
+__device__ __forceinline__ void tc_store_w13_swiglu_epilogue_t8(
+    const float (&acc)[4], const int32_t* __restrict__ sm_pair, int cnt, int row0,
+    __nv_bfloat16* __restrict__ act_out, int n_warp_base, int M,
+    float gate_cap, float up_cap, int g, int t) {
+    // gate = even column, up = the next column: held by the lane with g + 1
+    float up[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) up[e] = __shfl_xor_sync(0xffffffffu, acc[e], 4);
+    if (g & 1) return;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int m = (n_warp_base + h * 8 + g) / 2;
+        if (m >= M) continue;
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int i = row0 + 2 * t + e;
+            if (i >= cnt) continue;
+            const float g_bf = bf_round(acc[2 * h + e]);
+            const float u_bf = bf_round(up[2 * h + e]);
+            const float gv = gate_cap * tanhf(g_bf / gate_cap);
+            const float uv = up_cap * tanhf(u_bf / up_cap);
+            const float sig = 1.0f / (1.0f + expf(-g_bf));
+            act_out[static_cast<size_t>(sm_pair[i]) * M + m] = to_bf(gv * sig * uv);
+        }
+    }
+}
+
+__device__ __forceinline__ void tc_store_w2_epilogue_t8(
+    const float (&acc)[4], const int32_t* __restrict__ sm_pair, int cnt, int row0,
+    __nv_bfloat16* __restrict__ scratch_w2, int n_warp_base, int N, int g, int t) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int c = n_warp_base + h * 8 + g;
+        if ((c | 1) >= N) continue;  // the 64-row epilogue stores column pairs (even, odd) only when both exist
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int i = row0 + 2 * t + e;
+            if (i >= cnt) continue;
+            scratch_w2[static_cast<size_t>(sm_pair[i]) * N + c] = __float2bfloat16_rn(acc[2 * h + e]);
+        }
+    }
+}
+
 __device__ __forceinline__ void stage_nvfp4_64x128(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     int e, int n_blk_base, int N, int k_base, int K, int k_steps,
@@ -5017,7 +5064,7 @@ __device__ __forceinline__ void decode_nvfp4_smem_frags(
 }
 
 // LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
-template <bool LUT>
+template <bool LUT, bool TR>
 __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ items,
@@ -5066,6 +5113,13 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
         for (int nt = 0; nt < 2; ++nt)
             acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
 
+    // TR: the last 1..8 rows of the item run as one transposed tile (the 16 columns of the warp as m16, the rows
+    // as n8) instead of a 16-row tile that is at least half padding: half the mma work for those rows.
+    const int row_t = cnt & ~15;
+    const bool tr = TR && (cnt & 15) != 0 && (cnt & 15) <= 8;
+    const int cnt_m16 = tr ? row_t : cnt;  // rows that run as 16-row tiles
+    float acc_t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
         stage_nvfp4_64x128(codes, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_codes, sw_sc);
@@ -5084,7 +5138,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
 
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt) {
-                if (mt * 16 >= cnt) break;
+                if (mt * 16 >= cnt_m16) break;
                 uint32_t a_lo[4], a_hi[4];
                 tc_load_a_frags_64(sx, mt, g, t, a_lo, a_hi);
 #pragma unroll
@@ -5093,15 +5147,25 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
                     mma_bf16_m16n8k16(acc[mt][nt], a_hi[0], a_hi[1], a_hi[2], a_hi[3], b_hi[nt][0], b_hi[nt][1]);
                 }
             }
+            if (tr) {
+                // A = the weight fragments of the 16 columns (the two n8 fragment sets are rows g and g + 8 of the
+                // m16 fragment), B = x rows row_t + g. Each element sums the same products in the same k order.
+                const uint16_t* xr = &sx[row_t + g][2 * t];
+                mma_bf16_m16n8k16(acc_t, b_lo[0][0], b_lo[1][0], b_lo[0][1], b_lo[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr), *reinterpret_cast<const uint32_t*>(xr + 8));
+                mma_bf16_m16n8k16(acc_t, b_hi[0][0], b_hi[1][0], b_hi[0][1], b_hi[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr + 16), *reinterpret_cast<const uint32_t*>(xr + 24));
+            }
             __syncthreads();
         }
     }
 
-    tc_store_w13_swiglu_epilogue_64(acc, sm_pair, cnt, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
+    tc_store_w13_swiglu_epilogue_64(acc, sm_pair, cnt_m16, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
+    if (tr) tc_store_w13_swiglu_epilogue_t8(acc_t, sm_pair, cnt, row_t, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
 }
 
 // LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
-template <bool LUT>
+template <bool LUT, bool TR>
 __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_kernel(
     const __nv_bfloat16* __restrict__ act,
     const int32_t* __restrict__ items,
@@ -5144,6 +5208,13 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_kernel(
         for (int nt = 0; nt < 2; ++nt)
             acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
 
+    // TR: the last 1..8 rows of the item run as one transposed tile (the 16 columns of the warp as m16, the rows
+    // as n8) instead of a 16-row tile that is at least half padding: half the mma work for those rows.
+    const int row_t = cnt & ~15;
+    const bool tr = TR && (cnt & 15) != 0 && (cnt & 15) <= 8;
+    const int cnt_m16 = tr ? row_t : cnt;  // rows that run as 16-row tiles
+    float acc_t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
         stage_nvfp4_64x128(codes, scales, e, n_blk_base, N, k_base, K, k_steps, sw_codes, sw_sc);
@@ -5162,7 +5233,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_kernel(
 
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt) {
-                if (mt * 16 >= cnt) break;
+                if (mt * 16 >= cnt_m16) break;
                 uint32_t a_lo[4], a_hi[4];
                 tc_load_a_frags_64(sx, mt, g, t, a_lo, a_hi);
 #pragma unroll
@@ -5171,11 +5242,21 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_kernel(
                     mma_bf16_m16n8k16(acc[mt][nt], a_hi[0], a_hi[1], a_hi[2], a_hi[3], b_hi[nt][0], b_hi[nt][1]);
                 }
             }
+            if (tr) {
+                // A = the weight fragments of the 16 columns (the two n8 fragment sets are rows g and g + 8 of the
+                // m16 fragment), B = x rows row_t + g. Each element sums the same products in the same k order.
+                const uint16_t* xr = &sx[row_t + g][2 * t];
+                mma_bf16_m16n8k16(acc_t, b_lo[0][0], b_lo[1][0], b_lo[0][1], b_lo[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr), *reinterpret_cast<const uint32_t*>(xr + 8));
+                mma_bf16_m16n8k16(acc_t, b_hi[0][0], b_hi[1][0], b_hi[0][1], b_hi[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr + 16), *reinterpret_cast<const uint32_t*>(xr + 24));
+            }
             __syncthreads();
         }
     }
 
-    tc_store_w2_epilogue_64(acc, sm_pair, cnt, scratch_w2, n_warp_base, N, g, t);
+    tc_store_w2_epilogue_64(acc, sm_pair, cnt_m16, scratch_w2, n_warp_base, N, g, t);
+    if (tr) tc_store_w2_epilogue_t8(acc_t, sm_pair, cnt, row_t, scratch_w2, n_warp_base, N, g, t);
 }
 
 // =============================================================================
@@ -5589,7 +5670,7 @@ __device__ __forceinline__ void decode_nf3_smem_frags(
 }
 
 // LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
-template <bool LUT>
+template <bool LUT, bool TR>
 __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ items,
@@ -5639,6 +5720,13 @@ __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
         for (int nt = 0; nt < 2; ++nt)
             acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
 
+    // TR: the last 1..8 rows of the item run as one transposed tile (the 16 columns of the warp as m16, the rows
+    // as n8) instead of a 16-row tile that is at least half padding: half the mma work for those rows.
+    const int row_t = cnt & ~15;
+    const bool tr = TR && (cnt & 15) != 0 && (cnt & 15) <= 8;
+    const int cnt_m16 = tr ? row_t : cnt;  // rows that run as 16-row tiles
+    float acc_t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
         stage_nf3_64x128(lo2, hi1, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_lo2, sw_hi1, sw_sc);
@@ -5657,7 +5745,7 @@ __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
 
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt) {
-                if (mt * 16 >= cnt) break;
+                if (mt * 16 >= cnt_m16) break;
                 uint32_t a_lo[4], a_hi[4];
                 tc_load_a_frags_64(sx, mt, g, t, a_lo, a_hi);
 #pragma unroll
@@ -5666,15 +5754,25 @@ __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
                     mma_bf16_m16n8k16(acc[mt][nt], a_hi[0], a_hi[1], a_hi[2], a_hi[3], b_hi[nt][0], b_hi[nt][1]);
                 }
             }
+            if (tr) {
+                // A = the weight fragments of the 16 columns (the two n8 fragment sets are rows g and g + 8 of the
+                // m16 fragment), B = x rows row_t + g. Each element sums the same products in the same k order.
+                const uint16_t* xr = &sx[row_t + g][2 * t];
+                mma_bf16_m16n8k16(acc_t, b_lo[0][0], b_lo[1][0], b_lo[0][1], b_lo[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr), *reinterpret_cast<const uint32_t*>(xr + 8));
+                mma_bf16_m16n8k16(acc_t, b_hi[0][0], b_hi[1][0], b_hi[0][1], b_hi[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr + 16), *reinterpret_cast<const uint32_t*>(xr + 24));
+            }
             __syncthreads();
         }
     }
 
-    tc_store_w13_swiglu_epilogue_64(acc, sm_pair, cnt, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
+    tc_store_w13_swiglu_epilogue_64(acc, sm_pair, cnt_m16, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
+    if (tr) tc_store_w13_swiglu_epilogue_t8(acc_t, sm_pair, cnt, row_t, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
 }
 
 // LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
-template <bool LUT>
+template <bool LUT, bool TR>
 __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
     const __nv_bfloat16* __restrict__ act,
     const int32_t* __restrict__ items,
@@ -5718,6 +5816,13 @@ __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
         for (int nt = 0; nt < 2; ++nt)
             acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
 
+    // TR: the last 1..8 rows of the item run as one transposed tile (the 16 columns of the warp as m16, the rows
+    // as n8) instead of a 16-row tile that is at least half padding: half the mma work for those rows.
+    const int row_t = cnt & ~15;
+    const bool tr = TR && (cnt & 15) != 0 && (cnt & 15) <= 8;
+    const int cnt_m16 = tr ? row_t : cnt;  // rows that run as 16-row tiles
+    float acc_t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
         stage_nf3_64x128(lo2, hi1, scales, e, n_blk_base, N, k_base, K, k_steps, sw_lo2, sw_hi1, sw_sc);
@@ -5736,7 +5841,7 @@ __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
 
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt) {
-                if (mt * 16 >= cnt) break;
+                if (mt * 16 >= cnt_m16) break;
                 uint32_t a_lo[4], a_hi[4];
                 tc_load_a_frags_64(sx, mt, g, t, a_lo, a_hi);
 #pragma unroll
@@ -5745,11 +5850,21 @@ __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
                     mma_bf16_m16n8k16(acc[mt][nt], a_hi[0], a_hi[1], a_hi[2], a_hi[3], b_hi[nt][0], b_hi[nt][1]);
                 }
             }
+            if (tr) {
+                // A = the weight fragments of the 16 columns (the two n8 fragment sets are rows g and g + 8 of the
+                // m16 fragment), B = x rows row_t + g. Each element sums the same products in the same k order.
+                const uint16_t* xr = &sx[row_t + g][2 * t];
+                mma_bf16_m16n8k16(acc_t, b_lo[0][0], b_lo[1][0], b_lo[0][1], b_lo[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr), *reinterpret_cast<const uint32_t*>(xr + 8));
+                mma_bf16_m16n8k16(acc_t, b_hi[0][0], b_hi[1][0], b_hi[0][1], b_hi[1][1],
+                                  *reinterpret_cast<const uint32_t*>(xr + 16), *reinterpret_cast<const uint32_t*>(xr + 24));
+            }
             __syncthreads();
         }
     }
 
-    tc_store_w2_epilogue_64(acc, sm_pair, cnt, scratch_w2, n_warp_base, N, g, t);
+    tc_store_w2_epilogue_64(acc, sm_pair, cnt_m16, scratch_w2, n_warp_base, N, g, t);
+    if (tr) tc_store_w2_epilogue_t8(acc_t, sm_pair, cnt, row_t, scratch_w2, n_warp_base, N, g, t);
 }
 
 // =============================================================================
@@ -6590,16 +6705,40 @@ static bool prefill_reference_kernels() {
     return v != 0;
 }
 
+bool set_prefill_reference_kernels(bool on) {
+    const bool prev = prefill_reference_kernels();
+    g_prefill_reference.store(on ? 1 : 0, std::memory_order_relaxed);
+    return prev;
+}
+
 // Launch counters of the prefill routing (tests check that a comparison is not reference against reference). A
 // CUDA graph capture counts once; a graph replay does not count.
 static std::atomic<uint64_t> g_prefill_staged_attn_launches{0};
 static std::atomic<uint64_t> g_prefill_lut_moe_launches{0};
 uint64_t prefill_staged_attn_launches() { return g_prefill_staged_attn_launches.load(); }
 uint64_t prefill_lut_moe_launches() { return g_prefill_lut_moe_launches.load(); }
+static std::atomic<uint64_t> g_prefill_tr_moe_launches{0};
+uint64_t prefill_tr_moe_launches() { return g_prefill_tr_moe_launches.load(); }
 
-bool set_prefill_reference_kernels(bool on) {
-    const bool prev = prefill_reference_kernels();
-    g_prefill_reference.store(on ? 1 : 0, std::memory_order_relaxed);
+// Transposed remainder tile in the MoE prefill kernels (template parameter TR): a mask, bit 0 = NF3 launchers,
+// bit 1 = NVFP4 launchers. Same output bits for each mask. Default: MOE_PREFILL_TR_DEFAULT, or the value of
+// INK4060_MOE_PF_TR when set.
+static constexpr int MOE_PREFILL_TR_DEFAULT = 1;
+static std::atomic<int> g_moe_prefill_tr{-1};
+
+static int moe_prefill_transposed_mask() {
+    int v = g_moe_prefill_tr.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("INK4060_MOE_PF_TR");
+        v = e ? (std::atoi(e) & 3) : MOE_PREFILL_TR_DEFAULT;
+        g_moe_prefill_tr.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+int set_moe_prefill_transposed(int mask) {
+    const int prev = moe_prefill_transposed_mask();
+    g_moe_prefill_tr.store(mask & 3, std::memory_order_relaxed);
     return prev;
 }
 
@@ -7279,12 +7418,18 @@ void launch_moe_nvfp4_w13_swiglu_prefill(
             x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
     } else {
         if (prefill_reference_kernels()) {
-            moe_nvfp4_w13_swiglu_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+            moe_nvfp4_w13_swiglu_prefill_kernel<false, false><<<grid, 128, 0, stream>>>(
                 x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
         } else {
             g_prefill_lut_moe_launches.fetch_add(1);
-            moe_nvfp4_w13_swiglu_prefill_kernel<true><<<grid, 128, 0, stream>>>(
-                x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+            if (moe_prefill_transposed_mask() & 2) {
+                g_prefill_tr_moe_launches.fetch_add(1);
+                moe_nvfp4_w13_swiglu_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
+                    x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+            } else {
+                moe_nvfp4_w13_swiglu_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
+                    x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+            }
         }
     }
 }
@@ -7300,12 +7445,18 @@ void launch_moe_nvfp4_w2_prefill(
             act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
     } else {
         if (prefill_reference_kernels()) {
-            moe_nvfp4_w2_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+            moe_nvfp4_w2_prefill_kernel<false, false><<<grid, 128, 0, stream>>>(
                 act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
         } else {
             g_prefill_lut_moe_launches.fetch_add(1);
-            moe_nvfp4_w2_prefill_kernel<true><<<grid, 128, 0, stream>>>(
-                act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+            if (moe_prefill_transposed_mask() & 2) {
+                g_prefill_tr_moe_launches.fetch_add(1);
+                moe_nvfp4_w2_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
+                    act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+            } else {
+                moe_nvfp4_w2_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
+                    act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+            }
         }
     }
 }
@@ -7318,12 +7469,18 @@ void launch_moe_nf3_w13_swiglu_prefill(
     if (max_items <= 0 || M <= 0 || K <= 0) return;
     dim3 grid((2 * M + 63) / 64, max_items);
     if (prefill_reference_kernels()) {
-        moe_nf3_w13_swiglu_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+        moe_nf3_w13_swiglu_prefill_kernel<false, false><<<grid, 128, 0, stream>>>(
             x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
     } else {
         g_prefill_lut_moe_launches.fetch_add(1);
-        moe_nf3_w13_swiglu_prefill_kernel<true><<<grid, 128, 0, stream>>>(
-            x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+        if (moe_prefill_transposed_mask() & 1) {
+            g_prefill_tr_moe_launches.fetch_add(1);
+            moe_nf3_w13_swiglu_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
+                x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+        } else {
+            moe_nf3_w13_swiglu_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
+                x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+        }
     }
 }
 
@@ -7334,12 +7491,18 @@ void launch_moe_nf3_w2_prefill(
     if (max_items <= 0 || N <= 0 || K <= 0) return;
     dim3 grid((N + 63) / 64, max_items);
     if (prefill_reference_kernels()) {
-        moe_nf3_w2_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+        moe_nf3_w2_prefill_kernel<false, false><<<grid, 128, 0, stream>>>(
             act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
     } else {
         g_prefill_lut_moe_launches.fetch_add(1);
-        moe_nf3_w2_prefill_kernel<true><<<grid, 128, 0, stream>>>(
-            act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+        if (moe_prefill_transposed_mask() & 1) {
+            g_prefill_tr_moe_launches.fetch_add(1);
+            moe_nf3_w2_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
+                act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+        } else {
+            moe_nf3_w2_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
+                act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+        }
     }
 }
 
