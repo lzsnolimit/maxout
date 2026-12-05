@@ -374,6 +374,11 @@ void launch_attn_k8v4_prefill(
     const uint8_t* host_kv_slab = nullptr, int32_t vram_blocks = 0, int kv_is_k4v4 = 0,
     const DecodeStepMeta* d_meta = nullptr);
 
+// Prefill kernel selection for A/B runs and bit-identity tests: true routes the global k3v3 prefill attention and
+// the sm_89 NVFP4 / NF3 MoE prefill to the reference kernels (same output bits, slower). Default: false, or true
+// when INK4060_PREFILL_REFERENCE=1 is set. Returns the previous selection.
+bool set_prefill_reference_kernels(bool on);
+
 void launch_attn_k8v4_global_verify_split(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,
     const __nv_bfloat16* sink, const __nv_bfloat16* gate,

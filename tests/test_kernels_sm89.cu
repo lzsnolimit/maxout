@@ -1840,6 +1840,218 @@ static int test_multi_stream_fusion_bit_identity(cudaStream_t stream) {
     return 0;
 }
 
+// Global k3v3 prefill attention: the cp.async-staged kernel against the pre-staging kernel
+// (set_prefill_reference_kernels(true)), bit for bit. Covers G = 3 / 2 / 1, an odd kv_heads count (no
+// staging: the launcher must fall back), partial CTAs and warps, positions around the 64-key tile and 16-token
+// block boundaries, the relative-bias window, shuffled block tables, the two-tier (VRAM + host) slab and three
+// scale ranges (typical, any byte, zero and subnormal).
+static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
+    Rng rng;
+    const int REXT = 256, WIN = 1024, CODE = 3;
+    const int shapes[][2] = {{24, 8}, {16, 8}, {8, 8}, {12, 4}, {6, 2}, {9, 3}};
+    const int rows_l[] = {9, 16, 43, 128, 171, 300, 512};
+    const int pos_l[] = {0, 1, 15, 63, 64, 65, 250, 1023, 1024, 4100, 9000};
+    int n = 0, cases = 0, staged_cases = 0, unaligned_cases = 0;
+    for (const auto& hk : shapes) {
+        for (int rows : rows_l) {
+            for (int pos0 : pos_l) {
+                if (hk[0] != 24 && (n++ % 4) != 0) continue;  // every case for the production shape, a sample for the others
+                const int idx = cases++;  // drives the configuration, so every shape sees every combination
+                const int H = hk[0], KVH = hk[1];
+                const int NV = 1 + (idx % 8), visit = idx % NV;
+                const int scale_mode = idx % 3;
+                const bool use_rel = (idx % 5) != 0, host_split = (idx % 4) == 1;
+                // A slab that is not 16 B aligned cannot be staged: the launcher must use the reference kernel.
+                const size_t kv_off = ((idx % 7) == 3) ? 8 : 0;
+                const size_t tok = static_cast<size_t>(KVH) * 104;
+                const size_t blocks = (static_cast<size_t>(pos0) + rows + 15) / 16;
+                const size_t blk_bytes = static_cast<size_t>(NV) * 16 * tok;
+                std::vector<uint8_t> kv(blocks * blk_bytes);
+                for (auto& b : kv) b = static_cast<uint8_t>(rng.next_u32() >> 9);
+                for (size_t t = 0; t < blocks * NV * 16; ++t) {
+                    uint8_t* sc = &kv[t * tok + static_cast<size_t>(KVH) * 96];
+                    for (int i = 0; i < KVH * 8; ++i) {
+                        if (scale_mode == 0) sc[i] = static_cast<uint8_t>(((3 + (sc[i] >> 6)) << 3) | (sc[i] & 7));
+                        else if (scale_mode == 2) sc[i] = static_cast<uint8_t>(sc[i] & ((sc[i] & 0x80) ? 0x0f : 0x07));
+                    }
+                }
+                std::vector<int32_t> bt(blocks);
+                for (size_t i = 0; i < blocks; ++i) bt[i] = static_cast<int32_t>(i);
+                for (size_t i = blocks; i > 1; --i) std::swap(bt[i - 1], bt[rng.next_u32() % i]);
+                const size_t vram_blocks = host_split ? blocks / 2 : blocks;
+                std::vector<uint8_t> kv_vram(kv_off + vram_blocks * blk_bytes + 16), kv_host(kv.size() - vram_blocks * blk_bytes + 16);
+                std::memcpy(kv_vram.data() + kv_off, kv.data(), vram_blocks * blk_bytes);
+                std::memcpy(kv_host.data(), kv.data() + vram_blocks * blk_bytes, kv.size() - vram_blocks * blk_bytes);
+                auto rand_bf = [&](size_t count, float lo, float hi) {
+                    std::vector<__nv_bfloat16> v(count);
+                    for (auto& x : v) x = h_f32_to_bf16(rng.next_f32(lo, hi));
+                    return v;
+                };
+                const size_t Qw = static_cast<size_t>(H) * 128, on = static_cast<size_t>(rows) * Qw;
+                auto q = rand_bf(on, -1.5f, 1.5f);
+                auto qs = rand_bf(Qw, -0.6f, 0.6f);
+                auto rel = rand_bf(static_cast<size_t>(rows) * H * REXT, -1.0f, 1.0f);
+                auto sink = rand_bf(static_cast<size_t>(rows) * H, -2.0f, 2.0f);
+                auto gate = rand_bf(on, -2.0f, 2.0f);
+                __nv_bfloat16 *d_q, *d_qs, *d_rel, *d_sink, *d_gate, *d_ref, *d_new;
+                uint8_t *d_kv, *d_host = nullptr;
+                int32_t* d_bt;
+                if (upload(&d_q, q) || upload(&d_qs, qs) || upload(&d_rel, rel) || upload(&d_sink, sink) ||
+                    upload(&d_gate, gate) || upload(&d_kv, kv_vram) || upload(&d_bt, bt)) return 1;
+                if (host_split && upload(&d_host, kv_host)) return 1;
+                CUDA_CHECK(cudaMalloc(&d_ref, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMalloc(&d_new, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMemset(d_ref, 0x5a, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+                const bool prev_sel = set_prefill_reference_kernels(true);
+                launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
+                                         d_ref, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
+                                         0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
+                set_prefill_reference_kernels(false);
+                launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
+                                         d_new, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
+                                         0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
+                set_prefill_reference_kernels(prev_sel);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<__nv_bfloat16> a(on), b(on);
+                if (download(a, d_ref) || download(b, d_new)) return 1;
+                if (!bits_equal(a, b, on)) {
+                    std::fprintf(stderr, "staged prefill mismatch: H=%d KVH=%d rows=%d pos0=%d NV=%d visit=%d scale=%d rel=%d host=%d\n",
+                                 H, KVH, rows, pos0, NV, visit, scale_mode, use_rel ? 1 : 0, host_split ? 1 : 0);
+                    return 1;
+                }
+                staged_cases += (KVH % 2 == 0 && kv_off == 0) ? 1 : 0;
+                unaligned_cases += (kv_off != 0) ? 1 : 0;
+                cudaFree(d_q); cudaFree(d_qs); cudaFree(d_rel); cudaFree(d_sink); cudaFree(d_gate);
+                cudaFree(d_kv); cudaFree(d_bt); cudaFree(d_ref); cudaFree(d_new);
+                if (d_host) cudaFree(d_host);
+            }
+        }
+    }
+    CHECK(staged_cases > 100 && unaligned_cases > 10);
+    std::printf("[PASS] global k3v3 staged prefill attention bit-identical to the reference kernel (%d staged cases, %d fallback cases)\n",
+                staged_cases, cases - staged_cases);
+    return 0;
+}
+
+// MoE prefill (sm_89 NVFP4 and NF3): the table-decode kernels against the reference decode
+// (set_prefill_reference_kernels(true)), bit for bit, for W13 + SwiGLU and W2. N is not a multiple of 64 and K is
+// not a multiple of 128, so partial CTAs and the short last k-stage are covered; the row counts give items with
+// 1..64 rows and experts with more than one item. The scale bytes are all finite E4M3 codes (both signs, zero,
+// subnormal, up to 2^8 * 1.75) and the NF3 outer scales have both signs; the NaN codes 0x7F / 0xFF are left out
+// because the table decode is bit-identical only for finite scales.
+static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
+    Rng rng;
+    const int E = 12, KTOP = 4, C = 288, M = 160;
+    auto rand_bytes = [&](size_t n, uint8_t mask) {
+        std::vector<uint8_t> v(n);
+        for (auto& b : v) b = static_cast<uint8_t>(rng.next_u32() >> 11) & mask;
+        return v;
+    };
+    auto finite_scales = [](std::vector<uint8_t>& v) {
+        for (auto& b : v) {
+            if ((b & 0x7f) == 0x7f) b ^= 1;
+        }
+    };
+    auto rand_u32 = [&](size_t n) {
+        std::vector<uint32_t> v(n);
+        for (auto& w : v) w = rng.next_u32() ^ (rng.next_u32() << 13);
+        return v;
+    };
+    // NVFP4: W13 [E][2M][C], W2 [E][C][M]; 4-bit codes, one E4M3 scale per 16 weights
+    auto c13 = rand_bytes(static_cast<size_t>(E) * 2 * M * (C / 2), 0xff);
+    auto s13 = rand_bytes(static_cast<size_t>(E) * 2 * M * (C / 16), 0xff);
+    finite_scales(s13);
+    auto c2 = rand_bytes(static_cast<size_t>(E) * C * (M / 2), 0xff);
+    auto s2 = rand_bytes(static_cast<size_t>(E) * C * (M / 16), 0xff);
+    finite_scales(s2);
+    std::vector<float> amax(E), den(1, 37.0f), outer(E);
+    for (int e = 0; e < E; ++e) {
+        amax[e] = h_bf_round(rng.next_f32(0.05f, 0.4f));
+        outer[e] = ((e & 1) ? -1.0f : 1.0f) * rng.next_f32(0.0001f, 0.002f);
+    }
+    // NF3: lo2 2 words, hi1 1 word and 1 scale byte per 32 weights
+    auto l13 = rand_u32(static_cast<size_t>(E) * 2 * M * (C / 32) * 2);
+    auto h13 = rand_u32(static_cast<size_t>(E) * 2 * M * (C / 32));
+    auto n13 = rand_bytes(static_cast<size_t>(E) * 2 * M * (C / 32), 0xff);
+    finite_scales(n13);
+    auto l2 = rand_u32(static_cast<size_t>(E) * C * (M / 32) * 2);
+    auto h2 = rand_u32(static_cast<size_t>(E) * C * (M / 32));
+    auto n2 = rand_bytes(static_cast<size_t>(E) * C * (M / 32), 0xff);
+    finite_scales(n2);
+    uint8_t *d_c13, *d_s13, *d_c2, *d_s2, *d_n13, *d_n2;
+    uint32_t *d_l13, *d_h13, *d_l2, *d_h2;
+    float *d_amax, *d_den, *d_outer;
+    if (upload(&d_c13, c13) || upload(&d_s13, s13) || upload(&d_c2, c2) || upload(&d_s2, s2) ||
+        upload(&d_n13, n13) || upload(&d_n2, n2) || upload(&d_l13, l13) || upload(&d_h13, h13) ||
+        upload(&d_l2, l2) || upload(&d_h2, h2) || upload(&d_amax, amax) || upload(&d_den, den) ||
+        upload(&d_outer, outer)) return 1;
+    for (int rows : {9, 40, 130, 300}) {
+        const int pairs = rows * KTOP;
+        std::vector<int32_t> pick(pairs);
+        for (int r = 0; r < rows; ++r) {
+            // distinct ascending experts per row; rows >= 130 put most rows on experts 0..3 (items of 64 rows)
+            int ids[E];
+            for (int i = 0; i < E; ++i) ids[i] = i;
+            if (rows < 130 || (r % 5) == 0) {
+                for (int i = E; i > 1; --i) std::swap(ids[i - 1], ids[rng.next_u32() % i]);
+            }
+            std::sort(ids, ids + KTOP);
+            for (int k = 0; k < KTOP; ++k) pick[static_cast<size_t>(r) * KTOP + k] = ids[k];
+        }
+        std::vector<__nv_bfloat16> x(static_cast<size_t>(rows) * C);
+        for (auto& v : x) v = h_f32_to_bf16(rng.next_f32(-2.0f, 2.0f));
+        const int max_items = std::min(pairs, (pairs + 63) / 64 + E);
+        int32_t *d_pick, *d_items, *d_members, *d_cnt;
+        __nv_bfloat16 *d_x, *d_act[2], *d_w2[2];
+        if (upload(&d_pick, pick) || upload(&d_x, x)) return 1;
+        CUDA_CHECK(cudaMalloc(&d_items, static_cast<size_t>(max_items) * 3 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_members, static_cast<size_t>(pairs) * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int32_t)));
+        const size_t act_n = static_cast<size_t>(pairs) * M, w2_n = static_cast<size_t>(pairs) * C;
+        for (int v = 0; v < 2; ++v) {
+            CUDA_CHECK(cudaMalloc(&d_act[v], act_n * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_w2[v], w2_n * sizeof(__nv_bfloat16)));
+        }
+        launch_moe_plan(d_pick, d_items, d_members, d_cnt, rows, KTOP, E, 64, stream);
+        for (int nf3 = 0; nf3 < 2; ++nf3) {
+            for (int v = 0; v < 2; ++v) {
+                CUDA_CHECK(cudaMemset(d_act[v], v ? 0x5a : 0xa5, act_n * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMemset(d_w2[v], v ? 0x5a : 0xa5, w2_n * sizeof(__nv_bfloat16)));
+                const bool prev_sel = set_prefill_reference_kernels(v == 0);
+                if (nf3) {
+                    launch_moe_nf3_w13_swiglu_prefill(d_x, d_items, d_cnt, d_members, d_l13, d_h13, d_n13, d_outer,
+                                                      d_act[v], max_items, KTOP, M, C, 6.0f, 9.0f, stream);
+                    launch_moe_nf3_w2_prefill(d_act[v], d_items, d_cnt, d_members, d_l2, d_h2, d_n2, d_outer,
+                                              d_w2[v], max_items, C, M, stream);
+                } else {
+                    launch_moe_nvfp4_w13_swiglu_prefill(d_x, d_items, d_cnt, d_members, d_c13, d_s13, d_amax, d_den,
+                                                        d_act[v], max_items, KTOP, M, C, 6.0f, 9.0f, stream);
+                    launch_moe_nvfp4_w2_prefill(d_act[v], d_items, d_cnt, d_members, d_c2, d_s2, d_amax, d_den,
+                                                d_w2[v], max_items, C, M, stream);
+                }
+                set_prefill_reference_kernels(prev_sel);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<__nv_bfloat16> a0(act_n), a1(act_n), w0(w2_n), w1(w2_n);
+            if (download(a0, d_act[0]) || download(a1, d_act[1]) || download(w0, d_w2[0]) || download(w1, d_w2[1])) return 1;
+            size_t live = 0;
+            for (size_t i = 0; i < w2_n; ++i) live += (h_bf16_to_f32(w0[i]) != 0.0f) ? 1 : 0;
+            CHECK(live > w2_n / 2);  // the outputs are real values, not a skipped launch
+            if (!bits_equal(a0, a1, act_n) || !bits_equal(w0, w1, w2_n)) {
+                std::fprintf(stderr, "MoE prefill mismatch: nf3=%d rows=%d\n", nf3, rows);
+                return 1;
+            }
+        }
+        cudaFree(d_pick); cudaFree(d_x); cudaFree(d_items); cudaFree(d_members); cudaFree(d_cnt);
+        for (int v = 0; v < 2; ++v) { cudaFree(d_act[v]); cudaFree(d_w2[v]); }
+    }
+    cudaFree(d_c13); cudaFree(d_s13); cudaFree(d_c2); cudaFree(d_s2); cudaFree(d_n13); cudaFree(d_n2);
+    cudaFree(d_l13); cudaFree(d_h13); cudaFree(d_l2); cudaFree(d_h2); cudaFree(d_amax); cudaFree(d_den); cudaFree(d_outer);
+    std::printf("[PASS] MoE prefill table decode (NVFP4 + NF3, W13 + W2) bit-identical to the reference decode\n");
+    return 0;
+}
+
 int main() {
     cudaStream_t stream;
     cudaEvent_t ev0, ev1;
@@ -1860,6 +2072,8 @@ int main() {
     if (test_small_m_bit_identity(stream) != 0) return 1;
     if (test_q6_m16_group(stream) != 0) return 1;
     if (test_multi_stream_fusion_bit_identity(stream) != 0) return 1;
+    if (test_global_k3v3_staged_prefill_bit_identity(stream) != 0) return 1;
+    if (test_moe_prefill_lut_bit_identity(stream) != 0) return 1;
 
     // Projected 48-visit plain decode latency (WITHOUT DSpark!) from real measured sm_89 kernels
     const double core_moe_ms = 36.0 * (nv13 + nv2) * 1e-3;
