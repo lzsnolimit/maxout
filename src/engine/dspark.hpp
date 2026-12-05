@@ -43,6 +43,8 @@ struct DSparkSeqState {
     float ng_acc_num = 1.4f, ng_acc_den = 2.0f;
     int multi_ns = 3;                  // current fused draft length (1..3)
     int plain_skip_rounds = 0;         // adaptive ns=0 plain rounds remaining before next DSpark probe
+    int cc_misses = 0;                 // ContextCopy consecutive zero-accept rounds
+    int cc_quiet = 0;                  // ContextCopy quiet cycles remaining after repeated misses
     int abs_len() const { return ctx_start + ctx_len; }  // absolute end of ingested context
 };
 
@@ -193,7 +195,8 @@ public:
                      int num_draft_steps = 7);
 
     // Convenience: one full speculative round (draft N tokens -> target verify N+1 -> exact rewind -> ingest accepted taps).
-    // `fixed_draft_steps == 0` uses adaptive horizon in [3..7] based on rolling acceptance rate.
+    // `fixed_draft_steps == 0` uses adaptive horizon in [3..7] (Metal [1..7]) based on rolling acceptance rate.
+    // When `history != nullptr` and greedy, ContextCopy may propose zero-GPU-cost drafts (verified by target).
     bool speculative_step(ModelRunner& runner,
                           SequenceKvState& seq,
                           DSparkSeqState& dseq,
@@ -202,7 +205,8 @@ public:
                           std::vector<int32_t>& out_emitted_tokens,
                           DSparkStats* stats = nullptr,
                           std::string* err = nullptr,
-                          int fixed_draft_steps = 0);
+                          int fixed_draft_steps = 0,
+                          const std::vector<int32_t>* history = nullptr);
 
     // Dual-Stream Fused Joint Drafting (2 x NS = 2 x 3 = 6 draft tokens).
     // Shares 340 MiB t_unembed_ and 3 x 51 MiB d_fold_q8_codes_ reads across both sequences!
@@ -256,10 +260,12 @@ public:
                            std::string* err = nullptr);
 
     // N-Way (2 <= num_streams <= 4) Fused Joint Speculative Round (draft N*3 -> verify N*4<=16 rows -> rewind -> ingest taps).
+    // Optional `max_ns_override > 0` caps per-stream draft length (e.g. from empirical BatchPolicy).
     bool speculative_step_multi(ModelRunner& runner,
                                 SpeculativeStreamItem* items,
                                 int num_streams,
-                                std::string* err = nullptr);
+                                std::string* err = nullptr,
+                                int max_ns_override = 0);
 
 private:
     bool bind_weights(std::string* err);
@@ -386,6 +392,9 @@ private:
     std::vector<std::array<std::unique_ptr<DecodeCudaGraph>, 8>> draft_graphs_;
     std::unordered_map<int, std::unique_ptr<DecodeCudaGraph>> draft_multi_graphs_;
     DSparkSeqState* last_f_rnn_owner_ = nullptr;
+    const DSparkSeqState* last_bt0_owner_ = nullptr;
+    int last_bt0_ctx_start_ = -1;
+    size_t last_bt0_nblocks_ = 0;
     bool last_ingest_async_ = false;
     RoundProfiler* rprof_ = nullptr;
 

@@ -352,6 +352,8 @@ struct DsparkAttnArgs {
     int has_meta;
 };
 
+constant float kDsparkLog2e = 1.4426950408889634f;
+
 kernel void dspark_block_attn_split_kernel(
     device const bfloat* q_bf16 [[buffer(0)]],
     device const bfloat* blk_k [[buffer(1)]],
@@ -361,12 +363,14 @@ kernel void dspark_block_attn_split_kernel(
     device float* part_o [[buffer(5)]],
     device float2* part_ml [[buffer(6)]],
     device const DecodeStepMeta* d_meta [[buffer(7)]],
-    constant DsparkAttnArgs& p [[buffer(8)]],
+    device bfloat* out_bf16 [[buffer(8)]],
+    constant DsparkAttnArgs& p [[buffer(9)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     constexpr int kTileK = 16;
-    threadgroup float sm_k[kTileK][128];  // 8 KiB
-    threadgroup float sm_v[kTileK][128];  // 8 KiB
+    threadgroup float sm_k[kTileK][128];   // 8 KiB
+    threadgroup float sm_v[kTileK][128];   // 8 KiB
+    threadgroup float sm_s[8][3][kTileK];  // 1.5 KiB -> Total 17.5 KiB (32 KiB safe!)
 
     const int G = p.heads / p.kv_heads;
     const int eff_ctx_start = (p.has_meta != 0) ? d_meta->seq_len : p.ctx_start;
@@ -385,18 +389,21 @@ kernel void dspark_block_attn_split_kernel(
     const int k_hi = min(total_keys, k_lo + chunk);
 
     const float attn_scale = rsqrt(128.0f);
-    float qv[3][4];
-    float m_w[3] = {-INFINITY, -INFINITY, -INFINITY};
-    float l_w[3] = {0.0f, 0.0f, 0.0f};
-    float o_w[3][4];
-    for (int g = 0; g < G; ++g) {
-        o_w[g][0] = o_w[g][1] = o_w[g][2] = o_w[g][3] = 0.0f;
-        if (valid_q) {
-            const int h = kvh * G + g;
-            device const bfloat* qp = q_bf16 + (ulong(warp) * ulong(p.heads) + ulong(h)) * 128ul;
-            for (int i = 0; i < 4; ++i) qv[g][i] = bf_f(qp[lane * 4 + i]) * attn_scale;
-        }
-    }
+    const int h0 = kvh * G;
+    const ulong q_row_base = ulong(warp) * ulong(p.heads);
+    const float4 q0 = valid_q
+        ? (float4(*(reinterpret_cast<device const bfloat4*>(q_bf16 + (q_row_base + ulong(h0 + 0)) * 128ul + ulong(lane * 4)))) * attn_scale)
+        : float4(0.0f);
+    const float4 q1 = (valid_q && G >= 2)
+        ? (float4(*(reinterpret_cast<device const bfloat4*>(q_bf16 + (q_row_base + ulong(h0 + 1)) * 128ul + ulong(lane * 4)))) * attn_scale)
+        : float4(0.0f);
+    const float4 q2 = (valid_q && G >= 3)
+        ? (float4(*(reinterpret_cast<device const bfloat4*>(q_bf16 + (q_row_base + ulong(h0 + 2)) * 128ul + ulong(lane * 4)))) * attn_scale)
+        : float4(0.0f);
+
+    float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f);
 
     const int g_idx = lane >> 3;
     const int kv_width = p.kv_heads * 128;
@@ -412,23 +419,20 @@ kernel void dspark_block_attn_split_kernel(
             if (ki < k_hi) {
                 if (ki >= ctx_len) {
                     const int bi = ki - ctx_len;
-                    device const bfloat* kp = blk_k + (ulong(bi) * ulong(p.kv_heads) + ulong(kvh)) * 128ul + ulong(lane * 4);
-                    device const bfloat* vp = blk_v + (ulong(bi) * ulong(p.kv_heads) + ulong(kvh)) * 128ul + ulong(lane * 4);
-                    for (int i = 0; i < 4; ++i) {
-                        sm_k[t][lane * 4 + i] = bf_f(kp[i]);
-                        sm_v[t][lane * 4 + i] = bf_f(vp[i]);
-                    }
+                    const ulong off = (ulong(bi) * ulong(p.kv_heads) + ulong(kvh)) * 128ul + ulong(lane * 4);
+                    *(reinterpret_cast<threadgroup float4*>(&sm_k[t][lane * 4])) =
+                        float4(*(reinterpret_cast<device const bfloat4*>(blk_k + off)));
+                    *(reinterpret_cast<threadgroup float4*>(&sm_v[t][lane * 4])) =
+                        float4(*(reinterpret_cast<device const bfloat4*>(blk_v + off)));
                 } else if (p.is_local != 0) {
                     const int kp_pos = ctx_lo + ki;
                     const int slot = kp_pos % p.window;
                     device const bfloat* ring = reinterpret_cast<device const bfloat*>(ctx_kv_base);
                     const ulong base = (ulong(p.local_idx) * ulong(p.window) + ulong(slot)) * ulong(2 * kv_width);
-                    device const bfloat* kp = ring + base + ulong(kvh * 128 + lane * 4);
-                    device const bfloat* vp = ring + base + ulong(kv_width + kvh * 128 + lane * 4);
-                    for (int i = 0; i < 4; ++i) {
-                        sm_k[t][lane * 4 + i] = bf_f(kp[i]);
-                        sm_v[t][lane * 4 + i] = bf_f(vp[i]);
-                    }
+                    *(reinterpret_cast<threadgroup float4*>(&sm_k[t][lane * 4])) =
+                        float4(*(reinterpret_cast<device const bfloat4*>(ring + base + ulong(kvh * 128 + lane * 4))));
+                    *(reinterpret_cast<threadgroup float4*>(&sm_v[t][lane * 4])) =
+                        float4(*(reinterpret_cast<device const bfloat4*>(ring + base + ulong(kv_width + kvh * 128 + lane * 4))));
                 } else {
                     const int kp_pos = ctx_lo + ki;
                     const int rel_kp = kp_pos - eff_ctx_start;
@@ -438,17 +442,19 @@ kernel void dspark_block_attn_split_kernel(
                     device const uchar* tok_ptr = ctx_kv_base + ulong(phys_blk) * blk_bytes + ulong(tok_in_blk) * tok_bytes;
                     const float k_sc = float((reinterpret_cast<device const half*>(tok_ptr + k_sc_off))[kvh * 4 + g_idx]);
                     const ushort k_pk = *(reinterpret_cast<device const ushort*>(tok_ptr + ulong(kvh * 64 + lane * 2)));
-                    sm_k[t][lane * 4 + 0] = float(int(k_pk & 0x0fu) - 8) * k_sc;
-                    sm_k[t][lane * 4 + 1] = float(int((k_pk >> 4) & 0x0fu) - 8) * k_sc;
-                    sm_k[t][lane * 4 + 2] = float(int((k_pk >> 8) & 0x0fu) - 8) * k_sc;
-                    sm_k[t][lane * 4 + 3] = float(int((k_pk >> 12) & 0x0fu) - 8) * k_sc;
+                    *(reinterpret_cast<threadgroup float4*>(&sm_k[t][lane * 4])) = float4(
+                        float(int(k_pk & 0x0fu) - 8) * k_sc,
+                        float(int((k_pk >> 4) & 0x0fu) - 8) * k_sc,
+                        float(int((k_pk >> 8) & 0x0fu) - 8) * k_sc,
+                        float(int((k_pk >> 12) & 0x0fu) - 8) * k_sc);
 
                     const float v_sc = float((reinterpret_cast<device const half*>(tok_ptr + v_sc_off))[kvh * 4 + g_idx]);
                     const ushort v_pk = *(reinterpret_cast<device const ushort*>(tok_ptr + v_c_off + ulong(kvh * 64 + lane * 2)));
-                    sm_v[t][lane * 4 + 0] = float(int(v_pk & 0x0fu) - 8) * v_sc;
-                    sm_v[t][lane * 4 + 1] = float(int((v_pk >> 4) & 0x0fu) - 8) * v_sc;
-                    sm_v[t][lane * 4 + 2] = float(int((v_pk >> 8) & 0x0fu) - 8) * v_sc;
-                    sm_v[t][lane * 4 + 3] = float(int((v_pk >> 12) & 0x0fu) - 8) * v_sc;
+                    *(reinterpret_cast<threadgroup float4*>(&sm_v[t][lane * 4])) = float4(
+                        float(int(v_pk & 0x0fu) - 8) * v_sc,
+                        float(int((v_pk >> 4) & 0x0fu) - 8) * v_sc,
+                        float(int((v_pk >> 8) & 0x0fu) - 8) * v_sc,
+                        float(int((v_pk >> 12) & 0x0fu) - 8) * v_sc);
                 }
             }
         }
@@ -456,21 +462,48 @@ kernel void dspark_block_attn_split_kernel(
 
         if (valid_q) {
             const int t_max = min(kTileK, k_hi - kt);
+            float tm0 = -INFINITY, tm1 = -INFINITY, tm2 = -INFINITY;
             for (int t = 0; t < t_max; ++t) {
                 const float4 kv4 = *(reinterpret_cast<threadgroup const float4*>(&sm_k[t][lane * 4]));
+                const float s0 = warp_sum(dot(q0, kv4));
+                if (lane == 0) sm_s[warp][0][t] = s0;
+                tm0 = fmax(tm0, s0);
+                if (G >= 2) {
+                    const float s1 = warp_sum(dot(q1, kv4));
+                    if (lane == 0) sm_s[warp][1][t] = s1;
+                    tm1 = fmax(tm1, s1);
+                }
+                if (G >= 3) {
+                    const float s2 = warp_sum(dot(q2, kv4));
+                    if (lane == 0) sm_s[warp][2][t] = s2;
+                    tm2 = fmax(tm2, s2);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const float nm0 = fmax(m0, tm0);
+            const float a0 = (l0 > 0.0f) ? exp2((m0 - nm0) * kDsparkLog2e) : 0.0f;
+            l0 *= a0; o0 *= a0; m0 = nm0;
+            if (G >= 2) {
+                const float nm1 = fmax(m1, tm1);
+                const float a1 = (l1 > 0.0f) ? exp2((m1 - nm1) * kDsparkLog2e) : 0.0f;
+                l1 *= a1; o1 *= a1; m1 = nm1;
+            }
+            if (G >= 3) {
+                const float nm2 = fmax(m2, tm2);
+                const float a2 = (l2 > 0.0f) ? exp2((m2 - nm2) * kDsparkLog2e) : 0.0f;
+                l2 *= a2; o2 *= a2; m2 = nm2;
+            }
+            for (int t = 0; t < t_max; ++t) {
                 const float4 vv4 = *(reinterpret_cast<threadgroup const float4*>(&sm_v[t][lane * 4]));
-                for (int g = 0; g < G; ++g) {
-                    const float dot = fma(qv[g][0], kv4.x, fma(qv[g][1], kv4.y, fma(qv[g][2], kv4.z, qv[g][3] * kv4.w)));
-                    const float score = warp_sum(dot);
-                    const float m_new = fmax(m_w[g], score);
-                    const float a = (l_w[g] > 0.0f) ? exp(m_w[g] - m_new) : 0.0f;
-                    const float b = exp(score - m_new);
-                    l_w[g] = l_w[g] * a + b;
-                    m_w[g] = m_new;
-                    o_w[g][0] = fma(b, vv4.x, o_w[g][0] * a);
-                    o_w[g][1] = fma(b, vv4.y, o_w[g][1] * a);
-                    o_w[g][2] = fma(b, vv4.z, o_w[g][2] * a);
-                    o_w[g][3] = fma(b, vv4.w, o_w[g][3] * a);
+                const float p0 = exp2((sm_s[warp][0][t] - m0) * kDsparkLog2e);
+                l0 += p0; o0 = fma(float4(p0), vv4, o0);
+                if (G >= 2) {
+                    const float p1 = exp2((sm_s[warp][1][t] - m1) * kDsparkLog2e);
+                    l1 += p1; o1 = fma(float4(p1), vv4, o1);
+                }
+                if (G >= 3) {
+                    const float p2 = exp2((sm_s[warp][2][t] - m2) * kDsparkLog2e);
+                    l2 += p2; o2 = fma(float4(p2), vv4, o2);
                 }
             }
         }
@@ -478,12 +511,34 @@ kernel void dspark_block_attn_split_kernel(
     }
 
     if (valid_q) {
-        for (int g = 0; g < G; ++g) {
-            const int h = kvh * G + g;
-            const ulong idx = (ulong(warp) * ulong(p.heads) + ulong(h)) * ulong(kAttnMaxSplits) + ulong(split);
-            if (lane == 0) part_ml[idx] = float2(m_w[g], l_w[g]);
-            device float* dst_o = part_o + idx * 128ul;
-            for (int i = 0; i < 4; ++i) dst_o[lane * 4 + i] = o_w[g][i];
+        if (p.num_splits == 1) {
+            const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+            *(reinterpret_cast<device bfloat4*>(out_bf16 + (q_row_base + ulong(h0 + 0)) * 128ul + ulong(lane * 4))) =
+                bfloat4(o0 * inv0);
+            if (G >= 2) {
+                const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+                *(reinterpret_cast<device bfloat4*>(out_bf16 + (q_row_base + ulong(h0 + 1)) * 128ul + ulong(lane * 4))) =
+                    bfloat4(o1 * inv1);
+            }
+            if (G >= 3) {
+                const float inv2 = (l2 > 0.0f) ? (1.0f / l2) : 0.0f;
+                *(reinterpret_cast<device bfloat4*>(out_bf16 + (q_row_base + ulong(h0 + 2)) * 128ul + ulong(lane * 4))) =
+                    bfloat4(o2 * inv2);
+            }
+        } else {
+            const ulong idx0 = (q_row_base + ulong(h0 + 0)) * ulong(kAttnMaxSplits) + ulong(split);
+            if (lane == 0) part_ml[idx0] = float2(m0, l0);
+            *(reinterpret_cast<device float4*>(part_o + idx0 * 128ul + ulong(lane * 4))) = o0;
+            if (G >= 2) {
+                const ulong idx1 = (q_row_base + ulong(h0 + 1)) * ulong(kAttnMaxSplits) + ulong(split);
+                if (lane == 0) part_ml[idx1] = float2(m1, l1);
+                *(reinterpret_cast<device float4*>(part_o + idx1 * 128ul + ulong(lane * 4))) = o1;
+            }
+            if (G >= 3) {
+                const ulong idx2 = (q_row_base + ulong(h0 + 2)) * ulong(kAttnMaxSplits) + ulong(split);
+                if (lane == 0) part_ml[idx2] = float2(m2, l2);
+                *(reinterpret_cast<device float4*>(part_o + idx2 * 128ul + ulong(lane * 4))) = o2;
+            }
         }
     }
 }
@@ -779,66 +834,51 @@ kernel void dspark_markov_q8_multi_block_top1_kernel(
                 const float sc = float(r_sc[g]);
                 const uint4 c0 = *(reinterpret_cast<device const uint4*>(r_codes + ulong(g) * 32ul));
                 const uint4 c1 = *(reinterpret_cast<device const uint4*>(r_codes + ulong(g) * 32ul + 16ul));
-                const uint w[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
                 threadgroup const float4* x0 = reinterpret_cast<threadgroup const float4*>(sh_mem + (g << 5));
-                float l0 = 0.0f;
-                for (int i = 0; i < 8; ++i) {
-                    const uint pk = w[i];
-                    const float4 cv = float4(float(char(pk & 0xffu)), float(char((pk >> 8) & 0xffu)),
-                                             float(char((pk >> 16) & 0xffu)), float(char((pk >> 24) & 0xffu)));
-                    l0 += dot(cv, x0[i]);
-                }
+                const float l0 =
+                    dot(float4(as_type<char4>(c0.x)), x0[0]) + dot(float4(as_type<char4>(c0.y)), x0[1]) +
+                    dot(float4(as_type<char4>(c0.z)), x0[2]) + dot(float4(as_type<char4>(c0.w)), x0[3]) +
+                    dot(float4(as_type<char4>(c1.x)), x0[4]) + dot(float4(as_type<char4>(c1.y)), x0[5]) +
+                    dot(float4(as_type<char4>(c1.z)), x0[6]) + dot(float4(as_type<char4>(c1.w)), x0[7]);
                 a0 = fma(l0, sc, a0);
             }
             a0 = subwarp_sum_8(a0);
             if (sub_lane == 0) {
+                // softcap * tanh(x / softcap) is strictly monotone for softcap > 0 -> raw x preserves exact Top-1 argmax!
                 const float fb = fold_bias[row];
-                const float x = bf_round(bf_round(base_logits0[row]) + bf_round(a0 + fb));
-                rs0 = (p.softcap > 0.0f) ? (p.softcap * tanh(x / p.softcap)) : x;
+                rs0 = bf_round(bf_round(base_logits0[row]) + bf_round(a0 + fb));
             }
         } else {
             for (int g = sub_lane; g < num_groups; g += 8) {
                 const float sc = float(r_sc[g]);
                 const uint4 c0 = *(reinterpret_cast<device const uint4*>(r_codes + ulong(g) * 32ul));
                 const uint4 c1 = *(reinterpret_cast<device const uint4*>(r_codes + ulong(g) * 32ul + 16ul));
-                const uint w[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
                 threadgroup const float4* x0 = reinterpret_cast<threadgroup const float4*>(sh_mem + 0 * rank + (g << 5));
                 threadgroup const float4* x1 = reinterpret_cast<threadgroup const float4*>(sh_mem + 1 * rank + (g << 5));
                 threadgroup const float4* x2 = reinterpret_cast<threadgroup const float4*>(sh_mem + 2 * rank + (g << 5));
                 threadgroup const float4* x3 = reinterpret_cast<threadgroup const float4*>(sh_mem + 3 * rank + (g << 5));
-                float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
-                for (int i = 0; i < 8; ++i) {
-                    const uint pk = w[i];
-                    const float4 cv = float4(float(char(pk & 0xffu)), float(char((pk >> 8) & 0xffu)),
-                                             float(char((pk >> 16) & 0xffu)), float(char((pk >> 24) & 0xffu)));
-                    l0 += dot(cv, x0[i]);
-                    l1 += dot(cv, x1[i]);
-                    if (ns >= 3) l2 += dot(cv, x2[i]);
-                    if (ns >= 4) l3 += dot(cv, x3[i]);
-                }
-                a0 = fma(l0, sc, a0);
-                a1 = fma(l1, sc, a1);
-                if (ns >= 3) a2 = fma(l2, sc, a2);
-                if (ns >= 4) a3 = fma(l3, sc, a3);
+                auto dot_u4 = [](uint4 v0, uint4 v1, threadgroup const float4* xp) {
+                    return dot(float4(as_type<char4>(v0.x)), xp[0]) + dot(float4(as_type<char4>(v0.y)), xp[1]) +
+                           dot(float4(as_type<char4>(v0.z)), xp[2]) + dot(float4(as_type<char4>(v0.w)), xp[3]) +
+                           dot(float4(as_type<char4>(v1.x)), xp[4]) + dot(float4(as_type<char4>(v1.y)), xp[5]) +
+                           dot(float4(as_type<char4>(v1.z)), xp[6]) + dot(float4(as_type<char4>(v1.w)), xp[7]);
+                };
+                a0 = fma(dot_u4(c0, c1, x0), sc, a0);
+                a1 = fma(dot_u4(c0, c1, x1), sc, a1);
+                if (ns >= 3) a2 = fma(dot_u4(c0, c1, x2), sc, a2);
+                if (ns >= 4) a3 = fma(dot_u4(c0, c1, x3), sc, a3);
             }
             a0 = subwarp_sum_8(a0);
             a1 = subwarp_sum_8(a1);
             if (ns >= 3) a2 = subwarp_sum_8(a2);
             if (ns >= 4) a3 = subwarp_sum_8(a3);
             if (sub_lane == 0) {
+                // softcap * tanh(x / softcap) is strictly monotone for softcap > 0 -> raw x preserves exact Top-1 argmax!
                 const float fb = fold_bias[row];
-                const float x0 = bf_round(bf_round(base_logits0[row]) + bf_round(a0 + fb));
-                rs0 = (p.softcap > 0.0f) ? (p.softcap * tanh(x0 / p.softcap)) : x0;
-                const float x1 = bf_round(bf_round(base_logits1[row]) + bf_round(a1 + fb));
-                rs1 = (p.softcap > 0.0f) ? (p.softcap * tanh(x1 / p.softcap)) : x1;
-                if (ns >= 3) {
-                    const float x2 = bf_round(bf_round(base_logits2[row]) + bf_round(a2 + fb));
-                    rs2 = (p.softcap > 0.0f) ? (p.softcap * tanh(x2 / p.softcap)) : x2;
-                }
-                if (ns >= 4) {
-                    const float x3 = bf_round(bf_round(base_logits3[row]) + bf_round(a3 + fb));
-                    rs3 = (p.softcap > 0.0f) ? (p.softcap * tanh(x3 / p.softcap)) : x3;
-                }
+                rs0 = bf_round(bf_round(base_logits0[row]) + bf_round(a0 + fb));
+                rs1 = bf_round(bf_round(base_logits1[row]) + bf_round(a1 + fb));
+                if (ns >= 3) rs2 = bf_round(bf_round(base_logits2[row]) + bf_round(a2 + fb));
+                if (ns >= 4) rs3 = bf_round(bf_round(base_logits3[row]) + bf_round(a3 + fb));
             }
         }
     }
@@ -863,6 +903,147 @@ kernel void dspark_markov_q8_multi_block_top1_kernel(
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
             if (tid == 0u) {
+                if (s == 0) { part_vals0[tg_x] = bv; part_ids0[tg_x] = bi; }
+                else if (s == 1) { part_vals1[tg_x] = bv; part_ids1[tg_x] = bi; }
+                else if (s == 2) { part_vals2[tg_x] = bv; part_ids2[tg_x] = bi; }
+                else { part_vals3[tg_x] = bv; part_ids3[tg_x] = bi; }
+            }
+        }
+    }
+}
+
+// Pass 13 Full-Occupancy W=2 Markov Q8 Top-1 for rank==64 (128 vocab rows/tg, 0 idle lanes, 4x fewer TGs!)
+kernel void dspark_markov_q8_multi_r64_top1_kernel(
+    device const bfloat* latent0 [[buffer(0)]],
+    device const bfloat* latent1 [[buffer(1)]],
+    device const bfloat* latent2 [[buffer(2)]],
+    device const bfloat* latent3 [[buffer(3)]],
+    device const char* fold_codes [[buffer(4)]],
+    device const half* fold_sc [[buffer(5)]],
+    device const float* base_logits0 [[buffer(6)]],
+    device const float* base_logits1 [[buffer(7)]],
+    device const float* base_logits2 [[buffer(8)]],
+    device const float* base_logits3 [[buffer(9)]],
+    device const float* fold_bias [[buffer(10)]],
+    device float* part_vals0 [[buffer(11)]],
+    device int* part_ids0 [[buffer(12)]],
+    device float* part_vals1 [[buffer(13)]],
+    device int* part_ids1 [[buffer(14)]],
+    device float* part_vals2 [[buffer(15)]],
+    device int* part_ids2 [[buffer(16)]],
+    device float* part_vals3 [[buffer(17)]],
+    device int* part_ids3 [[buffer(18)]],
+    constant MarkovTop1Args& p [[buffer(19)]],
+    threadgroup float* sh_mem [[threadgroup(0)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const int ns = p.n_streams;
+    if (tid < 64u) {
+        sh_mem[0 * 64 + tid] = bf_f(latent0[tid]);
+        if (ns >= 2) sh_mem[1 * 64 + tid] = bf_f(latent1[tid]);
+        if (ns >= 3) sh_mem[2 * 64 + tid] = bf_f(latent2[tid]);
+        if (ns >= 4) sh_mem[3 * 64 + tid] = bf_f(latent3[tid]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 256 threads -> 128 vocab rows/TG (W=2 lanes/row: sub_lane 0 -> group 0, sub_lane 1 -> group 1!)
+    const int sub_in_blk = int(tid >> 1);
+    const int sub_lane = int(tid & 1u);
+    const int row = int(tg_x) * 128 + sub_in_blk;
+
+    float rs0 = -INFINITY, rs1 = -INFINITY, rs2 = -INFINITY, rs3 = -INFINITY;
+    if (row < p.vocab) {
+        const float sc = float(fold_sc[ulong(row) * 2ul + ulong(sub_lane)]);
+        device const uint4* cp = reinterpret_cast<device const uint4*>(fold_codes + ulong(row) * 64ul + ulong(sub_lane) * 32ul);
+        const uint4 c0 = cp[0];
+        const uint4 c1 = cp[1];
+        const int xoff = sub_lane << 5;
+        auto dot_u4 = [](uint4 v, threadgroup const float4* x4) {
+            return dot(float4(as_type<char4>(v.x)), x4[0])
+                 + dot(float4(as_type<char4>(v.y)), x4[1])
+                 + dot(float4(as_type<char4>(v.z)), x4[2])
+                 + dot(float4(as_type<char4>(v.w)), x4[3]);
+        };
+        threadgroup const float4* x0 = reinterpret_cast<threadgroup const float4*>(sh_mem + 0 * 64 + xoff);
+        float a0 = (dot_u4(c0, x0) + dot_u4(c1, x0 + 4)) * sc;
+        a0 += simd_shuffle_xor(a0, 1);
+        if (ns == 1) {
+            if (sub_lane == 0) {
+                rs0 = bf_round(bf_round(base_logits0[row]) + bf_round(a0 + fold_bias[row]));
+            }
+        } else {
+            threadgroup const float4* x1 = reinterpret_cast<threadgroup const float4*>(sh_mem + 1 * 64 + xoff);
+            float a1 = (dot_u4(c0, x1) + dot_u4(c1, x1 + 4)) * sc;
+            a1 += simd_shuffle_xor(a1, 1);
+            float a2 = 0.0f, a3 = 0.0f;
+            if (ns >= 3) {
+                threadgroup const float4* x2 = reinterpret_cast<threadgroup const float4*>(sh_mem + 2 * 64 + xoff);
+                a2 = (dot_u4(c0, x2) + dot_u4(c1, x2 + 4)) * sc;
+                a2 += simd_shuffle_xor(a2, 1);
+            }
+            if (ns >= 4) {
+                threadgroup const float4* x3 = reinterpret_cast<threadgroup const float4*>(sh_mem + 3 * 64 + xoff);
+                a3 = (dot_u4(c0, x3) + dot_u4(c1, x3 + 4)) * sc;
+                a3 += simd_shuffle_xor(a3, 1);
+            }
+            if (sub_lane == 0) {
+                const float fb = fold_bias[row];
+                rs0 = bf_round(bf_round(base_logits0[row]) + bf_round(a0 + fb));
+                rs1 = bf_round(bf_round(base_logits1[row]) + bf_round(a1 + fb));
+                if (ns >= 3) rs2 = bf_round(bf_round(base_logits2[row]) + bf_round(a2 + fb));
+                if (ns >= 4) rs3 = bf_round(bf_round(base_logits3[row]) + bf_round(a3 + fb));
+            }
+        }
+    }
+
+    // 8 warps reduce 16 vocab rows each -> 8 partial winners -> warp 0 reduces 8 to 1!
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31u;
+    threadgroup float sh_v[4][8];
+    threadgroup int sh_i[4][8];
+    auto warp_max_idx = [](thread float& bv, thread int& bi) {
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_xor(bv, off);
+            const int oi = simd_shuffle_xor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+    };
+    {
+        float bv = (sub_lane == 0) ? rs0 : -INFINITY;
+        int bi = row;
+        warp_max_idx(bv, bi);
+        if (lane == 0u) { sh_v[0][warp] = bv; sh_i[0][warp] = bi; }
+    }
+    if (ns >= 2) {
+        float bv = (sub_lane == 0) ? rs1 : -INFINITY;
+        int bi = row;
+        warp_max_idx(bv, bi);
+        if (lane == 0u) { sh_v[1][warp] = bv; sh_i[1][warp] = bi; }
+    }
+    if (ns >= 3) {
+        float bv = (sub_lane == 0) ? rs2 : -INFINITY;
+        int bi = row;
+        warp_max_idx(bv, bi);
+        if (lane == 0u) { sh_v[2][warp] = bv; sh_i[2][warp] = bi; }
+    }
+    if (ns >= 4) {
+        float bv = (sub_lane == 0) ? rs3 : -INFINITY;
+        int bi = row;
+        warp_max_idx(bv, bi);
+        if (lane == 0u) { sh_v[3][warp] = bv; sh_i[3][warp] = bi; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        for (int s = 0; s < ns; ++s) {
+            float bv = (lane < 8u) ? sh_v[s][lane] : -INFINITY;
+            int bi = (lane < 8u) ? sh_i[s][lane] : 0;
+            for (ushort off = 4; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_xor(bv, off);
+                const int oi = simd_shuffle_xor(bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0u) {
                 if (s == 0) { part_vals0[tg_x] = bv; part_ids0[tg_x] = bi; }
                 else if (s == 1) { part_vals1[tg_x] = bv; part_ids1[tg_x] = bi; }
                 else if (s == 2) { part_vals2[tg_x] = bv; part_ids2[tg_x] = bi; }

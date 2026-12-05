@@ -321,7 +321,8 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     const size_t o_sink = plan_at(cur_a2, B * H * sizeof(bf16_t));
     const size_t o_attn_out = plan_at(cur_a2, B * Q * sizeof(bf16_t));
     const size_t o_proj_out = plan_at(cur_a2, B * C * sizeof(bf16_t));
-    const size_t o_swa_chunk = plan_at(cur_a2, B * KVH * 208ULL);
+    const size_t swa_head_bytes = kv_pool_ ? kv_pool_->layout().bytes_per_head_per_token() : 208ULL;
+    const size_t o_swa_chunk = plan_at(cur_a2, B * KVH * swa_head_bytes);
 
     // Sub-phase B: MoE Router + Plan + W13/W2 + Combine
     size_t cur_b = after_ukv;
@@ -353,7 +354,7 @@ bool ModelRunner::alloc_scratch(std::string* err) {
         o_taps = plan(B * 4ULL * C * sizeof(bf16_t));
         for (int s = 0; s < 4; ++s) {
             const size_t kSwaRows = (s == 0) ? kMaxVerifySingle : kMaxVerifyMulti;
-            o_swa_bak[s] = plan(static_cast<size_t>(cfg_.num_local_visits) * kSwaRows * KVH * 208ULL);
+            o_swa_bak[s] = plan(static_cast<size_t>(cfg_.num_local_visits) * kSwaRows * KVH * swa_head_bytes);
             o_vsconv[s] = plan(static_cast<size_t>(cfg_.num_visits()) * kMaxVerifySingle * (2ULL * C + 2ULL * KV) * sizeof(bf16_t));
         }
     }
@@ -716,13 +717,88 @@ void ModelRunner::enqueue_48_visits(int rows,
                                   ? nullptr
                                   : reinterpret_cast<const float*>(t_attn_queries_[vs.physical_layer - 1]->ptr);
         const int nq = vs.is_global ? 3 : 1;
-        launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
 
         // Optional loop controllers (attn, k, v) + pre-attention RMSNorms
         const bf16_t* uq_ptr = d_uq_;
         const bf16_t* uk_ptr = d_uk_;
         const bf16_t* uv_ptr = d_uv_;
         const size_t rc = static_cast<size_t>(rows) * C;
+
+#if defined(INK4060_BACKEND_METAL)
+        if (!vs.uses_controller) {
+            if (vs.is_global) {
+                launch_attn_res_ar_norm(
+                    arb, n_blocks, part_ptr, 1, attn_q,
+                    reinterpret_cast<const bf16_t*>(lw.q_input_norm->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.k_input_norm->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.v_input_norm->ptr),
+                    d_uq_, d_uk_, d_uv_, 3, rows, C, EPS, stream);
+            } else {
+                launch_attn_res_ar_norm(
+                    arb, n_blocks, part_ptr, 1, attn_q,
+                    reinterpret_cast<const bf16_t*>(lw.attn_norm->ptr), nullptr, nullptr,
+                    d_uq_, nullptr, nullptr, 1, rows, C, EPS, stream);
+                uk_ptr = d_uq_;
+                uv_ptr = d_uq_;
+            }
+        } else {
+            launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
+            const int j = vs.physical_layer - cfg_.loop.core_start;
+            const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
+            const float* qkv = reinterpret_cast<const float*>(t_cross_pass_kv_q_->ptr);
+            const float* hq_in = d_ar_out_;
+            const float* hk_in = vs.is_global ? (d_ar_out_ + rc) : d_ar_out_;
+            const float* hv_in = vs.is_global ? (d_ar_out_ + 2 * rc) : d_ar_out_;
+
+            const auto* nq_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nk_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nv_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
+
+            if (3 * rows <= rcfg_.max_prefill_chunk) {
+                launch_loop_ctrl_qkv_norm(
+                    d_msg_bank0_, d_msg_bank1_,
+                    qm + static_cast<size_t>(2 * j) * C,
+                    qkv + static_cast<size_t>(2 * j) * C,
+                    qkv + static_cast<size_t>(2 * j + 1) * C,
+                    hq_in, hk_in, hv_in,
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_attn.down->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_k.down->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_v.down->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_attn.forget->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_k.forget->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_v.forget->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_attn.gain->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_k.gain->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_v.gain->ptr),
+                    nq_w, nk_w, nv_w,
+                    d_msg_single_, d_zeta_, d_gated_tmp_,
+                    d_uq_, d_uk_, d_uv_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+            } else {
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate_norm(hq_in, d_msg_single_,
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_attn.down->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_attn.forget->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_attn.gain->ptr),
+                                      nq_w, d_zeta_, d_gated_tmp_, d_uq_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate_norm(hk_in, d_msg_single_,
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_k.down->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_k.forget->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_k.gain->ptr),
+                                      nk_w, d_zeta_, d_gated_tmp_, d_uk_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate_norm(hv_in, d_msg_single_,
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_v.down->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_v.forget->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_v.gain->ptr),
+                                      nv_w, d_zeta_, d_gated_tmp_, d_uv_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+            }
+        }
+#else
+        launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
 
         if (vs.uses_controller) {
             const int j = vs.physical_layer - cfg_.loop.core_start;
@@ -778,13 +854,53 @@ void ModelRunner::enqueue_48_visits(int rows,
             uk_ptr = d_uq_;
             uv_ptr = d_uq_;
         }
+#endif
 
         // Attention projections
+#if defined(INK4060_BACKEND_METAL)
+        if (rows <= 12 &&
+            lw.wq_du->meta.qtype == QuantType::Q6_G32 &&
+            lw.wr_du->meta.qtype == QuantType::Q6_G32 &&
+            lw.gate_attn->meta.qtype == QuantType::Q6_G32) {
+            auto make_q6 = [](const LoadedTensor* t, bf16_t* out, int n) -> ops::FusedQ6Proj {
+                return ops::FusedQ6Proj{t->sub_ptr(0), t->sub_ptr(1),
+                                        reinterpret_cast<const fp16_t*>(t->sub_ptr(2)), out, n};
+            };
+            if (uk_ptr == uq_ptr && uv_ptr == uq_ptr &&
+                lw.wk_dv->meta.qtype == QuantType::Q6_G32 &&
+                lw.wv_dv->meta.qtype == QuantType::Q6_G32) {
+                ops::FusedQ6Proj projs[5] = {
+                    make_q6(lw.wq_du, d_q_raw_, Q),
+                    make_q6(lw.wk_dv, d_k_raw_, KV),
+                    make_q6(lw.wv_dv, d_v_raw_, KV),
+                    make_q6(lw.wr_du, d_rel_raw_, H * DREL),
+                    make_q6(lw.gate_attn, d_gate_buf_, Q),
+                };
+                launch_gemv_q6_fused_inproj(uq_ptr, projs, 5, rows, C, stream);
+            } else {
+                ops::FusedQ6Proj projs[3] = {
+                    make_q6(lw.wq_du, d_q_raw_, Q),
+                    make_q6(lw.wr_du, d_rel_raw_, H * DREL),
+                    make_q6(lw.gate_attn, d_gate_buf_, Q),
+                };
+                launch_gemv_q6_fused_inproj(uq_ptr, projs, 3, rows, C, stream);
+                launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
+                launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
+            }
+        } else {
+            launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream);
+            launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
+            launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
+            launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
+            launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
+        }
+#else
         launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream);
         launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
         launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
         launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
         launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
+#endif
         launch_rowdot_bf16(uq_ptr, reinterpret_cast<const bf16_t*>(lw.attn_sink_proj->ptr),
                            d_sink_buf_, nullptr, rows, H, C, 0, stream);
 
@@ -801,6 +917,29 @@ void ModelRunner::enqueue_48_visits(int rows,
             (verify_all_rows && d_verify_sconv_x_)
                 ? (d_verify_sconv_x_ + static_cast<size_t>(v) * kMaxVerify * (2ULL * C + 2ULL * KV))
                 : nullptr;
+#if defined(INK4060_BACKEND_METAL)
+        bf16_t* k_save_ptr = v_saved_x ? (v_saved_x + 2ULL * kMaxVerify * C) : nullptr;
+        bf16_t* v_save_ptr = v_saved_x ? (v_saved_x + 2ULL * kMaxVerify * C + kMaxVerify * KV) : nullptr;
+        if (vs.is_global) {
+            launch_rowdot_bf16(uk_ptr, reinterpret_cast<const bf16_t*>(lw.k_sconv_proj->ptr),
+                               nullptr, d_k_dyn_, rows, KVH * 4, C, 2, stream);
+            launch_rowdot_bf16(uv_ptr, reinterpret_cast<const bf16_t*>(lw.v_sconv_proj->ptr),
+                               nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream);
+            launch_sconv_batch_save(d_k_raw_, k_conv_st,
+                                    reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                                    d_k_dyn_, nullptr, nullptr, d_k_conv_, k_save_ptr, rows, KVH, KV, 0, stream);
+            launch_sconv_batch_save(d_v_raw_, v_conv_st,
+                                    reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
+                                    d_v_dyn_, nullptr, nullptr, d_v_conv_, v_save_ptr, rows, KVH, KV, 0, stream);
+        } else {
+            launch_sconv_batch_save(d_k_raw_, k_conv_st,
+                                    reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                                    nullptr, nullptr, nullptr, d_k_conv_, k_save_ptr, rows, KVH, KV, 0, stream);
+            launch_sconv_batch_save(d_v_raw_, v_conv_st,
+                                    reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
+                                    nullptr, nullptr, nullptr, d_v_conv_, v_save_ptr, rows, KVH, KV, 0, stream);
+        }
+#else
         if (v_saved_x) {
             ops::memcpy_d2d_async(v_saved_x + 2ULL * kMaxVerify * C, d_k_raw_,
                             static_cast<size_t>(rows) * KV * sizeof(bf16_t), stream);
@@ -828,6 +967,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                                reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
                                nullptr, nullptr, nullptr, d_v_conv_, rows, KVH, KV, 0, stream);
         }
+#endif
 
         // Rel table + KV write + Attention
         const auto* q_scale = reinterpret_cast<const bf16_t*>(lw.q_l2_clip_scale->ptr);
@@ -904,19 +1044,61 @@ void ModelRunner::enqueue_48_visits(int rows,
 
         // Output projection + attn_sconv (mode 1 -> resid_fp32)
         launch_linear(d_attn_out_, lw.wo_ud, d_proj_out_, nullptr, rows, C, Q, stream);
+        const bf16_t* sconv_base = (pos_in_blk == 0) ? nullptr : d_partial_bf16_;
+#if defined(INK4060_BACKEND_METAL)
+        launch_sconv_batch_save(d_proj_out_, attn_conv_st,
+                                reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr),
+                                nullptr, sconv_base, d_resid_fp32_, nullptr, v_saved_x, rows, 0, C, 1, stream);
+#else
         if (v_saved_x) {
             ops::memcpy_d2d_async(v_saved_x, d_proj_out_,
                             static_cast<size_t>(rows) * C * sizeof(bf16_t), stream);
         }
-        const bf16_t* sconv_base = (pos_in_blk == 0) ? nullptr : d_partial_bf16_;
         launch_sconv_batch(d_proj_out_, attn_conv_st,
                            reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr),
                            nullptr, sconv_base, d_resid_fp32_, nullptr, rows, 0, C, 1, stream);
+#endif
 
         // Pre-MLP Block AttnRes `ar` (blocks[0..blk_idx] + FP32 resid)
         AttnResBlocks mlp_arb{};
         const int mlp_n_blocks = blk_idx + 1;
         for (int b = 0; b < mlp_n_blocks; ++b) mlp_arb.ptr[b] = d_blocks_[b];
+#if defined(INK4060_BACKEND_METAL)
+        if (!vs.uses_controller) {
+            launch_attn_res_ar_norm(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0,
+                                    reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
+                                    reinterpret_cast<const bf16_t*>(lw.mlp_norm->ptr), nullptr, nullptr,
+                                    d_uq_, nullptr, nullptr, 1, rows, C, EPS, stream);
+        } else {
+            launch_attn_res_ar(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0,
+                               reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
+                               d_ar_out_, 1, rows, C, EPS, stream);
+            const int j = vs.physical_layer - cfg_.loop.core_start;
+            const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
+            launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
+                                      d_msg_single_, rows, C, EPS, stream);
+            launch_loop_gate_norm(d_ar_out_, d_msg_single_,
+                                  reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.down->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.forget->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.gain->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.mlp_norm->ptr),
+                                  d_zeta_, d_gated_tmp_, d_uq_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+        }
+
+        // MoE Router + Top-K + Experts
+        if (E <= 128) {
+            launch_router_topk_bf16(d_uq_, reinterpret_cast<const bf16_t*>(lw.moe_gate_w->ptr),
+                                    cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
+                                    d_router_scores_, d_moe_pick_, d_moe_wts_,
+                                    rows, E, C, KTOP, cfg_.route_scale, stream);
+        } else {
+            launch_rowdot_bf16(d_uq_, reinterpret_cast<const bf16_t*>(lw.moe_gate_w->ptr),
+                               nullptr, d_router_scores_, rows, E, C, 1, stream);
+            launch_moe_topk(d_router_scores_,
+                            cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
+                            d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+        }
+#else
         launch_attn_res_ar(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0,
                            reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
                            d_ar_out_, 1, rows, C, EPS, stream);
@@ -942,9 +1124,17 @@ void ModelRunner::enqueue_48_visits(int rows,
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
                         d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+#endif
         if (d_moe_trace_) trace_moe_pick(v, rows, stream);
 
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
+#if defined(INK4060_BACKEND_METAL)
+        const bool fuse_moe_sconv_1 = (rows <= 12);
+        bf16_t* const decode_combine_out = fuse_moe_sconv_1 ? nullptr : d_moe_out_;
+#else
+        constexpr bool fuse_moe_sconv_1 = false;
+        bf16_t* const decode_combine_out = d_moe_out_;
+#endif
         if (rows == 1) {
             if (moe_qt == QuantType::NVFP4) {
                 launch_moe_nvfp4_w13_swiglu_decode(
@@ -958,7 +1148,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                     lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
                     reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
                     reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
-                    d_moe_w2_, d_moe_out_, KTOP, C, M, stream);
+                    d_moe_w2_, decode_combine_out, KTOP, C, M, stream);
             } else if (moe_qt == QuantType::MXFP8) {
                 launch_moe_mxfp8_w13_swiglu_decode(
                     d_uq_, d_moe_pick_,
@@ -967,7 +1157,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                 launch_moe_mxfp8_w2_combine_decode(
                     d_moe_act_, d_moe_pick_, d_moe_wts_,
                     lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
-                    d_moe_w2_, d_moe_out_, KTOP, C, M, stream);
+                    d_moe_w2_, decode_combine_out, KTOP, C, M, stream);
             } else {
                 launch_moe_nf3_w13_swiglu_decode(
                     d_uq_, d_moe_pick_,
@@ -982,7 +1172,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                     reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
                     lw.moe_w2->sub_ptr(2),
                     reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
-                    d_moe_w2_, d_moe_out_, KTOP, C, M, stream);
+                    d_moe_w2_, decode_combine_out, KTOP, C, M, stream);
             }
         } else if (rows <= 12) {
             launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
@@ -1054,7 +1244,9 @@ void ModelRunner::enqueue_48_visits(int rows,
                     reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
                     d_moe_w2_, max_items, C, M, stream);
             }
-            launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
+            if (!fuse_moe_sconv_1) {
+                launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
+            }
         } else {
             launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
                             rows, KTOP, E, 64, stream);
@@ -1101,16 +1293,32 @@ void ModelRunner::enqueue_48_visits(int rows,
         }
 
         // mlp_sconv (mode 2): write directly to blocks[blk_idx+1] when closing a non-final physical block!
+        bf16_t* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
+                                     ? d_blocks_[blk_idx + 1]
+                                     : d_partial_bf16_;
+#if defined(INK4060_BACKEND_METAL)
+        if (fuse_moe_sconv_1) {
+            launch_moe_combine_sconv(
+                d_moe_w2_, d_moe_pick_, d_moe_wts_, mlp_conv_st,
+                reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
+                d_resid_fp32_, mlp_dst, v_saved_x ? (v_saved_x + kMaxVerify * C) : nullptr,
+                rows, KTOP, C, stream);
+        } else {
+            launch_sconv_batch_save(d_moe_out_, mlp_conv_st,
+                                    reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
+                                    nullptr, nullptr, d_resid_fp32_, mlp_dst,
+                                    v_saved_x ? (v_saved_x + kMaxVerify * C) : nullptr,
+                                    rows, 0, C, 2, stream);
+        }
+#else
         if (v_saved_x) {
             ops::memcpy_d2d_async(v_saved_x + kMaxVerify * C, d_moe_out_,
                             static_cast<size_t>(rows) * C * sizeof(bf16_t), stream);
         }
-        bf16_t* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
-                                     ? d_blocks_[blk_idx + 1]
-                                     : d_partial_bf16_;
         launch_sconv_batch(d_moe_out_, mlp_conv_st,
                            reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
                            nullptr, nullptr, d_resid_fp32_, mlp_dst, rows, 0, C, 2, stream);
+#endif
     }
 
     // 2. Final output AttnRes + Norm (+ Tap 48 capture) + Unembed + Softcap + Top-1
@@ -1118,12 +1326,19 @@ void ModelRunner::enqueue_48_visits(int rows,
         AttnResBlocks fin_arb{};
         const int fin_n = std::min(8, max_phys_blocks);
         for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b];
+#if defined(INK4060_BACKEND_METAL)
+        launch_attn_res_ar_norm(fin_arb, fin_n, d_partial_bf16_, 1,
+                                reinterpret_cast<const float*>(t_output_query_->ptr),
+                                reinterpret_cast<const bf16_t*>(t_final_norm_->ptr), nullptr, nullptr,
+                                d_uq_, nullptr, nullptr, 1, rows, C, EPS, stream);
+#else
         launch_attn_res_ar(fin_arb, fin_n, d_partial_bf16_, 1,
                            reinterpret_cast<const float*>(t_output_query_->ptr),
                            d_ar_out_, 1, rows, C, EPS, stream);
         launch_rms_norm_bf16(nullptr, d_ar_out_,
                              reinterpret_cast<const bf16_t*>(t_final_norm_->ptr),
                              d_uq_, rows, C, EPS, stream);
+#endif
         if (collect_taps && d_tap_buf_) {
             launch_dspark_scatter_tap(d_uq_, d_tap_buf_, rows, 3, 4, C, stream);
         }
@@ -1148,12 +1363,19 @@ void ModelRunner::enqueue_48_visits(int rows,
         const int fin_n = std::min(8, max_phys_blocks);
         for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b] + last_off;
         const bf16_t* fin_part = d_partial_bf16_ + last_off;
+#if defined(INK4060_BACKEND_METAL)
+        launch_attn_res_ar_norm(fin_arb, fin_n, fin_part, 1,
+                                reinterpret_cast<const float*>(t_output_query_->ptr),
+                                reinterpret_cast<const bf16_t*>(t_final_norm_->ptr), nullptr, nullptr,
+                                d_uq_, nullptr, nullptr, 1, 1, C, EPS, stream);
+#else
         launch_attn_res_ar(fin_arb, fin_n, fin_part, 1,
                            reinterpret_cast<const float*>(t_output_query_->ptr),
                            d_ar_out_, 1, 1, C, EPS, stream);
         launch_rms_norm_bf16(nullptr, d_ar_out_,
                              reinterpret_cast<const bf16_t*>(t_final_norm_->ptr),
                              d_uq_, 1, C, EPS, stream);
+#endif
         launch_linear(d_uq_, t_unembed_, nullptr, d_logits_, 1, VOCAB, C, stream);
         if (cfg_.final_logit_softcapping > 0.0f) {
             launch_softcap_fp32(d_logits_, VOCAB, cfg_.final_logit_softcapping, stream);
@@ -1963,7 +2185,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         conv_base_s[s] = static_cast<float*>(slots[s]->conv_state_vram);
     }
     const size_t conv_stride = cfg_.conv_state_floats_per_visit();
-    const size_t swa_tok_bytes = static_cast<size_t>(KVH) * ((kv_is_k4v4 & 1) ? 144ULL : 208ULL);
+    const size_t swa_tok_bytes = kv_pool_->layout().bytes_per_token_per_visit();
     // INK4060_HASH_TRACE diagnostic: per-stream hash of a buffer after a step, slot (visit, site, stream).
     // INK4060_HASH_SITES=<bit mask over sites 0..11, bit 12 = final taps> limits the hashed sites (default all).
     static const int hash_mask = [] {
@@ -2039,13 +2261,88 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                   ? nullptr
                                   : reinterpret_cast<const float*>(t_attn_queries_[vs.physical_layer - 1]->ptr);
         const int nq = vs.is_global ? 3 : 1;
-        launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
 
         // Optional loop controllers (attn, k, v) + pre-attention RMSNorms
         const bf16_t* uq_ptr = d_uq_;
         const bf16_t* uk_ptr = d_uk_;
         const bf16_t* uv_ptr = d_uv_;
         const size_t rc = static_cast<size_t>(rows) * C;
+
+#if defined(INK4060_BACKEND_METAL)
+        if (!vs.uses_controller) {
+            if (vs.is_global) {
+                launch_attn_res_ar_norm(
+                    arb, n_blocks, part_ptr, 1, attn_q,
+                    reinterpret_cast<const bf16_t*>(lw.q_input_norm->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.k_input_norm->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.v_input_norm->ptr),
+                    d_uq_, d_uk_, d_uv_, 3, rows, C, EPS, stream);
+            } else {
+                launch_attn_res_ar_norm(
+                    arb, n_blocks, part_ptr, 1, attn_q,
+                    reinterpret_cast<const bf16_t*>(lw.attn_norm->ptr), nullptr, nullptr,
+                    d_uq_, nullptr, nullptr, 1, rows, C, EPS, stream);
+                uk_ptr = d_uq_;
+                uv_ptr = d_uq_;
+            }
+        } else {
+            launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
+            const int j = vs.physical_layer - cfg_.loop.core_start;
+            const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
+            const float* qkv = reinterpret_cast<const float*>(t_cross_pass_kv_q_->ptr);
+            const float* hq_in = d_ar_out_;
+            const float* hk_in = vs.is_global ? (d_ar_out_ + rc) : d_ar_out_;
+            const float* hv_in = vs.is_global ? (d_ar_out_ + 2 * rc) : d_ar_out_;
+
+            const auto* nq_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nk_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
+            const auto* nv_w = reinterpret_cast<const bf16_t*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
+
+            if (3 * rows <= rcfg_.max_prefill_chunk) {
+                launch_loop_ctrl_qkv_norm(
+                    d_msg_bank0_, d_msg_bank1_,
+                    qm + static_cast<size_t>(2 * j) * C,
+                    qkv + static_cast<size_t>(2 * j) * C,
+                    qkv + static_cast<size_t>(2 * j + 1) * C,
+                    hq_in, hk_in, hv_in,
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_attn.down->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_k.down->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_v.down->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_attn.forget->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_k.forget->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_v.forget->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_attn.gain->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_k.gain->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.ctrl_v.gain->ptr),
+                    nq_w, nk_w, nv_w,
+                    d_msg_single_, d_zeta_, d_gated_tmp_,
+                    d_uq_, d_uk_, d_uv_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+            } else {
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate_norm(hq_in, d_msg_single_,
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_attn.down->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_attn.forget->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_attn.gain->ptr),
+                                      nq_w, d_zeta_, d_gated_tmp_, d_uq_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate_norm(hk_in, d_msg_single_,
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_k.down->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_k.forget->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_k.gain->ptr),
+                                      nk_w, d_zeta_, d_gated_tmp_, d_uk_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate_norm(hv_in, d_msg_single_,
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_v.down->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_v.forget->ptr),
+                                      reinterpret_cast<const bf16_t*>(lw.ctrl_v.gain->ptr),
+                                      nv_w, d_zeta_, d_gated_tmp_, d_uv_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+            }
+        }
+#else
+        launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
 
         if (vs.uses_controller) {
             const int j = vs.physical_layer - cfg_.loop.core_start;
@@ -2098,14 +2395,54 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             uk_ptr = d_uq_;
             uv_ptr = d_uq_;
         }
+#endif
 
         mark(MultiProf::kPreAttn);
         // Fused Attention projections across all `rows`
+#if defined(INK4060_BACKEND_METAL)
+        if (rows <= 12 &&
+            lw.wq_du->meta.qtype == QuantType::Q6_G32 &&
+            lw.wr_du->meta.qtype == QuantType::Q6_G32 &&
+            lw.gate_attn->meta.qtype == QuantType::Q6_G32) {
+            auto make_q6 = [](const LoadedTensor* t, bf16_t* out, int n) -> ops::FusedQ6Proj {
+                return ops::FusedQ6Proj{t->sub_ptr(0), t->sub_ptr(1),
+                                        reinterpret_cast<const fp16_t*>(t->sub_ptr(2)), out, n};
+            };
+            if (uk_ptr == uq_ptr && uv_ptr == uq_ptr &&
+                lw.wk_dv->meta.qtype == QuantType::Q6_G32 &&
+                lw.wv_dv->meta.qtype == QuantType::Q6_G32) {
+                ops::FusedQ6Proj projs[5] = {
+                    make_q6(lw.wq_du, d_q_raw_, Q),
+                    make_q6(lw.wk_dv, d_k_raw_, KV),
+                    make_q6(lw.wv_dv, d_v_raw_, KV),
+                    make_q6(lw.wr_du, d_rel_raw_, H * DREL),
+                    make_q6(lw.gate_attn, d_gate_buf_, Q),
+                };
+                launch_gemv_q6_fused_inproj(uq_ptr, projs, 5, rows, C, stream);
+            } else {
+                ops::FusedQ6Proj projs[3] = {
+                    make_q6(lw.wq_du, d_q_raw_, Q),
+                    make_q6(lw.wr_du, d_rel_raw_, H * DREL),
+                    make_q6(lw.gate_attn, d_gate_buf_, Q),
+                };
+                launch_gemv_q6_fused_inproj(uq_ptr, projs, 3, rows, C, stream);
+                launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
+                launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
+            }
+        } else {
+            launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream);
+            launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
+            launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
+            launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
+            launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
+        }
+#else
         launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream);
         launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
         launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
         launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
         launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
+#endif
         launch_rowdot_bf16(uq_ptr, reinterpret_cast<const bf16_t*>(lw.attn_sink_proj->ptr),
                            d_sink_buf_, nullptr, rows, H, C, 0, stream);
 
@@ -2228,26 +2565,39 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                          cfg_.log_scaling_alpha, kv_is_k4v4, stream);
         }
 
-        for (int s = 0; s < num_streams; ++s) {
-            const int ns = counts[s];
-            const int pos0_s = pos0s[s];
-            const size_t roff = static_cast<size_t>(row_offs[s]);
-            const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
-
-            if (!fuse_rel)
-            launch_rel_table_prefill(d_rel_raw_ + roff * H * DREL, rel_scale, rel_proj, pos0_s,
-                                     d_rel_tab_ + roff * H * REXT,
-                                     ns, H, DREL, REXT, vs.is_global ? 1 : 0,
-                                     cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha,
-                                     stream, v_meta_s);
-            mark(MultiProf::kStreamRel);
-
-            if (vs.is_global) {
+        if (!fuse_rel) {
+            for (int s = 0; s < num_streams; ++s) {
+                const int ns = counts[s];
+                const int pos0_s = pos0s[s];
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
+                launch_rel_table_prefill(d_rel_raw_ + roff * H * DREL, rel_scale, rel_proj, pos0_s,
+                                         d_rel_tab_ + roff * H * REXT,
+                                         ns, H, DREL, REXT, vs.is_global ? 1 : 0,
+                                         cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha,
+                                         stream, v_meta_s);
+                mark(MultiProf::kStreamRel);
+            }
+        }
+        if (vs.is_global) {
+            // Split global KV write and global attention into separate loops so Metal concurrent encoding
+            // overlaps all 4..8 streams' global attention + split-K merges across all 20 GPU cores!
+            for (int s = 0; s < num_streams; ++s) {
+                const int ns = counts[s];
+                const int pos0_s = pos0s[s];
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
                 launch_kv_write_paged_k8v4_prefill(d_k_conv_ + roff * KV, d_v_conv_ + roff * KV,
                                                    global_kv_slab, d_block_table_multi_[s],
                                                    pos0_s, ns, vs.global_visit_idx, cfg_.num_global_visits,
                                                    KVH, cfg_.qk_l2_clip_threshold, EPS, stream,
                                                    host_kv_slab, vram_blocks, kv_is_k4v4, v_meta_s);
+            }
+            for (int s = 0; s < num_streams; ++s) {
+                const int ns = counts[s];
+                const int pos0_s = pos0s[s];
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
 #if defined(INK4060_BACKEND_METAL)
                 if (use_verify_meta || (ns <= 8 && (ns == 1 || (pos0_s + ns) >= 256))) {
 #else
@@ -2276,7 +2626,13 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                              cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
                                              host_kv_slab, vram_blocks, kv_is_k4v4, nullptr);
                 }
-            } else {
+            }
+        } else {
+            for (int s = 0; s < num_streams; ++s) {
+                const int ns = counts[s];
+                const int pos0_s = pos0s[s];
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
                 uint8_t* swa_chunk_s = d_swa_chunk_kv_ + roff * swa_tok_bytes;
                 if (!local_attn_fused)
                 launch_attn_k8v4_prefill(d_q_raw_ + roff * Q, q_scale,
@@ -2343,6 +2699,43 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         AttnResBlocks mlp_arb{};
         const int mlp_n_blocks = blk_idx + 1;
         for (int b = 0; b < mlp_n_blocks; ++b) mlp_arb.ptr[b] = d_blocks_[b];
+#if defined(INK4060_BACKEND_METAL)
+        if (!vs.uses_controller) {
+            launch_attn_res_ar_norm(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0,
+                                    reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
+                                    reinterpret_cast<const bf16_t*>(lw.mlp_norm->ptr), nullptr, nullptr,
+                                    d_uq_, nullptr, nullptr, 1, rows, C, EPS, stream);
+        } else {
+            launch_attn_res_ar(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0,
+                               reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
+                               d_ar_out_, 1, rows, C, EPS, stream);
+            const int j = vs.physical_layer - cfg_.loop.core_start;
+            const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
+            launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
+                                      d_msg_single_, rows, C, EPS, stream);
+            launch_loop_gate_norm(d_ar_out_, d_msg_single_,
+                                  reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.down->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.forget->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.ctrl_mlp.gain->ptr),
+                                  reinterpret_cast<const bf16_t*>(lw.mlp_norm->ptr),
+                                  d_zeta_, d_gated_tmp_, d_uq_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+        }
+
+        mark(MultiProf::kPreMlp);
+        // Fused MoE Router + Top-K + Experts across all `rows` (pools expert weights across all active streams!)
+        if (E <= 128) {
+            launch_router_topk_bf16(d_uq_, reinterpret_cast<const bf16_t*>(lw.moe_gate_w->ptr),
+                                    cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
+                                    d_router_scores_, d_moe_pick_, d_moe_wts_,
+                                    rows, E, C, KTOP, cfg_.route_scale, stream);
+        } else {
+            launch_rowdot_bf16(d_uq_, reinterpret_cast<const bf16_t*>(lw.moe_gate_w->ptr),
+                               nullptr, d_router_scores_, rows, E, C, 1, stream);
+            launch_moe_topk(d_router_scores_,
+                            cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
+                            d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+        }
+#else
         launch_attn_res_ar(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0,
                            reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
                            d_ar_out_, 1, rows, C, EPS, stream);
@@ -2369,6 +2762,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
                         d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+#endif
         if (d_moe_trace_) trace_moe_pick(v, rows, stream);
         mark(MultiProf::kRouter);
 
@@ -2527,14 +2921,33 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             mprof_->note_items(nf3 ? 1 : 0, d_moe_item_count_, stream);
             mark(nf3 ? MultiProf::kMoeNf3 : MultiProf::kMoe);
         }
-        launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
-
-        mark(MultiProf::kCombine);
-        hrows(v, 6, d_moe_out_, static_cast<size_t>(C) * 2);
         // mlp_sconv (mode 2) split per stream 0..num_streams-1
         bf16_t* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
                                      ? d_blocks_[blk_idx + 1]
                                      : d_partial_bf16_;
+#if defined(INK4060_BACKEND_METAL)
+        if (fuse_mlp && rows <= 16 && !d_hash_) {
+            ops::MoeCombineSconvMultiArgs ma{};
+            for (int s = 0; s < num_streams; ++s) {
+                ma.row_offs[s] = row_offs[s];
+                ma.counts[s] = counts[s];
+                ma.state[s] = conv_base_s[s] + static_cast<size_t>(v) * conv_stride + 3 * C;
+                ma.save[s] = (save_rewind && s < 4 && d_verify_sconv_x_multi_[s])
+                                 ? (d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV) +
+                                    kMaxVerifyPerSeq * C)
+                                 : nullptr;
+            }
+            launch_moe_combine_sconv_multi(
+                d_moe_w2_, d_moe_pick_, d_moe_wts_,
+                reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
+                d_resid_fp32_, mlp_dst, ma, num_streams, KTOP, C, stream);
+            mark(MultiProf::kCombine);
+        } else {
+#endif
+        launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
+
+        mark(MultiProf::kCombine);
+        hrows(v, 6, d_moe_out_, static_cast<size_t>(C) * 2);
         if (fuse_mlp) {
             SconvMultiArgs ma{};
             for (int s = 0; s < num_streams; ++s) {
@@ -2566,6 +2979,9 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                nullptr, nullptr, d_resid_fp32_ + roff * C,
                                mlp_dst + roff * C, ns, 0, C, 2, stream);
         }
+#if defined(INK4060_BACKEND_METAL)
+        }
+#endif
         hrows(v, 7, mlp_dst, static_cast<size_t>(C) * 2);
         if (d_hash_ && num_streams <= 4) {
             const void* cp[4] = {};
@@ -2579,12 +2995,19 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     AttnResBlocks fin_arb{};
     const int fin_n = std::min(8, max_phys_blocks);
     for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b];
+#if defined(INK4060_BACKEND_METAL)
+    launch_attn_res_ar_norm(fin_arb, fin_n, d_partial_bf16_, 1,
+                            reinterpret_cast<const float*>(t_output_query_->ptr),
+                            reinterpret_cast<const bf16_t*>(t_final_norm_->ptr), nullptr, nullptr,
+                            d_uq_, nullptr, nullptr, 1, rows, C, EPS, stream);
+#else
     launch_attn_res_ar(fin_arb, fin_n, d_partial_bf16_, 1,
                        reinterpret_cast<const float*>(t_output_query_->ptr),
                        d_ar_out_, 1, rows, C, EPS, stream);
     launch_rms_norm_bf16(nullptr, d_ar_out_,
                          reinterpret_cast<const bf16_t*>(t_final_norm_->ptr),
                          d_uq_, rows, C, EPS, stream);
+#endif
     if (collect_taps && d_tap_buf_) {
         launch_dspark_scatter_tap(d_uq_, d_tap_buf_, rows, 3, 4, C, stream);
         hrows(num_visits, 0, d_tap_buf_, 4ULL * C * 2);
@@ -2764,8 +3187,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
             if (start_mask & (1 << 13)) {
                 // Persistent per-slot state at round start (written by earlier rounds, rewinds and restores).
                 HashJob4 jc{}, jr{};
-                const size_t ring_bytes = static_cast<size_t>(cfg_.num_local_visits) * cfg_.sliding_window_size *
-                                          cfg_.num_key_value_heads * ((kv_is_k4v4 & 1) ? 144ULL : 208ULL);
+                const size_t ring_bytes = kv_pool_->layout().local_ring_full_bytes();
                 for (int s = 0; s < num_streams; ++s) {
                     jc.p[s] = slots[s]->conv_state_vram;
                     jc.bytes[s] = cfg_.conv_state_bytes_total();

@@ -30,19 +30,26 @@ struct KvLayout {
     size_t conv_state_bytes = 0;
     bool k4v4 = false;          // local SWA rings format (and global paged KV unless global_k3v3)
     bool global_k3v3 = false;   // global paged KV: Hadamard-rotated K/V 3-bit codes + E4M3 group-32 scales (104 B/head/tok)
+    bool local_bf16 = false;    // Metal M4 Pro: uncompressed BF16 local SWA rings (512 B/head/tok, decoupled from global KV)
 
-    // Format code passed to the KV kernels: bit 0 = k4v4 (local), bit 1 = global k3v3.
-    int kernel_code() const { return (k4v4 ? 1 : 0) | (global_k3v3 ? 2 : 0); }
+    // Format code passed to the KV kernels: bit 0 = k4v4, bit 1 = global k3v3, bit 2 = local BF16 SWA.
+    int kernel_code() const { return (k4v4 ? 1 : 0) | (global_k3v3 ? 2 : 0) | (local_bf16 ? 4 : 0); }
     const char* label() const {
+        if (local_bf16) {
+            if (global_k3v3) return "bf16swa+g3";
+            return k4v4 ? "bf16swa+k4v4" : "bf16swa+k8v4";
+        }
         if (global_k3v3) return k4v4 ? "k4v4-g3" : "k8v4-g3";
         return k4v4 ? "k4v4" : "k8v4";
     }
 
     size_t bytes_per_head_per_token() const {
+        if (local_bf16) return static_cast<size_t>(head_dim) * 4ULL;  // [K: head_dim bf16][V: head_dim bf16] = 512 B
         return k4v4 ? 144ULL : 208ULL;
     }
 
     size_t bytes_per_token_per_visit() const {
+        if (local_bf16) return static_cast<size_t>(kv_heads) * bytes_per_head_per_token();
         const size_t elems = static_cast<size_t>(kv_heads) * static_cast<size_t>(head_dim);
         const size_t groups = elems / kKvScaleGroup;
         const size_t k_bytes = (k4v4 ? (elems / 2) : elems) + groups * sizeof(uint16_t);
@@ -50,10 +57,15 @@ struct KvLayout {
         return k_bytes + v_bytes;
     }
 
-    // Global paged KV bytes per token per visit: k3v3 = per head K lo2 32 + K hi1 16 + V lo2 32 + V hi1 16
-    // + 4 K and 4 V E4M3 scales = 104 B.
+    // Global paged KV bytes per token per visit (decoupled from local_bf16):
+    // k3v3 = per head K lo2 32 + K hi1 16 + V lo2 32 + V hi1 16 + 4 K and 4 V E4M3 scales = 104 B.
     size_t global_bytes_per_token_per_visit() const {
-        return global_k3v3 ? static_cast<size_t>(kv_heads) * 104ULL : bytes_per_token_per_visit();
+        if (global_k3v3) return static_cast<size_t>(kv_heads) * 104ULL;
+        const size_t elems = static_cast<size_t>(kv_heads) * static_cast<size_t>(head_dim);
+        const size_t groups = elems / kKvScaleGroup;
+        const size_t k_bytes = (k4v4 ? (elems / 2) : elems) + groups * sizeof(uint16_t);
+        const size_t v_bytes = (elems / 2) + groups * sizeof(uint16_t);
+        return k_bytes + v_bytes;
     }
 
     size_t global_block_bytes() const {
@@ -69,7 +81,10 @@ struct KvLayout {
         return local_ring_bytes_for_len(sliding_window);
     }
 
-    static KvLayout from_config(const InklingConfig& cfg, bool use_k4v4 = false, bool global_k3v3 = false) {
+    static KvLayout from_config(const InklingConfig& cfg,
+                                bool use_k4v4 = false,
+                                bool global_k3v3 = false,
+                                bool use_local_bf16 = false) {
         KvLayout l;
         l.num_global_visits = cfg.num_global_visits;
         l.num_local_visits = cfg.num_local_visits;
@@ -80,6 +95,7 @@ struct KvLayout {
         l.conv_state_bytes = cfg.conv_state_bytes_total();
         l.k4v4 = use_k4v4;
         l.global_k3v3 = global_k3v3;
+        l.local_bf16 = use_local_bf16;
         return l;
     }
 };

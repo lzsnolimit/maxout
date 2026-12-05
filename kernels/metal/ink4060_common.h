@@ -160,9 +160,10 @@ inline void softmax2_f(float l0, float l1, threadgroup float* w) {
 }
 
 // =============================================================================
-// KV Cache Helpers: k8v4 / k4v4 / Global Rotated k3v3 (k4v4-g3)
+// KV Cache Helpers: k8v4 / k4v4 / Global Rotated k3v3 (k4v4-g3) / Local BF16 (bit 2 = 4)
 // =============================================================================
 inline ulong kv_tok_bytes(int code, bool is_global, int kv_heads) {
+    if (!is_global && ((code & 4) != 0)) return ulong(kv_heads) * 512ul;
     if (is_global && ((code & 2) != 0)) return ulong(kv_heads) * 104ul;
     return ulong(kv_heads) * (((code & 1) != 0) ? 144ul : 208ul);
 }
@@ -278,6 +279,22 @@ inline void write_k3v3_token_head(
     v_amax = fmax(v_amax, simd_shuffle_xor(v_amax, 1));
     quant3_store(vv[0], vv[1], vv[2], vv[3], v_amax,
                  tok_ptr + H * 48 + h * 32, tok_ptr + H * 80 + h * 16, tok_ptr + H * 100 + h * 4, lane);
+}
+
+inline void write_bf16_token_head(
+    device const bfloat* k_raw_row,
+    device const bfloat* v_raw_row,
+    device uchar* tok_ptr,
+    int h, int kv_heads, float qk_clip, float eps, int lane) {
+    const float4 kv4 = float4(*(reinterpret_cast<device const bfloat4*>(k_raw_row + h * 128 + lane * 4)));
+    const float k_norm = sqrt(warp_sum(dot(kv4, kv4)));
+    const float k_fac = fmin(qk_clip / (k_norm + 1e-6f), 1.0f);
+    device bfloat* tok_bf = reinterpret_cast<device bfloat*>(tok_ptr);
+    *(reinterpret_cast<device bfloat4*>(tok_bf + h * 128 + lane * 4)) = bfloat4(kv4 * k_fac);
+
+    const float4 vv4 = float4(*(reinterpret_cast<device const bfloat4*>(v_raw_row + h * 128 + lane * 4)));
+    const float v_r = rsqrt(warp_sum(dot(vv4, vv4)) * (1.0f / 128.0f) + eps);
+    *(reinterpret_cast<device bfloat4*>(tok_bf + kv_heads * 128 + h * 128 + lane * 4)) = bfloat4(vv4 * v_r);
 }
 
 inline void write_k8v4_token_head(
@@ -433,7 +450,13 @@ inline void dequant_kv_any(
     bool is_global, bool rot_domain,
     thread float& k0, thread float& k1, thread float& k2, thread float& k3,
     thread float& v0, thread float& v1, thread float& v2, thread float& v3) {
-    if (is_global && ((code & 2) != 0)) {
+    if (!is_global && ((code & 4) != 0)) {
+        device const bfloat* tok_bf = reinterpret_cast<device const bfloat*>(tok_ptr);
+        const float4 kv4 = float4(*(reinterpret_cast<device const bfloat4*>(tok_bf + kvh * 128 + lane * 4)));
+        const float4 vv4 = float4(*(reinterpret_cast<device const bfloat4*>(tok_bf + kv_heads * 128 + kvh * 128 + lane * 4)));
+        k0 = kv4.x; k1 = kv4.y; k2 = kv4.z; k3 = kv4.w;
+        v0 = vv4.x; v1 = vv4.y; v2 = vv4.z; v3 = vv4.w;
+    } else if (is_global && ((code & 2) != 0)) {
         dequant_k3v3_lane(tok_ptr, kvh, lane, g_idx, kv_heads, rot_domain, k0, k1, k2, k3, v0, v1, v2, v3);
     } else {
         dequant_kv4_lane(tok_ptr, kvh, lane, g_idx, kv_heads, code, k0, k1, k2, k3, v0, v1, v2, v3);

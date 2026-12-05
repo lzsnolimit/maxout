@@ -920,6 +920,155 @@ void launch_vision_gelu_bf16(
     int64_t count,
     DeviceStreamHandle stream);
 
+#if defined(INK4060_BACKEND_METAL)
+// =============================================================================
+// Pass 11 Metal Fused Ops (zero CUDA impact, strict IEEE-754 parity)
+// =============================================================================
+struct FusedQ6Proj {
+    const uint8_t* lo4 = nullptr;
+    const uint8_t* hi2 = nullptr;
+    const fp16_t* scales = nullptr;
+    bf16_t* out_bf16 = nullptr;
+    int N = 0;
+};
+
+// 1. Fused AttnRes + RMSNorm -> BF16 (nq = 1 or 3; supports query == nullptr for layer 0)
+void launch_attn_res_ar_norm(
+    const AttnResBlocks& blocks,
+    int n_blocks,
+    const void* partial,
+    int partial_is_bf16,
+    const float* query,
+    const bf16_t* norm_w0,
+    const bf16_t* norm_w1,
+    const bf16_t* norm_w2,
+    bf16_t* out0_bf16,
+    bf16_t* out1_bf16,
+    bf16_t* out2_bf16,
+    int nq,
+    int rows,
+    int C,
+    float eps,
+    DeviceStreamHandle stream);
+
+// 2a. Fused Loop Gate + RMSNorm -> BF16 (single role, e.g. ctrl_mlp; gated_tmp_fp32 used on wide-grid path)
+void launch_loop_gate_norm(
+    const float* h_fp32,
+    const float* m_fp32,
+    const bf16_t* down_bf16,
+    const bf16_t* forget_bf16,
+    const bf16_t* gain_bf16,
+    const bf16_t* norm_w_bf16,
+    bf16_t* zeta_bf16,
+    float* gated_tmp_fp32,
+    bf16_t* out_bf16,
+    int rows,
+    int C,
+    int rank,
+    float eps,
+    DeviceStreamHandle stream,
+    bf16_t* norm_concat_2c_scratch = nullptr);
+
+// 2b. 3-Role Batched Loop Controllers (Q/K/V messages + down + up + norm in 4 dispatches vs 12!)
+// msg_3rc_scratch needs >= 3*rows*C floats, gated_3rc_scratch needs >= 3*rows*C floats,
+// zeta_3rr_scratch needs >= 3*rows*rank bf16_t (all fit in existing scratch when 3*rows <= max_rows).
+void launch_loop_ctrl_qkv_norm(
+    const bf16_t* bank0,
+    const bf16_t* bank1,
+    const float* q0, const float* q1, const float* q2,
+    const float* h0, const float* h1, const float* h2,
+    const bf16_t* down0, const bf16_t* down1, const bf16_t* down2,
+    const bf16_t* forget0, const bf16_t* forget1, const bf16_t* forget2,
+    const bf16_t* gain0, const bf16_t* gain1, const bf16_t* gain2,
+    const bf16_t* norm_w0, const bf16_t* norm_w1, const bf16_t* norm_w2,
+    float* msg_3rc_scratch,
+    bf16_t* zeta_3rr_scratch,
+    float* gated_3rc_scratch,
+    bf16_t* out0_bf16, bf16_t* out1_bf16, bf16_t* out2_bf16,
+    int rows,
+    int C,
+    int rank,
+    float eps,
+    DeviceStreamHandle stream,
+    bf16_t* norm_concat_2c_scratch = nullptr);
+
+// 3a. Fused MoE Combine (ascending-expert-ID order) + MLP ShortConv (mode 2) + optional save (1 stream, rows <= 16)
+void launch_moe_combine_sconv(
+    const bf16_t* scratch_w2,
+    const int32_t* pick,
+    const float* wts,
+    float* state,
+    const bf16_t* w,
+    const float* resid,
+    bf16_t* out,
+    bf16_t* save,
+    int rows,
+    int top_k,
+    int C,
+    DeviceStreamHandle stream);
+
+// 3b. Fused MoE Combine + MLP ShortConv (mode 2) + optional save across 1..8 streams in ONE dispatch!
+struct MoeCombineSconvMultiArgs {
+    int row_offs[kMaxMultiStreams] = {};
+    int counts[kMaxMultiStreams] = {};
+    float* state[kMaxMultiStreams] = {};
+    bf16_t* save[kMaxMultiStreams] = {};  // streams 0..3
+};
+
+void launch_moe_combine_sconv_multi(
+    const bf16_t* scratch_w2,
+    const int32_t* pick,
+    const float* wts,
+    const bf16_t* w,
+    const float* resid,
+    bf16_t* out,
+    const MoeCombineSconvMultiArgs& a,
+    int num_streams,
+    int top_k,
+    int C,
+    DeviceStreamHandle stream);
+
+// 4. Fused Router BF16 + Sigmoid + Bias + Top-K (E <= 128; automatically picks fastest Metal path per rows)
+void launch_router_topk_bf16(
+    const bf16_t* x,
+    const bf16_t* W,
+    const float* bias,
+    float* scores_scratch,
+    int32_t* pick,
+    float* wts,
+    int rows,
+    int E,
+    int C,
+    int K,
+    float route_scale,
+    DeviceStreamHandle stream);
+
+// 5. Multi-Pointer Zero-Repack Fused Q6 in_proj (2..5 projections sharing x in ONE dispatch for rows <= 12!)
+void launch_gemv_q6_fused_inproj(
+    const bf16_t* x,
+    const FusedQ6Proj* projs,
+    int num_projs,
+    int rows,
+    int K,
+    DeviceStreamHandle stream);
+
+// 6. Single-stream ShortConv with fused pre-conv save (eliminates 192 serial memcpy_d2d_async on 1-way verify!)
+void launch_sconv_batch_save(
+    const bf16_t* x,
+    float* state,
+    const bf16_t* w,
+    const float* dyn_taps,
+    const bf16_t* base,
+    float* resid,
+    bf16_t* out,
+    bf16_t* save,
+    int rows,
+    int heads,
+    int C,
+    int mode,
+    DeviceStreamHandle stream);
+#endif
+
 }  // namespace ops
 
 // Re-export key constants into ink4060 namespace for source compatibility.

@@ -92,8 +92,14 @@ public:
         size_t ml_bytes = 0;
         explicit operator bool() const { return o_buf != nil && ml_buf != nil; }
     };
-    // Private 4-slot split-K scratch for concurrent multi-stream SWA (rows<=8, heads<=16, splits<=16).
+    // Private 8-slot split-K scratch for concurrent multi-stream SWA / Global / DSpark (rows<=8, heads<=16, splits<=16).
     SwaSplitSlot swa_split_slot(int slot);
+    int next_split_slot() {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu_);
+        const int s = split_slot_rr_ & 7;
+        split_slot_rr_ = (split_slot_rr_ + 1) & 7;
+        return s;
+    }
 
     // Ends the active encoder (if any) and commits the active command buffer without blocking.
     void commit_active();
@@ -128,11 +134,17 @@ private:
 
     id<MTLComputeCommandEncoder> ensure_encoder_locked();
     void barrier_for_serial_locked(id<MTLComputeCommandEncoder> enc);
+    void prepare_concurrent_locked(id<MTLComputeCommandEncoder> enc,
+                                   const MetalMemRange* reads, int n_reads,
+                                   const MetalMemRange* writes, int n_writes);
     void reset_hazard_state_locked();
     void drain_pending_d2h_after_sync_locked();
-    void dispatch_copy_kernel_locked(id<MTLComputePipelineState> pso, MetalSlabRef dst, MetalSlabRef src, size_t bytes);
-    void dispatch_copy_inline_kernel_locked(id<MTLComputePipelineState> pso, MetalSlabRef dst, const void* src, size_t bytes);
-    void dispatch_memset_kernel_locked(id<MTLComputePipelineState> pso, MetalSlabRef dst, uint8_t value, size_t bytes);
+    void dispatch_copy_kernel_locked(id<MTLComputePipelineState> pso, MetalSlabRef dst, MetalSlabRef src,
+                                     const void* dst_ptr, const void* src_ptr, size_t bytes);
+    void dispatch_copy_inline_kernel_locked(id<MTLComputePipelineState> pso, MetalSlabRef dst,
+                                            const void* dst_ptr, const void* src, size_t bytes);
+    void dispatch_memset_kernel_locked(id<MTLComputePipelineState> pso, MetalSlabRef dst,
+                                       const void* dst_ptr, uint8_t value, size_t bytes);
 
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> queue_ = nil;
@@ -157,6 +169,7 @@ private:
     bool serial_mode_ = false;
     bool pending_serial_barrier_ = false;
     bool has_dispatches_in_enc_ = false;
+    int split_slot_rr_ = 0;
     struct HazardState;
     std::unique_ptr<HazardState> hazards_;
 
@@ -190,6 +203,33 @@ public:
     bool query_memory(size_t& free_bytes, size_t& total_bytes) const;
     std::string device_name() const;
     const std::string& init_error() const { return init_error_; }
+
+    // Pass 12: Apple9-native lossless Q6 -> contiguous Q8 repack cache (invalidated on free_shared).
+    struct Q6RepackKey {
+        uintptr_t ptrs[5] = {};
+        int Ns[5] = {};
+        int num_projs = 0;
+        int K = 0;
+        bool operator==(const Q6RepackKey& o) const {
+            if (num_projs != o.num_projs || K != o.K) return false;
+            for (int i = 0; i < num_projs; ++i) {
+                if (ptrs[i] != o.ptrs[i] || Ns[i] != o.Ns[i]) return false;
+            }
+            return true;
+        }
+    };
+    struct Q6RepackSlab {
+        id<MTLBuffer> codes_buf = nil;
+        id<MTLBuffer> scales_buf = nil;
+        const void* codes_ptr = nullptr;
+        const void* scales_ptr = nullptr;
+        size_t codes_bytes = 0;
+        size_t scales_bytes = 0;
+        bool newly_created = false;
+        explicit operator bool() const { return codes_buf != nil && scales_buf != nil; }
+    };
+    Q6RepackSlab get_or_alloc_q6_repack(const Q6RepackKey& key, int total_N, int K);
+    void clear_q6_repack_cache();
 
 private:
     MetalRegistry();

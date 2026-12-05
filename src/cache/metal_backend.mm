@@ -155,8 +155,8 @@ MetalStreamContext::SwaSplitSlot MetalStreamContext::swa_split_slot(int slot) {
     SwaSplitSlot res{};
     constexpr int kMaxSwaSplitSlots = 8;
     if (!device_ || slot < 0 || slot >= kMaxSwaSplitSlots) return res;
-    constexpr size_t kSlotOBytes = 8ULL * 16ULL * 16ULL * 128ULL * sizeof(float);  // 1 MiB/slot
-    constexpr size_t kSlotMlBytes = 8ULL * 16ULL * 16ULL * 2ULL * sizeof(float);   // 16 KiB/slot
+    constexpr size_t kSlotOBytes = 8ULL * 32ULL * 16ULL * 128ULL * sizeof(float);  // 2 MiB/slot (up to 32 heads)
+    constexpr size_t kSlotMlBytes = 8ULL * 32ULL * 16ULL * 2ULL * sizeof(float);   // 32 KiB/slot
     std::lock_guard<std::recursive_mutex> lk(stream_mu_);
     if (!swa_split_o_buf_ || !swa_split_ml_buf_) {
         @autoreleasepool {
@@ -322,6 +322,53 @@ MetalStreamContext::ScopedEncoder MetalStreamContext::acquire_encoder() {
     return se;
 }
 
+void MetalStreamContext::prepare_concurrent_locked(
+    id<MTLComputeCommandEncoder> enc,
+    const MetalMemRange* reads, int n_reads,
+    const MetalMemRange* writes, int n_writes) {
+    if (!enc) return;
+    if (serial_mode_ || !hazards_) {
+        barrier_for_serial_locked(enc);
+        return;
+    }
+    auto overlaps = [](const MetalMemRange& a, const MetalMemRange& b) {
+        return a.lo < b.hi && b.lo < a.hi;
+    };
+    bool need_barrier = pending_serial_barrier_ ||
+                        hazards_->dirty_reads.size() >= 64 ||
+                        hazards_->dirty_writes.size() >= 32;
+    if (!need_barrier && has_dispatches_in_enc_) {
+        for (int i = 0; i < n_reads && !need_barrier; ++i) {
+            if (reads[i].lo >= reads[i].hi) continue;
+            for (const auto& w : hazards_->dirty_writes) {
+                if (overlaps(reads[i], w)) { need_barrier = true; break; }
+            }
+        }
+        for (int i = 0; i < n_writes && !need_barrier; ++i) {
+            if (writes[i].lo >= writes[i].hi) continue;
+            for (const auto& w : hazards_->dirty_writes) {
+                if (overlaps(writes[i], w)) { need_barrier = true; break; }
+            }
+            for (const auto& r : hazards_->dirty_reads) {
+                if (overlaps(writes[i], r)) { need_barrier = true; break; }
+            }
+        }
+    }
+    if (need_barrier && has_dispatches_in_enc_) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        hazards_->dirty_reads.clear();
+        hazards_->dirty_writes.clear();
+        pending_serial_barrier_ = false;
+    }
+    for (int i = 0; i < n_reads; ++i) {
+        if (reads[i].lo < reads[i].hi) hazards_->dirty_reads.push_back(reads[i]);
+    }
+    for (int i = 0; i < n_writes; ++i) {
+        if (writes[i].lo < writes[i].hi) hazards_->dirty_writes.push_back(writes[i]);
+    }
+    has_dispatches_in_enc_ = true;
+}
+
 MetalStreamContext::ScopedEncoder MetalStreamContext::acquire_encoder_concurrent(
     const MetalMemRange* reads, int n_reads,
     const MetalMemRange* writes, int n_writes) {
@@ -339,44 +386,7 @@ MetalStreamContext::ScopedEncoder MetalStreamContext::acquire_encoder_concurrent
         ++enc_count_in_step_;
     }
     se.enc = ensure_encoder_locked();
-    if (se.enc && hazards_) {
-        auto overlaps = [](const MetalMemRange& a, const MetalMemRange& b) {
-            return a.lo < b.hi && b.lo < a.hi;
-        };
-        bool need_barrier = pending_serial_barrier_ ||
-                            hazards_->dirty_reads.size() >= 64 ||
-                            hazards_->dirty_writes.size() >= 32;
-        if (!need_barrier && has_dispatches_in_enc_) {
-            for (int i = 0; i < n_reads && !need_barrier; ++i) {
-                if (reads[i].lo >= reads[i].hi) continue;
-                for (const auto& w : hazards_->dirty_writes) {
-                    if (overlaps(reads[i], w)) { need_barrier = true; break; }
-                }
-            }
-            for (int i = 0; i < n_writes && !need_barrier; ++i) {
-                if (writes[i].lo >= writes[i].hi) continue;
-                for (const auto& w : hazards_->dirty_writes) {
-                    if (overlaps(writes[i], w)) { need_barrier = true; break; }
-                }
-                for (const auto& r : hazards_->dirty_reads) {
-                    if (overlaps(writes[i], r)) { need_barrier = true; break; }
-                }
-            }
-        }
-        if (need_barrier && has_dispatches_in_enc_) {
-            [se.enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            hazards_->dirty_reads.clear();
-            hazards_->dirty_writes.clear();
-            pending_serial_barrier_ = false;
-        }
-        for (int i = 0; i < n_reads; ++i) {
-            if (reads[i].lo < reads[i].hi) hazards_->dirty_reads.push_back(reads[i]);
-        }
-        for (int i = 0; i < n_writes; ++i) {
-            if (writes[i].lo < writes[i].hi) hazards_->dirty_writes.push_back(writes[i]);
-        }
-        has_dispatches_in_enc_ = true;
-    }
+    prepare_concurrent_locked(se.enc, reads, n_reads, writes, n_writes);
     if (__builtin_expect(prof_step_target_ >= 0 && sync_count_ == prof_step_target_ && se.enc != nil, 0)) {
         se.owner = this;
         se.prof_name = last_pipe_name_ ? last_pipe_name_ : "unknown";
@@ -489,12 +499,15 @@ id<MTLCommandBuffer> MetalStreamContext::commit_and_get_marker() {
 }
 
 void MetalStreamContext::dispatch_copy_kernel_locked(
-    id<MTLComputePipelineState> pso, MetalSlabRef dst, MetalSlabRef src, size_t bytes) {
+    id<MTLComputePipelineState> pso, MetalSlabRef dst, MetalSlabRef src,
+    const void* dst_ptr, const void* src_ptr, size_t bytes) {
     if (bytes == 0 || !pso) return;
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = ensure_encoder_locked();
         if (!enc) return;
-        barrier_for_serial_locked(enc);
+        const MetalMemRange reads[1] = {MetalMemRange::make(src_ptr, bytes)};
+        const MetalMemRange writes[1] = {MetalMemRange::make(dst_ptr, bytes)};
+        prepare_concurrent_locked(enc, reads, 1, writes, 1);
 
         const uint64_t n_bytes = static_cast<uint64_t>(bytes);
         [enc setComputePipelineState:pso];
@@ -510,12 +523,14 @@ void MetalStreamContext::dispatch_copy_kernel_locked(
 }
 
 void MetalStreamContext::dispatch_copy_inline_kernel_locked(
-    id<MTLComputePipelineState> pso, MetalSlabRef dst, const void* src, size_t bytes) {
+    id<MTLComputePipelineState> pso, MetalSlabRef dst,
+    const void* dst_ptr, const void* src, size_t bytes) {
     if (bytes == 0 || bytes > 4096 || !pso) return;
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = ensure_encoder_locked();
         if (!enc) return;
-        barrier_for_serial_locked(enc);
+        const MetalMemRange writes[1] = {MetalMemRange::make(dst_ptr, bytes)};
+        prepare_concurrent_locked(enc, nullptr, 0, writes, 1);
 
         const uint64_t n_bytes = static_cast<uint64_t>(bytes);
         [enc setComputePipelineState:pso];
@@ -531,12 +546,14 @@ void MetalStreamContext::dispatch_copy_inline_kernel_locked(
 }
 
 void MetalStreamContext::dispatch_memset_kernel_locked(
-    id<MTLComputePipelineState> pso, MetalSlabRef dst, uint8_t value, size_t bytes) {
+    id<MTLComputePipelineState> pso, MetalSlabRef dst,
+    const void* dst_ptr, uint8_t value, size_t bytes) {
     if (bytes == 0 || !pso) return;
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = ensure_encoder_locked();
         if (!enc) return;
-        barrier_for_serial_locked(enc);
+        const MetalMemRange writes[1] = {MetalMemRange::make(dst_ptr, bytes)};
+        prepare_concurrent_locked(enc, nullptr, 0, writes, 1);
 
         struct MemsetArgs {
             uint64_t n_bytes;
@@ -563,7 +580,7 @@ bool MetalStreamContext::copy_d2d_async(void* dst, const void* src, size_t bytes
     id<MTLComputePipelineState> pso = both_metal ? pipeline("metal_copy_bytes_kernel") : nil;
     std::lock_guard<std::recursive_mutex> lk(stream_mu_);
     if (both_metal && pso) {
-        dispatch_copy_kernel_locked(pso, dref, sref, bytes);
+        dispatch_copy_kernel_locked(pso, dref, sref, dst, src, bytes);
         return true;
     }
     if (!sync(err)) return false;
@@ -582,11 +599,11 @@ bool MetalStreamContext::copy_h2d_async(void* dst, const void* src, size_t bytes
     std::lock_guard<std::recursive_mutex> lk(stream_mu_);
     if (dst_metal && pso) {
         if (src_metal) {
-            dispatch_copy_kernel_locked(pso, dref, sref, bytes);
+            dispatch_copy_kernel_locked(pso, dref, sref, dst, src, bytes);
             return true;
         }
         if (bytes <= 4096) {
-            dispatch_copy_inline_kernel_locked(pso, dref, src, bytes);
+            dispatch_copy_inline_kernel_locked(pso, dref, dst, src, bytes);
             return true;
         }
     }
@@ -604,7 +621,7 @@ bool MetalStreamContext::copy_d2h_async(void* dst, const void* src, size_t bytes
     id<MTLComputePipelineState> pso = both_metal ? pipeline("metal_copy_bytes_kernel") : nil;
     std::lock_guard<std::recursive_mutex> lk(stream_mu_);
     if (active_enc_ && both_metal && pso) {
-        dispatch_copy_kernel_locked(pso, dref, sref, bytes);
+        dispatch_copy_kernel_locked(pso, dref, sref, dst, src, bytes);
         return true;
     }
     // Defer unified-memory memcpy until sync() (zero extra command buffer or encoder break).
@@ -621,7 +638,7 @@ bool MetalStreamContext::memset_async(void* dst, int value, size_t bytes, std::s
     id<MTLComputePipelineState> pso = dst_metal ? pipeline("metal_memset_bytes_kernel") : nil;
     std::lock_guard<std::recursive_mutex> lk(stream_mu_);
     if (dst_metal && pso) {
-        dispatch_memset_kernel_locked(pso, dref, static_cast<uint8_t>(value & 0xff), bytes);
+        dispatch_memset_kernel_locked(pso, dref, dst, static_cast<uint8_t>(value & 0xff), bytes);
         return true;
     }
     if (!sync(err)) return false;
@@ -638,9 +655,21 @@ struct MetalRegistry::Impl {
         uintptr_t end = 0;
         __unsafe_unretained id<MTLBuffer> buf = nil;
     };
+    struct Q6KeyHash {
+        size_t operator()(const Q6RepackKey& k) const noexcept {
+            size_t h = static_cast<size_t>(k.num_projs) * 0x9e3779b97f4a7c15ULL ^ static_cast<size_t>(k.K);
+            for (int i = 0; i < k.num_projs; ++i) {
+                h ^= (static_cast<size_t>(k.ptrs[i]) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+                h ^= static_cast<size_t>(k.Ns[i]) * 2654435761ULL;
+            }
+            return h;
+        }
+    };
     mutable std::shared_mutex mu;
     std::vector<Entry> sorted;
     std::unordered_map<uintptr_t, id<MTLBuffer>> owned;
+    mutable std::shared_mutex repack_mu;
+    std::unordered_map<Q6RepackKey, Q6RepackSlab, Q6KeyHash> repack_cache;
 };
 
 MetalRegistry& MetalRegistry::instance() {
@@ -676,6 +705,10 @@ MetalRegistry::MetalRegistry() : impl_(std::make_unique<Impl>()) {
 
 MetalRegistry::~MetalRegistry() {
     default_stream_.reset();
+    {
+        std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
+        impl_->repack_cache.clear();
+    }
     std::unique_lock<std::shared_mutex> lk(impl_->mu);
     impl_->sorted.clear();
     impl_->owned.clear();
@@ -717,14 +750,76 @@ void MetalRegistry::free_shared(void* ptr) {
             (void)default_stream_->sync(nullptr);
         }
         const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
-        std::unique_lock<std::shared_mutex> lk(impl_->mu);
-        auto it = std::lower_bound(impl_->sorted.begin(), impl_->sorted.end(), base,
-                                   [](const Impl::Entry& a, uintptr_t b) { return a.base < b; });
-        if (it != impl_->sorted.end() && it->base == base) {
-            impl_->sorted.erase(it);
+        uintptr_t freed_end = base;
+        {
+            std::unique_lock<std::shared_mutex> lk(impl_->mu);
+            auto it = std::lower_bound(impl_->sorted.begin(), impl_->sorted.end(), base,
+                                       [](const Impl::Entry& a, uintptr_t b) { return a.base < b; });
+            if (it != impl_->sorted.end() && it->base == base) {
+                freed_end = it->end;
+                impl_->sorted.erase(it);
+            }
+            impl_->owned.erase(base);
         }
-        impl_->owned.erase(base);
+        if (freed_end > base) {
+            std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
+            for (auto rit = impl_->repack_cache.begin(); rit != impl_->repack_cache.end(); ) {
+                bool hit = false;
+                for (int i = 0; i < rit->first.num_projs; ++i) {
+                    if (rit->first.ptrs[i] >= base && rit->first.ptrs[i] < freed_end) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) rit = impl_->repack_cache.erase(rit);
+                else ++rit;
+            }
+        }
     }
+}
+
+MetalRegistry::Q6RepackSlab MetalRegistry::get_or_alloc_q6_repack(const Q6RepackKey& key, int total_N, int K) {
+    Q6RepackSlab out{};
+    if (!device_ || total_N <= 0 || K <= 0) return out;
+    {
+        std::shared_lock<std::shared_mutex> rlk(impl_->repack_mu);
+        auto it = impl_->repack_cache.find(key);
+        if (it != impl_->repack_cache.end()) {
+            out = it->second;
+            out.newly_created = false;
+            return out;
+        }
+    }
+    @autoreleasepool {
+        std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
+        auto it = impl_->repack_cache.find(key);
+        if (it != impl_->repack_cache.end()) {
+            out = it->second;
+            out.newly_created = false;
+            return out;
+        }
+        const size_t c_bytes = align_metal_len(static_cast<size_t>(total_N) * static_cast<size_t>(K));
+        const size_t s_bytes = align_metal_len(static_cast<size_t>(total_N) * static_cast<size_t>(K >> 5) * 2);
+        id<MTLBuffer> cb = [device_ newBufferWithLength:c_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sb = [device_ newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
+        if (!cb || !sb) return out;
+        out.codes_buf = cb;
+        out.scales_buf = sb;
+        out.codes_ptr = [cb contents];
+        out.scales_ptr = [sb contents];
+        out.codes_bytes = c_bytes;
+        out.scales_bytes = s_bytes;
+        out.newly_created = false;
+        impl_->repack_cache.emplace(key, out);
+        out.newly_created = true;
+        return out;
+    }
+}
+
+void MetalRegistry::clear_q6_repack_cache() {
+    if (default_stream_) (void)default_stream_->sync(nullptr);
+    std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
+    impl_->repack_cache.clear();
 }
 
 bool MetalRegistry::resolve(const void* ptr, MetalSlabRef& out) const {

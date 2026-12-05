@@ -319,7 +319,9 @@ SsdNamespaceKey compute_ssd_namespace_key(uint64_t model_fp_lo,
         static_cast<uint64_t>(layout.sliding_window),
         static_cast<uint64_t>(layout.block_tokens),
         static_cast<uint64_t>(layout.conv_state_bytes),
-        static_cast<uint64_t>(layout.k4v4 ? 0x4B345634ULL : 0x4B385634ULL) ^ (layout.global_k3v3 ? 0x4733000000000000ULL : 0ULL),
+        static_cast<uint64_t>(layout.k4v4 ? 0x4B345634ULL : 0x4B385634ULL) ^
+            (layout.global_k3v3 ? 0x4733000000000000ULL : 0ULL) ^
+            (layout.local_bf16 ? 0x4246313600000000ULL : 0ULL),
     };
     for (size_t i = 0; i < 9; ++i) {
         lo = mix64(lo ^ (fields[i] + static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL));
@@ -545,7 +547,7 @@ bool SsdCacheStore::open(const std::string& cache_dir,
                              (hdr.ns_fp_hi == ns_key_.fp_hi) &&
                              (hdr.sliding_window == layout_.sliding_window) &&
                              (hdr.num_local_visits == layout_.num_local_visits) &&
-                             (hdr.k4v4_flag == (layout_.k4v4 ? 1 : 0)) &&
+                             (hdr.k4v4_flag == ((layout_.k4v4 ? 1 : 0) | (layout_.local_bf16 ? 4 : 0))) &&
                              (hdr.conv_state_bytes == layout_.conv_state_bytes) &&
                              (hdr.swa_tail_bytes == layout_.local_ring_bytes_for_len(hdr.swa_tail_len)) &&
                              (hdr.total_file_bytes == fsz) &&
@@ -1238,7 +1240,7 @@ bool SsdCacheStore::write_hybrid_checkpoint(uint64_t node_hash,
     hdr.swa_tail_len = swa_tail_len;
     hdr.sliding_window = layout_.sliding_window;
     hdr.num_local_visits = layout_.num_local_visits;
-    hdr.k4v4_flag = layout_.k4v4 ? 1 : 0;
+    hdr.k4v4_flag = (layout_.k4v4 ? 1 : 0) | (layout_.local_bf16 ? 4 : 0);
     hdr.swa_tail_bytes = swa_tail_bytes;
     hdr.conv_state_bytes = conv_state_bytes;
     hdr.payload_offset = payload_off;
