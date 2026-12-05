@@ -556,7 +556,7 @@ int run_big() {
 
 int run_bench(int visits, int only_rows, int only_ctx) {
     Ctx c;
-    c.init(299000 + MAXR + 16, visits, 4060);
+    c.init((only_ctx > 0 ? only_ctx : 299000) + MAXR + 16, visits, 4060);   // --ctx P: memory for P keys only
     c.fill_kv(1, 77);
     c.fill_inputs(77);
     cudaEvent_t e0, e1;
