@@ -1052,6 +1052,19 @@ void launch_gemv_q6_fused_inproj(
     int K,
     DeviceStreamHandle stream);
 
+// 5b. Pass 14C: 3-Input Unified 5-Way Fused Q6 in_proj (x_q, x_k, x_v with per-proj x_idx in {0,1,2}!)
+// Collapses ALL 5 projections (Q, K, V, Rel, Gate) into ONE dispatch even when uk != uq or uv != uq!
+void launch_gemv_q6_fused_inproj_3x(
+    const bf16_t* x_q,
+    const bf16_t* x_k,
+    const bf16_t* x_v,
+    const FusedQ6Proj* projs,
+    const int* x_idx,
+    int num_projs,
+    int rows,
+    int K,
+    DeviceStreamHandle stream);
+
 // 6. Single-stream ShortConv with fused pre-conv save (eliminates 192 serial memcpy_d2d_async on 1-way verify!)
 void launch_sconv_batch_save(
     const bf16_t* x,
@@ -1066,6 +1079,78 @@ void launch_sconv_batch_save(
     int heads,
     int C,
     int mode,
+    DeviceStreamHandle stream);
+
+// 7. Pass 14A: Single-dispatch multi-stream Global paged attention (1..8 streams in 1 dispatch + 0..1 merge!)
+struct AttnGlobalMultiArgs {
+    const bf16_t* q_raw[kMaxMultiStreams] = {};
+    const bf16_t* rel_tab[kMaxMultiStreams] = {};
+    const bf16_t* sink[kMaxMultiStreams] = {};
+    const bf16_t* gate[kMaxMultiStreams] = {};
+    const int32_t* block_table[kMaxMultiStreams] = {};
+    bf16_t* out[kMaxMultiStreams] = {};
+    const DecodeStepMeta* meta[kMaxMultiStreams] = {};
+    int pos0[kMaxMultiStreams] = {};
+    int rows[kMaxMultiStreams] = {};
+};
+
+void launch_attn_global_multi_decode1(
+    const AttnGlobalMultiArgs& a,
+    int num_streams,
+    const bf16_t* q_scale,
+    const uint8_t* global_kv_slab,
+    float* part_o,
+    DeviceFloat2* part_ml,
+    int global_visit_idx,
+    int num_global_visits,
+    int heads,
+    int kv_heads,
+    int rel_extent,
+    float qk_clip,
+    float floor_pos,
+    float alpha,
+    DeviceStreamHandle stream,
+    const uint8_t* host_kv_slab = nullptr,
+    int32_t vram_blocks = 0,
+    int kv_is_k4v4 = 0);
+
+// 8. Pass 14D: Fused K+V ShortConv (mode=0) + KV-Write (Local SWA or Global Paged, rows==1, 0 bit_diffs!)
+// Collapses 3 dispatches (k_sconv + v_sconv + kv_write) into 1 dispatch on all 48 visits (-96 dispatches/step)!
+void launch_sconv_kv_write_decode1(
+    const bf16_t* k_raw,
+    const bf16_t* v_raw,
+    float* k_state,
+    float* v_state,
+    const bf16_t* k_w,
+    const bf16_t* v_w,
+    const float* k_dyn,
+    const float* v_dyn,
+    uint8_t* kv_slab,
+    const int32_t* block_table,
+    const DecodeStepMeta* d_meta,
+    int pos0,
+    int is_global,
+    int visit_idx,
+    int num_global_visits,
+    int window,
+    int kv_heads,
+    float qk_clip,
+    float eps,
+    DeviceStreamHandle stream,
+    uint8_t* host_kv_slab = nullptr,
+    int32_t vram_blocks = 0,
+    int kv_is_k4v4 = 0);
+
+// 9. Pass 14D: GPU Direct Embed Gather from storageModeShared HostEmbed (zero CPU memcpy + H2D!)
+// Pass either d_token_ids != nullptr (device int32_t[rows]) OR d_token_ids == nullptr with single_token_id (rows == 1).
+void launch_embed_gather_bf16(
+    const bf16_t* embed_table,
+    const int32_t* d_token_ids,
+    int32_t single_token_id,
+    bf16_t* out_bf16,
+    int rows,
+    int C,
+    int vocab_size,
     DeviceStreamHandle stream);
 #endif
 

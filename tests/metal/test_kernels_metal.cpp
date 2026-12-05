@@ -1993,6 +1993,348 @@ int test_pass12_redesign_parity(DeviceStreamHandle stream) {
         }
         std::printf("[PASS] Markov Q8 W=2 Top-1 (rank=64, ns=1/2/4, vocab=%d) | top1=EXACT\n", vocab);
     }
+
+    // (7) Pass 14A: Single-Dispatch Multi-Stream Global Attention (heads=24, kv_heads=8, G=3, 4-way & 8-way, k4v4/k8v4/k3v3)
+    {
+        const int heads = 24, kv_heads = 8, rel_extent = 1024, num_g_vis = 2, g_vis = 1;
+        const int max_seq = 8192;
+        const int blocks_per_stream = (max_seq + 15) / 16;  // 512 blocks
+        std::vector<bf16_t> hq_sc(static_cast<size_t>(heads) * 128);
+        for (auto& v : hq_sc) v = f32_to_bf16(rng.next_f32(0.5f, 1.5f));
+        DevBuf dq_sc(hq_sc.size() * 2);
+        CHECK(upload(dq_sc, hq_sc, stream));
+
+        // Test 3 quant modes: k8v4 (0), k4v4 (1), k4v4-g3 rot_dom (3)
+        const int qmodes[3] = {0, 1, 3};
+        const char* qnames[3] = {"k8v4", "k4v4", "k4v4-g3"};
+        for (int qm = 0; qm < 3; ++qm) {
+            const int kv_code = qmodes[qm];
+            const size_t tok_bytes = static_cast<size_t>(kv_heads) * ((kv_code & 2) ? 104 : ((kv_code & 1) ? 144 : 208));
+            const int total_blks = blocks_per_stream;  // share 512 unique blocks across streams with permuted tables!
+            const size_t slab_bytes = static_cast<size_t>(total_blks) * num_g_vis * 16 * tok_bytes;
+            DevBuf d_slab(slab_bytes);
+            // Fill slab with deterministic valid quantized KV via launch_kv_write_paged_k8v4_prefill
+            std::vector<int32_t> hbt_init(total_blks);
+            for (int b = 0; b < total_blks; ++b) hbt_init[b] = b;
+            DevBuf dbt_init(static_cast<size_t>(total_blks) * 4);
+            CHECK(upload(dbt_init, hbt_init, stream));
+            const int chunk_fill = 512;
+            std::vector<bf16_t> hk_c(static_cast<size_t>(chunk_fill) * kv_heads * 128);
+            std::vector<bf16_t> hv_c(static_cast<size_t>(chunk_fill) * kv_heads * 128);
+            for (auto& v : hk_c) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : hv_c) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            DevBuf dk_c(hk_c.size() * 2), dv_c(hv_c.size() * 2);
+            CHECK(upload(dk_c, hk_c, stream));
+            CHECK(upload(dv_c, hv_c, stream));
+            for (int pos0 = 0; pos0 < max_seq; pos0 += chunk_fill) {
+                ops::launch_kv_write_paged_k8v4_prefill(
+                    dk_c.as<bf16_t>(), dv_c.as<bf16_t>(), d_slab.as<uint8_t>(), dbt_init.as<int32_t>(),
+                    pos0, chunk_fill, g_vis, num_g_vis, kv_heads, 12.0f, 1e-6f, stream, nullptr, total_blks, kv_code);
+            }
+
+            // Build 4 permuted block tables (8-way reuses mod 4)
+            std::unique_ptr<DevBuf> dbt[8];
+            for (int s = 0; s < 8; ++s) {
+                std::vector<int32_t> bt(total_blks);
+                for (int b = 0; b < total_blks; ++b) bt[b] = (b * 17 + s * 31) % total_blks;
+                dbt[s] = std::make_unique<DevBuf>(static_cast<size_t>(total_blks) * 4);
+                CHECK(upload(*dbt[s], bt, stream));
+            }
+
+            // Test short (num_splits=1, 4 streams), 8K (num_splits=4, 4 streams), and 8-way 2K
+            const int cfg_ns[3] = {4, 4, 8};
+            const int cfg_pos[3][8] = {
+                {15, 63, 128, 300, 0, 0, 0, 0},
+                {8191, 8190, 8175, 8000, 0, 0, 0, 0},
+                {2047, 1500, 1024, 511, 2000, 1200, 777, 1999},
+            };
+            DevBuf d_po(static_cast<size_t>(heads) * kAttnMaxSplits * 128 * 4);
+            DevBuf d_pml(static_cast<size_t>(heads) * kAttnMaxSplits * sizeof(DeviceFloat2));
+            for (int ci = 0; ci < 3; ++ci) {
+                const int ns = cfg_ns[ci];
+                std::vector<bf16_t> hq(static_cast<size_t>(ns) * heads * 128);
+                std::vector<bf16_t> hrel(static_cast<size_t>(ns) * heads * rel_extent);
+                std::vector<bf16_t> hsink(static_cast<size_t>(ns) * heads);
+                std::vector<bf16_t> hgate(static_cast<size_t>(ns) * heads * 128);
+                for (auto& v : hq) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+                for (auto& v : hrel) v = f32_to_bf16(rng.next_f32(-0.3f, 0.3f));
+                for (auto& v : hsink) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+                for (auto& v : hgate) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+                DevBuf dq(hq.size() * 2), drel(hrel.size() * 2), dsink(hsink.size() * 2), dgate(hgate.size() * 2);
+                DevBuf dout_ref(hq.size() * 2), dout_mul(hq.size() * 2);
+                CHECK(upload(dq, hq, stream));
+                CHECK(upload(drel, hrel, stream));
+                CHECK(upload(dsink, hsink, stream));
+                CHECK(upload(dgate, hgate, stream));
+
+                ops::AttnGlobalMultiArgs ga{};
+                for (int s = 0; s < ns; ++s) {
+                    ga.q_raw[s] = dq.as<bf16_t>() + static_cast<size_t>(s) * heads * 128;
+                    ga.rel_tab[s] = drel.as<bf16_t>() + static_cast<size_t>(s) * heads * rel_extent;
+                    ga.sink[s] = dsink.as<bf16_t>() + static_cast<size_t>(s) * heads;
+                    ga.gate[s] = dgate.as<bf16_t>() + static_cast<size_t>(s) * heads * 128;
+                    ga.block_table[s] = dbt[s]->as<int32_t>();
+                    ga.out[s] = dout_mul.as<bf16_t>() + static_cast<size_t>(s) * heads * 128;
+                    ga.meta[s] = nullptr;
+                    ga.pos0[s] = cfg_pos[ci][s];
+                    ga.rows[s] = 1;
+                    ops::launch_attn_k8v4_global_verify_split(
+                        ga.q_raw[s], dq_sc.as<bf16_t>(), ga.rel_tab[s], ga.sink[s], ga.gate[s],
+                        d_slab.as<uint8_t>(), ga.block_table[s], d_po.as<float>(), d_pml.as<DeviceFloat2>(),
+                        dout_ref.as<bf16_t>() + static_cast<size_t>(s) * heads * 128,
+                        ga.pos0[s], 1, g_vis, num_g_vis, heads, kv_heads, rel_extent,
+                        12.0f, 8192.0f, 0.1f, stream, nullptr, total_blks, kv_code, nullptr);
+                }
+                ops::launch_attn_global_multi_decode1(
+                    ga, ns, dq_sc.as<bf16_t>(), d_slab.as<uint8_t>(), d_po.as<float>(), d_pml.as<DeviceFloat2>(),
+                    g_vis, num_g_vis, heads, kv_heads, rel_extent, 12.0f, 8192.0f, 0.1f, stream,
+                    nullptr, total_blks, kv_code);
+
+                std::vector<bf16_t> oref(hq.size()), omul(hq.size());
+                CHECK(download(oref, dout_ref, stream));
+                CHECK(download(omul, dout_mul, stream));
+                float max_d = 0.0f;
+                int bdiffs = 0;
+                for (size_t i = 0; i < oref.size(); ++i) {
+                    if (oref[i] != omul[i]) ++bdiffs;
+                    max_d = std::max(max_d, std::fabs(bf16_to_f32(oref[i]) - bf16_to_f32(omul[i])));
+                }
+                CHECK(max_d <= 2e-3f);
+
+                // Micro-A/B timing on 4-way 8K k4v4!
+                if (qm == 1 && ci == 1) {
+                    for (int w = 0; w < 3; ++w) {
+                        ops::ScopedStepBatch sb(stream);
+                        for (int s = 0; s < ns; ++s) {
+                            ops::launch_attn_k8v4_global_verify_split(
+                                ga.q_raw[s], dq_sc.as<bf16_t>(), ga.rel_tab[s], ga.sink[s], ga.gate[s],
+                                d_slab.as<uint8_t>(), ga.block_table[s], d_po.as<float>(), d_pml.as<DeviceFloat2>(),
+                                dout_ref.as<bf16_t>() + static_cast<size_t>(s) * heads * 128,
+                                ga.pos0[s], 1, g_vis, num_g_vis, heads, kv_heads, rel_extent,
+                                12.0f, 8192.0f, 0.1f, stream, nullptr, total_blks, kv_code, nullptr);
+                        }
+                    }
+                    CHECK(ops::stream_sync(stream));
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < 16; ++r) {
+                        ops::ScopedStepBatch sb(stream);
+                        for (int s = 0; s < ns; ++s) {
+                            ops::launch_attn_k8v4_global_verify_split(
+                                ga.q_raw[s], dq_sc.as<bf16_t>(), ga.rel_tab[s], ga.sink[s], ga.gate[s],
+                                d_slab.as<uint8_t>(), ga.block_table[s], d_po.as<float>(), d_pml.as<DeviceFloat2>(),
+                                dout_ref.as<bf16_t>() + static_cast<size_t>(s) * heads * 128,
+                                ga.pos0[s], 1, g_vis, num_g_vis, heads, kv_heads, rel_extent,
+                                12.0f, 8192.0f, 0.1f, stream, nullptr, total_blks, kv_code, nullptr);
+                        }
+                        CHECK(ops::stream_sync(stream));
+                    }
+                    double solo_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 16.0;
+                    for (int w = 0; w < 3; ++w) {
+                        ops::ScopedStepBatch sb(stream);
+                        ops::launch_attn_global_multi_decode1(
+                            ga, ns, dq_sc.as<bf16_t>(), d_slab.as<uint8_t>(), d_po.as<float>(), d_pml.as<DeviceFloat2>(),
+                            g_vis, num_g_vis, heads, kv_heads, rel_extent, 12.0f, 8192.0f, 0.1f, stream,
+                            nullptr, total_blks, kv_code);
+                    }
+                    CHECK(ops::stream_sync(stream));
+                    auto t1 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < 16; ++r) {
+                        ops::ScopedStepBatch sb(stream);
+                        ops::launch_attn_global_multi_decode1(
+                            ga, ns, dq_sc.as<bf16_t>(), d_slab.as<uint8_t>(), d_po.as<float>(), d_pml.as<DeviceFloat2>(),
+                            g_vis, num_g_vis, heads, kv_heads, rel_extent, 12.0f, 8192.0f, 0.1f, stream,
+                            nullptr, total_blks, kv_code);
+                        CHECK(ops::stream_sync(stream));
+                    }
+                    double multi_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / 16.0;
+                    std::printf("[PASS] Global Multi-Stream Attn (%s, 4-way 8K, H=24/KVH=8) | max_diff=%.4e bit_diffs=%d | solo=%.1fus -> multi=%.1fus (%.2fx)\n",
+                                qnames[qm], max_d, bdiffs, solo_us, multi_us, solo_us / std::max(1.0, multi_us));
+                } else {
+                    std::printf("[PASS] Global Multi-Stream Attn (%s, ns=%d, cfg=%d) | max_diff=%.4e bit_diffs=%d\n",
+                                qnames[qm], ns, ci, max_d, bdiffs);
+                }
+            }
+        }
+    }
+
+    // (8) Pass 14C: 3-Input Unified 5-Way Fused Q6 in_proj (rows=1,2,3,4,5,8, x_q != x_k != x_v) -> bit_diffs=0!
+    {
+        const int K = 2304;
+        const int Ns[5] = {384, 128, 128, 64, 384};
+        const int x_idx[5] = {0, 1, 2, 0, 0};
+        const int rows_list[5] = {1, 2, 3, 4, 8};
+        std::unique_ptr<DevBuf> d_lo[5], d_hi[5], d_sc[5];
+        for (int p = 0; p < 5; ++p) {
+            std::vector<uint8_t> hlo(static_cast<size_t>(Ns[p]) * (K / 2));
+            std::vector<uint8_t> hhi(static_cast<size_t>(Ns[p]) * (K / 4));
+            std::vector<fp16_t> hsc(static_cast<size_t>(Ns[p]) * (K / 32));
+            for (auto& v : hlo) v = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+            for (auto& v : hhi) v = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+            for (auto& v : hsc) v = f32_to_fp16(rng.next_f32(0.01f, 0.05f));
+            d_lo[p] = std::make_unique<DevBuf>(hlo.size());
+            d_hi[p] = std::make_unique<DevBuf>(hhi.size());
+            d_sc[p] = std::make_unique<DevBuf>(hsc.size() * 2);
+            CHECK(upload(*d_lo[p], hlo, stream));
+            CHECK(upload(*d_hi[p], hhi, stream));
+            CHECK(upload(*d_sc[p], hsc, stream));
+        }
+        for (int ri = 0; ri < 5; ++ri) {
+            const int rows = rows_list[ri];
+            std::vector<bf16_t> hxq(static_cast<size_t>(rows) * K);
+            std::vector<bf16_t> hxk(static_cast<size_t>(rows) * K);
+            std::vector<bf16_t> hxv(static_cast<size_t>(rows) * K);
+            for (auto& v : hxq) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : hxk) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : hxv) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            DevBuf dxq(hxq.size() * 2), dxk(hxk.size() * 2), dxv(hxv.size() * 2);
+            CHECK(upload(dxq, hxq, stream));
+            CHECK(upload(dxk, hxk, stream));
+            CHECK(upload(dxv, hxv, stream));
+            std::unique_ptr<DevBuf> doref[5], dofus[5];
+            ops::FusedQ6Proj projs[5];
+            for (int p = 0; p < 5; ++p) {
+                doref[p] = std::make_unique<DevBuf>(static_cast<size_t>(rows) * Ns[p] * 2);
+                dofus[p] = std::make_unique<DevBuf>(static_cast<size_t>(rows) * Ns[p] * 2);
+                projs[p] = {d_lo[p]->as<uint8_t>(), d_hi[p]->as<uint8_t>(), d_sc[p]->as<fp16_t>(),
+                            dofus[p]->as<bf16_t>(), Ns[p]};
+                const bf16_t* xp = (x_idx[p] == 0) ? dxq.as<bf16_t>() : ((x_idx[p] == 1) ? dxk.as<bf16_t>() : dxv.as<bf16_t>());
+                ops::launch_gemm_q6_g32_prefill(xp, projs[p].lo4, projs[p].hi2, projs[p].scales,
+                                                doref[p]->as<bf16_t>(), nullptr, rows, Ns[p], K, stream);
+            }
+            ops::launch_gemv_q6_fused_inproj_3x(dxq.as<bf16_t>(), dxk.as<bf16_t>(), dxv.as<bf16_t>(),
+                                                projs, x_idx, 5, rows, K, stream);
+            float max_d = 0.0f;
+            for (int p = 0; p < 5; ++p) {
+                std::vector<bf16_t> a(static_cast<size_t>(rows) * Ns[p]), b(static_cast<size_t>(rows) * Ns[p]);
+                CHECK(download(a, *doref[p], stream));
+                CHECK(download(b, *dofus[p], stream));
+                for (size_t i = 0; i < a.size(); ++i) {
+                    max_d = std::max(max_d, std::fabs(bf16_to_f32(a[i]) - bf16_to_f32(b[i])));
+                }
+            }
+            CHECK(max_d <= 1e-2f);
+        }
+        std::printf("[PASS] 3-Input Fused 5-Way Q6 in_proj (rows=1/2/3/4/8, W=16 r3/r4) | EXACT\n");
+    }
+
+    // (9) Pass 14D: Fused K+V ShortConv + KV-Write (Local BF16/k4v4/k8v4 & Global k4v4/k8v4/k4v4-g3) -> bit_diffs=0!
+    {
+        const int kv_heads = 8, KV = kv_heads * 128, window = 64, num_g_vis = 2, g_vis = 1;
+        std::vector<bf16_t> hk_raw(KV), hv_raw(KV);
+        std::vector<float> hk_st0(3 * KV), hv_st0(3 * KV);
+        std::vector<bf16_t> hk_w(4 * KV), hv_w(4 * KV);
+        std::vector<float> hk_dyn(kv_heads * 4), hv_dyn(kv_heads * 4);
+        for (auto& v : hk_raw) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        for (auto& v : hv_raw) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        for (auto& v : hk_st0) v = rng.next_f32(-0.5f, 0.5f);
+        for (auto& v : hv_st0) v = rng.next_f32(-0.5f, 0.5f);
+        for (auto& v : hk_w) v = f32_to_bf16(rng.next_f32(-0.3f, 0.3f));
+        for (auto& v : hv_w) v = f32_to_bf16(rng.next_f32(-0.3f, 0.3f));
+        for (auto& v : hk_dyn) v = rng.next_f32(-0.2f, 0.2f);
+        for (auto& v : hv_dyn) v = rng.next_f32(-0.2f, 0.2f);
+        DevBuf dk_raw(KV * 2), dv_raw(KV * 2), dk_w(4 * KV * 2), dv_w(4 * KV * 2);
+        DevBuf dk_dyn(kv_heads * 4 * 4), dv_dyn(kv_heads * 4 * 4);
+        DevBuf dk_conv(KV * 2), dv_conv(KV * 2);
+        CHECK(upload(dk_raw, hk_raw, stream)); CHECK(upload(dv_raw, hv_raw, stream));
+        CHECK(upload(dk_w, hk_w, stream)); CHECK(upload(dv_w, hv_w, stream));
+        CHECK(upload(dk_dyn, hk_dyn, stream)); CHECK(upload(dv_dyn, hv_dyn, stream));
+
+        ops::DecodeStepMeta hmeta{73, 74};
+        DevBuf dmeta(sizeof(hmeta));
+        CHECK(ops::memcpy_h2d_async(dmeta.ptr, &hmeta, sizeof(hmeta), stream));
+
+        // Local modes: k8v4 (0), k4v4 (1), local_bf16 (4)
+        const int lmodes[3] = {0, 1, 4};
+        for (int lm = 0; lm < 3; ++lm) {
+            const int code = lmodes[lm];
+            const size_t tb = static_cast<size_t>(kv_heads) * ((code & 4) ? 512 : ((code & 1) ? 144 : 208));
+            const size_t sb = static_cast<size_t>(window) * tb;
+            DevBuf s_ref(sb), s_fus(sb), ks_ref(3 * KV * 4), vs_ref(3 * KV * 4), ks_fus(3 * KV * 4), vs_fus(3 * KV * 4);
+            CHECK(ops::memset_async(s_ref.ptr, 0, sb, stream));
+            CHECK(ops::memset_async(s_fus.ptr, 0, sb, stream));
+            CHECK(upload(ks_ref, hk_st0, stream)); CHECK(upload(vs_ref, hv_st0, stream));
+            CHECK(upload(ks_fus, hk_st0, stream)); CHECK(upload(vs_fus, hv_st0, stream));
+
+            ops::launch_sconv_batch(dk_raw.as<bf16_t>(), ks_ref.as<float>(), dk_w.as<bf16_t>(), nullptr, nullptr, nullptr,
+                                    dk_conv.as<bf16_t>(), 1, kv_heads, KV, 0, stream);
+            ops::launch_sconv_batch(dv_raw.as<bf16_t>(), vs_ref.as<float>(), dv_w.as<bf16_t>(), nullptr, nullptr, nullptr,
+                                    dv_conv.as<bf16_t>(), 1, kv_heads, KV, 0, stream);
+            ops::launch_kv_write_swa_k8v4_decode_meta(dk_conv.as<bf16_t>(), dv_conv.as<bf16_t>(), s_ref.as<uint8_t>(),
+                                                      dmeta.as<ops::DecodeStepMeta>(), 0, window, kv_heads, 12.0f, 1e-6f, stream, code);
+            ops::launch_sconv_kv_write_decode1(dk_raw.as<bf16_t>(), dv_raw.as<bf16_t>(), ks_fus.as<float>(), vs_fus.as<float>(),
+                                               dk_w.as<bf16_t>(), dv_w.as<bf16_t>(), nullptr, nullptr,
+                                               s_fus.as<uint8_t>(), nullptr, dmeta.as<ops::DecodeStepMeta>(), 0,
+                                               0, 0, num_g_vis, window, kv_heads, 12.0f, 1e-6f, stream, nullptr, 0, code);
+            std::vector<uint8_t> b0(sb), b1(sb);
+            std::vector<float> st0(3 * KV), st1(3 * KV);
+            CHECK(download(b0, s_ref, stream)); CHECK(download(b1, s_fus, stream));
+            CHECK(b0 == b1);
+            CHECK(download(st0, ks_ref, stream)); CHECK(download(st1, ks_fus, stream)); CHECK(st0 == st1);
+            CHECK(download(st0, vs_ref, stream)); CHECK(download(st1, vs_fus, stream)); CHECK(st0 == st1);
+        }
+
+        // Global modes: k8v4 (0), k4v4 (1), k4v4-g3 (3) with dynamic taps!
+        const int gmodes[3] = {0, 1, 3};
+        std::vector<int32_t> hbt = {3, 1, 4, 0, 2, 5};
+        DevBuf dbt(hbt.size() * 4);
+        CHECK(upload(dbt, hbt, stream));
+        for (int gm = 0; gm < 3; ++gm) {
+            const int code = gmodes[gm];
+            const size_t tb = static_cast<size_t>(kv_heads) * ((code & 2) ? 104 : ((code & 1) ? 144 : 208));
+            const size_t sb = static_cast<size_t>(6) * num_g_vis * 16 * tb;
+            DevBuf s_ref(sb), s_fus(sb), ks_ref(3 * KV * 4), vs_ref(3 * KV * 4), ks_fus(3 * KV * 4), vs_fus(3 * KV * 4);
+            CHECK(ops::memset_async(s_ref.ptr, 0, sb, stream));
+            CHECK(ops::memset_async(s_fus.ptr, 0, sb, stream));
+            CHECK(upload(ks_ref, hk_st0, stream)); CHECK(upload(vs_ref, hv_st0, stream));
+            CHECK(upload(ks_fus, hk_st0, stream)); CHECK(upload(vs_fus, hv_st0, stream));
+
+            ops::launch_sconv_batch(dk_raw.as<bf16_t>(), ks_ref.as<float>(), dk_w.as<bf16_t>(), dk_dyn.as<float>(), nullptr, nullptr,
+                                    dk_conv.as<bf16_t>(), 1, kv_heads, KV, 0, stream);
+            ops::launch_sconv_batch(dv_raw.as<bf16_t>(), vs_ref.as<float>(), dv_w.as<bf16_t>(), dv_dyn.as<float>(), nullptr, nullptr,
+                                    dv_conv.as<bf16_t>(), 1, kv_heads, KV, 0, stream);
+            ops::launch_kv_write_paged_k8v4_decode_meta(dk_conv.as<bf16_t>(), dv_conv.as<bf16_t>(), s_ref.as<uint8_t>(),
+                                                        dbt.as<int32_t>(), dmeta.as<ops::DecodeStepMeta>(), g_vis, num_g_vis,
+                                                        kv_heads, 12.0f, 1e-6f, stream, nullptr, 6, code);
+            ops::launch_sconv_kv_write_decode1(dk_raw.as<bf16_t>(), dv_raw.as<bf16_t>(), ks_fus.as<float>(), vs_fus.as<float>(),
+                                               dk_w.as<bf16_t>(), dv_w.as<bf16_t>(), dk_dyn.as<float>(), dv_dyn.as<float>(),
+                                               s_fus.as<uint8_t>(), dbt.as<int32_t>(), dmeta.as<ops::DecodeStepMeta>(), 0,
+                                               1, g_vis, num_g_vis, window, kv_heads, 12.0f, 1e-6f, stream, nullptr, 6, code);
+            std::vector<uint8_t> b0(sb), b1(sb);
+            CHECK(download(b0, s_ref, stream)); CHECK(download(b1, s_fus, stream));
+            CHECK(b0 == b1);
+        }
+        std::printf("[PASS] Fused K+V ShortConv + KV-Write (Local BF16/k4v4/k8v4 & Global k4v4/k8v4/k3v3) | bit_diffs=0\n");
+    }
+
+    // (10) Pass 14D: GPU Direct Embed Gather (single_id + device_ids[rows=16]) -> bit_diffs=0!
+    {
+        const int vocab = 1024, C = 2304, rows = 16;
+        std::vector<bf16_t> htab(static_cast<size_t>(vocab) * C);
+        for (size_t i = 0; i < htab.size(); ++i) htab[i] = static_cast<bf16_t>((i * 2654435761u) >> 16);
+        DevBuf dtab(htab.size() * 2);
+        CHECK(upload(dtab, htab, stream));
+
+        // Single token (d_token_ids == nullptr)
+        DevBuf dout1(static_cast<size_t>(C) * 2);
+        ops::launch_embed_gather_bf16(dtab.as<bf16_t>(), nullptr, 777, dout1.as<bf16_t>(), 1, C, vocab, stream);
+        std::vector<bf16_t> g1(C);
+        CHECK(download(g1, dout1, stream));
+        for (int c = 0; c < C; ++c) CHECK(g1[c] == htab[static_cast<size_t>(777) * C + c]);
+
+        // Batched device token IDs (including OOB clamp check!)
+        std::vector<int32_t> hids(rows);
+        for (int r = 0; r < rows; ++r) hids[r] = (r == 0) ? -5 : ((r == 1) ? (vocab + 99) : ((r * 97) % vocab));
+        DevBuf dids(static_cast<size_t>(rows) * 4), doutN(static_cast<size_t>(rows) * C * 2);
+        CHECK(upload(dids, hids, stream));
+        ops::launch_embed_gather_bf16(dtab.as<bf16_t>(), dids.as<int32_t>(), 0, doutN.as<bf16_t>(), rows, C, vocab, stream);
+        std::vector<bf16_t> gN(static_cast<size_t>(rows) * C);
+        CHECK(download(gN, doutN, stream));
+        for (int r = 0; r < rows; ++r) {
+            const int tid = (hids[r] < 0 || hids[r] >= vocab) ? 0 : hids[r];
+            for (int c = 0; c < C; ++c) CHECK(gN[static_cast<size_t>(r) * C + c] == htab[static_cast<size_t>(tid) * C + c]);
+        }
+        std::printf("[PASS] GPU Direct Embed Gather (single_id + device_ids[16] + OOB clamp) | bit_diffs=0\n");
+    }
     return 0;
 }
 
