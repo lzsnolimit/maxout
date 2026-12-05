@@ -5254,22 +5254,28 @@ void launch_moe_plan(
     moe_plan_kernel<<<1, 256, 0, stream>>>(pick, items, members, item_count, rows, top_k, E, tile);
 }
 
-// Tuning knobs: INK4060_MOE_M16_UF=8 loads 8 weight groups ahead per warp instead of 4;
-// INK4060_MOE_M16_NT=2 gives each warp two n8 output tiles (A fragments loaded once for both). Every variant issues
-// the same per-tile mma sequence, so all are bit-identical.
+// Tuning knobs: INK4060_MOE_M16_UF=4|8 sets how many weight groups each warp loads ahead; INK4060_MOE_M16_NT=1|2
+// sets how many n8 output tiles each warp owns (A fragments loaded once for both). Unset (0), each launcher uses its
+// own default below. Every variant issues the same per-tile mma sequence, so all are bit-identical.
+static int moe_m16_env(const char* name) {
+    const char* e = std::getenv(name);
+    return e ? std::atoi(e) : 0;
+}
 static int moe_m16_uf() {
-    static const int v = [] {
-        const char* e = std::getenv("INK4060_MOE_M16_UF");
-        return (e && std::atoi(e) == 8) ? 8 : 4;
-    }();
+    static const int v = [] { const int u = moe_m16_env("INK4060_MOE_M16_UF"); return u == 8 ? 8 : (u == 4 ? 4 : 0); }();
     return v;
 }
 static int moe_m16_nt() {
-    static const int v = [] {
-        const char* e = std::getenv("INK4060_MOE_M16_NT");
-        return (e && std::atoi(e) == 2) ? 2 : 1;
-    }();
+    static const int v = [] { const int n = moe_m16_env("INK4060_MOE_M16_NT"); return n == 2 ? 2 : (n == 1 ? 1 : 0); }();
     return v;
+}
+// Defaults from a sm_89 (RTX 4060 Ti) sweep, 16 rows, ~50 distinct experts (bench GB/s, old UF4/NT1 in brackets):
+// NVFP4 W13 UF8/NT1 260-266 (226), NVFP4 W2 UF4/NT1 257, NF3 W13 UF8/NT2 231 (202), NF3 W2 UF4/NT2 216 (208).
+struct MoeM16Cfg { int uf, nt; };
+static MoeM16Cfg moe_m16_cfg(bool nf3, bool w13) {
+    const int uf = moe_m16_uf(), nt = moe_m16_nt();
+    const MoeM16Cfg d = nf3 ? MoeM16Cfg{w13 ? 8 : 4, 2} : MoeM16Cfg{w13 ? 8 : 4, 1};
+    return {uf ? uf : d.uf, nt ? nt : d.nt};
 }
 
 // INK4060_MOE_M16_GY=n caps grid.y at n; blocks then loop over items (it += gridDim.y), so fewer blocks exit
@@ -5641,7 +5647,8 @@ static void moe_nvfp4_m16_dispatch(int max_items, cudaStream_t stream, const __n
                                    const int32_t* item_count, const int32_t* members, const uint8_t* codes,
                                    const uint8_t* scales, const float* amax, const float* outer_den,
                                    __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
-    const int nt = moe_m16_nt(), uf = moe_m16_uf();
+    const MoeM16Cfg cfg = moe_m16_cfg(false, W13);
+    const int nt = cfg.nt, uf = cfg.uf;
     const bool lut = moe_m16_lut() != 0;
     dim3 grid(((N + 7) / 8 + 4 * nt - 1) / (4 * nt), moe_m16_grid_y(max_items));
     if (nt == 2 && uf == 8) moe_nvfp4_m16_launch<W13, 8, 2>(lut, grid, stream, x, items, item_count, members, codes, scales, amax, outer_den, out, top_k, N, K, gc, uc);
@@ -5668,7 +5675,8 @@ static void moe_nf3_m16_dispatch(int max_items, cudaStream_t stream, const __nv_
                                  const int32_t* item_count, const int32_t* members, const uint32_t* lo2,
                                  const uint32_t* hi1, const uint8_t* scales, const float* outer,
                                  __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
-    const int nt = moe_m16_nt(), uf = moe_m16_uf();
+    const MoeM16Cfg cfg = moe_m16_cfg(true, W13);
+    const int nt = cfg.nt, uf = cfg.uf;
     const bool lut = moe_m16_lut() != 0;
     dim3 grid(((N + 7) / 8 + 4 * nt - 1) / (4 * nt), moe_m16_grid_y(max_items));
     if (nt == 2 && uf == 8) moe_nf3_m16_launch<W13, 8, 2>(lut, grid, stream, x, items, item_count, members, lo2, hi1, scales, outer, out, top_k, N, K, gc, uc);
