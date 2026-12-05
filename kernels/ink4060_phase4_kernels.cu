@@ -3127,6 +3127,37 @@ __device__ __forceinline__ uint32_t q6_dec_pair_bf16(uint32_t lb, uint32_t hb, i
     return pack_bf16_pair(static_cast<float>(q0) * sc, static_cast<float>(q1) * sc);
 }
 
+// Output stores of the m16 Q6 kernels (rows g and g + 8 of the n8 tile at n_base).
+__device__ __forceinline__ void q6_m16_store(const float (&acc)[4], __nv_bfloat16* __restrict__ out_bf16,
+                                             float* __restrict__ out_fp32, int rows, int N, int n_base, int g, int t) {
+    const int c0 = n_base + 2 * t;
+    const int r0 = g;
+    const int r1 = g + 8;
+    if (c0 + 1 < N) {
+        if (r0 < rows) {
+            const size_t idx0 = static_cast<size_t>(r0) * N + c0;
+            if (out_bf16) *reinterpret_cast<__nv_bfloat162*>(out_bf16 + idx0) = __floats2bfloat162_rn(acc[0], acc[1]);
+            if (out_fp32) { out_fp32[idx0] = acc[0]; out_fp32[idx0 + 1] = acc[1]; }
+        }
+        if (r1 < rows) {
+            const size_t idx1 = static_cast<size_t>(r1) * N + c0;
+            if (out_bf16) *reinterpret_cast<__nv_bfloat162*>(out_bf16 + idx1) = __floats2bfloat162_rn(acc[2], acc[3]);
+            if (out_fp32) { out_fp32[idx1] = acc[2]; out_fp32[idx1 + 1] = acc[3]; }
+        }
+    } else if (c0 < N) {
+        if (r0 < rows) {
+            const size_t idx0 = static_cast<size_t>(r0) * N + c0;
+            if (out_bf16) out_bf16[idx0] = to_bf(acc[0]);
+            if (out_fp32) out_fp32[idx0] = acc[0];
+        }
+        if (r1 < rows) {
+            const size_t idx1 = static_cast<size_t>(r1) * N + c0;
+            if (out_bf16) out_bf16[idx1] = to_bf(acc[2]);
+            if (out_fp32) out_fp32[idx1] = acc[2];
+        }
+    }
+}
+
 template <int UF>
 __global__ void __launch_bounds__(128) gemm_q6_g32_m16_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -3193,32 +3224,124 @@ __global__ void __launch_bounds__(128) gemm_q6_g32_m16_kernel(
     }
     for (; gi < ng; ++gi) do_group(gi, __ldg(rl + gi), __ldg(rh + gi), __half2float(__ldg(rs + gi)));
 
-    const int c0 = n_base + 2 * t;
-    const int r0 = g;
-    const int r1 = g + 8;
-    if (c0 + 1 < N) {
-        if (r0 < rows) {
-            const size_t idx0 = static_cast<size_t>(r0) * N + c0;
-            if (out_bf16) *reinterpret_cast<__nv_bfloat162*>(out_bf16 + idx0) = __floats2bfloat162_rn(acc[0], acc[1]);
-            if (out_fp32) { out_fp32[idx0] = acc[0]; out_fp32[idx0 + 1] = acc[1]; }
+    q6_m16_store(acc, out_bf16, out_fp32, rows, N, n_base, g, t);
+}
+
+// Same tile as gemm_q6_g32_m16_kernel, but each warp first copies the next 8 groups of its 8 weight rows (lo4 128 B,
+// hi2 64 B, scales 16 B per row) into its own shared-memory stage with coalesced 16 B cp.async (double buffered),
+// then every lane reads the same lo4/hi2/scale values from shared memory that the original kernel loads from global
+// memory. Fragments and the mma sequence are unchanged, so outputs are bit-identical. The original kernel loads 8
+// distinct 16 B pieces per warp instruction from three arrays and streams ~120 GB/s on sm_89; this path ~180-225.
+// Needs K % 256 == 0 and 16 B aligned lo4/hi2/scales (q6_m16_smem_ok).
+constexpr int kQ6SmLo = 144, kQ6SmHi = 80, kQ6SmSc = 16;  // bytes per row per stage, padded against bank conflicts
+constexpr int kQ6SmStage = 8 * (kQ6SmLo + kQ6SmHi + kQ6SmSc);
+
+__device__ __forceinline__ void q6_cp16(void* smem, const void* gmem) {
+    const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gmem));
+}
+
+__device__ __forceinline__ void q6_m16_tile_smem(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ lo4,
+                                                 const uint8_t* __restrict__ hi2, const __half* __restrict__ scales,
+                                                 __nv_bfloat16* __restrict__ out_bf16, float* __restrict__ out_fp32,
+                                                 int rows, int N, int K, int n_base, int lane, uint8_t* sm) {
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int ng = K >> 5;
+    auto rowp = [&](int r) { const int n = n_base + r; return static_cast<size_t>(n < N ? n : n_base); };
+    // copy assignment: lo4 chunks lane and lane + 32 (row c >> 3, 16 B part c & 7), hi2 row lane >> 2 part lane & 3,
+    // scales row lane (lanes 0..7)
+    const int lr = lane >> 3, lp = lane & 7, hr = lane >> 2, hp = lane & 3;
+    const uint8_t* lo_g0 = lo4 + rowp(lr) * static_cast<size_t>(K >> 1) + lp * 16;
+    const uint8_t* lo_g1 = lo4 + rowp(lr + 4) * static_cast<size_t>(K >> 1) + lp * 16;
+    const uint8_t* hi_g = hi2 + rowp(hr) * static_cast<size_t>(K >> 2) + hp * 16;
+    const uint8_t* sc_g = reinterpret_cast<const uint8_t*>(scales) + rowp(lane & 7) * static_cast<size_t>(ng * 2);
+    auto issue = [&](int gi, int st) {
+        uint8_t* b = sm + st * kQ6SmStage;
+        q6_cp16(b + lr * kQ6SmLo + lp * 16, lo_g0 + gi * 16);
+        q6_cp16(b + (lr + 4) * kQ6SmLo + lp * 16, lo_g1 + gi * 16);
+        q6_cp16(b + 8 * kQ6SmLo + hr * kQ6SmHi + hp * 16, hi_g + gi * 8);
+        if (lane < 8) q6_cp16(b + 8 * kQ6SmLo + 8 * kQ6SmHi + lane * kQ6SmSc, sc_g + gi * 2);
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    const bool r0_ok = g < rows;
+    const bool r1_ok = g + 8 < rows;
+    const uint32_t* x0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(r0_ok ? g : 0) * K);
+    const uint32_t* x1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(r1_ok ? g + 8 : 0) * K);
+    const int bsh = 8 * t;
+    const int hsh0 = 8 * (t >> 1);
+    const int hsh1 = hsh0 + 16;
+    const int sh = (t & 1) * 4;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    issue(0, 0);
+    int st = 0;
+    for (int gi = 0; gi < ng; gi += 8, st ^= 1) {
+        if (gi + 8 < ng) {
+            issue(gi + 8, st ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
         }
-        if (r1 < rows) {
-            const size_t idx1 = static_cast<size_t>(r1) * N + c0;
-            if (out_bf16) *reinterpret_cast<__nv_bfloat162*>(out_bf16 + idx1) = __floats2bfloat162_rn(acc[2], acc[3]);
-            if (out_fp32) { out_fp32[idx1] = acc[2]; out_fp32[idx1 + 1] = acc[3]; }
+        __syncwarp();
+        const uint8_t* b = sm + st * kQ6SmStage;
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const uint4 lv = *reinterpret_cast<const uint4*>(b + g * kQ6SmLo + u * 16);
+            const uint2 hv = *reinterpret_cast<const uint2*>(b + 8 * kQ6SmLo + g * kQ6SmHi + u * 8);
+            const float sc = __half2float(*reinterpret_cast<const __half*>(b + 8 * kQ6SmLo + 8 * kQ6SmHi + g * kQ6SmSc + u * 2));
+            const int xo = (gi + u) * 16 + t;  // uint32 index of k = (gi + u) * 32 + 2t
+            const uint32_t a0 = r0_ok ? __ldg(x0 + xo) : 0u;
+            const uint32_t a1 = r1_ok ? __ldg(x1 + xo) : 0u;
+            const uint32_t a2 = r0_ok ? __ldg(x0 + xo + 4) : 0u;
+            const uint32_t a3 = r1_ok ? __ldg(x1 + xo + 4) : 0u;
+            const uint32_t a4 = r0_ok ? __ldg(x0 + xo + 8) : 0u;
+            const uint32_t a5 = r1_ok ? __ldg(x1 + xo + 8) : 0u;
+            const uint32_t a6 = r0_ok ? __ldg(x0 + xo + 12) : 0u;
+            const uint32_t a7 = r1_ok ? __ldg(x1 + xo + 12) : 0u;
+            const uint32_t b0 = q6_dec_pair_bf16((lv.x >> bsh) & 0xffu, (hv.x >> hsh0) & 0xffu, sh, sc);
+            const uint32_t b1 = q6_dec_pair_bf16((lv.y >> bsh) & 0xffu, (hv.x >> hsh1) & 0xffu, sh, sc);
+            const uint32_t b2 = q6_dec_pair_bf16((lv.z >> bsh) & 0xffu, (hv.y >> hsh0) & 0xffu, sh, sc);
+            const uint32_t b3 = q6_dec_pair_bf16((lv.w >> bsh) & 0xffu, (hv.y >> hsh1) & 0xffu, sh, sc);
+            mma_bf16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);
+            mma_bf16_m16n8k16(acc, a4, a5, a6, a7, b2, b3);
         }
-    } else if (c0 < N) {
-        if (r0 < rows) {
-            const size_t idx0 = static_cast<size_t>(r0) * N + c0;
-            if (out_bf16) out_bf16[idx0] = to_bf(acc[0]);
-            if (out_fp32) out_fp32[idx0] = acc[0];
-        }
-        if (r1 < rows) {
-            const size_t idx1 = static_cast<size_t>(r1) * N + c0;
-            if (out_bf16) out_bf16[idx1] = to_bf(acc[2]);
-            if (out_fp32) out_fp32[idx1] = acc[2];
-        }
+        __syncwarp();
     }
+    q6_m16_store(acc, out_bf16, out_fp32, rows, N, n_base, g, t);
+}
+
+template <int WPB>
+__global__ void __launch_bounds__(32 * WPB) gemm_q6_g32_m16_smem_kernel(
+    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ lo4, const uint8_t* __restrict__ hi2,
+    const __half* __restrict__ scales, __nv_bfloat16* __restrict__ out_bf16, float* __restrict__ out_fp32,
+    int rows, int N, int K) {
+    __shared__ __align__(16) uint8_t sm[WPB][2 * kQ6SmStage];
+    const int warp = threadIdx.x >> 5;
+    const int n_base = (static_cast<int>(blockIdx.x) * WPB + warp) * 8;
+    if (n_base >= N) return;
+    q6_m16_tile_smem(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K, n_base, threadIdx.x & 31, sm[warp]);
+}
+
+// Several Q6 linears with the same rows and K in one launch: warp w of the grid owns n8 tile w of the matrices
+// numbered consecutively (tile0[i] = first tile of matrix i). Per tile the work equals gemm_q6_g32_m16_smem_kernel.
+struct Q6M16GroupParams {
+    Q6LinearDesc d[kQ6GroupMax];
+    int tile0[kQ6GroupMax];
+    int n, rows, K;
+};
+
+template <int WPB>
+__global__ void __launch_bounds__(32 * WPB) gemm_q6_g32_m16_group_kernel(const Q6M16GroupParams P) {
+    __shared__ __align__(16) uint8_t sm[WPB][2 * kQ6SmStage];
+    const int warp = threadIdx.x >> 5;
+    const int tile = static_cast<int>(blockIdx.x) * WPB + warp;
+    int i = 0;
+    while (i + 1 < P.n && tile >= P.tile0[i + 1]) ++i;
+    const Q6LinearDesc& d = P.d[i];
+    const int n_base = (tile - P.tile0[i]) * 8;
+    if (n_base >= d.N) return;
+    q6_m16_tile_smem(d.x, d.lo4, d.hi2, d.scales, d.out_bf16, d.out_fp32, P.rows, d.N, P.K, n_base,
+                     threadIdx.x & 31, sm[warp]);
 }
 
 __global__ void __launch_bounds__(128) gemm_q8_g32_prefill_kernel(
@@ -5206,6 +5329,18 @@ void launch_hash4(const HashJob4& j, int n, unsigned long long* out, cudaStream_
     hash4_kernel<<<n, 256, 0, stream>>>(j, out);
 }
 
+// INK4060_DENSE_M16=0 sends rows 2..16 to the 64x64-tile prefill kernel; INK4060_DENSE_SMEM=0 keeps the m16 tiles
+// on the direct-load kernel instead of the shared-memory staged one.
+static bool dense_m16_enabled() {
+    static const bool v = [] { const char* e = std::getenv("INK4060_DENSE_M16"); return !(e && e[0] == '0'); }();
+    return v;
+}
+static bool q6_m16_smem_ok(const void* lo4, const void* hi2, const void* scales, int K) {
+    static const bool on = [] { const char* e = std::getenv("INK4060_DENSE_SMEM"); return !(e && e[0] == '0'); }();
+    const uintptr_t a = reinterpret_cast<uintptr_t>(lo4) | reinterpret_cast<uintptr_t>(hi2) | reinterpret_cast<uintptr_t>(scales);
+    return on && (K & 255) == 0 && (a & 15u) == 0;
+}
+
 void launch_gemm_q6_g32_prefill(
     const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
     __nv_bfloat16* out_bf16, float* out_fp32, int rows, int N, int K, cudaStream_t stream) {
@@ -5214,17 +5349,36 @@ void launch_gemm_q6_g32_prefill(
         launch_gemv_q6_g32(x, lo4, hi2, scales, out_bf16, out_fp32, N, K, stream);
         return;
     }
-    static const bool use_m16 = [] {
-        const char* e = std::getenv("INK4060_DENSE_M16");
-        return !(e && e[0] == '0');
-    }();
-    if (use_m16 && rows <= 16 && N <= 16384 && (K & 31) == 0) {
+    if (dense_m16_enabled() && rows <= 16 && N <= 16384 && (K & 31) == 0) {
         const int tiles = (N + 7) / 8;
+        if (q6_m16_smem_ok(lo4, hi2, scales, K)) {
+            gemm_q6_g32_m16_smem_kernel<1><<<tiles, 32, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
+            return;
+        }
         gemm_q6_g32_m16_kernel<8><<<(tiles + 3) / 4, 128, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
         return;
     }
     dim3 grid((N + 63) / 64, (rows + 63) / 64);
     gemm_q6_g32_prefill_kernel<<<grid, 128, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
+}
+
+bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream) {
+    // Only where launch_gemm_q6_g32_prefill would run the m16 tile for every matrix (rows 9..16; rows 2..8 go to the
+    // batched GEMV in ModelRunner::launch_linear), so the outputs equal the separate launches bit for bit.
+    if (n < 1 || n > kQ6GroupMax || rows < 9 || rows > 16 || K <= 0 || !dense_m16_enabled()) return false;
+    Q6M16GroupParams P{};
+    int tiles = 0;
+    for (int i = 0; i < n; ++i) {
+        if (d[i].N <= 0 || d[i].N > 16384 || !q6_m16_smem_ok(d[i].lo4, d[i].hi2, d[i].scales, K)) return false;
+        P.d[i] = d[i];
+        P.tile0[i] = tiles;
+        tiles += (d[i].N + 7) / 8;
+    }
+    P.n = n;
+    P.rows = rows;
+    P.K = K;
+    gemm_q6_g32_m16_group_kernel<4><<<(tiles + 3) / 4, 128, 0, stream>>>(P);
+    return true;
 }
 
 void launch_gemm_q8_g32_prefill(

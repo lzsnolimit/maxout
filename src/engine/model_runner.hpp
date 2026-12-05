@@ -282,6 +282,16 @@ private:
                        int rows, int N, int K,
                        cudaStream_t stream) const;
 
+    struct LinearJob {
+        const __nv_bfloat16* x;
+        const LoadedTensor* w;
+        __nv_bfloat16* out_bf16;
+        float* out_fp32;
+        int N;
+    };
+    // Same results as launch_linear for each job; Q6_G32 jobs with rows 9..16 run as one grouped launch.
+    void launch_linears(const LinearJob* jobs, int n, int rows, int K, cudaStream_t stream) const;
+
     void enqueue_48_visits(int rows,
                            int pos0,
                            bool use_decode_meta,

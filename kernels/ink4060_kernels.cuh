@@ -385,6 +385,22 @@ void launch_attn_k8v4_global_verify_split(
     const uint8_t* host_kv_slab = nullptr, int32_t vram_blocks = 0, int kv_is_k4v4 = 0,
     const DecodeStepMeta* d_meta = nullptr);
 
+// One Q6_G32 linear of a grouped small-M launch: out[rows, N] = x[rows, K] * W^T (out_bf16 and/or out_fp32).
+struct Q6LinearDesc {
+    const __nv_bfloat16* x;
+    const uint8_t* lo4;
+    const uint8_t* hi2;
+    const __half* scales;
+    __nv_bfloat16* out_bf16;
+    float* out_fp32;
+    int N;
+};
+constexpr int kQ6GroupMax = 6;
+// Runs up to kQ6GroupMax Q6 linears with the same rows and K in one launch, bit-identical to separate
+// launch_gemm_q6_g32_prefill calls. Returns false (nothing launched) unless rows is 9..16, K > 0, K % 256 == 0, every
+// N <= 16384 and every weight pointer is 16 B aligned; the caller then launches them one by one.
+bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream);
+
 // Batched Prefill Dense GEMM (Q6_G32, Q8_G32, BF16) — weight-reusing 16-token tiles
 void launch_gemm_q6_g32_prefill(
     const __nv_bfloat16* x,           // [rows, K]

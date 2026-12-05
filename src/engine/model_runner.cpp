@@ -594,6 +594,22 @@ void ModelRunner::launch_linear(const __nv_bfloat16* x,
     }
 }
 
+void ModelRunner::launch_linears(const LinearJob* jobs, int n, int rows, int K, cudaStream_t stream) const {
+    if (n <= kQ6GroupMax) {
+        Q6LinearDesc d[kQ6GroupMax];
+        bool all_q6 = true;
+        for (int i = 0; i < n && all_q6; ++i) {
+            const LoadedTensor* w = jobs[i].w;
+            all_q6 = w->meta.qtype == QuantType::Q6_G32;
+            if (all_q6)
+                d[i] = Q6LinearDesc{jobs[i].x, w->sub_ptr(0), w->sub_ptr(1), reinterpret_cast<const __half*>(w->sub_ptr(2)),
+                                    jobs[i].out_bf16, jobs[i].out_fp32, jobs[i].N};
+        }
+        if (all_q6 && launch_gemm_q6_g32_m16_group(d, n, rows, K, stream)) return;
+    }
+    for (int i = 0; i < n; ++i) launch_linear(jobs[i].x, jobs[i].w, jobs[i].out_bf16, jobs[i].out_fp32, rows, jobs[i].N, K, stream);
+}
+
 void ModelRunner::upload_block_table(const SequenceKvState& seq, cudaStream_t stream) {
     const int n = static_cast<int>(seq.global_blocks.size());
     if (n <= 0) return;
@@ -774,11 +790,14 @@ void ModelRunner::enqueue_48_visits(int rows,
         }
 
         // Attention projections
-        launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream);
-        launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
-        launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
-        launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
-        launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
+        {
+            const LinearJob jobs[5] = {{uq_ptr, lw.wq_du, d_q_raw_, nullptr, Q},
+                                       {uk_ptr, lw.wk_dv, d_k_raw_, nullptr, KV},
+                                       {uv_ptr, lw.wv_dv, d_v_raw_, nullptr, KV},
+                                       {uq_ptr, lw.wr_du, d_rel_raw_, nullptr, H * DREL},
+                                       {uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, Q}};
+            launch_linears(jobs, 5, rows, C, stream);
+        }
         launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
                            d_sink_buf_, nullptr, rows, H, C, 0, stream);
 
@@ -1819,11 +1838,14 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
 
         mark(MultiProf::kPreAttn);
         // Fused Attention projections across all `rows`
-        launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream);
-        launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream);
-        launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream);
-        launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream);
-        launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream);
+        {
+            const LinearJob jobs[5] = {{uq_ptr, lw.wq_du, d_q_raw_, nullptr, Q},
+                                       {uk_ptr, lw.wk_dv, d_k_raw_, nullptr, KV},
+                                       {uv_ptr, lw.wv_dv, d_v_raw_, nullptr, KV},
+                                       {uq_ptr, lw.wr_du, d_rel_raw_, nullptr, H * DREL},
+                                       {uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, Q}};
+            launch_linears(jobs, 5, rows, C, stream);
+        }
         launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
                            d_sink_buf_, nullptr, rows, H, C, 0, stream);
 

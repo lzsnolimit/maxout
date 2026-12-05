@@ -1571,6 +1571,105 @@ static int test_small_m_bit_identity(cudaStream_t stream) {
 
 // 4-way verify fusion (INK4060_MULTI_FUSE): multi-stream ShortConv(+save), rel table and local SWA attention must
 // be bit-identical to the per-stream launches they replace.
+// Shared-memory staged Q6 m16 path: grouped launch == the 64x64-tile prefill kernel (reached with rows > 16; output
+// rows are independent) for N with a partial last n8 tile; refusal cases; direct-load fallback for K % 256 != 0.
+static int test_q6_m16_group(cudaStream_t stream) {
+    Rng rng;
+    const int K = 2304, RB = 20, NM = 3;
+    const int Ns[NM] = {1000, 384, 260};  // 260: partial last n8 tile
+    uint8_t* d_lo[NM]; uint8_t* d_hi[NM]; __half* d_sc[NM]; __nv_bfloat16* d_x[NM];
+    __nv_bfloat16* d_ob[NM]; float* d_of[NM];
+    size_t outn[NM];
+    for (int i = 0; i < NM; ++i) {
+        const size_t p = static_cast<size_t>(Ns[i]) * K;
+        std::vector<uint8_t> lo(p / 2), hi(p / 4);
+        std::vector<__half> sc(p / 32);
+        std::vector<__nv_bfloat16> x(static_cast<size_t>(RB) * K);
+        for (auto& b : lo) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& b : hi) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& v : sc) v = __float2half(rng.next_f32(0.001f, 0.02f));
+        for (auto& v : x) v = h_f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+        outn[i] = static_cast<size_t>(RB) * Ns[i];
+        CUDA_CHECK(cudaMalloc(&d_lo[i], lo.size()));
+        CUDA_CHECK(cudaMalloc(&d_hi[i], hi.size()));
+        CUDA_CHECK(cudaMalloc(&d_sc[i], sc.size() * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_x[i], x.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_ob[i], outn[i] * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_of[i], outn[i] * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_lo[i], lo.data(), lo.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hi[i], hi.data(), hi.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc[i], sc.data(), sc.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x[i], x.data(), x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    }
+    auto fetch = [&](int i, std::vector<__nv_bfloat16>& b, std::vector<float>& f) {
+        b.resize(outn[i]); f.resize(outn[i]);
+        CUDA_CHECK(cudaMemcpyAsync(b.data(), d_ob[i], outn[i] * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(f.data(), d_of[i], outn[i] * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return 0;
+    };
+    auto clear = [&]() {
+        for (int i = 0; i < NM; ++i) {
+            CUDA_CHECK(cudaMemsetAsync(d_ob[i], 0, outn[i] * sizeof(__nv_bfloat16), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_of[i], 0, outn[i] * sizeof(float), stream));
+        }
+        return 0;
+    };
+    Q6LinearDesc d[kQ6GroupMax + 1];
+    for (int i = 0; i < kQ6GroupMax + 1; ++i) {
+        const int j = i % NM;
+        d[i] = Q6LinearDesc{d_x[j], d_lo[j], d_hi[j], d_sc[j], d_ob[j], d_of[j], Ns[j]};
+    }
+    for (int rows : {9, 12, 16}) {
+        std::vector<__nv_bfloat16> rb[NM], ob;
+        std::vector<float> rf[NM], of;
+        if (clear()) return 1;
+        for (int i = 0; i < NM; ++i) {
+            launch_gemm_q6_g32_prefill(d_x[i], d_lo[i], d_hi[i], d_sc[i], d_ob[i], d_of[i], RB, Ns[i], K, stream);
+            if (fetch(i, rb[i], rf[i])) return 1;
+        }
+        if (clear()) return 1;
+        CHECK(launch_gemm_q6_g32_m16_group(d, NM, rows, K, stream));
+        for (int i = 0; i < NM; ++i) {
+            if (fetch(i, ob, of)) return 1;
+            CHECK(bits_equal(rb[i], ob, static_cast<size_t>(rows) * Ns[i]));
+            CHECK(bits_equal(rf[i], of, static_cast<size_t>(rows) * Ns[i]));
+        }
+    }
+    // refusals: nothing is launched
+    CHECK(!launch_gemm_q6_g32_m16_group(d, NM, 8, K, stream));                 // rows 2..8 use the batched GEMV
+    CHECK(!launch_gemm_q6_g32_m16_group(d, NM, 17, K, stream));
+    CHECK(!launch_gemm_q6_g32_m16_group(d, 0, 16, K, stream));
+    CHECK(!launch_gemm_q6_g32_m16_group(d, kQ6GroupMax + 1, 16, K, stream));
+    CHECK(!launch_gemm_q6_g32_m16_group(d, NM, 16, K - 32, stream));           // K % 256 != 0
+    CHECK(!launch_gemm_q6_g32_m16_group(d, NM, 16, 0, stream));
+    Q6LinearDesc bad = d[0];
+    bad.N = 0;
+    CHECK(!launch_gemm_q6_g32_m16_group(&bad, 1, 16, K, stream));
+    bad = d[0];
+    bad.lo4 = d_lo[0] + 8;                                                       // not 16 B aligned
+    CHECK(!launch_gemm_q6_g32_m16_group(&bad, 1, 16, K, stream));
+    // direct-load fallback of launch_gemm_q6_g32_prefill (K % 256 != 0) vs the 64x64-tile kernel
+    for (int kk : {K - 32}) {
+        const uint8_t* lo = d_lo[0];
+        std::vector<__nv_bfloat16> rb, ob;
+        std::vector<float> rf, of;
+        if (clear()) return 1;
+        launch_gemm_q6_g32_prefill(d_x[0], lo, d_hi[0], d_sc[0], d_ob[0], d_of[0], RB, 200, kk, stream);
+        if (fetch(0, rb, rf)) return 1;
+        if (clear()) return 1;
+        launch_gemm_q6_g32_prefill(d_x[0], lo, d_hi[0], d_sc[0], d_ob[0], d_of[0], 16, 200, kk, stream);
+        if (fetch(0, ob, of)) return 1;
+        CHECK(bits_equal(rb, ob, static_cast<size_t>(16) * 200));
+        CHECK(bits_equal(rf, of, static_cast<size_t>(16) * 200));
+    }
+    for (int i = 0; i < NM; ++i) {
+        cudaFree(d_lo[i]); cudaFree(d_hi[i]); cudaFree(d_sc[i]); cudaFree(d_x[i]); cudaFree(d_ob[i]); cudaFree(d_of[i]);
+    }
+    std::printf("[PASS] Q6 m16 smem path | grouped == 64x64 kernel (rows 9/12/16, N tail 260) | refusals | direct-load fallback (K % 256 != 0)\n");
+    return 0;
+}
+
 template <typename T>
 static int upload(T** d, const std::vector<T>& h) {
     CUDA_CHECK(cudaMalloc(d, h.size() * sizeof(T)));
@@ -1759,6 +1858,7 @@ int main() {
     if (test_vision_kernels_vs_cpu(stream) != 0) return 1;
     if (test_dspark_markov_q8_top1(stream) != 0) return 1;
     if (test_small_m_bit_identity(stream) != 0) return 1;
+    if (test_q6_m16_group(stream) != 0) return 1;
     if (test_multi_stream_fusion_bit_identity(stream) != 0) return 1;
 
     // Projected 48-visit plain decode latency (WITHOUT DSpark!) from real measured sm_89 kernels
