@@ -2717,6 +2717,405 @@ __global__ void __launch_bounds__(256) attn_k8v4_prefill_tc_kernel(
     }
 }
 
+// =============================================================================
+// 10c. Global k3v3 prefill attention with cp.async-staged raw KV (same math as attn_k8v4_prefill_tc_kernel<true>)
+//      The raw 104 B per key and KV head go to shared memory one tile ahead with cp.async, so the dequant
+//      of a tile does not wait for global memory. Tile boundaries, mma k-step order, online-softmax rescale
+//      points, exp2f inputs and accumulation order are those of attn_k8v4_prefill_tc_kernel: the outputs are
+//      bit-identical.
+// =============================================================================
+constexpr int kG3StageStride = 112;  // staged key: [K lo2 32][K hi1 16][V lo2 32][V hi1 16][K sc 4][V sc 4], padded to 16 B
+
+__device__ __forceinline__ void cp_async16(uint32_t smem_addr, const void* gmem) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem));
+}
+
+__device__ __forceinline__ void cp_async4(uint32_t smem_addr, const void* gmem) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_addr), "l"(gmem));
+}
+
+__device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("cp.async.wait_all;\n" ::);
+}
+
+// Dequant of two consecutive dims of one staged key to a BF16 pair: lo4 = the 2 low code bits of each dim,
+// hi2 = the high code bits. With c = lo | hi << 2, float(lo) + (hi ? 0.5 : -3.5) is exactly float(c) - 3.5, so
+// each value is the (c - 3.5) * scale of dequant_k3v3_lane. The product has at most 7 significant bits:
+// its BF16 round-to-nearest (pack_bf16_pair) is the top 16 bits of the float.
+__device__ __forceinline__ uint32_t g3_pair_bits(uint32_t lo4, uint32_t hi2, float sc) {
+    const float f0 = (static_cast<float>(lo4 & 3u) + ((hi2 & 1u) ? 0.5f : -3.5f)) * sc;
+    const float f1 = (static_cast<float>((lo4 >> 2) & 3u) + ((hi2 & 2u) ? 0.5f : -3.5f)) * sc;
+    return (static_cast<uint32_t>(__float_as_int(f0)) >> 16) | (static_cast<uint32_t>(__float_as_int(f1)) & 0xffff0000u);
+}
+
+template <int G>
+__global__ void __launch_bounds__(256) attn_g3_prefill_tc_kernel(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ rel_tab,
+    const __nv_bfloat16* __restrict__ sink,
+    const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ kv_base,
+    const uint8_t* __restrict__ host_kv_slab,
+    int32_t vram_blocks,
+    const int32_t* __restrict__ block_table,
+    __nv_bfloat16* __restrict__ out,
+    int pos0, int rows,
+    int visit_sub_idx, int num_global_visits,
+    int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha_log, int k4v4) {
+    constexpr bool IS_GLOBAL = true;
+    constexpr int window = 0;  // not used by the global path
+    constexpr int kDim = 128;
+    constexpr int kKeys = 64;
+    constexpr int kWarps = 8;
+    constexpr int kPairs = kWarps * 16;  // 128 (row, head) pairs per CTA
+    constexpr float kLog2e = 1.4426950408889634f;
+
+    // Shared memory (39,968 B): 32 KiB reused as [128][128] BF16 Q prep buffer, then K[64][128] + V[64][128] BF16;
+    // the staged raw k3v3 bytes of the next 64 keys (kG3StageStride B per key); the staged block ids.
+    __shared__ __align__(16) uint16_t sm_kv[2 * kKeys * kDim];
+    __shared__ __align__(16) uint8_t sm_raw[kKeys * kG3StageStride];
+    __shared__ __align__(16) int32_t sm_bt[2][4];  // physical blocks of the next two tiles (4 blocks per tile)
+    uint16_t* sm_k = sm_kv;
+    uint16_t* sm_v = sm_kv + kKeys * kDim;
+
+    const int total = rows * G;
+    const int m0 = static_cast<int>(blockIdx.x) * kPairs;
+    if (m0 >= total) return;
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    // Phase 1: Cooperatively preprocess this CTA's <= 128 Q vectors (scale -> L2 clip -> tau -> BF16) into sm_kv
+    for (int p = warp; p < kPairs; p += kWarps) {
+        const int mr = m0 + p;
+        uint2 q_u2 = make_uint2(0u, 0u);
+        if (mr < total) {
+            const int lr = mr / G;
+            const int gg = mr - lr * G;
+            const int h = kvh * G + gg;
+            const int pos_q = pos0 + lr;
+            const __nv_bfloat16* qr = q_raw + (static_cast<size_t>(lr) * heads + h) * kDim;
+            float qv[4];
+            float q_ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qv[i] = bf_f(__ldg(qr + lane * 4 + i)) * bf_f(__ldg(q_scale + h * kDim + lane * 4 + i));
+                q_ss = __fmaf_rn(qv[i], qv[i], q_ss);
+            }
+            const float q_fac = fminf(qk_clip / (sqrtf(warp_sum(q_ss)) + 1e-6f), 1.0f);
+            const float tau = IS_GLOBAL
+                                  ? (1.0f + alpha_log * logf(fmaxf(static_cast<float>(pos_q + 1) / floor_pos, 1.0f)))
+                                  : 1.0f;
+            float qf[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float qc = bf_round(qv[i] * q_fac);
+                qf[i] = IS_GLOBAL ? bf_round(qc * tau) : qc;
+            }
+            if (IS_GLOBAL && (k4v4 & 2)) kv_rotate_fwd(qf, lane);  // rotated-domain keys (global k3v3)
+            q_u2 = make_uint2(pack_bf16_pair(qf[0], qf[1]), pack_bf16_pair(qf[2], qf[3]));
+        }
+        *reinterpret_cast<uint2*>(sm_kv + p * kDim + lane * 4) = q_u2;
+    }
+    // Physical blocks of the first two tiles
+    const int tid = static_cast<int>(threadIdx.x);
+    const int blk_hi = pos0 + min(m0 + kPairs - 1, total - 1) / G;
+    auto stage_bt = [&](int tile) {
+        if (tid < 4) {
+            const int blk = tile * 4 + tid;
+            if (blk * 16 <= blk_hi) cp_async4(smem_u32(&sm_bt[tile & 1][tid]), block_table + blk);
+        }
+    };
+    stage_bt(0);
+    stage_bt(1);
+    cp_async_wait_all();
+    __syncthreads();
+
+    // Load each warp's 16x128 Q fragments into registers
+    const int w0 = m0 + warp * 16;
+    const bool busy = (w0 < total);
+    const bool full = (w0 + 15 < total);
+    const int w_first = pos0 + w0 / G;
+    const int w_last = pos0 + min(w0 + 15, total - 1) / G;
+    const int w_lo_min = IS_GLOBAL ? 0 : max(0, w_first - window + 1);
+
+    int pos[2], row_lo[2];
+    bool ok[2];
+    size_t prow[2];
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int mr = w0 + g + i * 8;
+        ok[i] = (mr < total);
+        const int lr = ok[i] ? (mr / G) : 0;
+        const int gg = ok[i] ? (mr - lr * G) : 0;
+        pos[i] = ok[i] ? (pos0 + lr) : -1;
+        row_lo[i] = IS_GLOBAL ? 0 : max(0, pos[i] - window + 1);
+        prow[i] = static_cast<size_t>(lr) * heads + kvh * G + gg;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                sm_kv + (warp * 16 + g + i * 8) * kDim + 16 * k + 2 * t);
+            qa[k][i] = ok[i] ? src[0] : 0u;
+            qa[k][i + 2] = ok[i] ? src[4] : 0u;
+        }
+    }
+
+    float acc[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+
+    const float attn_scale = rsqrtf(128.0f);
+    const float scale_log2e = attn_scale * kLog2e;
+    const int k_row = lane & 7;
+    const int k_pc = lane >> 3;
+    const int v_row = lane & 15;
+    const int v_pc = lane >> 4;
+
+    const size_t tok_bytes = kv_tok_bytes(k4v4, IS_GLOBAL, kv_heads);
+    const size_t visit_stride = 16ULL * tok_bytes;
+
+    // Stage the raw bytes of the 64 keys of tile `tile` with cp.async (4 threads per key, 2 copies per thread).
+    const int st_key = tid >> 2;
+    const int st_sub = tid & 3;
+    const size_t Hs = static_cast<size_t>(kv_heads);
+    auto stage_tile = [&](int tile) {
+        const int kp = tile * kKeys + st_key;
+        if (kp <= blk_hi) {
+            const int32_t phys_blk = sm_bt[tile & 1][st_key >> 4];
+            const uint8_t* tok_ptr = global_kv_tok_ptr_ro(
+                kv_base, host_kv_slab, vram_blocks, phys_blk,
+                visit_sub_idx, num_global_visits, kp & 15, visit_stride, tok_bytes);
+            const uint32_t dst = smem_u32(sm_raw + st_key * kG3StageStride);
+            if (st_sub == 0) {
+                cp_async16(dst, tok_ptr + kvh * 32);
+                cp_async16(dst + 16, tok_ptr + kvh * 32 + 16);
+            } else if (st_sub == 1) {
+                cp_async16(dst + 48, tok_ptr + Hs * 48 + kvh * 32);
+                cp_async16(dst + 64, tok_ptr + Hs * 48 + kvh * 32 + 16);
+            } else if (st_sub == 2) {
+                cp_async16(dst + 32, tok_ptr + Hs * 32 + kvh * 16);
+                cp_async16(dst + 80, tok_ptr + Hs * 80 + kvh * 16);
+            } else {
+                cp_async4(dst + 96, tok_ptr + Hs * 96 + kvh * 4);
+                cp_async4(dst + 100, tok_ptr + Hs * 100 + kvh * 4);
+            }
+        }
+    };
+    stage_tile(0);
+
+    // Tile n = keys 64n..64n+63 (the global path starts at key 0, so every tile starts on a block boundary).
+    for (int kt = 0; kt <= blk_hi; kt += kKeys) {
+        const int tile = kt / kKeys;
+        cp_async_wait_all();
+        __syncthreads();
+        // Cooperatively dequantize the 64 staged tokens into the XOR-swizzled BF16 SMEM tiles.
+        // Thread = key * 4 + j takes the dims 8p + 2j and 8p + 2j + 1 of all 16 pieces p of K and of V of one
+        // key: 7 wide shared-memory loads per thread, and each 32-bit store of a warp goes to 32 different banks.
+        {
+            const uint8_t* raw = sm_raw + st_key * kG3StageStride;
+            const uint4 k_lo0 = *reinterpret_cast<const uint4*>(raw);
+            const uint4 k_lo1 = *reinterpret_cast<const uint4*>(raw + 16);
+            const uint4 k_hi = *reinterpret_cast<const uint4*>(raw + 32);
+            const uint4 v_lo0 = *reinterpret_cast<const uint4*>(raw + 48);
+            const uint4 v_lo1 = *reinterpret_cast<const uint4*>(raw + 64);
+            const uint4 v_hi = *reinterpret_cast<const uint4*>(raw + 80);
+            const uint2 scs = *reinterpret_cast<const uint2*>(raw + 96);
+            const uint32_t live = (kt + st_key <= blk_hi) ? 0xffffffffu : 0u;  // keys after the last row: zeros
+            const uint32_t lo_sh = static_cast<uint32_t>(st_sub) * 4u;
+            const uint32_t hi_sh = static_cast<uint32_t>(st_sub) * 2u;
+            // word i of lo: pieces 2i and 2i + 1 (16 bits each); word i of hi: pieces 4i..4i + 3 (8 bits each)
+            const uint32_t lo_w[2][8] = {
+                {k_lo0.x >> lo_sh, k_lo0.y >> lo_sh, k_lo0.z >> lo_sh, k_lo0.w >> lo_sh,
+                 k_lo1.x >> lo_sh, k_lo1.y >> lo_sh, k_lo1.z >> lo_sh, k_lo1.w >> lo_sh},
+                {v_lo0.x >> lo_sh, v_lo0.y >> lo_sh, v_lo0.z >> lo_sh, v_lo0.w >> lo_sh,
+                 v_lo1.x >> lo_sh, v_lo1.y >> lo_sh, v_lo1.z >> lo_sh, v_lo1.w >> lo_sh}};
+            const uint32_t hi_w[2][4] = {
+                {k_hi.x >> hi_sh, k_hi.y >> hi_sh, k_hi.z >> hi_sh, k_hi.w >> hi_sh},
+                {v_hi.x >> hi_sh, v_hi.y >> hi_sh, v_hi.z >> hi_sh, v_hi.w >> hi_sh}};
+            const uint32_t sc_w[2] = {scs.x, scs.y};
+#pragma unroll
+            for (int kv = 0; kv < 2; ++kv) {
+                uint32_t* dst_tile = reinterpret_cast<uint32_t*>(kv ? sm_v : sm_k) + st_sub;
+#pragma unroll
+                for (int gq = 0; gq < 4; ++gq) {
+                    const float sc = e4m3_pos_decode((sc_w[kv] >> (8 * gq)) & 0xffu);
+#pragma unroll
+                    for (int pq = 0; pq < 4; ++pq) {
+                        const int pc = gq * 4 + pq;
+                        const uint32_t bits = g3_pair_bits((lo_w[kv][pc >> 1] >> ((pc & 1) * 16)) & 15u,
+                                                           (hi_w[kv][gq] >> (pq * 8)) & 3u, sc);
+                        dst_tile[fa_swizzle_piece(st_key, pc) >> 1] = bits & live;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        // The raw bytes of this tile are consumed: stage the next tile and the block ids of the one after it.
+        if (kt + kKeys <= blk_hi) {
+            stage_tile(tile + 1);
+            stage_bt(tile + 2);
+        }
+
+        if (busy && kt <= w_last && (IS_GLOBAL || (kt + kKeys - 1 >= w_lo_min))) {
+            // 1. Q @ K^T via Tensor Cores (16 x 64 scores)
+            float sc[8][4];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; k += 2) {
+                    uint32_t b[4];
+                    ldmatrix4(b, smem_u32(sm_k + fa_swizzle_piece(8 * j + k_row, 2 * k + k_pc)));
+                    mma_bf16_m16n8k16(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
+                    mma_bf16_m16n8k16(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
+                }
+            }
+
+            // 2. Scale + Causal/SWA Mask + RelBias + Online Softmax Max
+            float mx[2] = {-INFINITY, -INFINITY};
+            if constexpr (IS_GLOBAL) {
+                if (full && (kt + kKeys - 1 + rel_extent <= w_first)) {
+                    // Fast path (>98% of tiles at 16K..100K): all keys live & all dist >= rel_extent (bias == 0)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int i = e >> 1;
+                            sc[j][e] *= scale_log2e;
+                            mx[i] = fmaxf(mx[i], sc[j][e]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int i = e >> 1;
+                            const int kp = kt + 8 * j + 2 * t + (e & 1);
+                            const bool live = ok[i] && kp <= pos[i];
+                            const int d = pos[i] - kp;
+                            const float bias = (live && rel_tab && d < rel_extent)
+                                                   ? bf_f(__ldg(rel_tab + prow[i] * rel_extent + d))
+                                                   : 0.0f;
+                            sc[j][e] = live ? ((sc[j][e] * attn_scale + bias) * kLog2e) : -INFINITY;
+                            mx[i] = fmaxf(mx[i], sc[j][e]);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int i = e >> 1;
+                        const int kp = kt + 8 * j + 2 * t + (e & 1);
+                        const bool live = ok[i] && kp >= row_lo[i] && kp <= pos[i];
+                        const int d = pos[i] - kp;
+                        const float bias = (live && rel_tab && d < rel_extent)
+                                               ? bf_f(__ldg(rel_tab + prow[i] * rel_extent + d))
+                                               : 0.0f;
+                        sc[j][e] = live ? ((sc[j][e] * attn_scale + bias) * kLog2e) : -INFINITY;
+                        mx[i] = fmaxf(mx[i], sc[j][e]);
+                    }
+                }
+            }
+
+            float alpha[2], mu[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+                const float mn = fmaxf(m[i], mx[i]);
+                mu[i] = (mn == -INFINITY) ? 0.0f : mn;
+                alpha[i] = (m[i] == -INFINITY) ? 0.0f : exp2f(m[i] - mu[i]);
+                m[i] = mn;
+                l[i] *= alpha[i];
+            }
+
+            // 3. Softmax exp2f -> BF16 P fragments + rescale running acc
+            uint32_t pk[8][2];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint16_t p[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    const float ev = exp2f(sc[j][e] - mu[i]);
+                    p[e] = __bfloat16_as_ushort(__float2bfloat16_rn(ev));
+                    l[i] += bf_u16(p[e]);
+                }
+                pk[j][0] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+                pk[j][1] = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16);
+            }
+            // x * 1.0f == x: skip the rescale when the running max of both rows is unchanged
+            if (alpha[0] != 1.0f || alpha[1] != 1.0f) {
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    acc[n][0] *= alpha[0];
+                    acc[n][1] *= alpha[0];
+                    acc[n][2] *= alpha[1];
+                    acc[n][3] *= alpha[1];
+                }
+            }
+
+            // 4. P @ V via Tensor Cores (ldmatrix.trans on sm_v)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t a0 = pk[2 * u][0];
+                const uint32_t a1 = pk[2 * u][1];
+                const uint32_t a2 = pk[2 * u + 1][0];
+                const uint32_t a3 = pk[2 * u + 1][1];
+#pragma unroll
+                for (int n = 0; n < 16; n += 2) {
+                    uint32_t b[4];
+                    ldmatrix4t(b, smem_u32(sm_v + fa_swizzle_piece(16 * u + v_row, n + v_pc)));
+                    mma_bf16_m16n8k16(acc[n], a0, a1, a2, a3, b[0], b[1]);
+                    mma_bf16_m16n8k16(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
+                }
+            }
+        }
+    }
+
+    // Epilogue: fold sink logit + apply sigmoid(gate) + write BF16 pairs
+    if (busy) {
+        if (IS_GLOBAL && (k4v4 & 2)) tc_rows_rotate_inv(acc, lane);  // back from the rotated domain (linear)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+            if (!ok[i]) continue;
+            const float sk2 = bf_f(__ldg(sink + prow[i])) * kLog2e;
+            const float mf = (l[i] > 0.0f) ? fmaxf(m[i], sk2) : sk2;
+            const float a = (l[i] > 0.0f) ? exp2f(m[i] - mf) : 0.0f;
+            const float denom = l[i] * a + exp2f(sk2 - mf);
+            const float inv_d = a / denom;
+            const __nv_bfloat16* gr = gate + prow[i] * kDim;
+            __nv_bfloat16* dst = out + prow[i] * kDim;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                const int d0 = 8 * n + 2 * t;
+                const float y0 = acc[n][2 * i] * inv_d;
+                const float y1 = acc[n][2 * i + 1] * inv_d;
+                const float gv0 = bf_f(__ldg(gr + d0));
+                const float gv1 = bf_f(__ldg(gr + d0 + 1));
+                const float o0 = y0 * (1.0f / (1.0f + expf(-gv0)));
+                const float o1 = y1 * (1.0f / (1.0f + expf(-gv1)));
+                *reinterpret_cast<__nv_bfloat162*>(dst + d0) = __floats2bfloat162_rn(o0, o1);
+            }
+        }
+    }
+}
+
 // Split-K FlashDecoding Global Paged Attention for 1 <= rows <= 8 (saturates all 34 SMs at 2K..128K!)
 template <int G>
 __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
@@ -4438,6 +4837,62 @@ __global__ void __launch_bounds__(256) moe_plan_kernel(
     }
 }
 
+// Table decode of weight fragments (used by the prefill and the m16 MoE kernels). The 8 positive products
+// bf16(__fmul_rn(v, sc)) of a group are built once per group; each bf16 pair is then 3 byte permutes plus a sign
+// flip. RN rounding and IEEE multiplication are sign-symmetric, so for finite scales the pairs are bit-identical to
+// pack_bf16_pair(__fmul_rn(decode(q0), sc), __fmul_rn(decode(q1), sc)). A non-finite scale (E4M3 byte 0x7F / 0xFF
+// or a non-finite outer scale) gives NaN fragments on both paths, but the NaN sign bit can differ.
+__device__ __forceinline__ uint32_t bf162_bits(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+struct Lut8 {
+    uint32_t lo0, lo1, hi0, hi1;  // low / high bytes of table entries 0..3 and 4..7
+    // pair = entries sel&7 (low half) and (sel>>4)&7 (high half) of the table
+    __device__ __forceinline__ uint32_t pair(uint32_t sel) const {
+        const uint32_t lb = __byte_perm(lo0, lo1, sel);
+        const uint32_t hb = __byte_perm(hi0, hi1, sel);
+        return __byte_perm(lb, hb, 0x5140);
+    }
+};
+
+// NF3 entries q=0..7: -1, -m2, -m1, -m0, m0, m1, m2, 1 (times sc), as nf3_decode_reg.
+__device__ __forceinline__ Lut8 nf3_lut(float sc) {
+    const uint32_t p45 = bf162_bits(__fmul_rn(0.1128678f, sc), __fmul_rn(0.3489056f, sc));
+    const uint32_t p67 = bf162_bits(__fmul_rn(0.6197732f, sc), __fmul_rn(1.0000000f, sc));
+    Lut8 L;
+    L.lo1 = __byte_perm(p45, p67, 0x6420);
+    L.hi1 = __byte_perm(p45, p67, 0x7531);
+    L.lo0 = __byte_perm(L.lo1, 0u, 0x0123);
+    L.hi0 = __byte_perm(L.hi1, 0u, 0x0123) ^ 0x80808080u;
+    return L;
+}
+// selector for the NF3 pair whose low 2-bit codes are xx bits 0..3 and whose bit-2 codes are hh bits 0..1
+__device__ __forceinline__ uint32_t nf3_sel(uint32_t xx, uint32_t hh) {
+    return (xx & 3u) | ((xx & 0xcu) << 2) | ((hh & 1u) << 2) | ((hh & 2u) << 5);
+}
+
+// E2M1 entries n=0..7 (positive half) times sc, as e2m1_dev; bit 3 of each nibble is the sign.
+__device__ __forceinline__ Lut8 e2m1_lut(float sc) {
+    const uint32_t p01 = bf162_bits(__fmul_rn(0.0f, sc), __fmul_rn(0.5f, sc));
+    const uint32_t p23 = bf162_bits(__fmul_rn(1.0f, sc), __fmul_rn(1.5f, sc));
+    const uint32_t p45 = bf162_bits(__fmul_rn(2.0f, sc), __fmul_rn(3.0f, sc));
+    const uint32_t p67 = bf162_bits(__fmul_rn(4.0f, sc), __fmul_rn(6.0f, sc));
+    Lut8 L;
+    L.lo0 = __byte_perm(p01, p23, 0x6420);
+    L.hi0 = __byte_perm(p01, p23, 0x7531);
+    L.lo1 = __byte_perm(p45, p67, 0x6420);
+    L.hi1 = __byte_perm(p45, p67, 0x7531);
+    return L;
+}
+__device__ __forceinline__ uint32_t e2m1_pair(const Lut8& L, uint32_t p) {
+    const uint32_t sel = p & 0x77u;
+    const uint32_t lb = __byte_perm(L.lo0, L.lo1, sel);
+    const uint32_t hb = __byte_perm(L.hi0, L.hi1, sel) ^ (((p & 0x08u) << 4) | ((p & 0x80u) << 8));
+    return __byte_perm(lb, hb, 0x5140);
+}
+
 __device__ __forceinline__ void tc_store_w13_swiglu_epilogue_64(
     const float (&acc)[4][2][4], const int32_t* __restrict__ sm_pair, int cnt,
     __nv_bfloat16* __restrict__ act_out, int n_warp_base, int M,
@@ -4535,7 +4990,7 @@ __device__ __forceinline__ void stage_nvfp4_64x128(
 __device__ __forceinline__ void decode_nvfp4_smem_frags(
     const uint8_t (&sw_codes)[64][80], const uint8_t (&sw_sc)[64][8],
     int lr, int gg, float outer, int t,
-    uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi) {
+    uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi, bool lut = false) {
     const float sc0 = __fmul_rn(e4m3_dev(sw_sc[lr][2 * gg]), outer);
     const float sc1 = __fmul_rn(e4m3_dev(sw_sc[lr][2 * gg + 1]), outer);
     const uint8_t* c0p = &sw_codes[lr][gg * 16];
@@ -4544,12 +4999,22 @@ __device__ __forceinline__ void decode_nvfp4_smem_frags(
     const uint32_t p1 = c0p[t + 4];
     const uint32_t p2 = c1p[t];
     const uint32_t p3 = c1p[t + 4];
+    if (lut) {
+        const Lut8 L0 = e2m1_lut(sc0), L1 = e2m1_lut(sc1);
+        b0_lo = e2m1_pair(L0, p0);
+        b1_lo = e2m1_pair(L0, p1);
+        b0_hi = e2m1_pair(L1, p2);
+        b1_hi = e2m1_pair(L1, p3);
+        return;
+    }
     b0_lo = pack_bf16_pair(__fmul_rn(e2m1_dev(p0 & 15u), sc0), __fmul_rn(e2m1_dev(p0 >> 4), sc0));
     b1_lo = pack_bf16_pair(__fmul_rn(e2m1_dev(p1 & 15u), sc0), __fmul_rn(e2m1_dev(p1 >> 4), sc0));
     b0_hi = pack_bf16_pair(__fmul_rn(e2m1_dev(p2 & 15u), sc1), __fmul_rn(e2m1_dev(p2 >> 4), sc1));
     b1_hi = pack_bf16_pair(__fmul_rn(e2m1_dev(p3 & 15u), sc1), __fmul_rn(e2m1_dev(p3 >> 4), sc1));
 }
 
+// LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
+template <bool LUT>
 __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ items,
@@ -4611,7 +5076,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
             for (int nt = 0; nt < 2; ++nt) {
                 const int lr = warp * 16 + nt * 8 + g;
                 decode_nvfp4_smem_frags(sw_codes, sw_sc, lr, gg, outer, t,
-                                        b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
+                                        b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1], LUT);
             }
 
 #pragma unroll
@@ -4632,6 +5097,8 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
     tc_store_w13_swiglu_epilogue_64(acc, sm_pair, cnt, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
 }
 
+// LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
+template <bool LUT>
 __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_kernel(
     const __nv_bfloat16* __restrict__ act,
     const int32_t* __restrict__ items,
@@ -4687,7 +5154,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_kernel(
             for (int nt = 0; nt < 2; ++nt) {
                 const int lr = warp * 16 + nt * 8 + g;
                 decode_nvfp4_smem_frags(sw_codes, sw_sc, lr, gg, outer, t,
-                                        b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
+                                        b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1], LUT);
             }
 
 #pragma unroll
@@ -5090,11 +5557,20 @@ __device__ __forceinline__ void stage_nf3_64x128(
 __device__ __forceinline__ void decode_nf3_smem_frags(
     const uint32_t (&sw_lo2)[64][12], const uint32_t (&sw_hi1)[64][4], const uint8_t (&sw_sc)[64][4],
     int lr, int gg, float outer, int t,
-    uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi) {
+    uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi, bool lut = false) {
     const float sc = __fmul_rn(e4m3_dev(sw_sc[lr][gg]), outer);
     const uint32_t lo_x = sw_lo2[lr][2 * gg];
     const uint32_t lo_y = sw_lo2[lr][2 * gg + 1];
     const uint32_t hi = sw_hi1[lr][gg];
+    if (lut) {
+        const Lut8 L = nf3_lut(sc);
+        const uint32_t xx = lo_x >> (4 * t), yy = lo_y >> (4 * t), hh = hi >> (2 * t);
+        b0_lo = L.pair(nf3_sel(xx, hh));
+        b1_lo = L.pair(nf3_sel(xx >> 16, hh >> 8));
+        b0_hi = L.pair(nf3_sel(yy, hh >> 16));
+        b1_hi = L.pair(nf3_sel(yy >> 16, hh >> 24));
+        return;
+    }
     auto dec_lo = [&](int i) -> float {
         const uint32_t q = ((lo_x >> (2 * i)) & 3u) | (((hi >> i) & 1u) << 2);
         return __fmul_rn(nf3_decode_reg(q), sc);
@@ -5109,6 +5585,8 @@ __device__ __forceinline__ void decode_nf3_smem_frags(
     b1_hi = pack_bf16_pair(dec_hi(2 * t + 8), dec_hi(2 * t + 9));
 }
 
+// LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
+template <bool LUT>
 __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ items,
@@ -5171,7 +5649,7 @@ __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
             for (int nt = 0; nt < 2; ++nt) {
                 const int lr = warp * 16 + nt * 8 + g;
                 decode_nf3_smem_frags(sw_lo2, sw_hi1, sw_sc, lr, gg, outer, t,
-                                      b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
+                                      b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1], LUT);
             }
 
 #pragma unroll
@@ -5192,6 +5670,8 @@ __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
     tc_store_w13_swiglu_epilogue_64(acc, sm_pair, cnt, act_out, n_warp_base, M, gate_cap, up_cap, g, t);
 }
 
+// LUT = table decode of the weight fragments (bit-identical, see Lut8); false is the reference decode.
+template <bool LUT>
 __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
     const __nv_bfloat16* __restrict__ act,
     const int32_t* __restrict__ items,
@@ -5248,7 +5728,7 @@ __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
             for (int nt = 0; nt < 2; ++nt) {
                 const int lr = warp * 16 + nt * 8 + g;
                 decode_nf3_smem_frags(sw_lo2, sw_hi1, sw_sc, lr, gg, outer, t,
-                                      b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
+                                      b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1], LUT);
             }
 
 #pragma unroll
@@ -6091,6 +6571,28 @@ void launch_attn_k8v4_local_multi(
     }
 }
 
+// Prefill kernel selection for A/B runs and bit-identity tests. Reference = the kernels from before the
+// cp.async-staged global k3v3 attention and the table decode in the sm_89 MoE prefill: same output bits, slower.
+// INK4060_PREFILL_REFERENCE=1 selects them at start; set_prefill_reference_kernels() switches at run time and
+// returns the previous selection. The launchers read the selection at launch (or graph capture) time.
+static std::atomic<int> g_prefill_reference{-1};
+
+static bool prefill_reference_kernels() {
+    int v = g_prefill_reference.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("INK4060_PREFILL_REFERENCE");
+        v = (e && std::atoi(e) != 0) ? 1 : 0;
+        g_prefill_reference.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+bool set_prefill_reference_kernels(bool on) {
+    const bool prev = prefill_reference_kernels();
+    g_prefill_reference.store(on ? 1 : 0, std::memory_order_relaxed);
+    return prev;
+}
+
 void launch_attn_k8v4_prefill(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,
     const __nv_bfloat16* sink, const __nv_bfloat16* gate,
@@ -6104,6 +6606,27 @@ void launch_attn_k8v4_prefill(
     const int G = heads / kv_heads;
     if (!d_meta && rows > 8 && (G == 1 || G == 2 || G == 3)) {
         dim3 tc_grid((rows * G + 127) / 128, kv_heads);
+        // Global k3v3: cp.async-staged kernel (bit-identical). It copies 16 B pieces, so each token must start
+        // on a 16 B boundary: 104 * kv_heads B per token and 16 B aligned slabs.
+        const bool staged = !prefill_reference_kernels() && is_global && (kv_is_k4v4 & 2) && (kv_heads % 2 == 0) &&
+                            (reinterpret_cast<uintptr_t>(kv_base) % 16 == 0) &&
+                            (reinterpret_cast<uintptr_t>(host_kv_slab) % 16 == 0);
+        if (staged) {
+            if (G == 3) {
+                attn_g3_prefill_tc_kernel<3><<<tc_grid, 256, 0, stream>>>(
+                    q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
+                    visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+            } else if (G == 2) {
+                attn_g3_prefill_tc_kernel<2><<<tc_grid, 256, 0, stream>>>(
+                    q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
+                    visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+            } else {
+                attn_g3_prefill_tc_kernel<1><<<tc_grid, 256, 0, stream>>>(
+                    q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
+                    visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+            }
+            return;
+        }
         if (is_global) {
             if (G == 3) {
                 attn_k8v4_prefill_tc_kernel<true, 3><<<tc_grid, 256, 0, stream>>>(
@@ -6338,57 +6861,6 @@ static int moe_m16_lut() {
         return (e && std::atoi(e) == 0) ? 0 : 1;
     }();
     return v;
-}
-
-__device__ __forceinline__ uint32_t bf162_bits(float lo, float hi) {
-    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&v);
-}
-
-struct Lut8 {
-    uint32_t lo0, lo1, hi0, hi1;  // low / high bytes of table entries 0..3 and 4..7
-    // pair = entries sel&7 (low half) and (sel>>4)&7 (high half) of the table
-    __device__ __forceinline__ uint32_t pair(uint32_t sel) const {
-        const uint32_t lb = __byte_perm(lo0, lo1, sel);
-        const uint32_t hb = __byte_perm(hi0, hi1, sel);
-        return __byte_perm(lb, hb, 0x5140);
-    }
-};
-
-// NF3 entries q=0..7: -1, -m2, -m1, -m0, m0, m1, m2, 1 (times sc), as nf3_decode_reg.
-__device__ __forceinline__ Lut8 nf3_lut(float sc) {
-    const uint32_t p45 = bf162_bits(__fmul_rn(0.1128678f, sc), __fmul_rn(0.3489056f, sc));
-    const uint32_t p67 = bf162_bits(__fmul_rn(0.6197732f, sc), __fmul_rn(1.0000000f, sc));
-    Lut8 L;
-    L.lo1 = __byte_perm(p45, p67, 0x6420);
-    L.hi1 = __byte_perm(p45, p67, 0x7531);
-    L.lo0 = __byte_perm(L.lo1, 0u, 0x0123);
-    L.hi0 = __byte_perm(L.hi1, 0u, 0x0123) ^ 0x80808080u;
-    return L;
-}
-// selector for the NF3 pair whose low 2-bit codes are xx bits 0..3 and whose bit-2 codes are hh bits 0..1
-__device__ __forceinline__ uint32_t nf3_sel(uint32_t xx, uint32_t hh) {
-    return (xx & 3u) | ((xx & 0xcu) << 2) | ((hh & 1u) << 2) | ((hh & 2u) << 5);
-}
-
-// E2M1 entries n=0..7 (positive half) times sc, as e2m1_dev; bit 3 of each nibble is the sign.
-__device__ __forceinline__ Lut8 e2m1_lut(float sc) {
-    const uint32_t p01 = bf162_bits(__fmul_rn(0.0f, sc), __fmul_rn(0.5f, sc));
-    const uint32_t p23 = bf162_bits(__fmul_rn(1.0f, sc), __fmul_rn(1.5f, sc));
-    const uint32_t p45 = bf162_bits(__fmul_rn(2.0f, sc), __fmul_rn(3.0f, sc));
-    const uint32_t p67 = bf162_bits(__fmul_rn(4.0f, sc), __fmul_rn(6.0f, sc));
-    Lut8 L;
-    L.lo0 = __byte_perm(p01, p23, 0x6420);
-    L.hi0 = __byte_perm(p01, p23, 0x7531);
-    L.lo1 = __byte_perm(p45, p67, 0x6420);
-    L.hi1 = __byte_perm(p45, p67, 0x7531);
-    return L;
-}
-__device__ __forceinline__ uint32_t e2m1_pair(const Lut8& L, uint32_t p) {
-    const uint32_t sel = p & 0x77u;
-    const uint32_t lb = __byte_perm(L.lo0, L.lo1, sel);
-    const uint32_t hb = __byte_perm(L.hi0, L.hi1, sel) ^ (((p & 0x08u) << 4) | ((p & 0x80u) << 8));
-    return __byte_perm(lb, hb, 0x5140);
 }
 
 // Shared A-fragment gather for the grouped m16 MoE kernels: rows g and g+8 of the item (zero when absent).
@@ -6795,8 +7267,13 @@ void launch_moe_nvfp4_w13_swiglu_prefill(
         moe_nvfp4_w13_swiglu_prefill_sm120_kernel<<<grid, 128, 0, stream>>>(
             x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
     } else {
-        moe_nvfp4_w13_swiglu_prefill_kernel<<<grid, 128, 0, stream>>>(
-            x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+        if (prefill_reference_kernels()) {
+            moe_nvfp4_w13_swiglu_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+                x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+        } else {
+            moe_nvfp4_w13_swiglu_prefill_kernel<true><<<grid, 128, 0, stream>>>(
+                x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+        }
     }
 }
 
@@ -6810,8 +7287,13 @@ void launch_moe_nvfp4_w2_prefill(
         moe_nvfp4_w2_prefill_sm120_kernel<<<grid, 128, 0, stream>>>(
             act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
     } else {
-        moe_nvfp4_w2_prefill_kernel<<<grid, 128, 0, stream>>>(
-            act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+        if (prefill_reference_kernels()) {
+            moe_nvfp4_w2_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+                act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+        } else {
+            moe_nvfp4_w2_prefill_kernel<true><<<grid, 128, 0, stream>>>(
+                act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+        }
     }
 }
 
@@ -6822,8 +7304,13 @@ void launch_moe_nf3_w13_swiglu_prefill(
     cudaStream_t stream) {
     if (max_items <= 0 || M <= 0 || K <= 0) return;
     dim3 grid((2 * M + 63) / 64, max_items);
-    moe_nf3_w13_swiglu_prefill_kernel<<<grid, 128, 0, stream>>>(
-        x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+    if (prefill_reference_kernels()) {
+        moe_nf3_w13_swiglu_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+            x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+    } else {
+        moe_nf3_w13_swiglu_prefill_kernel<true><<<grid, 128, 0, stream>>>(
+            x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+    }
 }
 
 void launch_moe_nf3_w2_prefill(
@@ -6832,8 +7319,13 @@ void launch_moe_nf3_w2_prefill(
     __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream) {
     if (max_items <= 0 || N <= 0 || K <= 0) return;
     dim3 grid((N + 63) / 64, max_items);
-    moe_nf3_w2_prefill_kernel<<<grid, 128, 0, stream>>>(
-        act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+    if (prefill_reference_kernels()) {
+        moe_nf3_w2_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+            act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+    } else {
+        moe_nf3_w2_prefill_kernel<true><<<grid, 128, 0, stream>>>(
+            act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+    }
 }
 
 void launch_moe_mxfp8_w13_swiglu_decode(
