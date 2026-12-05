@@ -126,6 +126,8 @@ void ModelRunner::free_scratch() {
     for (int i = 0; i < 4; ++i) {
         d_swa_backup_multi_[i] = nullptr;
         d_verify_sconv_x_multi_[i] = nullptr;
+    }
+    for (int i = 0; i < kMaxPlainMultiStreams; ++i) {
         d_block_table_multi_[i] = nullptr;
         d_step_meta_multi_[i] = nullptr;
     }
@@ -283,8 +285,8 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     const size_t o_part_ml = plan(16ULL * H * kAttnMaxSplits * sizeof(DeviceFloat2));
     const size_t o_top1_val = plan(sizeof(float));
     const size_t o_top1_id = plan(sizeof(int32_t));
-    const size_t o_meta = plan(4ULL * sizeof(DecodeStepMeta));
-    const size_t o_blktab = plan(4ULL * static_cast<size_t>(max_blocks_) * sizeof(int32_t));
+    const size_t o_meta = plan(static_cast<size_t>(kMaxPlainMultiStreams) * sizeof(DecodeStepMeta));
+    const size_t o_blktab = plan(static_cast<size_t>(kMaxPlainMultiStreams) * static_cast<size_t>(max_blocks_) * sizeof(int32_t));
 
     // 2. Disjoint Phase Union: (d_uq, d_uk, d_uv) live across A1->A2; d_embed_in aliases d_uq.
     //    Sub-phase A1 (AttnRes + Controllers), Sub-phase A2 (Attention), Sub-phase B (MoE),
@@ -337,13 +339,16 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     constexpr size_t kMaxVerifySingle = 8;
     constexpr size_t kMaxVerifyMulti = static_cast<size_t>(kMaxMultiRowsPerStream);
     constexpr size_t kMaxVerifyTotal = static_cast<size_t>(std::max(16, kMaxMultiVerifyRows));
+    const size_t kVerifyLogitRows = rcfg_.enable_dspark ? kMaxVerifyTotal : static_cast<size_t>(kMaxPlainMultiStreams);
     size_t cur_c = after_ukv;
     const size_t o_logits = plan_at(cur_c, VOCAB * sizeof(float));
-    const size_t o_vlogits = rcfg_.enable_dspark ? plan_at(cur_c, kMaxVerifyTotal * VOCAB * sizeof(float)) : 0;
+    const size_t o_vlogits = plan_at(cur_c, kVerifyLogitRows * VOCAB * sizeof(float));
 
     off = std::max(std::max(cur_a1, cur_a2), std::max(cur_b, cur_c));
 
-    size_t o_taps = 0, o_swa_bak[4] = {}, o_vsconv[4] = {}, o_vval = 0, o_vid = 0;
+    size_t o_taps = 0, o_swa_bak[4] = {}, o_vsconv[4] = {};
+    const size_t o_vval = plan(kVerifyLogitRows * sizeof(float));
+    const size_t o_vid = plan(kVerifyLogitRows * sizeof(int32_t));
     if (rcfg_.enable_dspark) {
         o_taps = plan(B * 4ULL * C * sizeof(bf16_t));
         for (int s = 0; s < 4; ++s) {
@@ -351,8 +356,6 @@ bool ModelRunner::alloc_scratch(std::string* err) {
             o_swa_bak[s] = plan(static_cast<size_t>(cfg_.num_local_visits) * kSwaRows * KVH * 208ULL);
             o_vsconv[s] = plan(static_cast<size_t>(cfg_.num_visits()) * kMaxVerifySingle * (2ULL * C + 2ULL * KV) * sizeof(bf16_t));
         }
-        o_vval = plan(kMaxVerifyTotal * sizeof(float));
-        o_vid = plan(kMaxVerifyTotal * sizeof(int32_t));
     }
 
     scratch_bytes_ = off;
@@ -407,11 +410,14 @@ bool ModelRunner::alloc_scratch(std::string* err) {
     d_top1_id_ = static_cast<int32_t*>(ptr_at(o_top1_id));
     d_step_meta_ = static_cast<DecodeStepMeta*>(ptr_at(o_meta));
     d_block_table_ = static_cast<int32_t*>(ptr_at(o_blktab));
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < kMaxPlainMultiStreams; ++s) {
         d_step_meta_multi_[s] = d_step_meta_ + s;
         d_block_table_multi_[s] = d_block_table_ + static_cast<size_t>(s) * max_blocks_;
     }
     d_swa_chunk_kv_ = static_cast<uint8_t*>(ptr_at(o_swa_chunk));
+    d_verify_logits_ = static_cast<float*>(ptr_at(o_vlogits));
+    d_verify_top1_val_ = static_cast<float*>(ptr_at(o_vval));
+    d_verify_top1_id_ = static_cast<int32_t*>(ptr_at(o_vid));
     if (rcfg_.enable_dspark) {
         d_tap_buf_ = static_cast<bf16_t*>(ptr_at(o_taps));
         for (int s = 0; s < 4; ++s) {
@@ -420,16 +426,13 @@ bool ModelRunner::alloc_scratch(std::string* err) {
         }
         d_swa_backup_ = d_swa_backup_multi_[0];
         d_verify_sconv_x_ = d_verify_sconv_x_multi_[0];
-        d_verify_logits_ = static_cast<float*>(ptr_at(o_vlogits));
-        d_verify_top1_val_ = static_cast<float*>(ptr_at(o_vval));
-        d_verify_top1_id_ = static_cast<int32_t*>(ptr_at(o_vid));
     }
 
     h_embed_stage_ = static_cast<bf16_t*>(cuda_backend_->alloc_pinned_ram(B * C * sizeof(bf16_t)));
-    h_meta_stage_ = static_cast<DecodeStepMeta*>(cuda_backend_->alloc_pinned_ram(4ULL * sizeof(DecodeStepMeta)));
+    h_meta_stage_ = static_cast<DecodeStepMeta*>(cuda_backend_->alloc_pinned_ram(static_cast<size_t>(kMaxPlainMultiStreams) * sizeof(DecodeStepMeta)));
     h_top1_id_stage_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(sizeof(int32_t)));
     h_verify_top1_ids_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(kMaxVerifyTotal * sizeof(int32_t)));
-    h_block_table_stage_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(4ULL * static_cast<size_t>(max_blocks_) * sizeof(int32_t)));
+    h_block_table_stage_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(static_cast<size_t>(kMaxPlainMultiStreams) * static_cast<size_t>(max_blocks_) * sizeof(int32_t)));
     if (!h_embed_stage_ || !h_meta_stage_ || !h_top1_id_stage_ || !h_verify_top1_ids_ || !h_block_table_stage_) {
         free_scratch();
         if (err) *err = "Failed allocating host-pinned staging buffers";
@@ -1275,7 +1278,8 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
                               int32_t* out_next_token,
                               std::vector<float>* out_logits,
                               std::string* err,
-                              const std::unordered_map<int32_t, int>* token_counts) {
+                              const std::unordered_map<int32_t, int>* token_counts,
+                              bool collect_taps) {
     ActiveLocalSlot* slot = seq.pin_active_slot(*kv_pool_);
     if (!slot) {
         if (err) *err = "ModelRunner::decode_step requires an active local_slot_id or virtual_slot_id";
@@ -1300,7 +1304,8 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
     ops::memcpy_h2d_async(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), stream_);
     upload_block_table(seq, stream_);
 
-    if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && slot->slot_id >= 0 &&
+    const bool want_taps = collect_taps && (d_tap_buf_ != nullptr);
+    if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && !want_taps && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < decode_graphs_.size()) {
         DecodeCudaGraph& graph = *decode_graphs_[static_cast<size_t>(slot->slot_id)];
         if (!graph.is_captured() || graph.captured_slot_id() != slot->slot_id) {
@@ -1311,7 +1316,7 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
         }
         if (!graph.launch(stream_, err)) return false;
     } else {
-        enqueue_48_visits(1, 0, true, true, false, false, slot, stream_);
+        enqueue_48_visits(1, 0, true, true, want_taps, false, slot, stream_);
     }
 
     seq.num_tokens = next_total;
@@ -1352,6 +1357,279 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
             *out_next_token = best_id;
         } else {
             *out_next_token = *h_top1_id_stage_;
+        }
+    }
+    return true;
+}
+
+bool ModelRunner::decode_step_multi(PlainDecodeStreamItem* items,
+                                    int num_streams,
+                                    std::string* err,
+                                    bool collect_taps,
+                                    bool* out_taps_collected) {
+    if (out_taps_collected) *out_taps_collected = false;
+    if (num_streams <= 0 || num_streams > kMaxPlainMultiStreams) {
+        if (err) *err = "ModelRunner::decode_step_multi invalid num_streams";
+        return false;
+    }
+    if (num_streams == 1) {
+        const bool want_taps = collect_taps && (d_tap_buf_ != nullptr);
+        const bool ok = decode_step(*items[0].seq, items[0].token_id, items[0].sp,
+                                    items[0].out_next_token, items[0].out_logits, err,
+                                    items[0].token_counts, want_taps);
+        if (ok && out_taps_collected) *out_taps_collected = want_taps;
+        return ok;
+    }
+    if (!d_verify_logits_ || !d_verify_top1_val_ || !d_verify_top1_id_ || !h_verify_top1_ids_) {
+        if (err) *err = "ModelRunner::decode_step_multi scratch not initialized";
+        return false;
+    }
+
+    int counts[kMaxPlainMultiStreams] = {};
+    int pos0s[kMaxPlainMultiStreams] = {};
+    int target_totals[kMaxPlainMultiStreams] = {};
+    int32_t tokens[kMaxPlainMultiStreams] = {};
+    ActiveLocalSlot* slots[kMaxPlainMultiStreams] = {};
+    for (int s = 0; s < num_streams; ++s) {
+        if (!items[s].seq) {
+            if (err) *err = "ModelRunner::decode_step_multi: null sequence";
+            return false;
+        }
+        counts[s] = 1;
+        pos0s[s] = items[s].seq->num_tokens;
+        target_totals[s] = pos0s[s] + 1;
+        tokens[s] = items[s].token_id;
+        if (target_totals[s] > rcfg_.max_seq_len) {
+            if (err) *err = "Sequence length exceeds RunnerConfig::max_seq_len";
+            return false;
+        }
+        if (!ensure_seq_blocks(*items[s].seq, target_totals[s])) {
+            if (err) *err = "DynamicKvPool exhausted during decode_step_multi";
+            return false;
+        }
+        slots[s] = items[s].seq->pin_active_slot(*kv_pool_);
+    }
+
+    bool distinct_slots = true;
+    for (int s = 0; s < num_streams; ++s) {
+        if (!slots[s] || slots[s]->slot_id < 0 || slots[s]->slot_id >= kMaxPlainMultiStreams) {
+            distinct_slots = false;
+            break;
+        }
+        for (int j = 0; j < s; ++j) {
+            if (slots[s] == slots[j]) { distinct_slots = false; break; }
+        }
+        if (!distinct_slots) break;
+    }
+    if (!distinct_slots) {
+        for (int s = 0; s < num_streams; ++s) {
+            if (!decode_step(*items[s].seq, items[s].token_id, items[s].sp,
+                             items[s].out_next_token, items[s].out_logits, err, items[s].token_counts)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    for (int s = 0; s < num_streams; ++s) {
+        const int nblk = static_cast<int>(items[s].seq->global_blocks.size());
+        if (nblk > 0) {
+            int32_t* h_bt = h_block_table_stage_ + static_cast<size_t>(s) * max_blocks_;
+            std::memcpy(h_bt, items[s].seq->global_blocks.data(), static_cast<size_t>(nblk) * sizeof(int32_t));
+            ops::memcpy_h2d_async(d_block_table_multi_[s], h_bt, static_cast<size_t>(nblk) * sizeof(int32_t), stream_);
+        }
+    }
+    lookup_embed_to_device(tokens, num_streams, stream_);
+
+    const bool want_taps = collect_taps && (d_tap_buf_ != nullptr);
+    enqueue_48_visits_multi(num_streams, counts, pos0s, slots, stream_,
+                            /*use_verify_meta=*/false, /*save_rewind=*/false, /*collect_taps=*/want_taps);
+    if (out_taps_collected) *out_taps_collected = want_taps;
+
+    const int vocab = cfg_.unpadded_vocab_size;
+    bool need_host[kMaxPlainMultiStreams] = {};
+    bool any_gpu_top1 = false;
+    std::vector<float> tmp_logits[kMaxPlainMultiStreams];
+    float* logits_dst[kMaxPlainMultiStreams] = {};
+    for (int s = 0; s < num_streams; ++s) {
+        items[s].seq->num_tokens = target_totals[s];
+        slots[s]->current_pos = target_totals[s];
+        need_host[s] = (items[s].out_logits != nullptr) || items[s].sp.needs_host_sampling();
+        if (need_host[s]) {
+            if (items[s].out_logits) {
+                items[s].out_logits->resize(static_cast<size_t>(vocab));
+                logits_dst[s] = items[s].out_logits->data();
+            } else {
+                tmp_logits[s].resize(static_cast<size_t>(vocab));
+                logits_dst[s] = tmp_logits[s].data();
+            }
+            ops::memcpy_d2h_async(logits_dst[s],
+                                  d_verify_logits_ + static_cast<size_t>(s) * vocab,
+                                  static_cast<size_t>(vocab) * sizeof(float), stream_);
+        } else {
+            any_gpu_top1 = true;
+        }
+    }
+    if (any_gpu_top1) {
+        ops::memcpy_d2h_async(h_verify_top1_ids_, d_verify_top1_id_,
+                              static_cast<size_t>(num_streams) * sizeof(int32_t), stream_);
+    }
+
+    if (!ops::stream_sync(stream_, err)) return false;
+
+    for (int s = 0; s < num_streams; ++s) {
+        if (!items[s].out_next_token) continue;
+        if (items[s].sp.needs_host_sampling()) {
+            *items[s].out_next_token = sample_logits_host(logits_dst[s], vocab, items[s].sp,
+                                                          static_cast<uint64_t>(pos0s[s]),
+                                                          items[s].token_counts);
+        } else if (need_host[s]) {
+            int32_t best_id = 0;
+            float best_v = logits_dst[s][0];
+            for (int i = 1; i < vocab; ++i) {
+                if (logits_dst[s][i] > best_v) {
+                    best_v = logits_dst[s][i];
+                    best_id = i;
+                }
+            }
+            *items[s].out_next_token = best_id;
+        } else {
+            *items[s].out_next_token = h_verify_top1_ids_[s];
+        }
+    }
+    return true;
+}
+
+bool ModelRunner::prefill_multi(PrefillStreamSlice* slices,
+                                int num_streams,
+                                bool collect_taps,
+                                std::string* err,
+                                bool* out_taps_collected) {
+    if (out_taps_collected) *out_taps_collected = false;
+    if (num_streams <= 0 || num_streams > kMaxPlainMultiStreams) {
+        if (err) *err = "ModelRunner::prefill_multi invalid num_streams";
+        return false;
+    }
+    if (!d_verify_logits_ || !d_verify_top1_val_ || !d_verify_top1_id_ || !h_verify_top1_ids_) {
+        if (err) *err = "ModelRunner::prefill_multi scratch not initialized";
+        return false;
+    }
+
+    int counts[kMaxPlainMultiStreams] = {};
+    int pos0s[kMaxPlainMultiStreams] = {};
+    int target_totals[kMaxPlainMultiStreams] = {};
+    int row_offs[kMaxPlainMultiStreams] = {};
+    int total_rows = 0;
+    ActiveLocalSlot* slots[kMaxPlainMultiStreams] = {};
+    for (int s = 0; s < num_streams; ++s) {
+        if (!slices[s].seq || !slices[s].tokens || slices[s].count <= 0) {
+            if (err) *err = "ModelRunner::prefill_multi: invalid slice";
+            return false;
+        }
+        counts[s] = slices[s].count;
+        row_offs[s] = total_rows;
+        total_rows += counts[s];
+        pos0s[s] = slices[s].seq->num_tokens;
+        target_totals[s] = pos0s[s] + counts[s];
+        if (target_totals[s] > rcfg_.max_seq_len) {
+            if (err) *err = "Sequence length exceeds RunnerConfig::max_seq_len";
+            return false;
+        }
+        if (!ensure_seq_blocks(*slices[s].seq, target_totals[s])) {
+            if (err) *err = "DynamicKvPool exhausted during prefill_multi";
+            return false;
+        }
+        slots[s] = slices[s].seq->pin_active_slot(*kv_pool_);
+    }
+    if (total_rows > rcfg_.max_prefill_chunk) {
+        if (err) *err = "ModelRunner::prefill_multi total_rows exceeds max_prefill_chunk";
+        return false;
+    }
+
+    bool distinct_slots = true;
+    for (int s = 0; s < num_streams; ++s) {
+        if (!slots[s] || slots[s]->slot_id < 0 || slots[s]->slot_id >= kMaxPlainMultiStreams) {
+            distinct_slots = false;
+            break;
+        }
+        for (int j = 0; j < s; ++j) {
+            if (slots[s] == slots[j]) { distinct_slots = false; break; }
+        }
+        if (!distinct_slots) break;
+    }
+    if (!distinct_slots) {
+        if (err) *err = "ModelRunner::prefill_multi requires distinct resident physical slots";
+        return false;
+    }
+
+    std::vector<int32_t> combined_tokens(static_cast<size_t>(total_rows));
+    for (int s = 0; s < num_streams; ++s) {
+        const int nblk = static_cast<int>(slices[s].seq->global_blocks.size());
+        if (nblk > 0) {
+            int32_t* h_bt = h_block_table_stage_ + static_cast<size_t>(s) * max_blocks_;
+            std::memcpy(h_bt, slices[s].seq->global_blocks.data(), static_cast<size_t>(nblk) * sizeof(int32_t));
+            ops::memcpy_h2d_async(d_block_table_multi_[s], h_bt, static_cast<size_t>(nblk) * sizeof(int32_t), stream_);
+        }
+        std::memcpy(combined_tokens.data() + static_cast<size_t>(row_offs[s]),
+                    slices[s].tokens,
+                    static_cast<size_t>(counts[s]) * sizeof(int32_t));
+    }
+    lookup_embed_to_device(combined_tokens.data(), total_rows, stream_);
+
+    const bool want_taps = collect_taps && (d_tap_buf_ != nullptr);
+    enqueue_48_visits_multi(num_streams, counts, pos0s, slots, stream_,
+                            /*use_verify_meta=*/false, /*save_rewind=*/false,
+                            /*collect_taps=*/want_taps, /*logits_last_row_only=*/true);
+    if (out_taps_collected) *out_taps_collected = want_taps;
+
+    const int vocab = cfg_.unpadded_vocab_size;
+    bool need_host[kMaxPlainMultiStreams] = {};
+    bool any_gpu_top1 = false;
+    std::vector<float> tmp_logits[kMaxPlainMultiStreams];
+    float* logits_dst[kMaxPlainMultiStreams] = {};
+    for (int s = 0; s < num_streams; ++s) {
+        slices[s].seq->num_tokens = target_totals[s];
+        slots[s]->current_pos = target_totals[s];
+        need_host[s] = (slices[s].out_logits != nullptr) || slices[s].sp.needs_host_sampling();
+        if (need_host[s]) {
+            if (slices[s].out_logits) {
+                slices[s].out_logits->resize(static_cast<size_t>(vocab));
+                logits_dst[s] = slices[s].out_logits->data();
+            } else {
+                tmp_logits[s].resize(static_cast<size_t>(vocab));
+                logits_dst[s] = tmp_logits[s].data();
+            }
+            ops::memcpy_d2h_async(logits_dst[s],
+                                  d_verify_logits_ + static_cast<size_t>(s) * vocab,
+                                  static_cast<size_t>(vocab) * sizeof(float), stream_);
+        } else {
+            any_gpu_top1 = true;
+        }
+    }
+    if (any_gpu_top1) {
+        ops::memcpy_d2h_async(h_verify_top1_ids_, d_verify_top1_id_,
+                              static_cast<size_t>(num_streams) * sizeof(int32_t), stream_);
+    }
+
+    if (!ops::stream_sync(stream_, err)) return false;
+
+    for (int s = 0; s < num_streams; ++s) {
+        if (!slices[s].out_next_token) continue;
+        if (slices[s].sp.needs_host_sampling()) {
+            *slices[s].out_next_token = sample_logits_host(logits_dst[s], vocab, slices[s].sp,
+                                                           0, slices[s].token_counts);
+        } else if (need_host[s]) {
+            int32_t best_id = 0;
+            float best_v = logits_dst[s][0];
+            for (int i = 1; i < vocab; ++i) {
+                if (logits_dst[s][i] > best_v) {
+                    best_v = logits_dst[s][i];
+                    best_id = i;
+                }
+            }
+            *slices[s].out_next_token = best_id;
+        } else {
+            *slices[s].out_next_token = h_verify_top1_ids_[s];
         }
     }
     return true;
@@ -1633,9 +1911,12 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                           const int* pos0s,
                                           ActiveLocalSlot* const* slots,
                                           DeviceStreamHandle stream,
-                                          bool use_verify_meta) {
+                                          bool use_verify_meta,
+                                          bool save_rewind,
+                                          bool collect_taps,
+                                          bool logits_last_row_only) {
     int rows = 0;
-    int row_offs[4] = {};
+    int row_offs[kMaxPlainMultiStreams] = {};
     for (int s = 0; s < num_streams; ++s) {
         row_offs[s] = rows;
         rows += counts[s];
@@ -1675,8 +1956,8 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     const int32_t vram_blocks = static_cast<int32_t>(kv_pool_->vram_block_count());
     const int kv_is_k4v4 = kv_pool_->layout().kernel_code();
 
-    uint8_t* swa_rings_s[4] = {};
-    float* conv_base_s[4] = {};
+    uint8_t* swa_rings_s[kMaxPlainMultiStreams] = {};
+    float* conv_base_s[kMaxPlainMultiStreams] = {};
     for (int s = 0; s < num_streams; ++s) {
         swa_rings_s[s] = static_cast<uint8_t*>(slots[s]->swa_rings_vram);
         conv_base_s[s] = static_cast<float*>(slots[s]->conv_state_vram);
@@ -1690,7 +1971,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         return e ? std::atoi(e) : 0x1fff;
     }();
     auto hrows = [&](int hv, int site, const void* base, size_t row_bytes) {
-        if (!d_hash_ || !((hash_mask >> (hv == cfg_.num_visits() ? 12 : site)) & 1)) return;
+        if (!d_hash_ || num_streams > 4 || !((hash_mask >> (hv == cfg_.num_visits() ? 12 : site)) & 1)) return;
         HashJob4 j{};
         for (int s = 0; s < num_streams; ++s) {
             j.p[s] = static_cast<const char*>(base) + static_cast<size_t>(row_offs[s]) * row_bytes;
@@ -1699,7 +1980,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         launch_hash4(j, num_streams, d_hash_ + (static_cast<size_t>(hv) * kHashSites + site) * 4, stream);
     };
     auto hslots = [&](int hv, int site, const void* const* ptrs, size_t bytes) {
-        if (!d_hash_ || !((hash_mask >> site) & 1)) return;
+        if (!d_hash_ || num_streams > 4 || !((hash_mask >> site) & 1)) return;
         HashJob4 j{};
         for (int s = 0; s < num_streams; ++s) {
             j.p[s] = ptrs[s];
@@ -1750,7 +2031,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             for (int b = 0; b < n_blocks; ++b) arb.ptr[b] = d_blocks_[b];
             part_ptr = d_partial_bf16_;
         }
-        if (d_tap_buf_ && vs.drafter_tap_idx >= 0) {
+        if (collect_taps && d_tap_buf_ && vs.drafter_tap_idx >= 0) {
             launch_dspark_scatter_tap(static_cast<const bf16_t*>(part_ptr), d_tap_buf_,
                                       rows, vs.drafter_tap_idx, 4, C, stream);
         }
@@ -1840,23 +2121,25 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         hrows(v, 11, d_k_raw_, static_cast<size_t>(KV) * 2);
 
         if (fuse_kv) {
-            // K and V ShortConv (+ raw-input save) of all streams in one launch; same math as the loop below.
+            // K and V ShortConv (+ optional raw-input save) of all streams in one launch; same math as the loop below.
             SconvMultiArgs ka{}, va{};
             for (int s = 0; s < num_streams; ++s) {
                 const size_t roff = static_cast<size_t>(row_offs[s]);
                 float* v_conv = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
-                bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                bf16_t* v_saved = (save_rewind && s < 4 && d_verify_sconv_x_multi_[s])
+                                      ? (d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV))
+                                      : nullptr;
                 ka.x[s] = d_k_raw_ + roff * KV;
                 ka.state[s] = v_conv + 6 * C;
                 ka.dyn[s] = vs.is_global ? d_k_dyn_ + roff * KVH * 4 : nullptr;
                 ka.out[s] = d_k_conv_ + roff * KV;
-                ka.save[s] = v_saved + 2ULL * kMaxVerifyPerSeq * C;
+                ka.save[s] = v_saved ? (v_saved + 2ULL * kMaxVerifyPerSeq * C) : nullptr;
                 ka.rows[s] = counts[s];
                 va.x[s] = d_v_raw_ + roff * KV;
                 va.state[s] = v_conv + 6 * C + 3 * KV;
                 va.dyn[s] = vs.is_global ? d_v_dyn_ + roff * KVH * 4 : nullptr;
                 va.out[s] = d_v_conv_ + roff * KV;
-                va.save[s] = v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV;
+                va.save[s] = v_saved ? (v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV) : nullptr;
                 va.rows[s] = counts[s];
             }
             launch_sconv_multi(ka, &va, reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
@@ -1869,12 +2152,13 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             float* v_conv = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
             float* k_conv_st = v_conv + 6 * C;
             float* v_conv_st = v_conv + 6 * C + 3 * KV;
-            bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
-
-            ops::memcpy_d2d_async(v_saved + 2ULL * kMaxVerifyPerSeq * C, d_k_raw_ + roff * KV,
-                            static_cast<size_t>(ns) * KV * sizeof(bf16_t), stream);
-            ops::memcpy_d2d_async(v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV, d_v_raw_ + roff * KV,
-                            static_cast<size_t>(ns) * KV * sizeof(bf16_t), stream);
+            if (save_rewind && s < 4 && d_verify_sconv_x_multi_[s]) {
+                bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                ops::memcpy_d2d_async(v_saved + 2ULL * kMaxVerifyPerSeq * C, d_k_raw_ + roff * KV,
+                                static_cast<size_t>(ns) * KV * sizeof(bf16_t), stream);
+                ops::memcpy_d2d_async(v_saved + 2ULL * kMaxVerifyPerSeq * C + kMaxVerifyPerSeq * KV, d_v_raw_ + roff * KV,
+                                static_cast<size_t>(ns) * KV * sizeof(bf16_t), stream);
+            }
 
             if (vs.is_global) {
                 launch_sconv_batch(d_k_raw_ + roff * KV, k_conv_st,
@@ -1964,7 +2248,11 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                                    pos0_s, ns, vs.global_visit_idx, cfg_.num_global_visits,
                                                    KVH, cfg_.qk_l2_clip_threshold, EPS, stream,
                                                    host_kv_slab, vram_blocks, kv_is_k4v4, v_meta_s);
-                if (use_verify_meta || (pos0_s + ns) >= 256) {
+#if defined(INK4060_BACKEND_METAL)
+                if (use_verify_meta || (ns <= 8 && (ns == 1 || (pos0_s + ns) >= 256))) {
+#else
+                if (use_verify_meta || (ns <= 8 && (pos0_s + ns) >= 256)) {
+#endif
                     launch_attn_k8v4_global_verify_split(d_q_raw_ + roff * Q, q_scale,
                                                          d_rel_tab_ + roff * H * REXT,
                                                          d_sink_buf_ + roff * H,
@@ -2009,7 +2297,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         mark(MultiProf::kStreamAttn);
         hrows(v, 3, d_rel_tab_, static_cast<size_t>(H) * REXT * 2);
         hrows(v, 4, d_attn_out_, static_cast<size_t>(Q) * 2);
-        if (!vs.is_global && d_hash_) {
+        if (!vs.is_global && d_hash_ && num_streams <= 4) {
             const void* rp[4] = {};
             for (int s = 0; s < num_streams; ++s)
                 rp[s] = swa_rings_s[s] + static_cast<size_t>(vs.local_visit_idx) * WIN * swa_tok_bytes;
@@ -2026,7 +2314,9 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 aa.state[s] = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
                 aa.base[s] = (pos_in_blk == 0) ? nullptr : (d_partial_bf16_ + roff * C);
                 aa.resid[s] = d_resid_fp32_ + roff * C;
-                aa.save[s] = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                aa.save[s] = (save_rewind && s < 4 && d_verify_sconv_x_multi_[s])
+                                 ? (d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV))
+                                 : nullptr;
                 aa.rows[s] = counts[s];
             }
             launch_sconv_multi(aa, nullptr, reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr), nullptr,
@@ -2036,9 +2326,11 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             const int ns = counts[s];
             const size_t roff = static_cast<size_t>(row_offs[s]);
             float* attn_conv_st = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
-            bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
-            ops::memcpy_d2d_async(v_saved, d_proj_out_ + roff * C,
-                            static_cast<size_t>(ns) * C * sizeof(bf16_t), stream);
+            if (save_rewind && s < 4 && d_verify_sconv_x_multi_[s]) {
+                bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                ops::memcpy_d2d_async(v_saved, d_proj_out_ + roff * C,
+                                static_cast<size_t>(ns) * C * sizeof(bf16_t), stream);
+            }
             const bf16_t* sconv_base = (pos_in_blk == 0) ? nullptr : (d_partial_bf16_ + roff * C);
             launch_sconv_batch(d_proj_out_ + roff * C, attn_conv_st,
                                reinterpret_cast<const bf16_t*>(lw.attn_sconv_w->ptr),
@@ -2081,6 +2373,51 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         mark(MultiProf::kRouter);
 
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
+        if (rows > 16) {
+            // Prefill-sized multi-stream batch: use tile=64 so items <= (rows*KTOP+63)/64 + E <= MAX_ITEMS
+            // and dispatch the BM64 prefill MoE kernels (mirrors enqueue_48_visits).
+            launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
+                            rows, KTOP, E, 64, stream);
+            const int max_items = std::min(rows * KTOP, (rows * KTOP + 63) / 64 + E);
+            if (moe_qt == QuantType::NVFP4) {
+                launch_moe_nvfp4_w13_swiglu_prefill(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nvfp4_w2_prefill(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else if (moe_qt == QuantType::MXFP8) {
+                launch_moe_mxfp8_w13_swiglu_prefill(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_mxfp8_w2_prefill(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+                    d_moe_w2_, max_items, C, M, stream);
+            } else {
+                launch_moe_nf3_w13_swiglu_prefill(
+                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(1)),
+                    lw.moe_w13->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+                launch_moe_nf3_w2_prefill(
+                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(0)),
+                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
+                    lw.moe_w2->sub_ptr(2),
+                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+                    d_moe_w2_, max_items, C, M, stream);
+            }
+        } else {
         launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
                         rows, KTOP, E, 16, stream);
         // Items hold <= 16 rows (plan tile 16). Above 16 rows an expert can need several items, so the grid
@@ -2184,6 +2521,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                     d_moe_w2_, max_items, C, M, stream);
             }
         }
+        }
         if (mprof_) {
             const bool nf3 = (moe_qt != QuantType::NVFP4 && moe_qt != QuantType::MXFP8);
             mprof_->note_items(nf3 ? 1 : 0, d_moe_item_count_, stream);
@@ -2205,8 +2543,10 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 ma.state[s] = conv_base_s[s] + static_cast<size_t>(v) * conv_stride + 3 * C;
                 ma.resid[s] = d_resid_fp32_ + roff * C;
                 ma.out[s] = mlp_dst + roff * C;
-                ma.save[s] = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV) +
-                             kMaxVerifyPerSeq * C;
+                ma.save[s] = (save_rewind && s < 4 && d_verify_sconv_x_multi_[s])
+                                 ? (d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV) +
+                                    kMaxVerifyPerSeq * C)
+                                 : nullptr;
                 ma.rows[s] = counts[s];
             }
             launch_sconv_multi(ma, nullptr, reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr), nullptr,
@@ -2216,16 +2556,18 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             const int ns = counts[s];
             const size_t roff = static_cast<size_t>(row_offs[s]);
             float* mlp_conv_st = conv_base_s[s] + static_cast<size_t>(v) * conv_stride + 3 * C;
-            bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
-            ops::memcpy_d2d_async(v_saved + kMaxVerifyPerSeq * C, d_moe_out_ + roff * C,
-                            static_cast<size_t>(ns) * C * sizeof(bf16_t), stream);
+            if (save_rewind && s < 4 && d_verify_sconv_x_multi_[s]) {
+                bf16_t* v_saved = d_verify_sconv_x_multi_[s] + static_cast<size_t>(v) * kMaxVerifyPerSeq * (2ULL * C + 2ULL * KV);
+                ops::memcpy_d2d_async(v_saved + kMaxVerifyPerSeq * C, d_moe_out_ + roff * C,
+                                static_cast<size_t>(ns) * C * sizeof(bf16_t), stream);
+            }
             launch_sconv_batch(d_moe_out_ + roff * C, mlp_conv_st,
                                reinterpret_cast<const bf16_t*>(lw.mlp_sconv_w->ptr),
                                nullptr, nullptr, d_resid_fp32_ + roff * C,
                                mlp_dst + roff * C, ns, 0, C, 2, stream);
         }
         hrows(v, 7, mlp_dst, static_cast<size_t>(C) * 2);
-        if (d_hash_) {
+        if (d_hash_ && num_streams <= 4) {
             const void* cp[4] = {};
             for (int s = 0; s < num_streams; ++s) cp[s] = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
             hslots(v, 8, cp, (6ULL * C + 6ULL * KV) * sizeof(float));
@@ -2233,7 +2575,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     }
 
     mark(MultiProf::kStreamMlpSconv);
-    // 2. Final output AttnRes + Norm + Tap 48 capture + Fused Unembed + Softcap + Top-1 across `rows`
+    // 2. Final output AttnRes + Norm + optional Tap 48 capture + Fused Unembed + Softcap + Top-1 across `rows`
     AttnResBlocks fin_arb{};
     const int fin_n = std::min(8, max_phys_blocks);
     for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b];
@@ -2243,16 +2585,29 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     launch_rms_norm_bf16(nullptr, d_ar_out_,
                          reinterpret_cast<const bf16_t*>(t_final_norm_->ptr),
                          d_uq_, rows, C, EPS, stream);
-    if (d_tap_buf_) {
+    if (collect_taps && d_tap_buf_) {
         launch_dspark_scatter_tap(d_uq_, d_tap_buf_, rows, 3, 4, C, stream);
         hrows(num_visits, 0, d_tap_buf_, 4ULL * C * 2);
     }
-    launch_linear(d_uq_, t_unembed_, nullptr, d_verify_logits_, rows, VOCAB, C, stream);
+    const bf16_t* unembed_in = d_uq_;
+    int unembed_rows = rows;
+    if (logits_last_row_only) {
+        // Gather each stream's final token hidden state into dead d_blocks_[0] (<= 4 rows, 0 extra VRAM).
+        for (int s = 0; s < num_streams; ++s) {
+            const size_t last_row = static_cast<size_t>(row_offs[s] + counts[s] - 1);
+            ops::memcpy_d2d_async(d_blocks_[0] + static_cast<size_t>(s) * C,
+                                  d_uq_ + last_row * C,
+                                  static_cast<size_t>(C) * sizeof(bf16_t), stream);
+        }
+        unembed_in = d_blocks_[0];
+        unembed_rows = num_streams;
+    }
+    launch_linear(unembed_in, t_unembed_, nullptr, d_verify_logits_, unembed_rows, VOCAB, C, stream);
     if (cfg_.final_logit_softcapping > 0.0f) {
-        launch_softcap_fp32(d_verify_logits_, static_cast<int64_t>(rows) * VOCAB,
+        launch_softcap_fp32(d_verify_logits_, static_cast<int64_t>(unembed_rows) * VOCAB,
                             cfg_.final_logit_softcapping, stream);
     }
-    launch_top1_fp32(d_verify_logits_, VOCAB, VOCAB, rows, d_verify_top1_val_, d_verify_top1_id_, stream);
+    launch_top1_fp32(d_verify_logits_, VOCAB, VOCAB, unembed_rows, d_verify_top1_val_, d_verify_top1_id_, stream);
     mark(MultiProf::kFinal);
 }
 
@@ -2345,15 +2700,21 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         return false;
     }
 
-    // Check that all streams pinned distinct physical resident slots
+    // Check that all streams pinned distinct physical resident slots.
+    // Multi buffers are indexed by stream index s (0..3); only the 2-bit-per-slot CUDA Graph key requires slot_id < 4.
     bool distinct_slots = true;
+    bool graph_slot_ok = true;
     int slot_key = num_streams << 8;
     for (int s = 0; s < num_streams; ++s) {
-        if (!slots[s] || slots[s]->slot_id < 0 || slots[s]->slot_id >= 4) {
+        if (!slots[s] || slots[s]->slot_id < 0 || slots[s]->slot_id >= kMaxPlainMultiStreams) {
             distinct_slots = false;
             break;
         }
-        slot_key |= ((slots[s]->slot_id & 3) << (2 * s));
+        if (slots[s]->slot_id >= 4) {
+            graph_slot_ok = false;
+        } else {
+            slot_key |= ((slots[s]->slot_id & 3) << (2 * s));
+        }
         for (int j = 0; j < s; ++j) {
             if (slots[s] == slots[j]) { distinct_slots = false; break; }
         }
@@ -2433,7 +2794,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         mprof_->begin(stream_);
         enqueue_multi_body(true);
         mprof_->end_round(stream_);
-    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_le4 && multi_verify_graph_mode() == 1) {
+    } else if (rcfg_.use_cuda_graph && graph_slot_ok && !d_moe_trace_ && all_count_le4 && multi_verify_graph_mode() == 1) {
         // Graph key = slot tuple + per-stream row count (1..4), so adaptive draft lengths reuse their graphs.
         int graph_key = slot_key;
         for (int s = 0; s < num_streams; ++s) graph_key |= ((counts[s] - 1) & 7) << (12 + 3 * s);

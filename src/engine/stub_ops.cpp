@@ -62,7 +62,8 @@ bool query_device_memory(size_t& free_bytes, size_t& total_bytes) {
         if (host_page_size(mach_host_self(), &page_size) == KERN_SUCCESS &&
             host_statistics64(mach_host_self(), HOST_VM_INFO64,
                               reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS) {
-            const uint64_t avail = static_cast<uint64_t>(vm_stat.free_count + vm_stat.inactive_count) *
+            const uint64_t avail = static_cast<uint64_t>(vm_stat.free_count + vm_stat.inactive_count +
+                                                         vm_stat.speculative_count + vm_stat.purgeable_count) *
                                    static_cast<uint64_t>(page_size);
             free_bytes = static_cast<size_t>(avail < total_bytes ? avail : total_bytes);
         } else {

@@ -32,9 +32,15 @@ struct ServerConfig {
     std::string model_id = "ink4060-inkling-2-mini";
     std::string default_reasoning_effort = "none";
     bool default_use_dspark = true;
+#if defined(INK4060_BACKEND_METAL)
+    int prefill_chunk_tokens = 2048;
+    int max_total_context_tokens = 0;  // 0 => auto-derived from DynamicKvPool capacity (ZERO fixed --parallel cap!)
+    int max_active_requests = 8;       // Metal unified memory default: 8 concurrent streams (4-way DSpark / 8-way Plain)
+#else
     int prefill_chunk_tokens = 1024;
     int max_total_context_tokens = 0;  // 0 => auto-derived from DynamicKvPool capacity (ZERO fixed --parallel cap!)
     int max_active_requests = 4;       // default 4 for 4-way joint speculative batching (~115 tok/s)
+#endif
 
     // Personal self-hosted settings & UI metadata
     bool allow_lan = false;
@@ -186,7 +192,10 @@ private:
         bool prefill_done = false;
         bool resuming_prefill = false;
         bool sys_ckpt_saved = false;
+        bool shared_ckpt_saved = false;
         int prefill_cursor = 0;
+        int shared_ckpt_target = 0;
+        int last_decode_ckpt_tokens = 0;
         int32_t next_token = -1;
         std::vector<int32_t> all_tokens;
         std::vector<int32_t> all_cache_keys;
@@ -214,15 +223,29 @@ private:
                               size_t& active_idx,
                               size_t need_blocks);
     bool emit_delta_with_stop_and_utf8(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
+    void reprobe_prefix_cache_if_zero(ActiveJob& job);
     bool step_prefill(ActiveJob& job, std::string& err);
+    bool step_prefill_multi(std::vector<ActiveJob*>& batch_jobs,
+                            std::vector<bool>& fins,
+                            std::vector<std::string>& rsns,
+                            std::vector<std::string>& errs);
+    void maybe_save_decode_checkpoint(ActiveJob& job);
     bool step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
     bool can_dspark_decode_job(ActiveJob& job) const;
+    bool can_plain_decode_job(const ActiveJob& job) const;
     bool step_decode_pair(ActiveJob& jobA, bool& finA, std::string& rsnA, std::string& errA,
                           ActiveJob& jobB, bool& finB, std::string& rsnB, std::string& errB);
     bool step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
                            std::vector<bool>& fins,
                            std::vector<std::string>& rsns,
                            std::vector<std::string>& errs);
+    bool step_decode_plain_multi(std::vector<ActiveJob*>& batch_jobs,
+                                 std::vector<bool>& fins,
+                                 std::vector<std::string>& rsns,
+                                 std::vector<std::string>& errs,
+                                 bool keep_dspark_synced = false,
+                                 bool sync_ingest = true);
+    void drain_pending_async_ingest();
     void finish_job(ActiveJob& job, const std::string& finish_reason, const std::string& err_msg);
 
     ModelRunner& runner_;
@@ -267,6 +290,7 @@ private:
     double last_multi_gpu_ms_ = 0.0;
     double last_multi_post_ms_ = 0.0;
     uint64_t last_multi_emitted_ = 0;
+    bool pending_async_ingest_ = false;  // true while an unsynced async DSpark ingest is in-flight on runner_.stream()
     // Debug switches read once from the environment at construction.
     bool sched_legacy_ = false;        // INK4060_SCHED_LEGACY=1: old fused-path rules (A/B only)
     std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration
