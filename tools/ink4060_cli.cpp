@@ -1612,6 +1612,11 @@ int main(int argc, char** argv) {
                     4.0 * multi_ctx / pre_s, static_cast<int>(src.size()) >= multi_ctx ? "file" : "synthetic");
         const int gen_target = std::max(16, ctx_gen);
         int rounds = 0, emitted = 0;
+        RoundProfiler mc_rprof;
+        if (round_profile) {
+            runner.set_round_profiler(&mc_rprof);
+            drafter->set_round_profiler(&mc_rprof);
+        }
         const auto td0 = std::chrono::steady_clock::now();
         while (true) {
             bool all_active = true;
@@ -1645,15 +1650,65 @@ int main(int argc, char** argv) {
         std::printf("  fused 4-way decode: %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate\n", emitted,
                     rounds, rounds ? dec_ms / rounds : 0.0, rounds ? static_cast<double>(emitted) / rounds : 0.0,
                     dec_ms > 0.0 ? emitted * 1000.0 / dec_ms : 0.0);
-        for (int s = 0; s < 4; ++s) {
-            uint64_t hsh = 1469598103934665603ULL;
-            for (int32_t t : gens[s]) { hsh ^= static_cast<uint32_t>(t); hsh *= 1099511628211ULL; }
-            std::printf("    [MULTI-CTX-HASH] stream=%d ctx=%zu len=%zu hash=%016llx drafted=%llu accepted=%llu\n", s, pids[s].size(),
-                        gens[s].size(), static_cast<unsigned long long>(hsh), static_cast<unsigned long long>(sts[s].total_drafted),
-                        static_cast<unsigned long long>(sts[s].total_accepted_drafts));
+        if (round_profile) {
+            mc_rprof.print("multi-ctx");
+            runner.set_round_profiler(nullptr);
+            drafter->set_round_profiler(nullptr);
         }
+        auto print_mc_hashes = [&](const char* tag) {
+            for (int s = 0; s < 4; ++s) {
+                uint64_t hsh = 1469598103934665603ULL;
+                for (int32_t t : gens[s]) { hsh ^= static_cast<uint32_t>(t); hsh *= 1099511628211ULL; }
+                std::printf("    [%s] stream=%d ctx=%zu len=%zu hash=%016llx drafted=%llu accepted=%llu\n", tag, s,
+                            pids[s].size(), gens[s].size(), static_cast<unsigned long long>(hsh),
+                            static_cast<unsigned long long>(sts[s].total_drafted),
+                            static_cast<unsigned long long>(sts[s].total_accepted_drafts));
+            }
+        };
+        print_mc_hashes("MULTI-CTX-HASH");
         std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
         std::fflush(stdout);
+        if (round_profile) {
+            // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
+            // as in the graph rounds, so the token stream continues without change (hash line below).
+            runner.set_multi_prof(true);
+            MultiProf* mp = runner.multi_prof();
+            drafter->set_multi_prof(mp);
+            mp->reset_stats();
+            mp->print_every_ = 0;
+            int prof_rounds = 0;
+            for (; prof_rounds < 32; ++prof_rounds) {
+                bool all_active = true;
+                for (int s = 0; s < 4; ++s) all_active = all_active && anchors[s] != cfg.eos_token_id;
+                if (!all_active) break;
+                std::vector<int32_t> ems[4];
+                DSparkDrafter::SpeculativeStreamItem items[4]{};
+                for (int s = 0; s < 4; ++s) {
+                    items[s].seq = &seqs[s];
+                    items[s].dseq = &dseqs[s];
+                    items[s].anchor = anchors[s];
+                    items[s].sp = greedy;
+                    items[s].out_emitted = &ems[s];
+                    items[s].stats = &sts[s];
+                }
+                if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
+                    std::fprintf(stderr, "speculative_step_multi(4) failed in the profile rounds: %s\n", err.c_str());
+                    return 1;
+                }
+                for (int s = 0; s < 4; ++s) {
+                    for (int32_t t : ems[s]) {
+                        anchors[s] = t;
+                        gens[s].push_back(t);
+                        if (t == cfg.eos_token_id) break;
+                    }
+                }
+            }
+            mp->print();
+            drafter->set_multi_prof(nullptr);
+            runner.set_multi_prof(false);
+            print_mc_hashes("MULTI-CTX-HASH-AFTER-PROF");
+            std::fflush(stdout);
+        }
         for (int s = 0; s < 4; ++s) {
             drafter->release_seq(dseqs[s]);
             seqs[s].release_all(pool);

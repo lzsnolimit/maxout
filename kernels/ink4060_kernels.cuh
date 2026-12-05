@@ -523,6 +523,55 @@ struct AttnLocalMultiArgs {
     int pos0[4];
     int rows[4];
 };
+// Decode-round fast paths (perf/decfix), each bit-identical to the reference launch that it replaces.
+// INK4060_DECFIX=<bit mask> selects them at start (default: all; 0 = reference paths only).
+// set_decfix_override(mask) selects them at run time (-1 = back to the environment value); a captured CUDA graph
+// keeps the selection of its capture. decfix_launches(bit index) counts the launches of one fast path (a graph
+// capture counts once, a replay does not count).
+constexpr int kDecfixLocalAttn = 1;   // bit index 0: local (SWA) verify attention as a tile pipeline
+constexpr int kDecfixKvMulti = 2;     // bit index 1: global KV write and SWA commit of all verify streams in one launch each
+constexpr int kDecfixMoeTab = 4;      // bit index 2: m16 MoE kernels (NVFP4 W13, NF3 W2) load per-item scale tables from shared memory
+constexpr int kDecfixNumBits = 3;
+void set_decfix_override(int mask);
+bool decfix_on(int bit);
+uint64_t decfix_launches(int bit_index);
+// Test / tuning hook: rows per block of the fast local attention (1..8; 0 = default, INK4060_LOCAL_RPB or 4).
+void set_decfix_local_rows_per_block(int rpb);
+// Test / tuning hook: warp layout of the fast local attention for blocks of <= 4 rows (2 wide kernel, 1 split,
+// 0 not split, -1 default).
+void set_decfix_local_split(int split);
+// Test hook: which m16 MoE kernels use the per-item scale table (mask: 1 NVFP4 W13, 2 NVFP4 W2, 4 NF3 W13,
+// 8 NF3 W2; -1 = default, INK4060_MOE_M16_TAB or 9). Needs the kDecfixMoeTab bit.
+void set_decfix_moe_tab_mask(int mask);
+
+// Global KV write of up to 4 verify streams in one launch (blockIdx.z = stream); each stream runs the body of
+// kv_write_paged_k8v4_gen_kernel with its own rows, block table and position. Returns false when the fast path is
+// off (the caller then launches per stream).
+struct KvWriteMultiArgs {
+    const __nv_bfloat16* k_raw[4];
+    const __nv_bfloat16* v_raw[4];
+    const int32_t* block_table[4];
+    const DecodeStepMeta* meta[4];
+    int pos0[4];
+    int rows[4];
+};
+bool launch_kv_write_paged_k8v4_multi(
+    const KvWriteMultiArgs& a, int num_streams, uint8_t* global_kv_slab, uint8_t* host_kv_slab, int32_t vram_blocks,
+    int global_visit_idx, int num_global_visits, int kv_heads, float qk_clip, float eps, int kv_is_k4v4,
+    cudaStream_t stream);
+// SWA ring commit (chunk tokens -> ring slots, a byte copy) of up to 4 verify streams in one launch. Returns false
+// when the fast path is off or a stream has more rows than the window.
+struct SwaCommitMultiArgs {
+    const uint8_t* chunk[4];
+    uint8_t* ring[4];
+    const DecodeStepMeta* meta[4];
+    int pos0[4];
+    int rows[4];
+};
+bool launch_swa_commit_chunk_k8v4_multi(
+    const SwaCommitMultiArgs& a, int num_streams, int local_visit_idx, int window, int kv_heads, int kv_is_k4v4,
+    cudaStream_t stream);
+
 void launch_attn_k8v4_local_multi(
     const AttnLocalMultiArgs& a, int num_streams, const __nv_bfloat16* q_scale,
     int visit_sub_idx, int num_global_visits, int window, int heads, int kv_heads, int rel_extent,
