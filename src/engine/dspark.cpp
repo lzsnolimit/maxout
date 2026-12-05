@@ -25,12 +25,14 @@ inline float bf16_to_f32_host(uint16_t u) {
     return f;
 }
 
-// Opt-in switches (read once), both OFF by default because they did not pay off on the 4-way live mix
-// (S4 round 2: adaptive rows -7% tok/s, n-gram -2%, verify round time is flat in the row count):
-// INK4060_ADAPT_ROWS=1 enables per-stream draft lengths 1..3, INK4060_NGRAM=1 enables prompt-lookup drafts.
-bool env_switch_on(const char* name) {
+// Environment switches (read once):
+// INK4060_ADAPT_ROWS=0/1 toggles per-stream draft lengths 1..base_ns, INK4060_NGRAM=0/1 toggles prompt-lookup drafts.
+bool env_switch_default(const char* name, bool default_val) {
     const char* e = std::getenv(name);
-    return e && e[0] == '1' && e[1] == '\0';
+    if (!e || e[0] == '\0') return default_val;
+    if (e[0] == '1' && e[1] == '\0') return true;
+    if (e[0] == '0' && e[1] == '\0') return false;
+    return default_val;
 }
 
 // --round-profile helper (no-op when the profiler pointer is null)
@@ -53,6 +55,7 @@ void DSparkDrafter::shutdown() {
     prefix_cache_bytes_ = 0;
     ssd_store_.reset();
     last_f_rnn_owner_ = nullptr;
+    last_ingest_async_ = false;
     if (cuda_backend_) {
         cuda_backend_->free_vram(d_fuse_alpha_);
         cuda_backend_->free_vram(d_fold_q8_codes_);
@@ -636,6 +639,7 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
 
     // Ensure GPU stream finished any async ingest before D2H snapshot
     if (!ops::stream_sync(stream_)) return false;
+    last_ingest_async_ = false;
     if (last_f_rnn_owner_ == &dseq && d_f_rnn_) {
         ckpt.f_rnn_bf16.resize(static_cast<size_t>(mtp_.hidden_size));
         cuda_backend_->copy_d2h(ckpt.f_rnn_bf16.data(), d_f_rnn_, f_rnn_bytes);
@@ -703,6 +707,7 @@ bool DSparkDrafter::upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSpar
         if (all_blocks > keep) skip = all_blocks - keep;
     }
     const size_t n_blocks = all_blocks - skip;
+    if (!flush_pending_f_rnn_and_stage(&dseq, /*need_stage_sync=*/true)) return false;
     release_seq(dseq);
     if (free_global_blocks_.size() < n_blocks) return false;
 
@@ -734,6 +739,7 @@ bool DSparkDrafter::upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSpar
         release_seq(dseq);
         return false;
     }
+    last_ingest_async_ = false;
     return true;
 }
 
@@ -787,11 +793,21 @@ void DSparkDrafter::reset_seq(DSparkSeqState& dseq, int ctx_start) {
     dseq.ctx_len = 0;
     dseq.has_f_rnn = false;
     dseq.f_rnn_bf16.assign(static_cast<size_t>(mtp_.hidden_size), 0);
+#if defined(INK4060_BACKEND_METAL)
+    dseq.adaptive_draft_steps = 2;
+    dseq.ema_accepted = 1.2f;
+#else
     dseq.adaptive_draft_steps = 4;
     dseq.ema_accepted = 2.0f;
+#endif
+    dseq.plain_skip_rounds = 0;
 }
 
 void DSparkDrafter::release_seq(DSparkSeqState& dseq) {
+    if (last_ingest_async_) {
+        (void)ops::stream_sync(stream_);
+        last_ingest_async_ = false;
+    }
     if (last_f_rnn_owner_ == &dseq) last_f_rnn_owner_ = nullptr;
     for (int32_t b : dseq.global_blocks) free_global_blocks_.push_back(b);
     dseq.global_blocks.clear();
@@ -864,11 +880,38 @@ bf16_t* DSparkDrafter::pin_local_ring(DSparkSeqState& dseq) {
     return resident_local_rings_[chosen];
 }
 
-void DSparkDrafter::upload_block_table(const DSparkSeqState& dseq) {
+void DSparkDrafter::upload_block_table(const DSparkSeqState& dseq, int stream_slot) {
     const int n = static_cast<int>(dseq.global_blocks.size());
     if (n <= 0) return;
-    std::memcpy(h_block_table_stage_, dseq.global_blocks.data(), static_cast<size_t>(n) * sizeof(int32_t));
-    ops::memcpy_h2d_async(d_block_table_, h_block_table_stage_, static_cast<size_t>(n) * sizeof(int32_t), stream_);
+    const int slot = (stream_slot >= 0 && stream_slot < 4) ? stream_slot : 0;
+    int32_t* h_bt = h_block_table_stage_ + static_cast<size_t>(slot) * max_blocks_;
+    std::memcpy(h_bt, dseq.global_blocks.data(), static_cast<size_t>(n) * sizeof(int32_t));
+    ops::memcpy_h2d_async(d_block_table_multi_[slot], h_bt, static_cast<size_t>(n) * sizeof(int32_t), stream_);
+}
+
+bool DSparkDrafter::flush_pending_f_rnn_and_stage(const DSparkSeqState* keep_owner,
+                                                  bool need_stage_sync,
+                                                  std::string* err) {
+    bool synced = false;
+    if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_ != keep_owner) {
+        if (last_f_rnn_owner_->has_f_rnn) {
+            const int C = mtp_.hidden_size;
+            last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
+            ops::memcpy_d2h_async(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
+                                  static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            if (!ops::stream_sync(stream_, err)) return false;
+            synced = true;
+        }
+        last_f_rnn_owner_ = nullptr;
+    }
+    if (need_stage_sync && last_ingest_async_ && !synced) {
+        if (!ops::stream_sync(stream_, err)) return false;
+        synced = true;
+    }
+    if (synced) {
+        last_ingest_async_ = false;
+    }
+    return true;
 }
 
 bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
@@ -877,7 +920,8 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
                                         int count,
                                         bool update_f_rnn,
                                         std::string* err,
-                                        bool sync_after) {
+                                        bool sync_after,
+                                        int stream_slot) {
     if (!ready_ || count <= 0) return true;
     if (count > max_prefill_chunk_) {
         if (err) *err = "DSparkDrafter::ingest_context_taps count exceeds max_prefill_chunk";
@@ -893,8 +937,16 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
         if (err) *err = "DSparkDrafter Layer-1 Global KV pool exhausted";
         return false;
     }
+    const bool use_multi_slot = (stream_slot >= 0 && stream_slot < 4);
+    const int bt_slot = use_multi_slot ? stream_slot : 0;
+    if (!use_multi_slot) {
+        const DSparkSeqState* keep = update_f_rnn ? &dseq : last_f_rnn_owner_;
+        if (!flush_pending_f_rnn_and_stage(keep, /*need_stage_sync=*/true, err)) {
+            return false;
+        }
+    }
     bf16_t* local_ring = pin_local_ring(dseq);
-    upload_block_table(dseq);
+    upload_block_table(dseq, bt_slot);
 
     const int C = mtp_.hidden_size;
     ops::ScopedStepBatch step_batch_ingest(stream_);
@@ -918,36 +970,100 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
                                               pos0, count, lw.local_idx, mtp_.sliding_window_size,
                                               KVH, mtp_.head_dim, stream_);
         } else {
-            launch_dspark_kv_write_global_q8(d_k_ctx_, d_v_ctx_, d_global_kv_slab_, d_block_table_,
+            launch_dspark_kv_write_global_q8(d_k_ctx_, d_v_ctx_, d_global_kv_slab_,
+                                             d_block_table_multi_[bt_slot],
                                              rel_pos0, count, KVH, mtp_.head_dim, stream_);
         }
     }
 
     if (update_f_rnn) {
-        if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_ != &dseq && last_f_rnn_owner_->has_f_rnn) {
-            last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
-            ops::memcpy_d2h_async(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
-                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
-            ops::stream_sync(stream_);
-        }
         const bf16_t* last_tap = d_taps_bf16 + static_cast<size_t>(count - 1) * num_taps * C;
-        launch_dspark_mix_rmsnorm(last_tap, d_fuse_alpha_ + mtp_.num_hidden_layers * num_taps,
-                                  reinterpret_cast<const bf16_t*>(t_mh_dflare_norm_->ptr),
-                                  d_f_rnn_, 1, num_taps, C, mtp_.rms_norm_eps, stream_);
-        if (sync_after) {
+        if (use_multi_slot) {
+            bf16_t* d_f_rnn_dst = d_f_rnn_multi_[stream_slot];
+            launch_dspark_mix_rmsnorm(last_tap, d_fuse_alpha_ + mtp_.num_hidden_layers * num_taps,
+                                      reinterpret_cast<const bf16_t*>(t_mh_dflare_norm_->ptr),
+                                      d_f_rnn_dst, 1, num_taps, C, mtp_.rms_norm_eps, stream_);
             dseq.f_rnn_bf16.resize(static_cast<size_t>(C));
-            ops::memcpy_d2h_async(dseq.f_rnn_bf16.data(), d_f_rnn_,
-                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            ops::memcpy_d2h_async(dseq.f_rnn_bf16.data(), d_f_rnn_dst,
+                                  static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            dseq.has_f_rnn = true;
+        } else {
+            launch_dspark_mix_rmsnorm(last_tap, d_fuse_alpha_ + mtp_.num_hidden_layers * num_taps,
+                                      reinterpret_cast<const bf16_t*>(t_mh_dflare_norm_->ptr),
+                                      d_f_rnn_, 1, num_taps, C, mtp_.rms_norm_eps, stream_);
+            if (sync_after) {
+                dseq.f_rnn_bf16.resize(static_cast<size_t>(C));
+                ops::memcpy_d2h_async(dseq.f_rnn_bf16.data(), d_f_rnn_,
+                                      static_cast<size_t>(C) * sizeof(uint16_t), stream_);
+            }
+            dseq.has_f_rnn = true;
+            last_f_rnn_owner_ = &dseq;
         }
-        dseq.has_f_rnn = true;
-        last_f_rnn_owner_ = &dseq;
     }
 
     if (sync_after) {
         if (!ops::stream_sync(stream_, err)) return false;
+        last_ingest_async_ = false;
+    } else {
+        last_ingest_async_ = true;
     }
     dseq.ctx_len = std::max(dseq.ctx_len, rel_pos0 + count);
     apply_global_window(dseq);
+    return true;
+}
+
+bool DSparkDrafter::ingest_multi_taps_1tok(ModelRunner& runner,
+                                           DSparkSeqState* const* dseqs,
+                                           const int* pos0s,
+                                           int num_streams,
+                                           std::string* err,
+                                           bool sync_after) {
+    const int counts[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    return ingest_multi_taps_variable(runner, dseqs, pos0s, counts, num_streams, err, sync_after);
+}
+
+bool DSparkDrafter::ingest_multi_taps_variable(ModelRunner& runner,
+                                               DSparkSeqState* const* dseqs,
+                                               const int* pos0s,
+                                               const int* counts,
+                                               int num_streams,
+                                               std::string* err,
+                                               bool sync_after) {
+    if (!ready_ || num_streams <= 0) return true;
+    if (num_streams > ops::kMaxMultiStreams || !runner.d_tap_buf()) {
+        if (err) *err = "DSparkDrafter::ingest_multi_taps_variable invalid args or null tap buffer";
+        return false;
+    }
+    const int C = mtp_.hidden_size;
+    const int num_taps = static_cast<int>(mtp_.target_layer_ids.size());
+    // Flush any dirty single-slot d_f_rnn_ back to its owner and drain any in-flight async staging
+    // before touching h_block_table_stage_[0..3] or d_f_rnn_multi_[0..3].
+    if (!flush_pending_f_rnn_and_stage(/*keep_owner=*/nullptr, /*need_stage_sync=*/true, err)) {
+        return false;
+    }
+    size_t tap_row_off = 0;
+    for (int base = 0; base < num_streams; base += 4) {
+        const int end = std::min(num_streams, base + 4);
+        {
+            ops::ScopedStepBatch step_batch_multi_ingest(stream_);
+            for (int s = base; s < end; ++s) {
+                const int cnt = counts[s];
+                const bf16_t* taps_s = runner.d_tap_buf() + tap_row_off * num_taps * C;
+                tap_row_off += static_cast<size_t>(std::max(0, cnt));
+                if (!dseqs[s] || cnt <= 0) continue;
+                if (!ingest_context_taps(*dseqs[s], taps_s, pos0s[s], cnt, true, err,
+                                         /*sync_after=*/false, /*stream_slot=*/s - base)) {
+                    return false;
+                }
+            }
+        }
+        // Sync between 4-stream chunks (when num_streams > 4) so slots 0..3 never alias,
+        // or on the final chunk when sync_after is requested.
+        if (end < num_streams || sync_after) {
+            if (!ops::stream_sync(stream_, err)) return false;
+            last_ingest_async_ = false;
+        }
+    }
     return true;
 }
 
@@ -991,16 +1107,13 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     const int R = mtp_.markov_rank;
     const int V = cfg_.unpadded_vocab_size;
 
+    if (!flush_pending_f_rnn_and_stage(&dseq, /*need_stage_sync=*/true, err)) {
+        return false;
+    }
     bf16_t* local_ring = pin_local_ring(dseq);
     const int res_slot = dseq.resident_local_slot;
     upload_block_table(dseq);
     if (last_f_rnn_owner_ != &dseq) {
-        if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_->has_f_rnn) {
-            last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
-            ops::memcpy_d2h_async(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
-                            static_cast<size_t>(C) * sizeof(uint16_t), stream_);
-            ops::stream_sync(stream_);
-        }
         if (dseq.has_f_rnn && dseq.f_rnn_bf16.size() == static_cast<size_t>(C)) {
             ops::memcpy_h2d_async(d_f_rnn_, dseq.f_rnn_bf16.data(),
                             static_cast<size_t>(C) * sizeof(uint16_t), stream_);
@@ -1141,6 +1254,7 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
         ops::memcpy_d2h_async(h_draft_ids_stage_ + 1, d_draft_ids_ + 1,
                         static_cast<size_t>(NS) * sizeof(int32_t), stream_);
         if (!ops::stream_sync(stream_, err)) return false;
+        last_ingest_async_ = false;
         for (int s = 0; s < NS; ++s) out_draft_tokens[s] = h_draft_ids_stage_[s + 1];
         return true;
     }
@@ -1169,6 +1283,7 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
         ops::memcpy_d2h_async(step_logits_host.data(), d_step_logits_,
                         static_cast<size_t>(V) * sizeof(float), stream_);
         if (!ops::stream_sync(stream_, err)) return false;
+        last_ingest_async_ = false;
 
         std::vector<float> probs;
         ModelRunner::compute_sampling_probs(step_logits_host.data(), V, sp, probs);
@@ -1205,9 +1320,21 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
                                      int fixed_draft_steps) {
     const int pos0 = seq.num_tokens;
     const int max_ns = mtp_.block_size - 1;
+    static const int s_single_ns_env = [] {
+        const char* e = std::getenv("INK4060_SINGLE_NS");
+        const int v = e ? std::atoi(e) : 0;
+        return (v >= 1 && v <= 7) ? v : 0;
+    }();
+#if defined(INK4060_BACKEND_METAL)
+    constexpr int kMinAdaptiveNs = 1;
+#else
+    constexpr int kMinAdaptiveNs = 3;
+#endif
     const int ns = (fixed_draft_steps > 0)
                        ? std::min(fixed_draft_steps, max_ns)
-                       : std::clamp(dseq.adaptive_draft_steps, 3, max_ns);
+                       : (s_single_ns_env > 0
+                              ? std::min(s_single_ns_env, max_ns)
+                              : std::clamp(dseq.adaptive_draft_steps, kMinAdaptiveNs, max_ns));
 
     RoundProfiler::Clock::time_point prof_round0{}, prof_t{};
     if (rprof_) {
@@ -1252,6 +1379,25 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
 
     const int acc_drafts = std::max(0, accepted_kv - 1);
     dseq.ema_accepted = 0.70f * dseq.ema_accepted + 0.30f * static_cast<float>(acc_drafts);
+#if defined(INK4060_BACKEND_METAL)
+    // M4 Pro Metal MoE-bandwidth-optimal horizon: allow ns=1 (verify 2 rows) on low-acceptance
+    // prose/reasoning, stay tight (ns=2..3) on medium acceptance, and surge (+2 up to 7) on code streaks.
+    if (acc_drafts == ns && ns < max_ns) {
+        dseq.adaptive_draft_steps = std::min(max_ns, ns + 2);
+    } else if (dseq.ema_accepted < 1.05f) {
+        dseq.adaptive_draft_steps = 1;
+    } else if (dseq.ema_accepted < 1.70f) {
+        dseq.adaptive_draft_steps = 2;
+    } else if (dseq.ema_accepted < 2.60f) {
+        dseq.adaptive_draft_steps = 3;
+    } else if (dseq.ema_accepted < 3.80f) {
+        dseq.adaptive_draft_steps = 4;
+    } else if (dseq.ema_accepted < 5.10f) {
+        dseq.adaptive_draft_steps = 5;
+    } else {
+        dseq.adaptive_draft_steps = max_ns;
+    }
+#else
     // MoE-bandwidth-optimal horizon on RTX 4060 Ti (each extra verify row activates ~5-6 unique experts):
     // stay tight (ns=2..3) during lower-acceptance reasoning/prose, and surge (+2 up to 7) on code streaks!
     if (acc_drafts == ns && ns < max_ns) {
@@ -1265,6 +1411,7 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
     } else {
         dseq.adaptive_draft_steps = max_ns;
     }
+#endif
 
     if (stats) {
         stats->total_rounds += 1;
@@ -1420,6 +1567,11 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
     int res_slots[4] = {};
     bool all_ns3 = true;
 
+    // Sync any dirty GPU d_f_rnn_ back to its owner's host vector and drain async staging before pinning/uploading
+    if (!flush_pending_f_rnn_and_stage(/*keep_owner=*/nullptr, /*need_stage_sync=*/true, err)) {
+        return false;
+    }
+
     for (int s = 0; s < num_streams; ++s) {
         eff_ns[s] = std::clamp(ns_arr[s], 1, kMaxMultiDraftsPerStream);
         if (eff_ns[s] != 3) all_ns3 = false;
@@ -1427,15 +1579,6 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         total_ns += eff_ns[s];
         local_rings[s] = pin_local_ring(*dseqs[s]);
         res_slots[s] = dseqs[s]->resident_local_slot;
-    }
-
-    // Sync any dirty GPU d_f_rnn_ back to its owner's host vector first so all streams have fresh f_rnn_bf16
-    if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_->has_f_rnn) {
-        last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
-        ops::memcpy_d2h_async(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
-                        static_cast<size_t>(C) * sizeof(uint16_t), stream_);
-        ops::stream_sync(stream_);
-        last_f_rnn_owner_ = nullptr;
     }
 
     const size_t vocab_rows = static_cast<size_t>(t_embed_->meta.shape[0]);
@@ -1663,6 +1806,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
                         static_cast<size_t>(eff_ns[s]) * sizeof(int32_t), stream_);
     }
     if (!ops::stream_sync(stream_, err)) return false;
+    last_ingest_async_ = false;
 
     for (int s = 0; s < num_streams; ++s) {
         out_draft_tokens[s].resize(static_cast<size_t>(eff_ns[s]));
@@ -1719,22 +1863,32 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         const int v = e ? std::atoi(e) : 0;
         return (v >= 1 && v <= kMaxMultiDraftsPerStream) ? v : 0;
     }();
+#if defined(INK4060_BACKEND_METAL)
     static constexpr int kDefaultMultiNs[5] = {3, 3, 3, 3, 3};
+    constexpr bool kDefaultAdaptRows = true;
+    constexpr bool kDefaultNgram = false;
+#else
+    static constexpr int kDefaultMultiNs[5] = {3, 3, 3, 3, 3};
+    constexpr bool kDefaultAdaptRows = false;
+    constexpr bool kDefaultNgram = false;
+#endif
     const int base_ns = s_ns_env ? s_ns_env : kDefaultMultiNs[num_streams];
 
+    int max_pos0 = 0;
     for (int s = 0; s < num_streams; ++s) {
         dseqs[s] = items[s].dseq;
         anchors[s] = items[s].anchor;
         pos0s[s] = items[s].seq->num_tokens;
+        max_pos0 = std::max(max_pos0, pos0s[s]);
         ns_arr[s] = base_ns;  // drafts per stream -> base_ns + 1 verify rows per stream
         if (items[s].sp.temperature > 0.0f) all_greedy = false;
     }
 
     // Greedy only, for streams with a token history (server): per-stream draft length from recent acceptance,
-    // and prompt-lookup (n-gram) drafts. Callers without a history (CLI bench) keep 3 DSpark drafts per stream.
+    // and prompt-lookup (n-gram) drafts. Callers without a history (CLI bench) keep base_ns DSpark drafts per stream.
     // Every drafted token is still checked by the target verify, so the output stays greedy.
-    static const bool s_adapt_rows = env_switch_on("INK4060_ADAPT_ROWS");
-    static const bool s_ngram = env_switch_on("INK4060_NGRAM");
+    static const bool s_adapt_rows = env_switch_default("INK4060_ADAPT_ROWS", kDefaultAdaptRows);
+    static const bool s_ngram = env_switch_default("INK4060_NGRAM", kDefaultNgram);
     int32_t ng_toks[4][3] = {};
     int ng_k[4] = {};
     bool use_ng[4] = {};
@@ -1749,8 +1903,22 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
             }
             use_ng[s] = ng_k[s] > 0 && p_ng >= 0.40f && p_ng >= p_ds - 0.10f;
             if (s_adapt_rows && h) {  // only callers that pass a history (the server) opt in
+#if defined(INK4060_BACKEND_METAL)
+                // On M4 Pro Metal, 4-way short-context decode is MoE-row-count bound (8 rows = ns=1
+                // beats 16 rows = ns=3 on prose/thinking unless acceptance is very high), whereas
+                // 2/3-way and long-context (>= 1024) amortize KV reads best at full base_ns=3.
+                if (!s_ns_env && num_streams == 4 && max_pos0 < 1024) {
+                    const float p_eff = use_ng[s] ? std::max(p_ng, p_ds) : p_ds;
+                    const bool cold_prior = (d.ds_acc_den < 5.5f && d.ds_acc_num <= 4.0f);
+                    const int target = cold_prior ? 1 : (p_eff >= 0.76f ? 3 : (p_eff >= 0.68f ? 2 : 1));
+                    d.multi_ns = use_ng[s] ? std::max(target, ng_k[s]) : target;
+                } else {
+                    d.multi_ns = base_ns;
+                }
+#else
                 const int target = multi_ns_for_p(use_ng[s] ? std::max(p_ng, p_ds) : p_ds);
                 d.multi_ns = use_ng[s] ? std::max(target, ng_k[s]) : target;
+#endif
             } else {
                 d.multi_ns = base_ns;
             }
@@ -1812,14 +1980,26 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
 
     const int C = mtp_.hidden_size;
     const int num_taps = static_cast<int>(mtp_.target_layer_ids.size());
-    size_t tap_row_off = 0;
-    for (int s = 0; s < num_streams; ++s) {
-        const bf16_t* taps_s = runner.d_tap_buf() + tap_row_off * num_taps * C;
-        tap_row_off += static_cast<size_t>(ns_arr[s] + 1);
-        const bool sync_after = (s + 1 < num_streams);
-        if (!ingest_context_taps(*dseqs[s], taps_s, pos0s[s], acc_kvs[s], true, err, sync_after)) {
-            return false;
+    // Clear single-slot f_rnn owner before writing each stream into its own d_f_rnn_multi_[s] slot;
+    // all streams' f_rnn_bf16 host copies are populated by one shared stream_sync at the end.
+    last_f_rnn_owner_ = nullptr;
+    {
+        ops::ScopedStepBatch step_batch_multi_ingest(stream_);
+        size_t tap_row_off = 0;
+        for (int s = 0; s < num_streams; ++s) {
+            const bf16_t* taps_s = runner.d_tap_buf() + tap_row_off * num_taps * C;
+            tap_row_off += static_cast<size_t>(ns_arr[s] + 1);
+            if (!ingest_context_taps(*dseqs[s], taps_s, pos0s[s], acc_kvs[s], true, err,
+                                     /*sync_after=*/false, /*stream_slot=*/s)) {
+                return false;
+            }
         }
+    }
+    if (!ops::stream_sync(stream_, err)) {
+        return false;
+    }
+    last_ingest_async_ = false;
+    for (int s = 0; s < num_streams; ++s) {
         const int acc_drafts = std::max(0, acc_kvs[s] - 1);
         dseqs[s]->ema_accepted = 0.70f * dseqs[s]->ema_accepted + 0.30f * static_cast<float>(acc_drafts);
         if (all_greedy) {

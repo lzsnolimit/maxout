@@ -577,7 +577,7 @@ AutoContextBudget compute_auto_context_budget(
                          static_cast<size_t>(std::max(1, max_prefill_chunk)) * 4ULL * 1024ULL) : 0ULL;
     const size_t eff_headroom_mib =
         (wddm_headroom_mib == 512)
-            ? (ops::is_unified_memory() ? 5120ULL : 215ULL)
+            ? (ops::is_unified_memory() ? 2048ULL : 215ULL)
             : wddm_headroom_mib;
     const size_t wddm_headroom = eff_headroom_mib * 1024ULL * 1024ULL;
 
@@ -596,6 +596,16 @@ AutoContextBudget compute_auto_context_budget(
     const size_t combined_blk_bytes = target_blk_bytes + dspark_blk_bytes;
 
     size_t avail_for_kv = (free_b > res.reserved_headroom_bytes) ? (free_b - res.reserved_headroom_bytes) : (64ULL * 1024ULL * 1024ULL);
+    // On Apple Silicon unified memory (e.g. 48 GiB), greedily pre-allocating & zeroing 100% of
+    // recommendedMaxWorkingSetSize (~22+ GiB) faults all pages into RAM and pushes macOS into swap.
+    // Cap default auto-sized unified-memory KV pool at 3 GiB (~480K k4v4-g3 / ~340K k4v4 / ~235K k8v4
+    // tokens -> ~17 GiB total RSS, zero swap). Users can still request larger pools via --kv-mib.
+    if (ops::is_unified_memory() && explicit_kv_mib == 0) {
+        constexpr size_t kUnifiedDefaultKvCapBytes = 3072ULL * 1024ULL * 1024ULL;
+        if (avail_for_kv > kUnifiedDefaultKvCapBytes) {
+            avail_for_kv = kUnifiedDefaultKvCapBytes;
+        }
+    }
     avail_for_kv = (avail_for_kv > dspark_window_bytes + 64ULL * combined_blk_bytes)
                        ? (avail_for_kv - dspark_window_bytes)
                        : 64ULL * combined_blk_bytes;
@@ -853,6 +863,7 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
         }
         job->prefill_cursor = acq.reused_tokens;
         if (job->use_dspark && drafter_) {
+            drain_pending_async_ingest();
             bool restored_dspark = false;
             if (acq.reused_tokens > 0 && key_src.size() >= static_cast<size_t>(acq.reused_tokens)) {
                 const uint64_t ph = DSparkDrafter::hash_prefix_tokens(key_src.data(), static_cast<size_t>(acq.reused_tokens));
@@ -933,8 +944,10 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
             acq = pcache_.acquire_prefix(probe, job->seq);
         }
         job->prefill_cursor = acq.reused_tokens;
+        job->last_decode_ckpt_tokens = acq.reused_tokens;
         job->timings.reused_tokens = acq.reused_tokens;
         if (job->use_dspark) {
+            drain_pending_async_ingest();
             bool restored_dspark = false;
             if (acq.reused_tokens > 0 && job->all_cache_keys.size() >= static_cast<size_t>(acq.reused_tokens)) {
                 const uint64_t ph = DSparkDrafter::hash_prefix_tokens(job->all_cache_keys.data(), static_cast<size_t>(acq.reused_tokens));
@@ -974,6 +987,7 @@ bool ContinuousScheduler::ensure_vram_headroom(std::vector<std::unique_ptr<Activ
     if (free_blks() >= need_blocks) return true;
 
     while (free_blks() < need_blocks && active.size() > 1) {
+        drain_pending_async_ingest();
         size_t victim_idx = (active.size() - 1 != active_idx) ? (active.size() - 1) : (active.size() - 2);
         auto victim = std::move(active[victim_idx]);
         active.erase(active.begin() + static_cast<ptrdiff_t>(victim_idx));
@@ -1062,11 +1076,55 @@ bool ContinuousScheduler::emit_delta_with_stop_and_utf8(ActiveJob& job,
     return true;
 }
 
+void ContinuousScheduler::reprobe_prefix_cache_if_zero(ActiveJob& job) {
+    if (job.resuming_prefill || job.prefill_cursor != 0) return;
+    const int total_p = static_cast<int>(job.req->prompt_ids.size());
+    if (total_p <= 1 || job.all_cache_keys.size() < static_cast<size_t>(total_p)) return;
+    std::vector<int32_t> probe(job.all_cache_keys.begin(),
+                               job.all_cache_keys.begin() + static_cast<ptrdiff_t>(total_p - 1));
+    const PrefixAcquireResult acq = pcache_.acquire_prefix(probe, job.seq);
+    if (acq.reused_tokens <= 0) return;
+    job.prefill_cursor = acq.reused_tokens;
+    job.last_decode_ckpt_tokens = std::max(job.last_decode_ckpt_tokens, acq.reused_tokens);
+    job.timings.reused_tokens = acq.reused_tokens;
+    if (job.req->system_prefix_aligned > 0 && job.prefill_cursor >= job.req->system_prefix_aligned) {
+        job.sys_ckpt_saved = true;
+    }
+    if (job.shared_ckpt_target > 0 && job.prefill_cursor >= job.shared_ckpt_target) {
+        job.shared_ckpt_saved = true;
+    }
+    if (job.use_dspark && drafter_) {
+        bool restored_dspark = false;
+        if (job.all_cache_keys.size() >= static_cast<size_t>(acq.reused_tokens)) {
+            const uint64_t ph = DSparkDrafter::hash_prefix_tokens(
+                job.all_cache_keys.data(), static_cast<size_t>(acq.reused_tokens));
+            restored_dspark = drafter_->restore_prefix_checkpoint(ph, job.dseq, acq.reused_tokens);
+        }
+        if (!restored_dspark) {
+            const size_t rem_p = (total_p > acq.reused_tokens)
+                                     ? static_cast<size_t>(total_p - acq.reused_tokens) : 16ULL;
+            const size_t dneed = drafter_->seq_blocks_needed(rem_p + 64ULL);
+            if (drafter_->free_global_blocks() >= dneed) {
+                drafter_->reset_seq(job.dseq, job.prefill_cursor);
+            } else {
+                drafter_->release_seq(job.dseq);
+                job.use_dspark = false;
+                job.timings.used_dspark = false;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> mlk(metrics_mu_);
+    total_reused_tokens_ += static_cast<uint64_t>(acq.reused_tokens);
+}
+
 bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
     if (job.req->cancelled.load()) {
         err = "client_disconnected";
         return false;
     }
+    // Drain any in-flight async DSpark ingest (from step_decode_plain_multi / step_decode)
+    // before prefill/reprobe touches shared DSpark staging or d_f_rnn_multi_[0].
+    drain_pending_async_ingest();
 
     if (!job.req->images.empty()) {
         if (job.encoded_image_flags.size() != job.req->images.size()) {
@@ -1144,6 +1202,10 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
     const auto& pids = job.req->prompt_ids;
     const int total_p = static_cast<int>(pids.size());
 
+    // Singleflight / leader-first re-probe: if another concurrent request finished prefilling
+    // a shared prefix while this job was waiting at cursor 0, adopt the new checkpoint immediately!
+    reprobe_prefix_cache_if_zero(job);
+
     if (job.prefill_cursor >= total_p) {
         job.seq.release_all(pool_);
         job.seq.virtual_slot_id = pool_.acquire_virtual_slot();
@@ -1183,110 +1245,280 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
         }
     }
 
-    int target_end = std::min(total_p, job.prefill_cursor + scfg_.prefill_chunk_tokens);
-    bool do_ckpt = false;
-    const int prompt_aligned = ((total_p - 1) / kKvBlockTokens) * kKvBlockTokens;
-    if (!job.sys_ckpt_saved && job.req->system_prefix_aligned >= kKvBlockTokens &&
-        job.req->system_prefix_aligned < total_p &&
-        job.prefill_cursor < job.req->system_prefix_aligned &&
-        target_end >= job.req->system_prefix_aligned) {
-        target_end = job.req->system_prefix_aligned;
-        do_ckpt = true;
-        job.sys_ckpt_saved = true;
-    } else if (prompt_aligned >= kKvBlockTokens &&
-               prompt_aligned < total_p &&
-               job.prefill_cursor < prompt_aligned &&
-               target_end >= prompt_aligned) {
-        target_end = prompt_aligned;
-        do_ckpt = true;
+    const int orig_cursor = job.prefill_cursor;
+    // Only skip the prompt_aligned split on a TRUE warm cache-hit tail (never on the final chunk of a cold prefill!).
+    const bool warm_small_tail = (job.timings.reused_tokens > 0 &&
+                                  orig_cursor == job.timings.reused_tokens &&
+                                  (total_p - orig_cursor) <= 256);
+    while (true) {
+        int target_end = std::min(total_p, job.prefill_cursor + scfg_.prefill_chunk_tokens);
+        bool do_ckpt = false;
+        const int prompt_aligned = ((total_p - 1) / kKvBlockTokens) * kKvBlockTokens;
+        if (!job.shared_ckpt_saved && job.shared_ckpt_target >= kKvBlockTokens &&
+            job.shared_ckpt_target < total_p &&
+            job.prefill_cursor < job.shared_ckpt_target &&
+            target_end >= job.shared_ckpt_target) {
+            target_end = job.shared_ckpt_target;
+            do_ckpt = true;
+            job.shared_ckpt_saved = true;
+            if (job.shared_ckpt_target >= job.req->system_prefix_aligned) {
+                job.sys_ckpt_saved = true;
+            }
+        } else if (!job.sys_ckpt_saved && job.req->system_prefix_aligned >= kKvBlockTokens &&
+                   job.req->system_prefix_aligned < total_p &&
+                   job.prefill_cursor < job.req->system_prefix_aligned &&
+                   target_end >= job.req->system_prefix_aligned) {
+            target_end = job.req->system_prefix_aligned;
+            do_ckpt = true;
+            job.sys_ckpt_saved = true;
+        } else if (!warm_small_tail &&
+                   prompt_aligned >= kKvBlockTokens &&
+                   prompt_aligned < total_p &&
+                   job.prefill_cursor < prompt_aligned &&
+                   target_end >= prompt_aligned) {
+            target_end = prompt_aligned;
+            do_ckpt = true;
+        }
+
+        const int chunk = target_end - job.prefill_cursor;
+        const bool is_final_chunk = (target_end == total_p);
+        std::vector<float> logits;
+        const bool need_logits = is_final_chunk && job.req->sampling.needs_host_sampling();
+
+        if (job.use_dspark && drafter_) {
+            const size_t dneed = static_cast<size_t>((chunk + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
+            if (drafter_->free_global_blocks() < dneed) {
+                drafter_->release_seq(job.dseq);
+                job.use_dspark = false;
+                job.timings.used_dspark = false;
+            }
+        }
+
+        bool ok = false;
+        if (job.use_dspark) {
+            auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+                // Always update f_rnn at chunk end (~0.01ms) so even mid-prefill cancel preserves DSpark checkpoint!
+                const bool need_f_rnn = (pos0 + cnt == target_end);
+                return drafter_->ingest_context_taps(job.dseq, d_taps, pos0, cnt, need_f_rnn, cerr);
+            };
+            ok = runner_.prefill_with_taps(job.seq, pids.data() + job.prefill_cursor, chunk,
+                                           is_final_chunk, tap_cb, &job.next_token,
+                                           need_logits ? &logits : nullptr, &err, img_ptr);
+        } else {
+            ok = runner_.prefill(job.seq, pids.data() + job.prefill_cursor, chunk,
+                                 is_final_chunk, &job.next_token,
+                                 need_logits ? &logits : nullptr, &err, img_ptr);
+        }
+        if (!ok) return false;
+
+        job.prefill_cursor = target_end;
+
+        if (do_ckpt && job.all_cache_keys.size() >= static_cast<size_t>(target_end)) {
+            std::vector<int32_t> ckpt_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + target_end);
+            pcache_.insert_checkpoint(ckpt_slice, job.seq);
+            job.last_decode_ckpt_tokens = std::max(job.last_decode_ckpt_tokens, target_end);
+            if (job.use_dspark && drafter_ && job.dseq.has_f_rnn &&
+                job.dseq.ctx_origin == 0 && job.dseq.abs_len() == target_end) {
+                std::unordered_set<uint64_t> prot_packs;
+                uint64_t prot_ckpt = 0;
+                pcache_.collect_prefix_ssd_protection(ckpt_slice, prot_packs, prot_ckpt);
+                const uint64_t ph = DSparkDrafter::hash_prefix_tokens(ckpt_slice.data(), ckpt_slice.size());
+                (void)drafter_->save_prefix_checkpoint(ph, job.dseq, 512ULL * 1024 * 1024, target_end,
+                                                       &prot_packs, prot_ckpt);
+                pcache_.reconcile_ssd_evictions();
+            }
+        }
+
+        if (is_final_chunk) {
+            if (need_logits) {
+                job.next_token = ModelRunner::sample_logits_host(
+                    logits.data(), cfg_.unpadded_vocab_size, job.req->sampling, 0,
+                    job.req->sampling.has_penalties() ? &job.token_counts : nullptr);
+            }
+            job.timings.prompt_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - job.prefill_t0).count();
+            const int eval_p = std::max(0, job.timings.prompt_tokens - job.timings.reused_tokens);
+            if (job.timings.prompt_ms > 0.0 && eval_p > 0) {
+                std::lock_guard<std::mutex> mlk(metrics_mu_);
+                last_prefill_tps_ = eval_p * 1000.0 / job.timings.prompt_ms;
+            }
+            job.prefill_done = true;
+
+            if (job.next_token != cfg_.eos_token_id && job.req->max_tokens > 0) {
+                job.all_tokens.push_back(job.next_token);
+                job.all_cache_keys.push_back(job.next_token);
+                if (job.req->sampling.has_penalties() && !tok_.is_special_token(job.next_token)) {
+                    ++job.token_counts[job.next_token];
+                }
+                ++job.timings.completion_tokens;
+                job.pending_utf8 += tok_.decode_token(job.next_token, false);
+                job.decode_t0 = std::chrono::steady_clock::now();
+                job.decode_started = true;
+                bool first_fin = (job.timings.completion_tokens >= job.req->max_tokens);
+                std::string first_reason = first_fin ? "length" : "";
+                if (!emit_delta_with_stop_and_utf8(job, first_fin, first_reason, err)) {
+                    return false;
+                }
+                if (first_fin && first_reason == "stop") {
+                    job.next_token = cfg_.eos_token_id;
+                }
+                std::lock_guard<std::mutex> mlk(metrics_mu_);
+                ++total_generated_tokens_;
+            }
+            return true;
+        }
+
+        // If a checkpoint split stopped only 1..15 tokens before prompt end and the full prompt tail
+        // fits within this prefill chunk's reserved headroom, finish the trailing sub-chunk immediately
+        // instead of stalling behind other streams' prefill chunks.
+        if (do_ckpt && !job.req->cancelled.load() &&
+            (total_p - job.prefill_cursor) > 0 &&
+            (total_p - job.prefill_cursor) < kKvBlockTokens &&
+            (total_p - orig_cursor) <= scfg_.prefill_chunk_tokens) {
+            continue;
+        }
+        return true;
+    }
+}
+
+bool ContinuousScheduler::step_prefill_multi(std::vector<ActiveJob*>& batch_jobs,
+                                             std::vector<bool>& fins,
+                                             std::vector<std::string>& rsns,
+                                             std::vector<std::string>& errs) {
+    constexpr int kMaxS = ModelRunner::kMaxPlainMultiStreams;
+    const int n_streams = static_cast<int>(batch_jobs.size());
+    if (n_streams <= 0 || n_streams > kMaxS) return false;
+    drain_pending_async_ingest();
+    fins.assign(static_cast<size_t>(n_streams), false);
+    rsns.assign(static_cast<size_t>(n_streams), "stop");
+    errs.assign(static_cast<size_t>(n_streams), "");
+
+    int pos0s[kMaxS] = {};
+    int counts[kMaxS] = {};
+    int32_t next_toks[kMaxS];
+    for (int i = 0; i < kMaxS; ++i) next_toks[i] = -1;
+    DSparkSeqState* dseqs[kMaxS] = {};
+    ModelRunner::PrefillStreamSlice slices[kMaxS]{};
+    bool any_dspark = false;
+    size_t free_dblks = drafter_ ? drafter_->free_global_blocks() : 0;
+
+    for (int s = 0; s < n_streams; ++s) {
+        ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+        const int total_p = static_cast<int>(jb.req->prompt_ids.size());
+        const int cnt = total_p - jb.prefill_cursor;
+        pos0s[s] = jb.prefill_cursor;
+        counts[s] = cnt;
+        if (jb.use_dspark && drafter_) {
+            const size_t dneed = static_cast<size_t>((cnt + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
+            if (free_dblks >= dneed) {
+                free_dblks -= dneed;
+                dseqs[s] = &jb.dseq;
+                any_dspark = true;
+            } else {
+                drafter_->release_seq(jb.dseq);
+                jb.use_dspark = false;
+                jb.timings.used_dspark = false;
+            }
+        }
+        slices[s].seq = &jb.seq;
+        slices[s].tokens = jb.req->prompt_ids.data() + jb.prefill_cursor;
+        slices[s].count = cnt;
+        slices[s].sp = jb.req->sampling;
+        slices[s].out_next_token = &next_toks[s];
+        slices[s].out_logits = nullptr;
+        slices[s].token_counts = jb.req->sampling.has_penalties() ? &jb.token_counts : nullptr;
     }
 
-    const int chunk = target_end - job.prefill_cursor;
-    const bool is_final_chunk = (target_end == total_p);
-    std::vector<float> logits;
-    const bool need_logits = is_final_chunk && job.req->sampling.needs_host_sampling();
-
-    if (job.use_dspark && drafter_) {
-        const size_t dneed = static_cast<size_t>((chunk + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
-        if (drafter_->free_global_blocks() < dneed) {
-            drafter_->release_seq(job.dseq);
-            job.use_dspark = false;
-            job.timings.used_dspark = false;
+    std::string multi_err;
+    bool taps_collected = false;
+    if (!runner_.prefill_multi(slices, n_streams, any_dspark, &multi_err, &taps_collected)) {
+        for (int s = 0; s < n_streams; ++s) errs[static_cast<size_t>(s)] = multi_err;
+        return false;
+    }
+    if (any_dspark && drafter_) {
+        std::string ing_err;
+        if (!taps_collected ||
+            !drafter_->ingest_multi_taps_variable(runner_, dseqs, pos0s, counts, n_streams, &ing_err, /*sync_after=*/true)) {
+            for (int s = 0; s < n_streams; ++s) {
+                ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+                if (jb.use_dspark) {
+                    drafter_->release_seq(jb.dseq);
+                    jb.use_dspark = false;
+                    jb.timings.used_dspark = false;
+                }
+            }
         }
     }
 
-    bool ok = false;
-    if (job.use_dspark) {
-        auto tap_cb = [&](const bf16_t* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
-            // Always update f_rnn at chunk end (~0.01ms) so even mid-prefill cancel preserves DSpark checkpoint!
-            const bool need_f_rnn = (pos0 + cnt == target_end);
-            return drafter_->ingest_context_taps(job.dseq, d_taps, pos0, cnt, need_f_rnn, cerr);
-        };
-        ok = runner_.prefill_with_taps(job.seq, pids.data() + job.prefill_cursor, chunk,
-                                       is_final_chunk, tap_cb, &job.next_token,
-                                       need_logits ? &logits : nullptr, &err, img_ptr);
-    } else {
-        ok = runner_.prefill(job.seq, pids.data() + job.prefill_cursor, chunk,
-                             is_final_chunk, &job.next_token,
-                             need_logits ? &logits : nullptr, &err, img_ptr);
-    }
-    if (!ok) return false;
-
-    job.prefill_cursor = target_end;
-
-    if (do_ckpt && job.all_cache_keys.size() >= static_cast<size_t>(target_end)) {
-        std::vector<int32_t> ckpt_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + target_end);
-        pcache_.insert_checkpoint(ckpt_slice, job.seq);
-        if (job.use_dspark && drafter_ && job.dseq.has_f_rnn &&
-            job.dseq.ctx_origin == 0 && job.dseq.abs_len() == target_end) {
-            std::unordered_set<uint64_t> prot_packs;
-            uint64_t prot_ckpt = 0;
-            pcache_.collect_prefix_ssd_protection(ckpt_slice, prot_packs, prot_ckpt);
-            const uint64_t ph = DSparkDrafter::hash_prefix_tokens(ckpt_slice.data(), ckpt_slice.size());
-            (void)drafter_->save_prefix_checkpoint(ph, job.dseq, 512ULL * 1024 * 1024, target_end,
-                                                   &prot_packs, prot_ckpt);
-            pcache_.reconcile_ssd_evictions();
-        }
-    }
-
-    if (is_final_chunk) {
-        if (need_logits) {
-            job.next_token = ModelRunner::sample_logits_host(
-                logits.data(), cfg_.unpadded_vocab_size, job.req->sampling, 0,
-                job.req->sampling.has_penalties() ? &job.token_counts : nullptr);
-        }
-        job.timings.prompt_ms = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - job.prefill_t0).count();
-        const int eval_p = std::max(0, job.timings.prompt_tokens - job.timings.reused_tokens);
-        if (job.timings.prompt_ms > 0.0 && eval_p > 0) {
+    const auto now_tp = std::chrono::steady_clock::now();
+    bool all_ok = true;
+    for (int s = 0; s < n_streams; ++s) {
+        ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+        const int total_p = static_cast<int>(jb.req->prompt_ids.size());
+        jb.prefill_cursor = total_p;
+        jb.prefill_done = true;
+        jb.next_token = next_toks[s];
+        jb.timings.prompt_ms = std::chrono::duration<double, std::milli>(now_tp - jb.prefill_t0).count();
+        const int eval_p = std::max(0, jb.timings.prompt_tokens - jb.timings.reused_tokens);
+        if (jb.timings.prompt_ms > 0.0 && eval_p > 0) {
             std::lock_guard<std::mutex> mlk(metrics_mu_);
-            last_prefill_tps_ = eval_p * 1000.0 / job.timings.prompt_ms;
+            last_prefill_tps_ = eval_p * 1000.0 / jb.timings.prompt_ms;
         }
-        job.prefill_done = true;
-
-        if (job.next_token != cfg_.eos_token_id && job.req->max_tokens > 0) {
-            job.all_tokens.push_back(job.next_token);
-            job.all_cache_keys.push_back(job.next_token);
-            if (job.req->sampling.has_penalties() && !tok_.is_special_token(job.next_token)) {
-                ++job.token_counts[job.next_token];
+        bool fin_s = false;
+        std::string& rsn_s = rsns[static_cast<size_t>(s)];
+        std::string& err_s = errs[static_cast<size_t>(s)];
+        if (jb.next_token == cfg_.eos_token_id || jb.req->max_tokens <= 0) {
+            fin_s = true;
+            rsn_s = (jb.next_token == cfg_.eos_token_id) ? "stop" : "length";
+        } else {
+            jb.all_tokens.push_back(jb.next_token);
+            jb.all_cache_keys.push_back(jb.next_token);
+            if (jb.req->sampling.has_penalties() && !tok_.is_special_token(jb.next_token)) {
+                ++jb.token_counts[jb.next_token];
             }
-            ++job.timings.completion_tokens;
-            job.pending_utf8 += tok_.decode_token(job.next_token, false);
-            job.decode_t0 = std::chrono::steady_clock::now();
-            job.decode_started = true;
-            bool first_fin = (job.timings.completion_tokens >= job.req->max_tokens);
-            std::string first_reason = first_fin ? "length" : "";
-            if (!emit_delta_with_stop_and_utf8(job, first_fin, first_reason, err)) {
-                return false;
+            ++jb.timings.completion_tokens;
+            jb.pending_utf8 += tok_.decode_token(jb.next_token, false);
+            jb.decode_t0 = now_tp;
+            jb.decode_started = true;
+            fin_s = (jb.timings.completion_tokens >= jb.req->max_tokens);
+            rsn_s = fin_s ? "length" : "";
+            if (!emit_delta_with_stop_and_utf8(jb, fin_s, rsn_s, err_s)) {
+                all_ok = false;
             }
-            if (first_fin && first_reason == "stop") {
-                job.next_token = cfg_.eos_token_id;
+            if (fin_s && rsn_s == "stop") {
+                jb.next_token = cfg_.eos_token_id;
             }
             std::lock_guard<std::mutex> mlk(metrics_mu_);
             ++total_generated_tokens_;
         }
+        fins[static_cast<size_t>(s)] = fin_s;
     }
-    return true;
+    return all_ok;
+}
+
+void ContinuousScheduler::maybe_save_decode_checkpoint(ActiveJob& job) {
+    constexpr int kDecodeCkptMinStep = 64;
+    const int n = job.seq.num_tokens;
+    if (n < kKvBlockTokens || (n % kKvBlockTokens) != 0) return;
+    if (n < job.last_decode_ckpt_tokens + kDecodeCkptMinStep) return;
+    // Strict invariant: only save when all_cache_keys[0..n-1] matches live KV/SWA/ShortConv at exact pos n.
+    if (job.all_cache_keys.size() < static_cast<size_t>(n)) return;
+    if (job.all_cache_keys.size() > static_cast<size_t>(n) + 1) return;
+
+    std::vector<int32_t> aligned_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + n);
+    pcache_.insert_checkpoint(aligned_slice, job.seq);
+    if (job.use_dspark && drafter_ && job.dseq.has_f_rnn &&
+        job.dseq.ctx_origin == 0 && job.dseq.abs_len() == n) {
+        drain_pending_async_ingest();
+        std::unordered_set<uint64_t> prot_packs;
+        uint64_t prot_ckpt = 0;
+        pcache_.collect_prefix_ssd_protection(aligned_slice, prot_packs, prot_ckpt);
+        const uint64_t ph = DSparkDrafter::hash_prefix_tokens(aligned_slice.data(), aligned_slice.size());
+        (void)drafter_->save_prefix_checkpoint(ph, job.dseq, 512ULL * 1024 * 1024, n,
+                                               &prot_packs, prot_ckpt);
+        pcache_.reconcile_ssd_evictions();
+    }
+    job.last_decode_ckpt_tokens = n;
 }
 
 bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err) {
@@ -1313,6 +1545,7 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
 
     std::vector<int32_t> newly_emitted;
     const int rem_budget = job.req->max_tokens - job.timings.completion_tokens;
+    drain_pending_async_ingest();
     if (job.use_dspark && drafter_) {
         const size_t cur_rel = static_cast<size_t>(std::max(0, job.seq.num_tokens - job.dseq.ctx_start));
         const size_t need_tot = (cur_rel + 8 + kDsparkBlockTokens - 1) / kDsparkBlockTokens;
@@ -1328,11 +1561,32 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
                             (rem_budget >= 2) &&
                             (job.seq.num_tokens + 8 < static_cast<int>(max_context_tokens_));
 
-    if (can_dspark) {
+    static const bool s_adapt_plain_1w = [] {
+        const char* e = std::getenv("INK4060_ADAPT_PLAIN");
+#if defined(INK4060_BACKEND_METAL)
+        if (!e || e[0] == '\0') return true;
+#else
+        if (!e || e[0] == '\0') return false;
+#endif
+        return e[0] == '1' && e[1] == '\0';
+    }();
+    const bool use_plain_skip_1w = s_adapt_plain_1w && can_dspark &&
+                                   (job.seq.num_tokens < 1024) && (job.dseq.plain_skip_rounds > 0);
+    if (can_dspark && !use_plain_skip_1w) {
+        if (job.seq.num_tokens >= 1024) job.dseq.plain_skip_rounds = 0;
         DSparkStats step_st{};
         if (!drafter_->speculative_step(runner_, job.seq, job.dseq, job.next_token,
                                         job.req->sampling, newly_emitted, &step_st, &err)) {
             return false;
+        }
+        // speculative_step leaves 1-slot ingest_context_taps(..., sync_after=false) in flight.
+        pending_async_ingest_ = true;
+        if (s_adapt_plain_1w && job.seq.num_tokens < 1024) {
+            if (job.dseq.ema_accepted < 0.70f && step_st.total_accepted_drafts == 0) {
+                job.dseq.plain_skip_rounds = 8;
+            } else {
+                job.dseq.plain_skip_rounds = 0;
+            }
         }
         job.timings.draft_proposed += step_st.total_drafted;
         job.timings.draft_accepted += step_st.total_accepted_drafts;
@@ -1344,10 +1598,26 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
             dspark_stats_.total_emitted += step_st.total_emitted;
         }
     } else {
+        const int pos0_plain = job.seq.num_tokens;
         int32_t nxt = -1;
         if (!runner_.decode_step(job.seq, job.next_token, job.req->sampling, &nxt, nullptr, &err,
-                                 job.req->sampling.has_penalties() ? &job.token_counts : nullptr)) {
+                                 job.req->sampling.has_penalties() ? &job.token_counts : nullptr,
+                                 /*collect_taps=*/use_plain_skip_1w)) {
             return false;
+        }
+        if (use_plain_skip_1w) {
+            --job.dseq.plain_skip_rounds;
+            std::string ing_err;
+            if (!runner_.d_tap_buf() ||
+                !drafter_->ingest_context_taps(job.dseq, runner_.d_tap_buf(), pos0_plain, 1, true,
+                                               &ing_err, /*sync_after=*/false)) {
+                (void)ops::stream_sync(runner_.stream());
+                pending_async_ingest_ = false;
+                drafter_->release_seq(job.dseq);
+                job.use_dspark = false;
+            } else {
+                pending_async_ingest_ = true;
+            }
         }
         newly_emitted.push_back(nxt);
     }
@@ -1396,6 +1666,9 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
     if (!emit_delta_with_stop_and_utf8(job, finished, finish_reason, err)) {
         return false;
     }
+    if (!finished) {
+        maybe_save_decode_checkpoint(job);
+    }
     return true;
 }
 
@@ -1418,12 +1691,29 @@ bool ContinuousScheduler::can_dspark_decode_job(ActiveJob& job) const {
     return true;
 }
 
+bool ContinuousScheduler::can_plain_decode_job(const ActiveJob& job) const {
+    if (!job.prefill_done || job.resuming_prefill) return false;
+    if (job.req->cancelled.load()) return false;
+    if (job.next_token == cfg_.eos_token_id) return false;
+    if (job.timings.completion_tokens >= job.req->max_tokens) return false;
+    if (job.seq.num_tokens + 1 >= static_cast<int>(max_context_tokens_)) return false;
+    // Never run plain multi-decode on a job that is still actively using DSpark (would desync dseq).
+    const int rem_budget = job.req->max_tokens - job.timings.completion_tokens;
+    const bool active_dspark = job.use_dspark && (drafter_ != nullptr) &&
+                               !job.req->sampling.has_penalties() && job.dseq.has_f_rnn &&
+                               (job.dseq.ctx_origin <= 256) && (rem_budget >= 2) &&
+                               (job.seq.num_tokens + 8 < static_cast<int>(max_context_tokens_));
+    if (active_dspark) return false;
+    return true;
+}
+
 bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
                                             std::vector<bool>& fins,
                                             std::vector<std::string>& rsns,
                                             std::vector<std::string>& errs) {
     const int n_streams = static_cast<int>(batch_jobs.size());
     if (n_streams <= 0 || n_streams > 4) return false;
+    drain_pending_async_ingest();
     fins.assign(static_cast<size_t>(n_streams), false);
     rsns.assign(static_cast<size_t>(n_streams), "stop");
     errs.assign(static_cast<size_t>(n_streams), "");
@@ -1520,9 +1810,170 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
                                          rsns[static_cast<size_t>(s)], errs[static_cast<size_t>(s)]);
         fins[static_cast<size_t>(s)] = fin_s;
         if (!ok_s) all_ok = false;
+        else if (!fin_s) maybe_save_decode_checkpoint(jb);
         if (jb.timings.predicted_ms > 5.0 && jb.timings.completion_tokens > 1) {
             sum_stream_tps += (jb.timings.completion_tokens - 1) * 1000.0 / jb.timings.predicted_ms;
             ++valid_streams;
+        }
+    }
+
+    if (valid_streams > 0) {
+        const double avg_stream_tps = sum_stream_tps / valid_streams;
+        const double total_tps = avg_stream_tps * n_streams;
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        int max_batch_w = n_streams;
+        for (int s = 0; s < n_streams; ++s) {
+            max_batch_w = std::max(max_batch_w, batch_jobs[static_cast<size_t>(s)]->max_concurrent_ways);
+        }
+        if (n_streams >= max_batch_w) {
+            last_stream_decode_tps_ = avg_stream_tps;
+            last_decode_tps_ = total_tps;
+            last_decode_ways_ = n_streams;
+        }
+    } else if (round_ms > 0.5 && sum_emitted > 0) {
+        const double inst_tot_tps = static_cast<double>(sum_emitted) * 1000.0 / round_ms;
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        last_decode_tps_ = inst_tot_tps;
+        last_stream_decode_tps_ = inst_tot_tps / n_streams;
+        last_decode_ways_ = n_streams;
+    }
+    last_multi_emitted_ = sum_emitted;
+    last_multi_post_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - round_t1).count();
+    return all_ok;
+}
+
+bool ContinuousScheduler::step_decode_plain_multi(std::vector<ActiveJob*>& batch_jobs,
+                                                  std::vector<bool>& fins,
+                                                  std::vector<std::string>& rsns,
+                                                  std::vector<std::string>& errs,
+                                                  bool keep_dspark_synced,
+                                                  bool sync_ingest) {
+    constexpr int kMaxS = ModelRunner::kMaxPlainMultiStreams;
+    const int n_streams = static_cast<int>(batch_jobs.size());
+    if (n_streams <= 0 || n_streams > kMaxS) return false;
+    fins.assign(static_cast<size_t>(n_streams), false);
+    rsns.assign(static_cast<size_t>(n_streams), "stop");
+    errs.assign(static_cast<size_t>(n_streams), "");
+
+    int32_t next_toks[kMaxS];
+    for (int i = 0; i < kMaxS; ++i) next_toks[i] = -1;
+    int pos0s[kMaxS] = {};
+    DSparkSeqState* dseqs[kMaxS] = {};
+    ModelRunner::PlainDecodeStreamItem items[kMaxS]{};
+    for (int s = 0; s < n_streams; ++s) {
+        ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+        jb.max_concurrent_ways = std::max(jb.max_concurrent_ways, n_streams);
+        pos0s[s] = jb.seq.num_tokens;
+        dseqs[s] = (keep_dspark_synced && jb.use_dspark) ? &jb.dseq : nullptr;
+        items[s].seq = &jb.seq;
+        items[s].token_id = jb.next_token;
+        items[s].sp = jb.req->sampling;
+        items[s].out_next_token = &next_toks[s];
+        items[s].out_logits = nullptr;
+        items[s].token_counts = jb.req->sampling.has_penalties() ? &jb.token_counts : nullptr;
+    }
+
+    const auto round_t0 = std::chrono::steady_clock::now();
+    std::string multi_err;
+    bool taps_collected = false;
+    if (!runner_.decode_step_multi(items, n_streams, &multi_err,
+                                   /*collect_taps=*/keep_dspark_synced && drafter_ != nullptr,
+                                   &taps_collected)) {
+        // Keep pending_async_ingest_ intact on pre-sync failure so finish_job still drains safely (#124).
+        for (int s = 0; s < n_streams; ++s) errs[static_cast<size_t>(s)] = multi_err;
+        return false;
+    }
+    // decode_step_multi completed a full stream_sync(), draining any previous async ingest.
+    pending_async_ingest_ = false;
+    bool need_sync_ingest = sync_ingest;
+    if (keep_dspark_synced && !need_sync_ingest) {
+        for (int s = 0; s < n_streams; ++s) {
+            const ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+            if (next_toks[s] == cfg_.eos_token_id ||
+                jb.timings.completion_tokens + 1 >= jb.req->max_tokens ||
+                (jb.seq.num_tokens % kKvBlockTokens) == 0) {
+                need_sync_ingest = true;
+                break;
+            }
+        }
+    }
+    if (keep_dspark_synced && drafter_) {
+        std::string ing_err;
+        if (!taps_collected ||
+            !drafter_->ingest_multi_taps_1tok(runner_, dseqs, pos0s, n_streams, &ing_err, need_sync_ingest)) {
+            if (!need_sync_ingest) (void)ops::stream_sync(runner_.stream());
+            for (int s = 0; s < n_streams; ++s) {
+                ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+                if (jb.use_dspark) {
+                    drafter_->release_seq(jb.dseq);
+                    jb.use_dspark = false;
+                }
+            }
+        } else if (!need_sync_ingest) {
+            pending_async_ingest_ = true;
+        }
+    }
+    const auto round_t1 = std::chrono::steady_clock::now();
+    const double round_ms = std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+    last_multi_gpu_ms_ = round_ms;
+
+    bool all_ok = true;
+    uint64_t sum_emitted = 0;
+    double sum_stream_tps = 0.0;
+    int valid_streams = 0;
+    for (int s = 0; s < n_streams; ++s) {
+        ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+        bool fin_s = false;
+        std::string& rsn_s = rsns[static_cast<size_t>(s)];
+        std::string& err_s = errs[static_cast<size_t>(s)];
+        const int32_t tok_id = next_toks[s];
+        jb.next_token = tok_id;
+        if (tok_id == cfg_.eos_token_id) {
+            fin_s = true;
+            rsn_s = "stop";
+        } else if (jb.timings.completion_tokens >= jb.req->max_tokens) {
+            fin_s = true;
+            rsn_s = "length";
+        } else {
+            jb.all_tokens.push_back(tok_id);
+            jb.all_cache_keys.push_back(tok_id);
+            if (jb.req->sampling.has_penalties() && !tok_.is_special_token(tok_id)) {
+                ++jb.token_counts[tok_id];
+            }
+            ++jb.timings.completion_tokens;
+            ++sum_emitted;
+            jb.pending_utf8 += tok_.decode_token(tok_id, false);
+            {
+                std::lock_guard<std::mutex> mlk(metrics_mu_);
+                ++total_generated_tokens_;
+            }
+            if (jb.timings.completion_tokens >= jb.req->max_tokens) {
+                fin_s = true;
+                rsn_s = "length";
+            }
+        }
+        if (jb.decode_started) {
+            jb.timings.predicted_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - jb.decode_t0).count();
+        }
+        const bool ok_s = emit_delta_with_stop_and_utf8(jb, fin_s, rsn_s, err_s);
+        fins[static_cast<size_t>(s)] = fin_s;
+        if (!ok_s) all_ok = false;
+        else if (!fin_s) maybe_save_decode_checkpoint(jb);
+        if (jb.timings.predicted_ms > 5.0 && jb.timings.completion_tokens > 1) {
+            sum_stream_tps += (jb.timings.completion_tokens - 1) * 1000.0 / jb.timings.predicted_ms;
+            ++valid_streams;
+        }
+    }
+    // Guarantee no async pending_d2h f_rnn copy can outlive a finishing/errored ActiveJob!
+    if (keep_dspark_synced && !need_sync_ingest) {
+        bool any_done = !all_ok;
+        for (int s = 0; s < n_streams && !any_done; ++s) {
+            if (fins[static_cast<size_t>(s)] || !errs[static_cast<size_t>(s)].empty()) any_done = true;
+        }
+        if (any_done) {
+            (void)ops::stream_sync(runner_.stream());
+            pending_async_ingest_ = false;
         }
     }
 
@@ -1566,7 +2017,16 @@ bool ContinuousScheduler::step_decode_pair(ActiveJob& jobA, bool& finA, std::str
     return ok;
 }
 
+void ContinuousScheduler::drain_pending_async_ingest() {
+    if (pending_async_ingest_) {
+        (void)ops::stream_sync(runner_.stream());
+        pending_async_ingest_ = false;
+    }
+}
+
 void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_reason, const std::string& err_msg) {
+    // Guarantee any in-flight async f_rnn D2H copy finishes before reading/destroying ActiveJob.
+    drain_pending_async_ingest();
     if (job.decode_started) {
         job.timings.predicted_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - job.decode_t0).count();
@@ -1698,12 +2158,13 @@ void ContinuousScheduler::worker_loop() {
             if (have_prev) {
                 SchedProfileStats& sp = sched_;
                 ++sp.iterations;
-                if (it_kind == 'F' && it_ways >= 2 && it_ways <= 4) {
-                    ++sp.fused_rounds[it_ways];
-                    sp.fused_gpu_ms[it_ways] += it_gpu_ms;
-                    sp.fused_post_ms[it_ways] += it_post_ms;
-                    sp.fused_iter_ms[it_ways] += prev_iter_ms;
-                    if (it_ways == 4) {
+                if (it_kind == 'F' && it_ways >= 2) {
+                    const int w_bin = std::min(it_ways, 4);
+                    ++sp.fused_rounds[w_bin];
+                    sp.fused_gpu_ms[w_bin] += it_gpu_ms;
+                    sp.fused_post_ms[w_bin] += it_post_ms;
+                    sp.fused_iter_ms[w_bin] += prev_iter_ms;
+                    if (w_bin == 4) {
                         static const double kEdges[SchedProfileStats::kHistBins - 1] = {90, 110, 130, 150, 200, 300, 500};
                         int b = 0;
                         while (b < SchedProfileStats::kHistBins - 1 && prev_iter_ms >= kEdges[b]) ++b;
@@ -1745,8 +2206,100 @@ void ContinuousScheduler::worker_loop() {
         // (prefill chunks, or decode jobs that cannot use the fused DSpark path this iteration).
         bool rest_only = false;
         std::vector<const ActiveJob*> fused_set;
+        bool ran_wide_plain = false;
+        // Metal 5..8-Way Wide Batched Plain Decode fast path: when >= 5 concurrent requests are decode-ready
+        // on unified memory (kMaxPlainMultiStreams == 8), detach DSpark state and pack all 5..8 into ONE
+        // shared weight sweep with zero tap-ingest or mid-round sync overhead.
+        if constexpr (ModelRunner::kMaxPlainMultiStreams > 4) {
+            if (active.size() >= 5 && res_slots >= 5) {
+                const size_t max_wide = std::min<size_t>(static_cast<size_t>(ModelRunner::kMaxPlainMultiStreams), res_slots);
+                std::vector<size_t> wide_idx;
+                std::vector<ActiveJob*> wide_jobs;
+                wide_idx.reserve(max_wide);
+                wide_jobs.reserve(max_wide);
+                size_t wide_need_blks = 0;
+                bool any_wide_dspark = false;
+                for (size_t idx = 0; idx < active.size() && wide_jobs.size() < max_wide; ++idx) {
+                    const ActiveJob& j = *active[idx];
+                    if (is_prefilling(j) || j.req->cancelled.load()) continue;
+                    if (j.next_token == cfg_.eos_token_id) continue;
+                    if (j.timings.completion_tokens >= j.req->max_tokens) continue;
+                    if (j.seq.num_tokens + 1 >= static_cast<int>(max_context_tokens_)) continue;
+                    const int next_end = j.seq.num_tokens + 1;
+                    const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
+                    const size_t need_b = (tot_blks > j.seq.global_blocks.size()) ? (tot_blks - j.seq.global_blocks.size()) : 0;
+                    wide_need_blks += need_b;
+                    if (j.use_dspark && drafter_) any_wide_dspark = true;
+                    wide_idx.push_back(idx);
+                    wide_jobs.push_back(active[idx].get());
+                }
+                if (wide_jobs.size() >= 5 && pool_.stats().free_blocks() >= wide_need_blks) {
+                    std::vector<std::pair<int, size_t>> order;
+                    order.reserve(wide_jobs.size());
+                    for (size_t k = 0; k < wide_jobs.size(); ++k) {
+                        int ps = pool_.bound_phys_slot(wide_jobs[k]->seq.virtual_slot_id);
+                        order.push_back({ps < 0 ? 1000 : ps, k});
+                    }
+                    std::stable_sort(order.begin(), order.end(),
+                                     [](const auto& a, const auto& b) { return a.first < b.first; });
+                    std::vector<size_t> wi2;
+                    std::vector<ActiveJob*> wj2;
+                    for (const auto& o : order) {
+                        wi2.push_back(wide_idx[o.second]);
+                        wj2.push_back(wide_jobs[o.second]);
+                    }
+                    wide_idx.swap(wi2);
+                    wide_jobs.swap(wj2);
+
+                    drain_pending_async_ingest();
+                    // At 5..8-way concurrency, pure Batched Plain (~115+ tok/s) strictly dominates DSpark;
+                    // detach DSpark state cleanly so wide batches pay zero tap-ingest or mid-round sync overhead.
+                    if (any_wide_dspark && drafter_) {
+                        for (ActiveJob* jb : wide_jobs) {
+                            if (jb->use_dspark) {
+                                drafter_->release_seq(jb->dseq);
+                                jb->use_dspark = false;
+                            }
+                        }
+                    }
+
+                    std::vector<bool> fins;
+                    std::vector<std::string> rsns, errs;
+                    last_multi_gpu_ms_ = last_multi_post_ms_ = 0.0;
+                    last_multi_emitted_ = 0;
+                    (void)step_decode_plain_multi(wide_jobs, fins, rsns, errs,
+                                                  /*keep_dspark_synced=*/false,
+                                                  /*sync_ingest=*/true);
+                    ran_wide_plain = true;
+                    it_kind = 'F';
+                    it_ways = static_cast<int>(wide_jobs.size());
+                    it_gpu_ms = last_multi_gpu_ms_;
+                    it_post_ms = last_multi_post_ms_;
+                    it_emitted = last_multi_emitted_;
+                    std::vector<std::pair<size_t, size_t>> done;
+                    for (size_t k = 0; k < wide_jobs.size(); ++k) {
+                        if (!errs[k].empty() || fins[k]) done.push_back({wide_idx[k], k});
+                    }
+                    std::sort(done.begin(), done.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    for (const auto& d : done) {
+                        const std::string& ek = errs[d.second];
+                        finish_and_readmit(d.first, ek.empty() ? rsns[d.second] : "error", ek);
+                    }
+                    for (size_t k = 0; k < wide_jobs.size(); ++k) {
+                        if (errs[k].empty() && !fins[k]) fused_set.push_back(wide_jobs[k]);
+                    }
+                    bool any_rest = false;
+                    for (const auto& j : active) {
+                        if (std::find(fused_set.begin(), fused_set.end(), j.get()) == fused_set.end()) any_rest = true;
+                    }
+                    if (!any_rest) continue;
+                    rest_only = true;
+                    it_interleaved = true;
+                }
+            }
+        }
         // Adaptive 2~4-Way Fused Joint Speculative Batching fast path (N concurrent decode requests -> N x 4 <= 16 rows!)
-        if (active.size() >= 2 && res_slots >= 2) {
+        if (!ran_wide_plain && active.size() >= 2 && res_slots >= 2) {
             const size_t max_ways = std::min<size_t>(4, res_slots);
             std::vector<size_t> batch_idx;
             std::vector<ActiveJob*> batch_jobs;
@@ -1800,7 +2353,49 @@ void ContinuousScheduler::worker_loop() {
                 std::vector<std::string> rsns, errs;
                 last_multi_gpu_ms_ = last_multi_post_ms_ = 0.0;
                 last_multi_emitted_ = 0;
-                (void)step_decode_multi(batch_jobs, fins, rsns, errs);
+                static const bool s_adapt_plain_multi = [] {
+                    const char* e = std::getenv("INK4060_ADAPT_PLAIN");
+#if defined(INK4060_BACKEND_METAL)
+                    if (!e || e[0] == '\0') return true;
+#else
+                    if (!e || e[0] == '\0') return false;
+#endif
+                    return e[0] == '1' && e[1] == '\0';
+                }();
+                int batch_max_pos = 0;
+                bool all_plain_skip = true;
+                for (ActiveJob* jb : batch_jobs) {
+                    batch_max_pos = std::max(batch_max_pos, jb->seq.num_tokens);
+                    if (jb->dseq.plain_skip_rounds <= 0) all_plain_skip = false;
+                }
+                if (s_adapt_plain_multi && batch_max_pos < 1024 && all_plain_skip) {
+                    int min_rem_skip = 1000;
+                    for (ActiveJob* jb : batch_jobs) {
+                        --jb->dseq.plain_skip_rounds;
+                        min_rem_skip = std::min(min_rem_skip, jb->dseq.plain_skip_rounds);
+                    }
+                    const bool sync_ing = (min_rem_skip <= 0);
+                    (void)step_decode_plain_multi(batch_jobs, fins, rsns, errs,
+                                                  /*keep_dspark_synced=*/true, /*sync_ingest=*/sync_ing);
+                } else {
+                    if (batch_max_pos >= 1024) {
+                        for (ActiveJob* jb : batch_jobs) jb->dseq.plain_skip_rounds = 0;
+                    }
+                    uint64_t prev_acc = 0;
+                    for (ActiveJob* jb : batch_jobs) prev_acc += jb->timings.draft_accepted;
+                    (void)step_decode_multi(batch_jobs, fins, rsns, errs);
+                    if (s_adapt_plain_multi && batch_max_pos < 1024) {
+                        uint64_t now_acc = 0;
+                        for (ActiveJob* jb : batch_jobs) now_acc += jb->timings.draft_accepted;
+                        const double avg_acc = static_cast<double>(now_acc - prev_acc) /
+                                               static_cast<double>(batch_jobs.size());
+                        // M4 Pro empirical break-even: 2-way DSpark (~75ms) needs >1.25 acc/stream to beat
+                        // 2-way Batched Plain (~33.5ms); 3/4-way needs >0.90 acc/stream to beat 4-way Plain.
+                        const double thresh = (batch_jobs.size() == 2) ? 1.25 : 0.90;
+                        const int next_skip = (avg_acc < thresh) ? 24 : 0;
+                        for (ActiveJob* jb : batch_jobs) jb->dseq.plain_skip_rounds = next_skip;
+                    }
+                }
                 if (rprof_ && ++rprof_rounds_ % 300 == 0) {
                     rprof_->print("server");
                     rprof_->reset();
@@ -1832,19 +2427,202 @@ void ContinuousScheduler::worker_loop() {
                 rest_only = true;
                 it_interleaved = true;
             } else {
-                if (!shape_ok) {
-                    it_rr_reason = (n_ready_ineligible > 0) ? ((batch_jobs.size() == max_ways) ? 4 : 2) : 1;
-                } else if (batch_jobs.size() < 2) {
-                    it_rr_reason = (n_prefilling > 0) ? 1 : 2;
-                } else {
-                    it_rr_reason = 3;
+                // Fallback fast path: 2~N-Way Batched Plain Decode (e.g. --no-dspark or penalty-sampled jobs).
+                const size_t max_plain_ways = std::min<size_t>(static_cast<size_t>(ModelRunner::kMaxPlainMultiStreams), res_slots);
+                std::vector<size_t> plain_idx;
+                std::vector<ActiveJob*> plain_jobs;
+                plain_idx.reserve(max_plain_ways);
+                plain_jobs.reserve(max_plain_ways);
+                size_t plain_need_blks = 0;
+                for (size_t idx = 0; idx < active.size(); ++idx) {
+                    if (is_prefilling(*active[idx])) continue;
+                    if (plain_jobs.size() < max_plain_ways && can_plain_decode_job(*active[idx])) {
+                        const ActiveJob& j = *active[idx];
+                        const int next_end = j.seq.num_tokens + 1;
+                        const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
+                        const size_t need_b = (tot_blks > j.seq.global_blocks.size()) ? (tot_blks - j.seq.global_blocks.size()) : 0;
+                        plain_need_blks += need_b;
+                        plain_idx.push_back(idx);
+                        plain_jobs.push_back(active[idx].get());
+                    }
                 }
+                const bool plain_shape_ok = sched_legacy_ ? (plain_jobs.size() == active.size()) : true;
+                const bool plain_blocks_ok = plain_shape_ok && plain_jobs.size() >= 2 &&
+                                             pool_.stats().free_blocks() >= plain_need_blks;
+                if (plain_jobs.size() >= 2 && plain_shape_ok && plain_blocks_ok) {
+                    if (!sched_legacy_) {
+                        std::vector<std::pair<int, size_t>> order;
+                        order.reserve(plain_jobs.size());
+                        for (size_t k = 0; k < plain_jobs.size(); ++k) {
+                            int ps = pool_.bound_phys_slot(plain_jobs[k]->seq.virtual_slot_id);
+                            order.push_back({ps < 0 ? 1000 : ps, k});
+                        }
+                        std::stable_sort(order.begin(), order.end(),
+                                         [](const auto& a, const auto& b) { return a.first < b.first; });
+                        std::vector<size_t> pi2;
+                        std::vector<ActiveJob*> pj2;
+                        for (const auto& o : order) {
+                            pi2.push_back(plain_idx[o.second]);
+                            pj2.push_back(plain_jobs[o.second]);
+                        }
+                        plain_idx.swap(pi2);
+                        plain_jobs.swap(pj2);
+                    }
+                    std::vector<bool> fins;
+                    std::vector<std::string> rsns, errs;
+                    last_multi_gpu_ms_ = last_multi_post_ms_ = 0.0;
+                    last_multi_emitted_ = 0;
+                    (void)step_decode_plain_multi(plain_jobs, fins, rsns, errs);
+                    it_kind = 'F';
+                    it_ways = static_cast<int>(plain_jobs.size());
+                    it_gpu_ms = last_multi_gpu_ms_;
+                    it_post_ms = last_multi_post_ms_;
+                    it_emitted = last_multi_emitted_;
+                    std::vector<std::pair<size_t, size_t>> done;
+                    for (size_t k = 0; k < plain_jobs.size(); ++k) {
+                        if (!errs[k].empty() || fins[k]) done.push_back({plain_idx[k], k});
+                    }
+                    std::sort(done.begin(), done.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    for (const auto& d : done) {
+                        const std::string& ek = errs[d.second];
+                        finish_and_readmit(d.first, ek.empty() ? rsns[d.second] : "error", ek);
+                    }
+                    if (sched_legacy_) continue;
+                    for (size_t k = 0; k < plain_jobs.size(); ++k) {
+                        if (errs[k].empty() && !fins[k]) fused_set.push_back(plain_jobs[k]);
+                    }
+                    bool any_rest = false;
+                    for (const auto& j : active) {
+                        if (std::find(fused_set.begin(), fused_set.end(), j.get()) == fused_set.end()) any_rest = true;
+                    }
+                    if (!any_rest) continue;
+                    rest_only = true;
+                    it_interleaved = true;
+                } else {
+                    if (!shape_ok) {
+                        it_rr_reason = (n_ready_ineligible > 0) ? ((batch_jobs.size() == max_ways) ? 4 : 2) : 1;
+                    } else if (batch_jobs.size() < 2) {
+                        it_rr_reason = (n_prefilling > 0) ? 1 : 2;
+                    } else {
+                        it_rr_reason = 3;
+                    }
+                }
+            }
+        }
+
+        // Shared-prefix singleflight / leader-first prefill: when >= 2 active jobs are prefilling
+        // and a follower at cursor 0 shares >= 128 aligned prefix tokens with an earlier leader that
+        // has not reached that boundary yet, advance the leader to save the shared checkpoint first
+        // so followers hit PrefixCache instead of cold-prefilling the identical prefix N times.
+        std::vector<const ActiveJob*> deferred_followers;
+        if (it_prefilling >= 2) {
+            for (size_t b = 1; b < active.size(); ++b) {
+                const ActiveJob& fol = *active[b];
+                if (fol.prefill_done || fol.resuming_prefill || fol.prefill_cursor != 0) continue;
+                if (fol.all_cache_keys.size() <= 128) continue;
+                for (size_t a = 0; a < b; ++a) {
+                    ActiveJob& ldr = *active[a];
+                    if (ldr.prefill_done || ldr.resuming_prefill) continue;
+                    const size_t lim = std::min(ldr.all_cache_keys.size(), fol.all_cache_keys.size());
+                    if (lim <= 128) continue;
+                    size_t common = 0;
+                    while (common + 1 < lim && ldr.all_cache_keys[common] == fol.all_cache_keys[common]) {
+                        ++common;
+                    }
+                    const int shared_aligned = static_cast<int>((common / kKvBlockTokens) * kKvBlockTokens);
+                    if (shared_aligned >= 128 && ldr.prefill_cursor < shared_aligned) {
+                        if (shared_aligned > ldr.shared_ckpt_target) {
+                            ldr.shared_ckpt_target = shared_aligned;
+                            ldr.shared_ckpt_saved = false;
+                        }
+                        deferred_followers.push_back(&fol);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Batched Multi-Stream Short/Warm Prefill fast path: packs 2..N weight-bandwidth-bound short
+        // prompts or warm singleflight follower tails (rem <= 128 tok/stream, sum <= 512) into ONE shared
+        // 48-visit weight sweep instead of N serial sweeps (never hijacks a cold multi-chunk prefill tail).
+        if (it_prefilling >= 2 && res_slots >= 2 && active.size() <= res_slots) {
+            const size_t max_pways = std::min<size_t>(static_cast<size_t>(ModelRunner::kMaxPlainMultiStreams), res_slots);
+            const int max_packed_toks = std::min(scfg_.prefill_chunk_tokens, 512);
+            std::vector<size_t> pf_idx;
+            std::vector<ActiveJob*> pf_jobs;
+            pf_idx.reserve(max_pways);
+            pf_jobs.reserve(max_pways);
+            int packed_toks = 0;
+            size_t pf_need_blks = 0;
+            for (size_t idx = 0; idx < active.size() && pf_jobs.size() < max_pways; ++idx) {
+                ActiveJob& j = *active[idx];
+                if (j.prefill_done || j.resuming_prefill) continue;
+                if (j.req->cancelled.load() || !j.req->images.empty()) continue;
+                if (rest_only && std::find(fused_set.begin(), fused_set.end(), &j) != fused_set.end()) continue;
+                if (!deferred_followers.empty() &&
+                    std::find(deferred_followers.begin(), deferred_followers.end(), &j) != deferred_followers.end()) {
+                    continue;
+                }
+                // Re-probe PrefixCache at cursor 0 so singleflight followers immediately shrink to their short tail!
+                reprobe_prefix_cache_if_zero(j);
+                const int total_p = static_cast<int>(j.req->prompt_ids.size());
+                const int rem = total_p - j.prefill_cursor;
+                if (rem <= 0 || rem > 128) continue;
+                const bool is_warm_tail = (j.timings.reused_tokens > 0 && j.prefill_cursor == j.timings.reused_tokens);
+                const bool is_short_cold = (j.prefill_cursor == 0 && total_p <= 128);
+                if (!is_warm_tail && !is_short_cold) continue;
+                if (!j.sys_ckpt_saved && j.req->system_prefix_aligned >= kKvBlockTokens &&
+                    j.req->system_prefix_aligned < total_p && j.prefill_cursor < j.req->system_prefix_aligned) {
+                    continue;
+                }
+                if (!j.shared_ckpt_saved && j.shared_ckpt_target >= kKvBlockTokens &&
+                    j.shared_ckpt_target < total_p && j.prefill_cursor < j.shared_ckpt_target) {
+                    continue;
+                }
+                if (packed_toks + rem > max_packed_toks) continue;
+                const size_t tot_blks = static_cast<size_t>((total_p + kKvBlockTokens - 1) / kKvBlockTokens);
+                const size_t need_b = (tot_blks > j.seq.global_blocks.size()) ? (tot_blks - j.seq.global_blocks.size()) : 0;
+                pf_need_blks += need_b;
+                packed_toks += rem;
+                pf_idx.push_back(idx);
+                pf_jobs.push_back(&j);
+            }
+            if (pf_jobs.size() >= 2 && pool_.stats().free_blocks() >= pf_need_blks) {
+                const Clk::time_point pf0 = Clk::now();
+                std::vector<bool> pf_fins;
+                std::vector<std::string> pf_rsns, pf_errs;
+                (void)step_prefill_multi(pf_jobs, pf_fins, pf_rsns, pf_errs);
+                it_prefill_steps += pf_jobs.size();
+                it_prefill_ms += ms_since(pf0);
+                std::vector<std::pair<size_t, size_t>> pf_done;
+                for (size_t k = 0; k < pf_jobs.size(); ++k) {
+                    if (!pf_errs[k].empty() || pf_fins[k]) pf_done.push_back({pf_idx[k], k});
+                }
+                std::sort(pf_done.begin(), pf_done.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                for (const auto& d : pf_done) {
+                    const std::string& ek = pf_errs[d.second];
+                    finish_and_readmit(d.first, ek.empty() ? pf_rsns[d.second] : "error", ek);
+                }
+                for (size_t k = 0; k < pf_jobs.size(); ++k) {
+                    if (pf_errs[k].empty() && !pf_fins[k]) fused_set.push_back(pf_jobs[k]);
+                }
+                rest_only = true;
+                bool any_rest = false;
+                for (const auto& j : active) {
+                    if (std::find(fused_set.begin(), fused_set.end(), j.get()) == fused_set.end()) any_rest = true;
+                }
+                if (!any_rest) continue;
             }
         }
 
         const int quantum = (!rest_only && active.size() > res_slots) ? 8 : 1;
         for (size_t i = 0; i < active.size() && running_.load();) {
             if (rest_only && std::find(fused_set.begin(), fused_set.end(), active[i].get()) != fused_set.end()) {
+                ++i;
+                continue;
+            }
+            if (!deferred_followers.empty() &&
+                std::find(deferred_followers.begin(), deferred_followers.end(), active[i].get()) != deferred_followers.end()) {
                 ++i;
                 continue;
             }
@@ -1894,6 +2672,28 @@ void ContinuousScheduler::worker_loop() {
                         finished = true;
                         finish_reason = (cur_job.next_token == cfg_.eos_token_id) ? "stop" : "length";
                     }
+                    // When prefill finishes on a hidden control token (e.g. <|message_model|>),
+                    // advance up to 2 quick decode steps if other requests are active so the client
+                    // receives its first visible token immediately instead of waiting for every
+                    // other stream's prefill to complete.
+                    if (ok && !finished && cur_job.prefill_done && !cur_job.resuming_prefill &&
+                        active.size() >= 2 && tok_.is_special_token(cur_job.next_token)) {
+                        for (int lead = 0; lead < 2 && ok && !finished &&
+                                           tok_.is_special_token(cur_job.next_token) &&
+                                           cur_job.next_token != cfg_.eos_token_id &&
+                                           cur_job.timings.completion_tokens < cur_job.req->max_tokens &&
+                                           running_.load(); ++lead) {
+                            const size_t next_end = static_cast<size_t>(cur_job.seq.num_tokens + 8);
+                            const size_t tot_blks = (next_end + kKvBlockTokens - 1) / kKvBlockTokens;
+                            const size_t need_d = (tot_blks > cur_job.seq.global_blocks.size())
+                                                      ? (tot_blks - cur_job.seq.global_blocks.size()) : 0;
+                            if (need_d > 0 && pool_.stats().free_blocks() < need_d) break;
+                            const Clk::time_point dt0 = Clk::now();
+                            ok = step_decode(cur_job, finished, finish_reason, err);
+                            ++it_single_steps;
+                            it_single_ms += ms_since(dt0);
+                        }
+                    }
                 } else {
                     ok = step_decode(cur_job, finished, finish_reason, err);
                     ++it_single_steps;
@@ -1909,6 +2709,7 @@ void ContinuousScheduler::worker_loop() {
         }
     }
 
+    drain_pending_async_ingest();
     for (auto& j : active) finish_job(*j, "error", "server_shutting_down");
     active.clear();
     for (auto& j : paused) finish_job(*j, "error", "server_shutting_down");

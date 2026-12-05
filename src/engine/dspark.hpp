@@ -30,13 +30,19 @@ struct DSparkSeqState {
     std::vector<uint16_t> f_rnn_bf16;  // [hidden_size] BF16 recurrent context from last committed tap
     bool has_f_rnn = false;
     uint64_t last_use_tick = 0;
+#if defined(INK4060_BACKEND_METAL)
+    int adaptive_draft_steps = 2;      // dynamic verify horizon in [1..7] (Metal starts tight at 2)
+    float ema_accepted = 1.2f;         // exponential moving average of accepted drafts/round
+#else
     int adaptive_draft_steps = 4;      // dynamic verify horizon in [3..7] (default starts at 4 -> verify 5)
     float ema_accepted = 2.0f;         // exponential moving average of accepted drafts/round
+#endif
     // Fused-path (2-4 way) per-stream draft length. Chain acceptance estimates p = num/den (decayed counts of
     // accepted drafts and of rejections) for DSpark drafts and for prompt-lookup (n-gram) drafts.
     float ds_acc_num = 3.0f, ds_acc_den = 4.0f;
     float ng_acc_num = 1.4f, ng_acc_den = 2.0f;
     int multi_ns = 3;                  // current fused draft length (1..3)
+    int plain_skip_rounds = 0;         // adaptive ns=0 plain rounds remaining before next DSpark probe
     int abs_len() const { return ctx_start + ctx_len; }  // absolute end of ingested context
 };
 
@@ -153,7 +159,26 @@ public:
                              int count,
                              bool update_f_rnn,
                              std::string* err = nullptr,
-                             bool sync_after = true);
+                             bool sync_after = true,
+                             int stream_slot = -1);
+
+    // Batched 1-token tap ingest for N (1..4) concurrent streams after ModelRunner::decode_step_multi(..., collect_taps=true).
+    // Keeps every stream's DSpark KV + f_rnn bit-exact at ~0.2 ms cost so ns=0 plain rounds can switch back seamlessly.
+    bool ingest_multi_taps_1tok(ModelRunner& runner,
+                                DSparkSeqState* const* dseqs,
+                                const int* pos0s,
+                                int num_streams,
+                                std::string* err = nullptr,
+                                bool sync_after = true);
+
+    // Batched variable-length tap ingest for N (1..4) concurrent streams after ModelRunner::prefill_multi(..., collect_taps=true).
+    bool ingest_multi_taps_variable(ModelRunner& runner,
+                                    DSparkSeqState* const* dseqs,
+                                    const int* pos0s,
+                                    const int* counts,
+                                    int num_streams,
+                                    std::string* err = nullptr,
+                                    bool sync_after = true);
 
     // Run 3-layer bidirectional block-8 draft + `num_draft_steps` (1..7) sequential Markov head steps.
     // Outputs `num_draft_steps` draft token IDs (pass <= 0 or 7 for full 7).
@@ -252,7 +277,10 @@ private:
 
     bool ensure_global_blocks(DSparkSeqState& dseq, int rel_tokens);
     bf16_t* pin_local_ring(DSparkSeqState& dseq);
-    void upload_block_table(const DSparkSeqState& dseq);
+    void upload_block_table(const DSparkSeqState& dseq, int stream_slot = 0);
+    bool flush_pending_f_rnn_and_stage(const DSparkSeqState* keep_owner,
+                                       bool need_stage_sync,
+                                       std::string* err = nullptr);
 
     bool ready_ = false;
     const Ik4060ModelWeights* weights_ = nullptr;
@@ -358,6 +386,7 @@ private:
     std::vector<std::array<std::unique_ptr<DecodeCudaGraph>, 8>> draft_graphs_;
     std::unordered_map<int, std::unique_ptr<DecodeCudaGraph>> draft_multi_graphs_;
     DSparkSeqState* last_f_rnn_owner_ = nullptr;
+    bool last_ingest_async_ = false;
     RoundProfiler* rprof_ = nullptr;
 
     // Lightweight host RAM LRU cache for warm cached-prefix DSpark restoration

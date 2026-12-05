@@ -192,8 +192,13 @@ int main(int argc, char** argv) {
     std::string cli_host;
     int cli_port = 18088;
     std::string cli_api_key;
+#if defined(INK4060_BACKEND_METAL)
+    int cli_max_active = 8;
+    scfg.max_active_requests = 8;
+#else
     int cli_max_active = 4;
     scfg.max_active_requests = 4;
+#endif
 
     int explicit_max_ctx = 0;        // 0 => AUTO-VRAM (golden default!)
     size_t explicit_kv_mib = 0;      // 0 => AUTO-VRAM
@@ -202,7 +207,11 @@ int main(int argc, char** argv) {
     size_t ram_cache_mib = 0;        // default: auto 25% of total physical system RAM
     bool has_explicit_ram_cache = false;
     size_t headroom_mib = 512;
+#if defined(INK4060_BACKEND_METAL)
+    int resident_slots = 8;          // 8 resident slots on Apple Silicon unified memory for up to 8-way batched decode!
+#else
     int resident_slots = 4;          // 4 dedicated resident slots for 4-way joint speculative batching!
+#endif
     bool use_k4v4 = true;            // v1.0 golden default: k4v4 AUTO-VRAM (~155K 0-spill on 16GB!)
     bool kv_global_k3v3 = false;     // --kv-quant k4v4-g3: global paged KV k3v3 + E4M3 scales, local k4v4
     int dspark_kv_window = 0;        // --dspark-kv-window N: DSpark layer-1 KV sliding window (0 = full context)
@@ -291,8 +300,15 @@ int main(int argc, char** argv) {
     }
     if (has_cli_api_key) scfg.api_key = cli_api_key;
     if (has_cli_max_active) scfg.max_active_requests = cli_max_active;
-    if (!has_cli_resident_slots && scfg.max_active_requests > 0 && scfg.max_active_requests < resident_slots) {
-        resident_slots = scfg.max_active_requests;
+    if (!has_cli_resident_slots && scfg.max_active_requests > 0) {
+        if (scfg.max_active_requests < resident_slots) {
+            resident_slots = scfg.max_active_requests;
+        }
+#if defined(INK4060_BACKEND_METAL)
+        else if (scfg.max_active_requests > resident_slots) {
+            resident_slots = std::min(scfg.max_active_requests, ModelRunner::kMaxPlainMultiStreams);
+        }
+#endif
     }
     scfg.config_path = config_path;
     scfg.kv_quant_label = KvLayout::from_config(InklingConfig{}, use_k4v4, kv_global_k3v3).label();

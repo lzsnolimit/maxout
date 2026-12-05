@@ -84,35 +84,37 @@ struct AttnResBlocks {
     const bf16_t* ptr[8];
 };
 
+static constexpr int kMaxMultiStreams = 8;
+
 struct SconvMultiArgs {
-    const bf16_t* x[4];
-    float* state[4];
-    const float* dyn[4];
-    const bf16_t* base[4];
-    float* resid[4];
-    bf16_t* out[4];
-    bf16_t* save[4];
-    int rows[4];
+    const bf16_t* x[kMaxMultiStreams];
+    float* state[kMaxMultiStreams];
+    const float* dyn[kMaxMultiStreams];
+    const bf16_t* base[kMaxMultiStreams];
+    float* resid[kMaxMultiStreams];
+    bf16_t* out[kMaxMultiStreams];
+    bf16_t* save[kMaxMultiStreams];
+    int rows[kMaxMultiStreams];
 };
 
 struct RelMultiArgs {
-    const DecodeStepMeta* meta[4];
-    int pos0[4];
-    int row_off[4];
+    const DecodeStepMeta* meta[kMaxMultiStreams];
+    int pos0[kMaxMultiStreams];
+    int row_off[kMaxMultiStreams];
     int num_streams;
 };
 
 struct AttnLocalMultiArgs {
-    const bf16_t* q_raw[4];
-    const bf16_t* rel_tab[4];
-    const bf16_t* sink[4];
-    const bf16_t* gate[4];
-    const uint8_t* ring[4];
-    const uint8_t* chunk[4];
-    bf16_t* out[4];
-    const DecodeStepMeta* meta[4];
-    int pos0[4];
-    int rows[4];
+    const bf16_t* q_raw[kMaxMultiStreams];
+    const bf16_t* rel_tab[kMaxMultiStreams];
+    const bf16_t* sink[kMaxMultiStreams];
+    const bf16_t* gate[kMaxMultiStreams];
+    const uint8_t* ring[kMaxMultiStreams];
+    const uint8_t* chunk[kMaxMultiStreams];
+    bf16_t* out[kMaxMultiStreams];
+    const DecodeStepMeta* meta[kMaxMultiStreams];
+    int pos0[kMaxMultiStreams];
+    int rows[kMaxMultiStreams];
 };
 
 struct HashJob4 {

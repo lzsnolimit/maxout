@@ -176,14 +176,59 @@ public:
                            const std::vector<ImageEmbedSpan>* image_embeds = nullptr);
 
     // Single-token decode step at position `seq.num_tokens` for `token_id`.
-    // Uses WDDM CUDA Graph when enabled; advances `seq.num_tokens` by 1.
+    // Uses WDDM CUDA Graph when enabled (unless `collect_taps` is requested); advances `seq.num_tokens` by 1.
     bool decode_step(SequenceKvState& seq,
                      int32_t token_id,
                      const SamplingParams& sp,
                      int32_t* out_next_token,
                      std::vector<float>* out_logits = nullptr,
                      std::string* err = nullptr,
-                     const std::unordered_map<int32_t, int>* token_counts = nullptr);
+                     const std::unordered_map<int32_t, int>* token_counts = nullptr,
+                     bool collect_taps = false);
+
+    struct PlainDecodeStreamItem {
+        SequenceKvState* seq = nullptr;
+        int32_t token_id = 0;
+        SamplingParams sp{};
+        int32_t* out_next_token = nullptr;
+        std::vector<float>* out_logits = nullptr;
+        const std::unordered_map<int32_t, int>* token_counts = nullptr;
+    };
+
+#if defined(INK4060_BACKEND_METAL)
+    static constexpr int kMaxPlainMultiStreams = 8;
+#else
+    static constexpr int kMaxPlainMultiStreams = 4;
+#endif
+
+    // N-Way (2 <= num_streams <= kMaxPlainMultiStreams) batched plain decode (1 token per stream, no DSpark/rewind overhead).
+    // Shares all 48-visit weight loads across active streams; advances each `seq->num_tokens` by 1.
+    // When `collect_taps` is true and `d_tap_buf()` is allocated, scatters the 4 target taps [num_streams, 4, C]
+    // so callers can ingest 1 token/stream into DSparkDrafter without losing speculative state.
+    bool decode_step_multi(PlainDecodeStreamItem* items,
+                           int num_streams,
+                           std::string* err = nullptr,
+                           bool collect_taps = false,
+                           bool* out_taps_collected = nullptr);
+
+    struct PrefillStreamSlice {
+        SequenceKvState* seq = nullptr;
+        const int32_t* tokens = nullptr;
+        int count = 0;
+        SamplingParams sp{};
+        int32_t* out_next_token = nullptr;
+        std::vector<float>* out_logits = nullptr;
+        const std::unordered_map<int32_t, int>* token_counts = nullptr;
+    };
+
+    // N-Way (2 <= num_streams <= kMaxPlainMultiStreams) batched multi-stream prefill (sum(count) <= max_prefill_chunk).
+    // Packs short/warm prefill tails across active streams into ONE shared 48-visit weight sweep,
+    // computing next-token logits only on each stream's final token row (0 extra VRAM).
+    bool prefill_multi(PrefillStreamSlice* slices,
+                       int num_streams,
+                       bool collect_taps = false,
+                       std::string* err = nullptr,
+                       bool* out_taps_collected = nullptr);
 
     // DSpark Block-K verification (count <= 8, tokens[0]=anchor, tokens[1..count-1]=drafts).
     // Performs exact ShortConv + SWA-1024 + Global KV rewind on partial rejection!
@@ -297,7 +342,10 @@ private:
                                  const int* pos0s,
                                  ActiveLocalSlot* const* slots,
                                  DeviceStreamHandle stream,
-                                 bool use_verify_meta = false);
+                                 bool use_verify_meta = false,
+                                 bool save_rewind = true,
+                                 bool collect_taps = true,
+                                 bool logits_last_row_only = false);
 
     bool ensure_seq_blocks(SequenceKvState& seq, int target_tokens);
     void upload_block_table(const SequenceKvState& seq, DeviceStreamHandle stream);
@@ -405,8 +453,8 @@ private:
     uint8_t* d_swa_backup_multi_[4] = {};                // [4][40, 8, kv_heads * 208] SWA backup per stream 0..3
     bf16_t* d_verify_sconv_x_ = nullptr;          // alias for d_verify_sconv_x_multi_[0]
     bf16_t* d_verify_sconv_x_multi_[4] = {};      // [4][48, 8 * (2*C + 2*KV)] pre-conv inputs per stream 0..3
-    int32_t* d_block_table_multi_[4] = {};               // [4][max_blocks] per stream 0..3 ([0] aliases d_block_table_)
-    ops::DecodeStepMeta* d_step_meta_multi_[4] = {};          // [4][1] per stream 0..3 ([0] aliases d_step_meta_)
+    int32_t* d_block_table_multi_[kMaxPlainMultiStreams] = {};          // [N][max_blocks] per stream ([0] aliases d_block_table_)
+    ops::DecodeStepMeta* d_step_meta_multi_[kMaxPlainMultiStreams] = {}; // [N][1] per stream ([0] aliases d_step_meta_)
     float* d_verify_logits_ = nullptr;                   // [16, VOCAB] FP32 verify logits
     float* d_verify_top1_val_ = nullptr;                 // [16]
     int32_t* d_verify_top1_id_ = nullptr;                // [16]
