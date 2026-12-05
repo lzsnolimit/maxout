@@ -852,6 +852,11 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
         double dec_tps = 0.0;
         double dec_ms_tok = 0.0;
         DSparkStats dst{};
+        // FNV-1a over the greedy tokens (prefill next token and every emitted token): A/B check of the decode path
+        uint64_t ctx_hash = 1469598103934665603ULL;
+        int ctx_hash_n = 0;
+        auto ctx_hash_add = [&](int32_t t) { ctx_hash ^= static_cast<uint32_t>(t); ctx_hash *= 1099511628211ULL; ++ctx_hash_n; };
+        ctx_hash_add(nt);
         if (use_dspark) {
             for (int w = 0; w < 2; ++w) {
                 std::vector<int32_t> tmp;
@@ -860,6 +865,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
                     seq.release_all(pool);
                     return 1;
                 }
+                for (int32_t t : tmp) ctx_hash_add(t);
                 if (!tmp.empty()) nt = tmp.back();
             }
             int gen_cnt = 0;
@@ -871,6 +877,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
                     seq.release_all(pool);
                     return 1;
                 }
+                for (int32_t t : newly) ctx_hash_add(t);
                 if (!newly.empty()) {
                     nt = newly.back();
                     gen_cnt += static_cast<int>(newly.size());
@@ -885,6 +892,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
                     seq.release_all(pool);
                     return 1;
                 }
+                ctx_hash_add(nt);
             }
             const int dec_steps = std::max(8, gen_tokens / 2);
             auto td0 = std::chrono::steady_clock::now();
@@ -893,11 +901,15 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
                     seq.release_all(pool);
                     return 1;
                 }
+                ctx_hash_add(nt);
             }
             const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
             dec_tps = dec_steps * 1000.0 / dec_ms;
             dec_ms_tok = dec_ms / dec_steps;
         }
+        std::printf("    [CTX-HASH] ctx=%d dspark=%d tokens=%d hash=%016llx\n", ctx, use_dspark ? 1 : 0, ctx_hash_n,
+                    static_cast<unsigned long long>(ctx_hash));
+        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
 
         size_t host_used = 0;
         for (int32_t b : seq.global_blocks) {
@@ -1278,6 +1290,8 @@ int main(int argc, char** argv) {
     bool bench_phase4 = false;
     bool profile_diag = false;
     bool ctx_only = false;
+    int multi_ctx = 0;    // --multi-ctx N (with --test-dspark): only the fused 4-way bench, each stream with N context tokens
+    int profile_at = -1;  // --profile-at N: prefill N tokens, then component-profile prefill(chunk) and decode(1) there
     int test_needle_ctx = 0;
     std::string kld_dump_path;
     std::string kld_ref_path;
@@ -1346,6 +1360,8 @@ int main(int argc, char** argv) {
             if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 2048);
         }
         else if (a == "--ctx-file") ctx_file = next_val();
+        else if (a == "--multi-ctx") multi_ctx = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--profile-at") profile_at = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--ctx-gen") ctx_gen = std::max(8, std::atoi(next_val().c_str()));
         else if (a == "--count-tokens") count_token_files.push_back(next_val());
         else if (a == "--test-needle") test_needle_ctx = std::atoi(next_val().c_str());
@@ -1545,6 +1561,105 @@ int main(int argc, char** argv) {
                 runner.l2_pinned_bytes() / (1024.0 * 1024.0),
                 dspark_active ? "ON" : "OFF");
     std::fflush(stdout);
+
+    if (test_dspark && drafter && multi_ctx > 0) {
+        // Fixed-schedule fused 4-way run at a long context: every round is one speculative_step_multi of all 4
+        // streams (4 verify rows per stream), so the output does not depend on timing. A/B check of the kernel
+        // switches (INK4060_ATTN_FAST, INK4060_PREFILL_REFERENCE) at the production shape.
+        std::printf("\n=== FUSED 4-WAY LONG-CONTEXT RUN (%d tokens per stream, fixed schedule) ===\n", multi_ctx);
+        std::vector<int32_t> src;
+        if (!ctx_file.empty()) {
+            std::string text;
+            if (!read_text_file(ctx_file, text)) {
+                std::fprintf(stderr, "Failed to read --ctx-file %s\n", ctx_file.c_str());
+                return 1;
+            }
+            src = tok.encode(text, false);
+        }
+        SamplingParams greedy{};
+        greedy.temperature = 0.0f;
+        std::string err;
+        std::vector<int32_t> pids[4];
+        SequenceKvState seqs[4]{};
+        DSparkSeqState dseqs[4]{};
+        int32_t anchors[4] = {-1, -1, -1, -1};
+        std::vector<int32_t> gens[4];
+        DSparkStats sts[4]{};
+        const auto tp0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < 4; ++s) {
+            if (static_cast<int>(src.size()) >= multi_ctx) {
+                // 4 different windows of the file
+                const size_t off = (src.size() - static_cast<size_t>(multi_ctx)) / 3 * static_cast<size_t>(s);
+                pids[s].assign(src.begin() + off, src.begin() + off + multi_ctx);
+            } else {
+                // synthetic: the same periodic text at 4 different phases
+                auto ids = make_synthetic_context(tok, multi_ctx + 13 * s);
+                pids[s].assign(ids.begin() + 13 * s, ids.end());
+            }
+            seqs[s].virtual_slot_id = pool.acquire_virtual_slot();
+            drafter->reset_seq(dseqs[s], 0);
+            auto tap_s = [&, s](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+                return drafter->ingest_context_taps(dseqs[s], d_taps, pos0, cnt, pos0 + cnt == static_cast<int>(pids[s].size()), cerr);
+            };
+            if (!runner.prefill_with_taps(seqs[s], pids[s].data(), static_cast<int>(pids[s].size()), true, tap_s, &anchors[s], nullptr, &err)) {
+                std::fprintf(stderr, "multi-ctx prefill failed (s=%d): %s\n", s, err.c_str());
+                return 1;
+            }
+            gens[s].push_back(anchors[s]);
+        }
+        const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+        std::printf("  prefill 4 x %d tokens (one stream after the other): %.2f s (%.1f tok/s), src=%s\n", multi_ctx, pre_s,
+                    4.0 * multi_ctx / pre_s, static_cast<int>(src.size()) >= multi_ctx ? "file" : "synthetic");
+        const int gen_target = std::max(16, ctx_gen);
+        int rounds = 0, emitted = 0;
+        const auto td0 = std::chrono::steady_clock::now();
+        while (true) {
+            bool all_active = true;
+            for (int s = 0; s < 4; ++s) all_active = all_active && static_cast<int>(gens[s].size()) < gen_target && anchors[s] != cfg.eos_token_id;
+            if (!all_active) break;   // stop when the first stream is done: every round stays 4-way
+            std::vector<int32_t> ems[4];
+            DSparkDrafter::SpeculativeStreamItem items[4]{};
+            for (int s = 0; s < 4; ++s) {
+                items[s].seq = &seqs[s];
+                items[s].dseq = &dseqs[s];
+                items[s].anchor = anchors[s];
+                items[s].sp = greedy;
+                items[s].out_emitted = &ems[s];
+                items[s].stats = &sts[s];
+            }
+            if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
+                std::fprintf(stderr, "speculative_step_multi(4) failed: %s\n", err.c_str());
+                return 1;
+            }
+            ++rounds;
+            for (int s = 0; s < 4; ++s) {
+                for (int32_t t : ems[s]) {
+                    anchors[s] = t;
+                    gens[s].push_back(t);
+                    ++emitted;
+                    if (t == cfg.eos_token_id) break;
+                }
+            }
+        }
+        const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        std::printf("  fused 4-way decode: %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate\n", emitted,
+                    rounds, rounds ? dec_ms / rounds : 0.0, rounds ? static_cast<double>(emitted) / rounds : 0.0,
+                    dec_ms > 0.0 ? emitted * 1000.0 / dec_ms : 0.0);
+        for (int s = 0; s < 4; ++s) {
+            uint64_t hsh = 1469598103934665603ULL;
+            for (int32_t t : gens[s]) { hsh ^= static_cast<uint32_t>(t); hsh *= 1099511628211ULL; }
+            std::printf("    [MULTI-CTX-HASH] stream=%d ctx=%zu len=%zu hash=%016llx drafted=%llu accepted=%llu\n", s, pids[s].size(),
+                        gens[s].size(), static_cast<unsigned long long>(hsh), static_cast<unsigned long long>(sts[s].total_drafted),
+                        static_cast<unsigned long long>(sts[s].total_accepted_drafts));
+        }
+        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
+        std::fflush(stdout);
+        for (int s = 0; s < 4; ++s) {
+            drafter->release_seq(dseqs[s]);
+            seqs[s].release_all(pool);
+        }
+        return 0;
+    }
 
     if (test_dspark && drafter) {
         std::printf("\n=== PHASE 5 DSPARK BLOCK-8 EXACT PARITY & SPEED GATE (REAL 26.4B MODEL) ===\n");
@@ -2080,6 +2195,54 @@ int main(int argc, char** argv) {
 
     if (test_needle_ctx > 0) {
         return run_needle_and_cache_exactness(runner, pool, pcache, tok, cfg, test_needle_ctx, drafter.get(), ssd_store);
+    }
+
+    if (profile_at >= 0) {
+        auto ctx = make_synthetic_context(tok, profile_at + chunk + 4);
+        SequenceKvState seq{};
+        seq.local_slot_id = pool.acquire_local_slot();
+        int32_t nt = -1;
+        std::vector<float> pre_logits;
+        const auto tp0 = std::chrono::steady_clock::now();
+        if (profile_at > 0 && !runner.prefill(seq, ctx.data(), profile_at, true, &nt, &pre_logits, &err)) {
+            std::fprintf(stderr, "prefill(%d) failed: %s\n", profile_at, err.c_str());
+            return 1;
+        }
+        const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+        auto fnv = [](uint64_t h, const void* p, size_t n) {
+            const unsigned char* b = static_cast<const unsigned char*>(p);
+            for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+            return h;
+        };
+        // Bit-identity evidence: FNV-1a of the raw logit bits of the last prefill row
+        std::printf("[HASH] prefill(%d) %.2f s (%.1f tok/s) next=%d logits_fnv=%016llx (%zu floats)\n", profile_at, pre_s,
+                    pre_s > 0 ? profile_at / pre_s : 0.0, nt,
+                    static_cast<unsigned long long>(fnv(1469598103934665603ULL, pre_logits.data(), pre_logits.size() * sizeof(float))),
+                    pre_logits.size());
+        if (!runner.profile_forward(seq, ctx.data() + seq.num_tokens, chunk, &err) ||
+            !runner.profile_forward(seq, ctx.data() + seq.num_tokens, 1, &err)) {
+            std::fprintf(stderr, "profile_forward failed: %s\n", err.c_str());
+            return 1;
+        }
+        {
+            // Greedy continuation after the profiled chunk: FNV-1a of the token ids
+            SamplingParams greedy{};
+            greedy.temperature = 0.0f;
+            int32_t t = (nt >= 0) ? nt : ctx[0];
+            uint64_t h = 1469598103934665603ULL;
+            for (int i = 0; i < 32; ++i) {
+                if (!runner.decode_step(seq, t, greedy, &t, nullptr, &err)) {
+                    std::fprintf(stderr, "decode_step failed: %s\n", err.c_str());
+                    return 1;
+                }
+                h = fnv(h, &t, sizeof(t));
+            }
+            std::printf("[HASH] greedy 32 tokens at pos %d: tokens_fnv=%016llx last=%d\n", seq.num_tokens,
+                        static_cast<unsigned long long>(h), t);
+            std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
+        }
+        seq.release_all(pool);
+        return 0;
     }
 
     if (ctx_only) {

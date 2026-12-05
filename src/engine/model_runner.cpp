@@ -2724,7 +2724,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
     };
 
     double t_ar = 0, t_msg = 0, t_ctrl = 0, t_norm = 0, t_qkv_proj = 0, t_wo = 0;
-    double t_sconv = 0, t_rel = 0, t_kv_attn = 0, t_router = 0;
+    double t_sconv = 0, t_rel = 0, t_kv_attn = 0, t_kv_attn_g = 0, t_router = 0;
     double t_moe_nvfp4 = 0, t_moe_nf3 = 0, t_moe_mxfp8 = 0, t_moe_plan_comb = 0, t_unembed = 0;
 
     const int C = cfg_.hidden_size;
@@ -2882,7 +2882,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                                              H, DREL, REXT, vs.is_global ? 1 : 0,
                                              cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream_);
             });
-            measure(t_kv_attn, [&] {
+            measure(vs.is_global ? t_kv_attn_g : t_kv_attn, [&] {
                 if (vs.is_global) {
                     launch_kv_write_paged_k8v4_decode_meta(d_k_conv_, d_v_conv_, global_kv_slab, d_block_table_,
                                                            d_step_meta_, vs.global_visit_idx, cfg_.num_global_visits,
@@ -2908,7 +2908,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                                          rows, H, DREL, REXT, vs.is_global ? 1 : 0,
                                          cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream_);
             });
-            measure(t_kv_attn, [&] {
+            measure(vs.is_global ? t_kv_attn_g : t_kv_attn, [&] {
                 if (vs.is_global) {
                     launch_kv_write_paged_k8v4_prefill(d_k_conv_, d_v_conv_, global_kv_slab, d_block_table_,
                                                        pos0, rows, vs.global_visit_idx, cfg_.num_global_visits,
@@ -3114,7 +3114,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
     seq.num_tokens = target_total;
     slot->current_pos = target_total;
 
-    const double tot = t_ar + t_msg + t_ctrl + t_norm + t_qkv_proj + t_wo + t_sconv + t_rel + t_kv_attn + t_router + t_moe_nvfp4 + t_moe_nf3 + t_moe_mxfp8 + t_moe_plan_comb + t_unembed;
+    const double tot = t_ar + t_msg + t_ctrl + t_norm + t_qkv_proj + t_wo + t_sconv + t_rel + t_kv_attn + t_kv_attn_g + t_router + t_moe_nvfp4 + t_moe_nf3 + t_moe_mxfp8 + t_moe_plan_comb + t_unembed;
     std::printf("\n=== COMPONENT PROFILE (rows=%d, pos0=%d, kv=%s, total=%.2f ms, %.1f tok/s) ===\n",
                 rows, pos0, kv_is_k4v4 ? "k4v4" : "k8v4", tot, rows * 1000.0 / tot);
     auto pr = [&](const char* name, double ms) {
@@ -3126,7 +3126,8 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
     pr("MoE plan+comb", t_moe_plan_comb);
     pr("QKV+Rel+Gate", t_qkv_proj);
     pr("Wo", t_wo);
-    pr("KV+Attn", t_kv_attn);
+    pr("KV+Attn local", t_kv_attn);
+    pr("KV+Attn global", t_kv_attn_g);
     pr("RelTable", t_rel);
     pr("Controllers", t_ctrl);
     pr("AttnRes ar", t_ar);
