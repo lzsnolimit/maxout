@@ -612,6 +612,13 @@ void ModelRunner::lookup_embed_to_device(const int32_t* tokens, int rows, Device
     const size_t C = static_cast<size_t>(cfg_.hidden_size);
     const size_t vocab_rows = static_cast<size_t>(t_embed_->meta.shape[0]);
     const auto* emb_table = reinterpret_cast<const bf16_t*>(t_embed_->ptr);
+#if defined(INK4060_BACKEND_METAL)
+    if (rows == 1) {
+        ops::launch_embed_gather_bf16(emb_table, nullptr, tokens[0], d_embed_in_,
+                                      1, static_cast<int>(C), static_cast<int>(vocab_rows), stream);
+        return;
+    }
+#endif
     for (int r = 0; r < rows; ++r) {
         int32_t tid = tokens[r];
         if (tid < 0 || static_cast<size_t>(tid) >= vocab_rows) tid = 0;
@@ -918,6 +925,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                 ? (d_verify_sconv_x_ + static_cast<size_t>(v) * kMaxVerify * (2ULL * C + 2ULL * KV))
                 : nullptr;
 #if defined(INK4060_BACKEND_METAL)
+        const bool fused_kv_sconv_write = use_decode_meta && (rows == 1) && !v_saved_x;
         bf16_t* k_save_ptr = v_saved_x ? (v_saved_x + 2ULL * kMaxVerify * C) : nullptr;
         bf16_t* v_save_ptr = v_saved_x ? (v_saved_x + 2ULL * kMaxVerify * C + kMaxVerify * KV) : nullptr;
         if (vs.is_global) {
@@ -925,21 +933,42 @@ void ModelRunner::enqueue_48_visits(int rows,
                                nullptr, d_k_dyn_, rows, KVH * 4, C, 2, stream);
             launch_rowdot_bf16(uv_ptr, reinterpret_cast<const bf16_t*>(lw.v_sconv_proj->ptr),
                                nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream);
-            launch_sconv_batch_save(d_k_raw_, k_conv_st,
-                                    reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
-                                    d_k_dyn_, nullptr, nullptr, d_k_conv_, k_save_ptr, rows, KVH, KV, 0, stream);
-            launch_sconv_batch_save(d_v_raw_, v_conv_st,
-                                    reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
-                                    d_v_dyn_, nullptr, nullptr, d_v_conv_, v_save_ptr, rows, KVH, KV, 0, stream);
+            if (fused_kv_sconv_write) {
+                launch_sconv_kv_write_decode1(
+                    d_k_raw_, d_v_raw_, k_conv_st, v_conv_st,
+                    reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
+                    d_k_dyn_, d_v_dyn_, global_kv_slab, d_block_table_, d_step_meta_,
+                    pos0, /*is_global=*/1, vs.global_visit_idx, cfg_.num_global_visits, WIN,
+                    KVH, cfg_.qk_l2_clip_threshold, EPS, stream, host_kv_slab, vram_blocks, kv_is_k4v4);
+            } else {
+                launch_sconv_batch_save(d_k_raw_, k_conv_st,
+                                        reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                                        d_k_dyn_, nullptr, nullptr, d_k_conv_, k_save_ptr, rows, KVH, KV, 0, stream);
+                launch_sconv_batch_save(d_v_raw_, v_conv_st,
+                                        reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
+                                        d_v_dyn_, nullptr, nullptr, d_v_conv_, v_save_ptr, rows, KVH, KV, 0, stream);
+            }
         } else {
-            launch_sconv_batch_save(d_k_raw_, k_conv_st,
-                                    reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
-                                    nullptr, nullptr, nullptr, d_k_conv_, k_save_ptr, rows, KVH, KV, 0, stream);
-            launch_sconv_batch_save(d_v_raw_, v_conv_st,
-                                    reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
-                                    nullptr, nullptr, nullptr, d_v_conv_, v_save_ptr, rows, KVH, KV, 0, stream);
+            if (fused_kv_sconv_write) {
+                launch_sconv_kv_write_decode1(
+                    d_k_raw_, d_v_raw_, k_conv_st, v_conv_st,
+                    reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                    reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
+                    nullptr, nullptr, swa_rings, nullptr, d_step_meta_,
+                    pos0, /*is_global=*/0, vs.local_visit_idx, cfg_.num_global_visits, WIN,
+                    KVH, cfg_.qk_l2_clip_threshold, EPS, stream, nullptr, 0, kv_is_k4v4);
+            } else {
+                launch_sconv_batch_save(d_k_raw_, k_conv_st,
+                                        reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                                        nullptr, nullptr, nullptr, d_k_conv_, k_save_ptr, rows, KVH, KV, 0, stream);
+                launch_sconv_batch_save(d_v_raw_, v_conv_st,
+                                        reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
+                                        nullptr, nullptr, nullptr, d_v_conv_, v_save_ptr, rows, KVH, KV, 0, stream);
+            }
         }
 #else
+        constexpr bool fused_kv_sconv_write = false;
         if (v_saved_x) {
             ops::memcpy_d2d_async(v_saved_x + 2ULL * kMaxVerify * C, d_k_raw_,
                             static_cast<size_t>(rows) * KV * sizeof(bf16_t), stream);
@@ -980,10 +1009,12 @@ void ModelRunner::enqueue_48_visits(int rows,
                                          cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha,
                                          stream);
             if (vs.is_global) {
-                launch_kv_write_paged_k8v4_decode_meta(d_k_conv_, d_v_conv_, global_kv_slab, d_block_table_,
-                                                       d_step_meta_, vs.global_visit_idx, cfg_.num_global_visits,
-                                                       KVH, cfg_.qk_l2_clip_threshold, EPS, stream,
-                                                       host_kv_slab, vram_blocks, kv_is_k4v4);
+                if (!fused_kv_sconv_write) {
+                    launch_kv_write_paged_k8v4_decode_meta(d_k_conv_, d_v_conv_, global_kv_slab, d_block_table_,
+                                                           d_step_meta_, vs.global_visit_idx, cfg_.num_global_visits,
+                                                           KVH, cfg_.qk_l2_clip_threshold, EPS, stream,
+                                                           host_kv_slab, vram_blocks, kv_is_k4v4);
+                }
                 launch_paged_attn_k8v4_decode_meta(d_q_raw_, q_scale, d_rel_tab_, d_sink_buf_, d_gate_buf_,
                                                    global_kv_slab, d_block_table_, d_step_meta_,
                                                    d_attn_part_o_, d_attn_part_ml_, d_attn_out_,
@@ -992,9 +1023,11 @@ void ModelRunner::enqueue_48_visits(int rows,
                                                    cfg_.log_scaling_alpha, stream,
                                                    host_kv_slab, vram_blocks, kv_is_k4v4);
             } else {
-                launch_kv_write_swa_k8v4_decode_meta(d_k_conv_, d_v_conv_, swa_rings, d_step_meta_,
-                                                     vs.local_visit_idx, WIN, KVH,
-                                                     cfg_.qk_l2_clip_threshold, EPS, stream, kv_is_k4v4);
+                if (!fused_kv_sconv_write) {
+                    launch_kv_write_swa_k8v4_decode_meta(d_k_conv_, d_v_conv_, swa_rings, d_step_meta_,
+                                                         vs.local_visit_idx, WIN, KVH,
+                                                         cfg_.qk_l2_clip_threshold, EPS, stream, kv_is_k4v4);
+                }
                 launch_swa_attn_k8v4_decode_meta(d_q_raw_, q_scale, d_rel_tab_, d_sink_buf_, d_gate_buf_,
                                                  swa_rings, d_step_meta_, d_attn_part_o_, d_attn_part_ml_, d_attn_out_,
                                                  vs.local_visit_idx, WIN, H, KVH, REXT,
@@ -1864,13 +1897,24 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
                                const std::vector<std::vector<float>>* draft_probs,
                                int* out_accepted_kv_count,
                                std::vector<int32_t>* out_emitted_tokens,
-                               std::string* err) {
+                               std::string* err,
+                               const int32_t* d_device_tokens) {
     if (!rcfg_.enable_dspark || !d_tap_buf_ || !d_swa_backup_ || !d_verify_sconv_x_ || !d_verify_logits_) {
         if (err) *err = "ModelRunner::verify_block requires RunnerConfig::enable_dspark = true";
         return false;
     }
     if (count <= 0 || count > 8) {
         if (err) *err = "ModelRunner::verify_block requires 1 <= count <= 8";
+        return false;
+    }
+#if defined(INK4060_BACKEND_METAL)
+    const bool use_dev_ids = (d_device_tokens != nullptr) && (sp.temperature <= 0.0f);
+#else
+    (void)d_device_tokens;
+    constexpr bool use_dev_ids = false;
+#endif
+    if (!use_dev_ids && !tokens) {
+        if (err) *err = "ModelRunner::verify_block requires non-null tokens";
         return false;
     }
     RoundProfiler::Clock::time_point prof_t0{};
@@ -1900,10 +1944,24 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
     h_meta_stage_->seq_len = target_total;
     ops::memcpy_h2d_async(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), stream_);
     upload_block_table(seq, stream_);
+#if defined(INK4060_BACKEND_METAL)
+    if (!use_dev_ids) {
+        lookup_embed_to_device(tokens, count, stream_);
+    }
+#else
     lookup_embed_to_device(tokens, count, stream_);
+#endif
 
     // 2. Run Snapshot (ShortConv + SWA backup) + 48-visit target verify + taps + logits via WDDM CUDA Graph!
     auto enqueue_verify_body = [&](bool use_meta) {
+        ops::ScopedStepBatch verify_batch(stream_);
+#if defined(INK4060_BACKEND_METAL)
+        if (use_dev_ids) {
+            ops::launch_embed_gather_bf16(
+                reinterpret_cast<const bf16_t*>(t_embed_->ptr), d_device_tokens, 0,
+                d_embed_in_, count, cfg_.hidden_size, static_cast<int>(t_embed_->meta.shape[0]), stream_);
+        }
+#endif
         ops::memcpy_d2d_async(slot->conv_backup_vram, slot->conv_state_vram,
                         cfg_.conv_state_bytes_total(), stream_);
         launch_swa_backup_slots(static_cast<const uint8_t*>(slot->swa_rings_vram),
@@ -1944,22 +2002,29 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
     } else {
         ops::memcpy_d2h_async(h_verify_top1_ids_, d_verify_top1_id_,
                         static_cast<size_t>(count) * sizeof(int32_t), stream_);
+#if defined(INK4060_BACKEND_METAL)
+        if (use_dev_ids) {
+            ops::memcpy_d2h_async(h_verify_dev_tok_buf_, d_device_tokens,
+                                  static_cast<size_t>(count) * sizeof(int32_t), stream_);
+        }
+#endif
     }
     if (!ops::stream_sync(stream_, err)) return false;
     prof_post.arm(prof_t1);
 
     // 3. Verify draft tokens [1..count-1] against target predictions [0..count-2] + bonus token!
+    const int32_t* verify_toks = use_dev_ids ? h_verify_dev_tok_buf_ : tokens;
     std::vector<int32_t> emitted;
     emitted.reserve(static_cast<size_t>(count));
-    int accepted_kv = 1;  // tokens[0] (anchor at pos0) is always committed
+    int accepted_kv = 1;  // verify_toks[0] (anchor at pos0) is always committed
 
     if (sp.temperature <= 0.0f) {
         // Exact greedy verification: bit-identical to plain 1-token decode!
         bool matched_all = true;
         for (int k = 0; k < count - 1; ++k) {
             const int32_t target_pred = h_verify_top1_ids_[k];
-            if (target_pred == tokens[k + 1]) {
-                emitted.push_back(tokens[k + 1]);
+            if (target_pred == verify_toks[k + 1]) {
+                emitted.push_back(verify_toks[k + 1]);
                 ++accepted_kv;
             } else {
                 emitted.push_back(target_pred);
@@ -2593,6 +2658,32 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                                    KVH, cfg_.qk_l2_clip_threshold, EPS, stream,
                                                    host_kv_slab, vram_blocks, kv_is_k4v4, v_meta_s);
             }
+#if defined(INK4060_BACKEND_METAL)
+            bool all_global_rows_1 = (num_streams >= 1 && num_streams <= kMaxPlainMultiStreams);
+            for (int s = 0; s < num_streams && all_global_rows_1; ++s) {
+                if (counts[s] != 1) all_global_rows_1 = false;
+            }
+            if (all_global_rows_1) {
+                ops::AttnGlobalMultiArgs ga{};
+                for (int s = 0; s < num_streams; ++s) {
+                    const size_t roff = static_cast<size_t>(row_offs[s]);
+                    ga.q_raw[s] = d_q_raw_ + roff * Q;
+                    ga.rel_tab[s] = d_rel_tab_ + roff * H * REXT;
+                    ga.sink[s] = d_sink_buf_ + roff * H;
+                    ga.gate[s] = d_gate_buf_ + roff * Q;
+                    ga.block_table[s] = d_block_table_multi_[s];
+                    ga.out[s] = d_attn_out_ + roff * Q;
+                    ga.meta[s] = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
+                    ga.pos0[s] = pos0s[s];
+                    ga.rows[s] = counts[s];
+                }
+                ops::launch_attn_global_multi_decode1(
+                    ga, num_streams, q_scale, global_kv_slab, d_attn_part_o_, d_attn_part_ml_,
+                    vs.global_visit_idx, cfg_.num_global_visits, H, KVH, REXT,
+                    cfg_.qk_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha,
+                    stream, host_kv_slab, vram_blocks, kv_is_k4v4);
+            } else
+#endif
             for (int s = 0; s < num_streams; ++s) {
                 const int ns = counts[s];
                 const int pos0_s = pos0s[s];

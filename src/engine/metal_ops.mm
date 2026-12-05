@@ -2832,6 +2832,219 @@ void launch_attn_k8v4_local_multi(
     }
 }
 
+void launch_attn_global_multi_decode1(
+    const AttnGlobalMultiArgs& a, int num_streams, const bf16_t* q_scale,
+    const uint8_t* global_kv_slab, float* part_o, DeviceFloat2* part_ml,
+    int global_visit_idx, int num_global_visits, int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha, DeviceStreamHandle stream,
+    const uint8_t* host_kv_slab, int32_t vram_blocks, int kv_is_k4v4) {
+    if (num_streams <= 0 || num_streams > kMaxMultiStreams) return;
+    auto* ctx = get_ctx(stream);
+    const int G = (kv_heads > 0) ? (heads / kv_heads) : 0;
+
+    if (heads <= 32 && kv_heads > 0 && (heads % kv_heads) == 0 && G >= 1 && G <= 3) {
+        int act_idx[kMaxMultiStreams];
+        int n_act = 0;
+        bool all_r1 = true;
+        for (int s = 0; s < num_streams; ++s) {
+            if (a.rows[s] > 0) {
+                if (a.rows[s] != 1) { all_r1 = false; break; }
+                act_idx[n_act++] = s;
+            }
+        }
+        if (all_r1 && n_act >= 1) {
+            const size_t tok_bytes = static_cast<size_t>(kv_heads) *
+                ((kv_is_k4v4 & 2) ? 104 : ((kv_is_k4v4 & 1) ? 144 : 208));
+            const size_t vram_bytes = (vram_blocks > 0)
+                ? (static_cast<size_t>(vram_blocks) * static_cast<size_t>(std::max(1, num_global_visits)) * 16 * tok_bytes)
+                : 1;
+            const int s0 = act_idx[0];
+            const bf16_t* q_base = a.q_raw[s0];
+            const bf16_t* rel_base = a.rel_tab[s0];
+            const bf16_t* sink_base = a.sink[s0];
+            const bf16_t* gate_base = a.gate[s0];
+            bf16_t* out_base = a.out[s0];
+            bool layout_ok = (q_base && sink_base && gate_base && out_base && global_kv_slab);
+            bool contiguous_rows = true;
+            bool any_meta = false;
+            int total_rows = 0;
+            int max_seq = 0;
+            struct MtlAttnGlobalMultiArgs {
+                int num_streams;
+                int num_splits;
+                int visit_sub_idx;
+                int num_global_visits;
+                int heads;
+                int kv_heads;
+                int rel_extent;
+                int k4v4;
+                int vram_blocks;
+                int has_rel;
+                int has_host;
+                float qk_clip;
+                float floor_pos;
+                float alpha;
+                int pos0[8];
+                int row_offs[8];
+                int has_meta[8];
+            } mp{};
+            mp.num_streams = n_act;
+            mp.visit_sub_idx = global_visit_idx;
+            mp.num_global_visits = num_global_visits;
+            mp.heads = heads;
+            mp.kv_heads = kv_heads;
+            mp.rel_extent = rel_extent;
+            mp.k4v4 = kv_is_k4v4;
+            mp.vram_blocks = vram_blocks;
+            mp.has_rel = rel_base ? 1 : 0;
+            mp.has_host = host_kv_slab ? 1 : 0;
+            mp.qk_clip = qk_clip;
+            mp.floor_pos = floor_pos;
+            mp.alpha = alpha;
+
+            for (int i = 0; i < n_act && layout_ok; ++i) {
+                const int s = act_idx[i];
+                if (!a.q_raw[s] || !a.block_table[s] || !a.sink[s] || !a.gate[s] || !a.out[s]) {
+                    layout_ok = false; break;
+                }
+                const ptrdiff_t dq = a.q_raw[s] - q_base;
+                const ptrdiff_t q_stride = static_cast<ptrdiff_t>(heads) * 128;
+                if (dq < 0 || (dq % q_stride) != 0) { layout_ok = false; break; }
+                const int roff = static_cast<int>(dq / q_stride);
+                if (roff != i) contiguous_rows = false;
+                if ((a.rel_tab[s] != nullptr) != (rel_base != nullptr)) { layout_ok = false; break; }
+                if (rel_base && a.rel_tab[s] != rel_base + static_cast<ptrdiff_t>(roff) * heads * rel_extent) {
+                    layout_ok = false; break;
+                }
+                if (a.sink[s] != sink_base + static_cast<ptrdiff_t>(roff) * heads) { layout_ok = false; break; }
+                if (a.gate[s] != gate_base + static_cast<ptrdiff_t>(roff) * q_stride) { layout_ok = false; break; }
+                if (a.out[s] != out_base + static_cast<ptrdiff_t>(roff) * q_stride) { layout_ok = false; break; }
+                mp.pos0[i] = a.pos0[s];
+                mp.row_offs[i] = roff;
+                mp.has_meta[i] = a.meta[s] ? 1 : 0;
+                if (a.meta[s]) any_meta = true;
+                total_rows = std::max(total_rows, roff + 1);
+                max_seq = std::max(max_seq, a.pos0[s] + 1);
+            }
+
+            if (layout_ok) {
+                int num_splits = 1;
+                if (any_meta) {
+                    num_splits = (n_act >= 4) ? 8 : kAttnMaxSplits;
+                } else if (max_seq > 512 || (n_act == 1 && max_seq > 256)) {
+                    // Target ~128 total TGs across (kv_heads * num_splits * n_act), <= kAttnMaxSplits.
+                    const int base_tgs = std::max(1, n_act * kv_heads);
+                    const int tg_splits = (128 + base_tgs - 1) / base_tgs;
+                    const int len_splits = std::max(1, (max_seq + 255) / 256);
+                    num_splits = std::clamp(std::min(tg_splits, len_splits), 1, kAttnMaxSplits);
+                    if (max_seq >= 4096 && num_splits < 4) num_splits = 4;
+                }
+                if (num_splits > 1 && (!contiguous_rows || total_rows > 8)) {
+                    num_splits = 1;
+                }
+                MetalStreamContext::SwaSplitSlot slot{};
+                if (num_splits > 1) {
+                    slot = ctx->swa_split_slot(0);
+                    if (!slot) num_splits = 1;
+                }
+                mp.num_splits = num_splits;
+                id<MTLComputePipelineState> pso = ctx->pipeline("attn_global_multi_decode1_kernel");
+                id<MTLComputePipelineState> pso_m = (num_splits > 1) ? ctx->pipeline("attn_k8v4_merge_meta_kernel") : nil;
+                if (pso && (num_splits == 1 || pso_m)) {
+                    const size_t q_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(heads) * 128 * 2;
+                    const size_t rel_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(heads) * static_cast<size_t>(rel_extent) * 2;
+                    const size_t sink_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(heads) * 2;
+                    {
+                        MetalMemRange reads[24];
+                        int nr = 0;
+                        reads[nr++] = MetalMemRange::make(q_base, q_bytes);
+                        if (rel_base) reads[nr++] = MetalMemRange::make(rel_base, rel_bytes);
+                        reads[nr++] = MetalMemRange::make(global_kv_slab, vram_bytes);
+                        if (host_kv_slab) reads[nr++] = MetalMemRange::make(host_kv_slab, 1);
+                        for (int i = 0; i < n_act; ++i) {
+                            const int s = act_idx[i];
+                            reads[nr++] = MetalMemRange::make(a.block_table[s], 4);
+                            if (a.meta[s]) reads[nr++] = MetalMemRange::make(a.meta[s], sizeof(DecodeStepMeta));
+                        }
+                        if (num_splits == 1) {
+                            reads[nr++] = MetalMemRange::make(sink_base, sink_bytes);
+                            reads[nr++] = MetalMemRange::make(gate_base, q_bytes);
+                        }
+                        MetalMemRange writes[2];
+                        int nw = 0;
+                        if (num_splits == 1) {
+                            writes[nw++] = MetalMemRange::make(out_base, q_bytes);
+                        } else {
+                            writes[nw++] = MetalMemRange::make(slot.o_ptr, slot.o_bytes);
+                            writes[nw++] = MetalMemRange::make(slot.ml_ptr, slot.ml_bytes);
+                        }
+                        auto se = ctx->acquire_encoder_concurrent(reads, nr, writes, nw);
+                        id<MTLComputeCommandEncoder> enc = se.enc;
+                        if (!enc) return;
+                        [enc setComputePipelineState:pso];
+                        bind_buf(enc, ctx, q_base, 0);
+                        bind_buf(enc, ctx, q_scale, 1);
+                        bind_buf(enc, ctx, rel_base, 2);
+                        bind_buf(enc, ctx, global_kv_slab, 3);
+                        bind_buf(enc, ctx, host_kv_slab, 4);
+                        bind_buf(enc, ctx, sink_base, 5);
+                        bind_buf(enc, ctx, gate_base, 6);
+                        bind_buf(enc, ctx, out_base, 7);
+                        if (slot) {
+                            [enc setBuffer:slot.o_buf offset:slot.o_off atIndex:8];
+                            [enc setBuffer:slot.ml_buf offset:slot.ml_off atIndex:9];
+                        } else {
+                            bind_buf(enc, ctx, nullptr, 8);
+                            bind_buf(enc, ctx, nullptr, 9);
+                        }
+                        for (int i = 0; i < 8; ++i) {
+                            bind_buf(enc, ctx, (i < n_act) ? a.block_table[act_idx[i]] : nullptr, 10 + i);
+                        }
+                        for (int i = 0; i < 8; ++i) {
+                            bind_buf(enc, ctx, (i < n_act) ? a.meta[act_idx[i]] : nullptr, 18 + i);
+                        }
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:26];
+                        [enc dispatchThreadgroups:MTLSizeMake(kv_heads, num_splits, n_act)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    if (num_splits > 1) {
+                        const MetalMemRange r2[4] = {
+                            MetalMemRange::make(slot.o_ptr, slot.o_bytes),
+                            MetalMemRange::make(slot.ml_ptr, slot.ml_bytes),
+                            MetalMemRange::make(sink_base, sink_bytes),
+                            MetalMemRange::make(gate_base, q_bytes),
+                        };
+                        const MetalMemRange w2[1] = {MetalMemRange::make(out_base, q_bytes)};
+                        auto se = ctx->acquire_encoder_concurrent(r2, 4, w2, 1);
+                        id<MTLComputeCommandEncoder> enc = se.enc;
+                        if (!enc) return;
+                        MtlAttnMergeArgs mg{heads, num_splits};
+                        [enc setComputePipelineState:pso_m];
+                        [enc setBuffer:slot.o_buf offset:slot.o_off atIndex:0];
+                        [enc setBuffer:slot.ml_buf offset:slot.ml_off atIndex:1];
+                        bind_buf(enc, ctx, sink_base, 2);
+                        bind_buf(enc, ctx, gate_base, 3);
+                        bind_buf(enc, ctx, out_base, 4);
+                        [enc setBytes:&mg length:sizeof(mg) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(heads, total_rows, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    for (int s = 0; s < num_streams; ++s) {
+        if (a.rows[s] <= 0) continue;
+        launch_attn_k8v4_global_verify_split(
+            a.q_raw[s], q_scale, a.rel_tab[s], a.sink[s], a.gate[s], global_kv_slab, a.block_table[s],
+            part_o, part_ml, a.out[s], a.pos0[s], a.rows[s], global_visit_idx, num_global_visits,
+            heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, stream, host_kv_slab, vram_blocks,
+            kv_is_k4v4, a.meta[s]);
+    }
+}
+
 void launch_gemm_q6_g32_prefill(
     const bf16_t* x, const uint8_t* lo4, const uint8_t* hi2, const fp16_t* scales,
     bf16_t* out_bf16, float* out_fp32, int rows, int N, int K, DeviceStreamHandle stream) {
@@ -2860,6 +3073,8 @@ void launch_gemm_q6_g32_prefill(
     if (rows <= 16) {
         const NSUInteger vec_tg = (N <= 1024) ? 32 : 64;
         const int vec_rows_per_tg = static_cast<int>(vec_tg >> 3);
+        const NSUInteger w16_tg = 64;
+        const int w16_rows_per_tg = static_cast<int>(w16_tg >> 4);
         const char* kname = "gemm_q6_g32_m16_kernel";
         MTLSize grid = MTLSizeMake((N + 15) / 16, 1, 1);
         MTLSize tg = MTLSizeMake(64, 1, 1);
@@ -2875,28 +3090,28 @@ void launch_gemm_q6_g32_prefill(
             }
         } else if (rows == 3) {
             kname = "gemv_q6_g32_r3_kernel";
-            grid = MTLSizeMake((N + vec_rows_per_tg - 1) / vec_rows_per_tg, 1, 1);
-            tg = MTLSizeMake(vec_tg, 1, 1);
+            grid = MTLSizeMake((N + w16_rows_per_tg - 1) / w16_rows_per_tg, 1, 1);
+            tg = MTLSizeMake(w16_tg, 1, 1);
         } else if (rows <= 4) {
             kname = "gemv_q6_g32_r4_kernel";
-            grid = MTLSizeMake((N + vec_rows_per_tg - 1) / vec_rows_per_tg, 1, 1);
-            tg = MTLSizeMake(vec_tg, 1, 1);
+            grid = MTLSizeMake((N + w16_rows_per_tg - 1) / w16_rows_per_tg, 1, 1);
+            tg = MTLSizeMake(w16_tg, 1, 1);
         } else if (rows == 5 && N <= 4096) {
             kname = "gemv_q6_g32_r5_kernel";
             grid = MTLSizeMake((N + vec_rows_per_tg - 1) / vec_rows_per_tg, 1, 1);
             tg = MTLSizeMake(vec_tg, 1, 1);
         } else if (rows <= 12 && N <= 16384) {
             kname = "gemv_q6_g32_r4_kernel";
-            grid = MTLSizeMake((N + vec_rows_per_tg - 1) / vec_rows_per_tg, (rows + 3) / 4, 1);
-            tg = MTLSizeMake(vec_tg, 1, 1);
+            grid = MTLSizeMake((N + w16_rows_per_tg - 1) / w16_rows_per_tg, (rows + 3) / 4, 1);
+            tg = MTLSizeMake(w16_tg, 1, 1);
         } else if (N > 4096) {
             kname = "gemm_q6_g32_m16_bn32_kernel";
             grid = MTLSizeMake((N + 31) / 32, 1, 1);
             tg = MTLSizeMake(64, 1, 1);
         } else if (rows <= 12 || N <= 1536) {
             kname = "gemv_q6_g32_r4_kernel";
-            grid = MTLSizeMake((N + vec_rows_per_tg - 1) / vec_rows_per_tg, (rows + 3) / 4, 1);
-            tg = MTLSizeMake(vec_tg, 1, 1);
+            grid = MTLSizeMake((N + w16_rows_per_tg - 1) / w16_rows_per_tg, (rows + 3) / 4, 1);
+            tg = MTLSizeMake(w16_tg, 1, 1);
         }
         id<MTLComputePipelineState> pso = ctx->pipeline(kname);
         if (!pso) return;
@@ -4984,21 +5199,30 @@ struct MtlFusedQ6Args {
     int num_projs;
     int total_N;
     int off[6];
+    int x_idx[6];
 };
 
-void launch_gemv_q6_fused_inproj(
-    const bf16_t* x,
+void launch_gemv_q6_fused_inproj_3x(
+    const bf16_t* x_q,
+    const bf16_t* x_k,
+    const bf16_t* x_v,
     const FusedQ6Proj* projs,
+    const int* x_idx,
     int num_projs,
     int rows,
     int K,
     DeviceStreamHandle stream) {
-    if (!x || !projs || num_projs <= 0 || rows <= 0 || K <= 0) return;
-    if (dispatch_q6_repacked_gemv(x, projs, num_projs, rows, K, stream)) return;
+    if (!x_q || !projs || num_projs <= 0 || rows <= 0 || K <= 0) return;
+    if (!x_k) x_k = x_q;
+    if (!x_v) x_v = x_q;
+    const bool single_x = (x_k == x_q && x_v == x_q);
+    if (single_x && dispatch_q6_repacked_gemv(x_q, projs, num_projs, rows, K, stream)) return;
     if (num_projs == 1 || num_projs > 5 || rows > 12 || ((K & 31) != 0)) {
         for (int p = 0; p < num_projs; ++p) {
             if (projs[p].N > 0) {
-                launch_gemv_batch_q6_g32(x, projs[p].lo4, projs[p].hi2, projs[p].scales,
+                const int xi = x_idx ? x_idx[p] : 0;
+                const bf16_t* xp = (xi == 0) ? x_q : ((xi == 1) ? x_k : x_v);
+                launch_gemv_batch_q6_g32(xp, projs[p].lo4, projs[p].hi2, projs[p].scales,
                                          projs[p].out_bf16, nullptr, rows, projs[p].N, K, stream);
             }
         }
@@ -5012,6 +5236,7 @@ void launch_gemv_q6_fused_inproj(
     args.off[0] = 0;
     for (int i = 0; i < num_projs; ++i) {
         args.off[i + 1] = args.off[i] + projs[i].N;
+        args.x_idx[i] = x_idx ? x_idx[i] : 0;
     }
     args.total_N = args.off[num_projs];
     if (args.total_N <= 0) return;
@@ -5030,34 +5255,37 @@ void launch_gemv_q6_fused_inproj(
         tg = MTLSizeMake(64, 1, 1);
     } else if (rows == 3) {
         kname = "gemv_q6_g32_fused5_r3_kernel";
-        grid = MTLSizeMake((args.total_N + 15) / 16, 1, 1);
+        grid = MTLSizeMake((args.total_N + 7) / 8, 1, 1);
         tg = MTLSizeMake(128, 1, 1);
     } else if (rows == 5) {
         kname = "gemv_q6_g32_fused5_r5_kernel";
         grid = MTLSizeMake((args.total_N + 15) / 16, 1, 1);
         tg = MTLSizeMake(128, 1, 1);
     } else {
-        // r4 with grid.y = ceil(rows/4) avoids 8-row + 20-buffer register spills on Apple9 (beats r8 at rows=6..8!)
+        // W=16 r4 with grid.y = ceil(rows/4): +6.2% on in_proj vs W=8, zero register spill!
         kname = "gemv_q6_g32_fused5_r4_kernel";
-        grid = MTLSizeMake((args.total_N + 15) / 16, (rows + 3) / 4, 1);
+        grid = MTLSizeMake((args.total_N + 7) / 8, (rows + 3) / 4, 1);
         tg = MTLSizeMake(128, 1, 1);
     }
     id<MTLComputePipelineState> pso = ctx->pipeline(kname);
     if (!pso) return;
 
-    const MetalMemRange reads[1] = {
-        MetalMemRange::make(x, static_cast<size_t>(rows) * static_cast<size_t>(K) * 2),
-    };
+    const size_t x_bytes = static_cast<size_t>(rows) * static_cast<size_t>(K) * 2;
+    MetalMemRange reads[3];
+    int nr = 0;
+    reads[nr++] = MetalMemRange::make(x_q, x_bytes);
+    if (x_k != x_q) reads[nr++] = MetalMemRange::make(x_k, x_bytes);
+    if (x_v != x_q && x_v != x_k) reads[nr++] = MetalMemRange::make(x_v, x_bytes);
     MetalMemRange writes[5];
     for (int i = 0; i < num_projs; ++i) {
         writes[i] = MetalMemRange::make(projs[i].out_bf16, static_cast<size_t>(rows) * static_cast<size_t>(projs[i].N) * 2);
     }
-    auto se = ctx->acquire_encoder_concurrent(reads, 1, writes, num_projs);
+    auto se = ctx->acquire_encoder_concurrent(reads, nr, writes, num_projs);
     id<MTLComputeCommandEncoder> enc = se.enc;
     if (!enc) return;
 
     [enc setComputePipelineState:pso];
-    bind_buf(enc, ctx, x, 0);
+    bind_buf(enc, ctx, x_q, 0);
     for (int i = 0; i < 5; ++i) {
         const bool ok = (i < num_projs);
         bind_buf(enc, ctx, ok ? projs[i].lo4 : nullptr, 1 + i * 4 + 0);
@@ -5066,7 +5294,20 @@ void launch_gemv_q6_fused_inproj(
         bind_buf(enc, ctx, ok ? projs[i].out_bf16 : nullptr, 1 + i * 4 + 3);
     }
     [enc setBytes:&args length:sizeof(args) atIndex:21];
+    bind_buf(enc, ctx, x_k, 22);
+    bind_buf(enc, ctx, x_v, 23);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+}
+
+void launch_gemv_q6_fused_inproj(
+    const bf16_t* x,
+    const FusedQ6Proj* projs,
+    int num_projs,
+    int rows,
+    int K,
+    DeviceStreamHandle stream) {
+    static constexpr int kZeroIdx[5] = {0, 0, 0, 0, 0};
+    launch_gemv_q6_fused_inproj_3x(x, x, x, projs, kZeroIdx, num_projs, rows, K, stream);
 }
 
 void launch_sconv_batch_save(
@@ -5084,6 +5325,146 @@ void launch_sconv_batch_save(
     int mode,
     DeviceStreamHandle stream) {
     dispatch_sconv_batch_impl(x, state, w, dyn_taps, base, resid, out, save, rows, heads, C, mode, stream);
+}
+
+void launch_sconv_kv_write_decode1(
+    const bf16_t* k_raw,
+    const bf16_t* v_raw,
+    float* k_state,
+    float* v_state,
+    const bf16_t* k_w,
+    const bf16_t* v_w,
+    const float* k_dyn,
+    const float* v_dyn,
+    uint8_t* kv_slab,
+    const int32_t* block_table,
+    const DecodeStepMeta* d_meta,
+    int pos0,
+    int is_global,
+    int visit_idx,
+    int num_global_visits,
+    int window,
+    int kv_heads,
+    float qk_clip,
+    float eps,
+    DeviceStreamHandle stream,
+    uint8_t* host_kv_slab,
+    int32_t vram_blocks,
+    int kv_is_k4v4) {
+    if (kv_heads <= 0) return;
+    auto* ctx = get_ctx(stream);
+    id<MTLComputePipelineState> pso = ctx->pipeline("sconv_kv_write_decode1_kernel");
+    if (!pso) return;
+
+    const size_t kv_elem_bytes = static_cast<size_t>(kv_heads) * 128 * 2;
+    const size_t state_bytes = static_cast<size_t>(kv_heads) * 128 * 3 * sizeof(float);
+    const size_t dyn_bytes = static_cast<size_t>(kv_heads) * 4 * sizeof(float);
+    const size_t tok_bytes = is_global
+        ? (static_cast<size_t>(kv_heads) * ((kv_is_k4v4 & 2) ? 104 : ((kv_is_k4v4 & 1) ? 144 : 208)))
+        : swa_tok_bytes_for(kv_heads, kv_is_k4v4);
+    const size_t slab_bytes = is_global
+        ? ((vram_blocks > 0) ? (static_cast<size_t>(vram_blocks) * static_cast<size_t>(std::max(1, num_global_visits)) * 16 * tok_bytes) : 1)
+        : (static_cast<size_t>(window) * tok_bytes);
+    const void* slab_range_ptr = (is_global || !kv_slab)
+        ? static_cast<const void*>(kv_slab)
+        : static_cast<const void*>(kv_slab + static_cast<size_t>(visit_idx) * slab_bytes);
+
+    MetalMemRange reads[8];
+    int nr = 0;
+    reads[nr++] = MetalMemRange::make(k_raw, kv_elem_bytes);
+    reads[nr++] = MetalMemRange::make(v_raw, kv_elem_bytes);
+    reads[nr++] = MetalMemRange::make(k_state, state_bytes);
+    reads[nr++] = MetalMemRange::make(v_state, state_bytes);
+    if (k_dyn) reads[nr++] = MetalMemRange::make(k_dyn, dyn_bytes);
+    if (v_dyn) reads[nr++] = MetalMemRange::make(v_dyn, dyn_bytes);
+    if (block_table) reads[nr++] = MetalMemRange::make(block_table, 4);
+    if (d_meta) reads[nr++] = MetalMemRange::make(d_meta, sizeof(DecodeStepMeta));
+
+    MetalMemRange writes[4];
+    int nw = 0;
+    writes[nw++] = MetalMemRange::make(k_state, state_bytes);
+    writes[nw++] = MetalMemRange::make(v_state, state_bytes);
+    writes[nw++] = MetalMemRange::make(slab_range_ptr, slab_bytes);
+    if (host_kv_slab) writes[nw++] = MetalMemRange::make(host_kv_slab, 1);
+
+    auto se = ctx->acquire_encoder_concurrent(reads, nr, writes, nw);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (!enc) return;
+
+    struct MtlSconvKvWriteArgs {
+        int pos0;
+        int has_meta;
+        int is_global;
+        int visit_idx;
+        int num_global_visits;
+        int window;
+        int kv_heads;
+        int k4v4;
+        int has_host;
+        int vram_blocks;
+        int has_dyn;
+        float qk_clip;
+        float eps;
+    } p{pos0, d_meta ? 1 : 0, is_global, visit_idx, num_global_visits, window, kv_heads,
+        kv_is_k4v4, host_kv_slab ? 1 : 0, vram_blocks, (k_dyn && v_dyn) ? 1 : 0, qk_clip, eps};
+
+    [enc setComputePipelineState:pso];
+    bind_buf(enc, ctx, k_raw, 0);
+    bind_buf(enc, ctx, v_raw, 1);
+    bind_buf(enc, ctx, k_state, 2);
+    bind_buf(enc, ctx, v_state, 3);
+    bind_buf(enc, ctx, k_w, 4);
+    bind_buf(enc, ctx, v_w, 5);
+    bind_buf(enc, ctx, k_dyn, 6);
+    bind_buf(enc, ctx, v_dyn, 7);
+    bind_buf(enc, ctx, kv_slab, 8);
+    bind_buf(enc, ctx, host_kv_slab, 9);
+    bind_buf(enc, ctx, block_table, 10);
+    bind_buf(enc, ctx, d_meta, 11);
+    [enc setBytes:&p length:sizeof(p) atIndex:12];
+    [enc dispatchThreadgroups:MTLSizeMake(kv_heads, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void launch_embed_gather_bf16(
+    const bf16_t* embed_table,
+    const int32_t* d_token_ids,
+    int32_t single_token_id,
+    bf16_t* out_bf16,
+    int rows,
+    int C,
+    int vocab_size,
+    DeviceStreamHandle stream) {
+    if (!embed_table || !out_bf16 || rows <= 0 || C <= 0 || vocab_size <= 0) return;
+    auto* ctx = get_ctx(stream);
+    id<MTLComputePipelineState> pso = ctx->pipeline("embed_gather_bf16_kernel");
+    if (!pso) return;
+    MetalMemRange reads[2];
+    int nr = 0;
+    reads[nr++] = MetalMemRange::make(embed_table, static_cast<size_t>(vocab_size) * static_cast<size_t>(C) * 2);
+    if (d_token_ids) reads[nr++] = MetalMemRange::make(d_token_ids, static_cast<size_t>(rows) * sizeof(int32_t));
+    const MetalMemRange writes[1] = {
+        MetalMemRange::make(out_bf16, static_cast<size_t>(rows) * static_cast<size_t>(C) * 2),
+    };
+    auto se = ctx->acquire_encoder_concurrent(reads, nr, writes, 1);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (!enc) return;
+    struct MtlEmbedGatherArgs {
+        int rows;
+        int C;
+        int vocab_size;
+        int has_dev_ids;
+        int single_id;
+    } p{rows, C, vocab_size, d_token_ids ? 1 : 0, single_token_id};
+    [enc setComputePipelineState:pso];
+    bind_buf(enc, ctx, embed_table, 0);
+    bind_buf(enc, ctx, d_token_ids, 1);
+    bind_buf(enc, ctx, out_bf16, 2);
+    [enc setBytes:&p length:sizeof(p) atIndex:3];
+    const int work_x = ((C & 3) == 0) ? (C >> 2) : C;
+    const NSUInteger tg_x = (work_x >= 256) ? 256 : 64;
+    [enc dispatchThreadgroups:MTLSizeMake((work_x + static_cast<int>(tg_x) - 1) / static_cast<int>(tg_x), rows, 1)
+        threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
 }
 
 }  // namespace ops

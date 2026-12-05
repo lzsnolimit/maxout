@@ -241,7 +241,8 @@ public:
                       const std::vector<std::vector<float>>* draft_probs,
                       int* out_accepted_kv_count,
                       std::vector<int32_t>* out_emitted_tokens,
-                      std::string* err = nullptr);
+                      std::string* err = nullptr,
+                      const int32_t* d_device_tokens = nullptr);
 
     // Dual-Stream Fused Joint Verification (countA + countB <= 8, typically 4 + 4 = 8 rows).
     // Shares all 48-visit QKV/Rel/Gate/Wo/MoE/Unembed weight loads across both sequences!
@@ -398,6 +399,7 @@ private:
     ops::DecodeStepMeta* h_meta_stage_ = nullptr;
     int32_t* h_top1_id_stage_ = nullptr;
     int32_t* h_verify_top1_ids_ = nullptr;
+    int32_t h_verify_dev_tok_buf_[8] = {};
     int32_t* h_block_table_stage_ = nullptr;
     int max_blocks_ = 0;
 

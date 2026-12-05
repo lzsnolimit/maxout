@@ -613,14 +613,17 @@ AutoContextBudget compute_auto_context_budget(
     const size_t combined_blk_bytes = target_blk_bytes + dspark_blk_bytes;
 
     size_t avail_for_kv = (free_b > res.reserved_headroom_bytes) ? (free_b - res.reserved_headroom_bytes) : (64ULL * 1024ULL * 1024ULL);
-    // On Apple Silicon unified memory (e.g. 48 GiB), greedily pre-allocating & zeroing 100% of
-    // recommendedMaxWorkingSetSize (~22+ GiB) faults all pages into RAM and pushes macOS into swap.
-    // Cap default auto-sized unified-memory KV pool at 3 GiB (~480K k4v4-g3 / ~340K k4v4 / ~235K k8v4
-    // tokens -> ~17 GiB total RSS, zero swap). Users can still request larger pools via --kv-mib.
+    // On Apple Silicon unified memory, greedily pre-allocating & zeroing 100% of
+    // recommendedMaxWorkingSetSize (~36 GiB on 48 GiB M4 Pro) faults pages into RAM and triggers swap.
+    // Use 6 GiB auto-KV cap on >=32 GiB Macs (~700K k4v4 tokens out-of-the-box while preserving >=18 GiB
+    // OS headroom) and 3 GiB cap on smaller unified-memory Macs. Users can still override via --kv-mib.
     if (ops::is_unified_memory() && explicit_kv_mib == 0) {
-        constexpr size_t kUnifiedDefaultKvCapBytes = 3072ULL * 1024ULL * 1024ULL;
-        if (avail_for_kv > kUnifiedDefaultKvCapBytes) {
-            avail_for_kv = kUnifiedDefaultKvCapBytes;
+        const size_t unified_cap_bytes =
+            (total_b >= 22ULL * 1024ULL * 1024ULL * 1024ULL)
+                ? (6144ULL * 1024ULL * 1024ULL)
+                : (3072ULL * 1024ULL * 1024ULL);
+        if (avail_for_kv > unified_cap_bytes) {
+            avail_for_kv = unified_cap_bytes;
         }
     }
     avail_for_kv = (avail_for_kv > dspark_window_bytes + 64ULL * combined_blk_bytes)
@@ -2675,11 +2678,17 @@ void ContinuousScheduler::worker_loop() {
         }
 
         // Batched Multi-Stream Short/Warm Prefill fast path: packs 2..N weight-bandwidth-bound short
-        // prompts or warm singleflight follower tails (rem <= 128 tok/stream, sum <= 512) into ONE shared
-        // 48-visit weight sweep instead of N serial sweeps (never hijacks a cold multi-chunk prefill tail).
+        // prompts or warm multi-turn/singleflight tails into ONE shared 48-visit weight sweep instead of
+        // N serial sweeps (never hijacks a cold multi-chunk prefill tail).
         if (it_prefilling >= 2 && res_slots >= 2 && active.size() <= res_slots) {
             const size_t max_pways = std::min<size_t>(static_cast<size_t>(ModelRunner::kMaxPlainMultiStreams), res_slots);
+#if defined(INK4060_BACKEND_METAL)
+            constexpr int max_rem_per_stream = 512;
+            const int max_packed_toks = scfg_.prefill_chunk_tokens;
+#else
+            constexpr int max_rem_per_stream = 128;
             const int max_packed_toks = std::min(scfg_.prefill_chunk_tokens, 512);
+#endif
             std::vector<size_t> pf_idx;
             std::vector<ActiveJob*> pf_jobs;
             pf_idx.reserve(max_pways);
@@ -2699,9 +2708,9 @@ void ContinuousScheduler::worker_loop() {
                 reprobe_prefix_cache_if_zero(j);
                 const int total_p = static_cast<int>(j.req->prompt_ids.size());
                 const int rem = total_p - j.prefill_cursor;
-                if (rem <= 0 || rem > 128) continue;
+                if (rem <= 0 || rem > max_rem_per_stream) continue;
                 const bool is_warm_tail = (j.timings.reused_tokens > 0 && j.prefill_cursor == j.timings.reused_tokens);
-                const bool is_short_cold = (j.prefill_cursor == 0 && total_p <= 128);
+                const bool is_short_cold = (j.prefill_cursor == 0 && total_p <= max_rem_per_stream);
                 if (!is_warm_tail && !is_short_cold) continue;
                 if (!j.sys_ckpt_saved && j.req->system_prefix_aligned >= kKvBlockTokens &&
                     j.req->system_prefix_aligned < total_p && j.prefill_cursor < j.req->system_prefix_aligned) {

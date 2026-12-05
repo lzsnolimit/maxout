@@ -132,6 +132,10 @@ MetalStreamContext::MetalStreamContext(id<MTLDevice> device, id<MTLLibrary> libr
 
 MetalStreamContext::~MetalStreamContext() {
     @autoreleasepool {
+        {
+            std::lock_guard<std::recursive_mutex> lk(stream_mu_);
+            if (pending_d2h_) pending_d2h_->items.clear();
+        }
         (void)sync(nullptr);
     }
 }
@@ -406,6 +410,13 @@ void MetalStreamContext::finish_prof_dispatch_locked(const char* name) {
         active_cmd_ = nil;
         [cb commit];
         [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            NSError* e = [cb error];
+            last_error_ = e ? std::string([[e localizedDescription] UTF8String])
+                            : "MTLCommandBuffer execution error";
+            if (pending_d2h_) pending_d2h_->items.clear();
+            return;
+        }
         const double t0 = [cb GPUStartTime];
         const double t1 = [cb GPUEndTime];
         auto& e = prof_->by_kernel[name];
@@ -449,6 +460,7 @@ bool MetalStreamContext::sync(std::string* err) {
                                 : "MTLCommandBuffer execution error";
                 if (err) *err = last_error_;
                 last_committed_cmd_ = nil;
+                if (pending_d2h_) pending_d2h_->items.clear();
                 return false;
             }
             last_committed_cmd_ = nil;
@@ -477,11 +489,12 @@ bool MetalStreamContext::sync(std::string* err) {
             prof_->by_kernel.clear();
         }
         ++sync_count_;
-        drain_pending_d2h_after_sync_locked();
         if (!last_error_.empty()) {
+            if (pending_d2h_) pending_d2h_->items.clear();
             if (err) *err = last_error_;
             return false;
         }
+        drain_pending_d2h_after_sync_locked();
         return true;
     }
 }

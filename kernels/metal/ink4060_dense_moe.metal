@@ -279,7 +279,7 @@ kernel void gemv_q6_g32_r2_kernel(
     }
 }
 
-// Apple9 Roof-Line Zero-SMEM W=8 3-Row Q6 Vector (zero wasted 4th row for verify rows=3 & 3-way!)
+// Apple9 Roof-Line Zero-SMEM W=16 3-Row Q6 Vector (zero wasted 4th row for verify rows=3 & 3-way!)
 kernel void gemv_q6_g32_r3_kernel(
     device const bfloat* x [[buffer(0)]],
     device const uchar* lo4 [[buffer(1)]],
@@ -291,9 +291,9 @@ kernel void gemv_q6_g32_r3_kernel(
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
-    const int sub_in_blk = int(tid >> 3);
-    const int sub_lane = int(tid & 7u);
-    const int row = int(tg_x) * int(tg_size >> 3) + sub_in_blk;
+    const int sub_in_blk = int(tid >> 4);
+    const int sub_lane = int(tid & 15u);
+    const int row = int(tg_x) * int(tg_size >> 4) + sub_in_blk;
     if (row >= p.N) return;
 
     const int K = p.K;
@@ -306,7 +306,7 @@ kernel void gemv_q6_g32_r3_kernel(
     device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + 2ul * ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (int g = sub_lane; g < num_groups; g += 8) {
+    for (int g = sub_lane; g < num_groups; g += 16) {
         const float sc = float(r_sc[g]);
         const uint4 lb4 = r_lo16[g];
         const uint2 hb2 = r_hi8[g];
@@ -335,9 +335,9 @@ kernel void gemv_q6_g32_r3_kernel(
         a1 = fma(l1, sc, a1);
         a2 = fma(l2, sc, a2);
     }
-    a0 = subwarp_sum_8(a0);
-    a1 = subwarp_sum_8(a1);
-    a2 = subwarp_sum_8(a2);
+    a0 = subwarp_sum_16(a0);
+    a1 = subwarp_sum_16(a1);
+    a2 = subwarp_sum_16(a2);
     if (sub_lane == 0) {
         if ((p.flags & 1) != 0) {
             out_bf16[0ul * ulong(p.N) + ulong(row)] = to_bf(a0);
@@ -352,7 +352,7 @@ kernel void gemv_q6_g32_r3_kernel(
     }
 }
 
-// Apple9 Roof-Line Zero-SMEM Multi-Row Q6 Vector (unrolled registers, zero lw/hb stack array!)
+// Apple9 Roof-Line Zero-SMEM W=16 Multi-Row Q6 Vector (+18.7% on Wo, +6.2% on in_proj vs W=8!)
 kernel void gemv_q6_g32_r4_kernel(
     device const bfloat* x [[buffer(0)]],
     device const uchar* lo4 [[buffer(1)]],
@@ -364,9 +364,9 @@ kernel void gemv_q6_g32_r4_kernel(
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg_size_v [[threads_per_threadgroup]]) {
-    const int sub_in_blk = int(tid >> 3);
-    const int sub_lane = int(tid & 7u);
-    const int rows_per_tg = int(tg_size_v.x >> 3);
+    const int sub_in_blk = int(tid >> 4);
+    const int sub_lane = int(tid & 15u);
+    const int rows_per_tg = int(tg_size_v.x >> 4);
     const int row = int(tg_pos.x) * rows_per_tg + sub_in_blk;
     const int rb = int(tg_pos.y) * 4;
     if (row >= p.N || rb >= p.rows) return;
@@ -383,7 +383,7 @@ kernel void gemv_q6_g32_r4_kernel(
     device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(3, nr - 1)) * ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int g = sub_lane; g < num_groups; g += 8) {
+    for (int g = sub_lane; g < num_groups; g += 16) {
         const float sc = float(r_sc[g]);
         const uint4 lb4 = r_lo16[g];
         const uint2 hb2 = r_hi8[g];
@@ -417,10 +417,10 @@ kernel void gemv_q6_g32_r4_kernel(
         a2 = fma(l2, sc, a2);
         a3 = fma(l3, sc, a3);
     }
-    a0 = subwarp_sum_8(a0);
-    a1 = subwarp_sum_8(a1);
-    a2 = subwarp_sum_8(a2);
-    a3 = subwarp_sum_8(a3);
+    a0 = subwarp_sum_16(a0);
+    a1 = subwarp_sum_16(a1);
+    a2 = subwarp_sum_16(a2);
+    a3 = subwarp_sum_16(a3);
     if (sub_lane == 0) {
         const float vals[4] = {a0, a1, a2, a3};
         for (int r = 0; r < nr; ++r) {
@@ -583,13 +583,15 @@ struct FusedQ6Args {
     int num_projs;
     int total_N;
     int off[6];
+    int x_idx[6];  // 0 = x (x_q), 1 = x_k, 2 = x_v
 };
 
 #define SELECT_FUSED_Q6_PROJ(proj, lo4, hi2, sc, out_bf) \
     device const uchar* lo4 = (proj == 0) ? lo4_0 : ((proj == 1) ? lo4_1 : ((proj == 2) ? lo4_2 : ((proj == 3) ? lo4_3 : lo4_4))); \
     device const uchar* hi2 = (proj == 0) ? hi2_0 : ((proj == 1) ? hi2_1 : ((proj == 2) ? hi2_2 : ((proj == 3) ? hi2_3 : hi2_4))); \
     device const half*  sc  = (proj == 0) ? sc_0  : ((proj == 1) ? sc_1  : ((proj == 2) ? sc_2  : ((proj == 3) ? sc_3  : sc_4)));  \
-    device bfloat*      out_bf = (proj == 0) ? out_0 : ((proj == 1) ? out_1 : ((proj == 2) ? out_2 : ((proj == 3) ? out_3 : out_4)))
+    device bfloat*      out_bf = (proj == 0) ? out_0 : ((proj == 1) ? out_1 : ((proj == 2) ? out_2 : ((proj == 3) ? out_3 : out_4))); \
+    device const bfloat* x_sel = (p.x_idx[proj] == 0) ? x : ((p.x_idx[proj] == 1) ? x_k : x_v)
 
 kernel void gemv_q6_g32_fused5_w8_kernel(
     device const bfloat* x [[buffer(0)]],
@@ -599,6 +601,8 @@ kernel void gemv_q6_g32_fused5_w8_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
@@ -619,7 +623,7 @@ kernel void gemv_q6_g32_fused5_w8_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x);
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x_sel);
 
     float acc = 0.0f;
     for (int g = sub_lane; g < num_groups; g += 8) {
@@ -653,6 +657,8 @@ kernel void gemv_q6_g32_fused5_r2_w8_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
@@ -674,8 +680,8 @@ kernel void gemv_q6_g32_fused5_r2_w8_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x);
-    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + ulong(K));
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x_sel);
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f;
     for (int g = sub_lane; g < num_groups; g += 8) {
@@ -718,6 +724,8 @@ kernel void gemv_q6_g32_fused5_w32_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
@@ -738,7 +746,7 @@ kernel void gemv_q6_g32_fused5_w32_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x);
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x_sel);
 
     float acc = 0.0f;
     for (int g = lane; g < num_groups; g += 32) {
@@ -772,6 +780,8 @@ kernel void gemv_q6_g32_fused5_r2_w32_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
@@ -793,8 +803,8 @@ kernel void gemv_q6_g32_fused5_r2_w32_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x);
-    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + ulong(K));
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x_sel);
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f;
     for (int g = lane; g < num_groups; g += 32) {
@@ -837,12 +847,14 @@ kernel void gemv_q6_g32_fused5_r3_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
-    const int sub_in_blk = int(tid >> 3);
-    const int sub_lane = int(tid & 7u);
-    const int g_row = int(tg_x) * int(tg_size >> 3) + sub_in_blk;
+    const int sub_in_blk = int(tid >> 4);
+    const int sub_lane = int(tid & 15u);
+    const int g_row = int(tg_x) * int(tg_size >> 4) + sub_in_blk;
     if (g_row >= p.total_N) return;
 
     int proj = 0;
@@ -859,12 +871,12 @@ kernel void gemv_q6_g32_fused5_r3_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + 0ul * ulong(K));
-    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + 1ul * ulong(K));
-    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + 2ul * ulong(K));
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x_sel + 0ul * ulong(K));
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x_sel + 1ul * ulong(K));
+    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x_sel + 2ul * ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (int g = sub_lane; g < num_groups; g += 8) {
+    for (int g = sub_lane; g < num_groups; g += 16) {
         const float sc = float(r_sc[g]);
         const uint4 lb4 = r_lo16[g];
         const uint2 hb2 = r_hi8[g];
@@ -893,9 +905,9 @@ kernel void gemv_q6_g32_fused5_r3_kernel(
         a1 = fma(l1, sc, a1);
         a2 = fma(l2, sc, a2);
     }
-    a0 = subwarp_sum_8(a0);
-    a1 = subwarp_sum_8(a1);
-    a2 = subwarp_sum_8(a2);
+    a0 = subwarp_sum_16(a0);
+    a1 = subwarp_sum_16(a1);
+    a2 = subwarp_sum_16(a2);
     if (sub_lane == 0) {
         out_bf16[0ul * ulong(Np) + ulong(row)] = to_bf(a0);
         out_bf16[1ul * ulong(Np) + ulong(row)] = to_bf(a1);
@@ -911,12 +923,14 @@ kernel void gemv_q6_g32_fused5_r4_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg_size_v [[threads_per_threadgroup]]) {
-    const int sub_in_blk = int(tid >> 3);
-    const int sub_lane = int(tid & 7u);
-    const int rows_per_tg = int(tg_size_v.x >> 3);
+    const int sub_in_blk = int(tid >> 4);
+    const int sub_lane = int(tid & 15u);
+    const int rows_per_tg = int(tg_size_v.x >> 4);
     const int g_row = int(tg_pos.x) * rows_per_tg + sub_in_blk;
     const int rb = int(tg_pos.y) * 4;
     if (g_row >= p.total_N || rb >= p.rows) return;
@@ -936,13 +950,13 @@ kernel void gemv_q6_g32_fused5_r4_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + 0) * ulong(K));
-    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(1, nr - 1)) * ulong(K));
-    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(2, nr - 1)) * ulong(K));
-    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(3, nr - 1)) * ulong(K));
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + 0) * ulong(K));
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(1, nr - 1)) * ulong(K));
+    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(2, nr - 1)) * ulong(K));
+    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(3, nr - 1)) * ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int g = sub_lane; g < num_groups; g += 8) {
+    for (int g = sub_lane; g < num_groups; g += 16) {
         const float sc = float(r_sc[g]);
         const uint4 lb4 = r_lo16[g];
         const uint2 hb2 = r_hi8[g];
@@ -976,10 +990,10 @@ kernel void gemv_q6_g32_fused5_r4_kernel(
         a2 = fma(l2, sc, a2);
         a3 = fma(l3, sc, a3);
     }
-    a0 = subwarp_sum_8(a0);
-    a1 = subwarp_sum_8(a1);
-    a2 = subwarp_sum_8(a2);
-    a3 = subwarp_sum_8(a3);
+    a0 = subwarp_sum_16(a0);
+    a1 = subwarp_sum_16(a1);
+    a2 = subwarp_sum_16(a2);
+    a3 = subwarp_sum_16(a3);
     if (sub_lane == 0) {
         const float vals[4] = {a0, a1, a2, a3};
         for (int r = 0; r < nr; ++r) {
@@ -996,6 +1010,8 @@ kernel void gemv_q6_g32_fused5_r5_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
@@ -1019,11 +1035,11 @@ kernel void gemv_q6_g32_fused5_r5_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + 0ul * ulong(K));
-    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + 1ul * ulong(K));
-    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + 2ul * ulong(K));
-    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + 3ul * ulong(K));
-    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x + 4ul * ulong(K));
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x_sel + 0ul * ulong(K));
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x_sel + 1ul * ulong(K));
+    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x_sel + 2ul * ulong(K));
+    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x_sel + 3ul * ulong(K));
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x_sel + 4ul * ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     for (int g = sub_lane; g < num_groups; g += 8) {
@@ -1073,6 +1089,8 @@ kernel void gemv_q6_g32_fused5_r8_kernel(
     device const uchar* lo4_3 [[buffer(13)]], device const uchar* hi2_3 [[buffer(14)]], device const half* sc_3 [[buffer(15)]], device bfloat* out_3 [[buffer(16)]],
     device const uchar* lo4_4 [[buffer(17)]], device const uchar* hi2_4 [[buffer(18)]], device const half* sc_4 [[buffer(19)]], device bfloat* out_4 [[buffer(20)]],
     constant FusedQ6Args& p [[buffer(21)]],
+    device const bfloat* x_k [[buffer(22)]],
+    device const bfloat* x_v [[buffer(23)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg_size_v [[threads_per_threadgroup]]) {
@@ -1098,14 +1116,14 @@ kernel void gemv_q6_g32_fused5_r8_kernel(
     device const uint4* r_lo16 = reinterpret_cast<device const uint4*>(lo4 + ulong(row) * ulong(K >> 1));
     device const uint2* r_hi8 = reinterpret_cast<device const uint2*>(hi2 + ulong(row) * ulong(K >> 2));
     device const half* r_sc = scales + ulong(row) * ulong(num_groups);
-    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + 0) * ulong(K));
-    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(1, nr - 1)) * ulong(K));
-    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(2, nr - 1)) * ulong(K));
-    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(3, nr - 1)) * ulong(K));
-    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(4, nr - 1)) * ulong(K));
-    device const bfloat4* x5 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(5, nr - 1)) * ulong(K));
-    device const bfloat4* x6 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(6, nr - 1)) * ulong(K));
-    device const bfloat4* x7 = reinterpret_cast<device const bfloat4*>(x + ulong(rb + min(7, nr - 1)) * ulong(K));
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + 0) * ulong(K));
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(1, nr - 1)) * ulong(K));
+    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(2, nr - 1)) * ulong(K));
+    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(3, nr - 1)) * ulong(K));
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(4, nr - 1)) * ulong(K));
+    device const bfloat4* x5 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(5, nr - 1)) * ulong(K));
+    device const bfloat4* x6 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(6, nr - 1)) * ulong(K));
+    device const bfloat4* x7 = reinterpret_cast<device const bfloat4*>(x_sel + ulong(rb + min(7, nr - 1)) * ulong(K));
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
@@ -2812,13 +2830,7 @@ struct MoeDecodeArgs {
     float up_cap;
 };
 
-inline float subwarp_sum_16(float v) {
-    v += simd_shuffle_xor(v, 8);
-    v += simd_shuffle_xor(v, 4);
-    v += simd_shuffle_xor(v, 2);
-    v += simd_shuffle_xor(v, 1);
-    return v;
-}
+// (subwarp_sum_16 defined in ink4060_common.h)
 
 inline float dot_nvfp4_16_f(uint2 raw, threadgroup const float4* x4) {
     const float4 a0 = x4[0], a1 = x4[1], a2 = x4[2], a3 = x4[3];
@@ -3651,8 +3663,8 @@ kernel void moe_nvfp4_grouped_kernel(
     const int m_sg = int(sg >> 1) * 32;
     const int n_sg_local = int(sg & 1u) * 32;
     const int sg_rem = min(32, cnt - m_sg);
-    const int wn = int(tid >> 1);         // 0..63
-    const int half_id = int(tid & 1u);    // 0 or 1 (16 weights = 1 NVFP4 group!)
+    const int wn = int(tid >> 1);
+    const int half_id = int(tid & 1u);
     const int lk16 = half_id * 16;
     const int gn = n0 + wn;
 

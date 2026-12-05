@@ -121,6 +121,14 @@ inline float warp_max(float v) {
     return v;
 }
 
+inline float subwarp_sum_16(float v) {
+    v += simd_shuffle_xor(v, 8);
+    v += simd_shuffle_xor(v, 4);
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 1);
+    return v;
+}
+
 inline float subwarp_sum_8(float v) {
     v += simd_shuffle_xor(v, 4);
     v += simd_shuffle_xor(v, 2);

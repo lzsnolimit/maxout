@@ -192,7 +192,8 @@ public:
                      std::vector<int32_t>& out_draft_tokens,
                      std::vector<std::vector<float>>* out_draft_probs = nullptr,
                      std::string* err = nullptr,
-                     int num_draft_steps = 7);
+                     int num_draft_steps = 7,
+                     bool sync_d2h = true);
 
     // Convenience: one full speculative round (draft N tokens -> target verify N+1 -> exact rewind -> ingest accepted taps).
     // `fixed_draft_steps == 0` uses adaptive horizon in [3..7] (Metal [1..7]) based on rolling acceptance rate.

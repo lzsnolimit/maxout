@@ -1111,7 +1111,8 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
                                 std::vector<int32_t>& out_draft_tokens,
                                 std::vector<std::vector<float>>* out_draft_probs,
                                 std::string* err,
-                                int num_draft_steps) {
+                                int num_draft_steps,
+                                bool sync_d2h) {
     if (!ready_) {
         if (err) *err = "DSparkDrafter not initialized";
         return false;
@@ -1164,8 +1165,13 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     const size_t vocab_rows = static_cast<size_t>(t_embed_->meta.shape[0]);
     const int32_t tid = (anchor_token >= 0 && static_cast<size_t>(anchor_token) < vocab_rows) ? anchor_token : 0;
     const auto* emb_table = reinterpret_cast<const bf16_t*>(t_embed_->ptr);
+#if defined(INK4060_BACKEND_METAL)
+    ops::launch_embed_gather_bf16(emb_table, nullptr, tid, d_anchor_raw_,
+                                  1, C, static_cast<int>(vocab_rows), stream_);
+#else
     std::memcpy(h_anchor_stage_, emb_table + static_cast<size_t>(tid) * C, static_cast<size_t>(C) * sizeof(bf16_t));
     ops::memcpy_h2d_async(d_anchor_raw_, h_anchor_stage_, static_cast<size_t>(C) * sizeof(bf16_t), stream_);
+#endif
 
     h_meta_stage_->pos = pos_start;
     h_meta_stage_->seq_len = dseq.ctx_start;
@@ -1249,6 +1255,7 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     // inside ONE WDDM CUDA Graph with ZERO intermediate CPU syncs!
     if (sp.temperature <= 0.0f) {
         auto enqueue_greedy_all = [&](const DecodeStepMeta* meta_ptr) {
+            ops::ScopedStepBatch greedy_draft_batch(stream_);
             enqueue_transformer_and_ctx(meta_ptr);
             for (int s = 0; s < NS; ++s) {
                 launch_dspark_markov_w1_lookup(
@@ -1288,6 +1295,9 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
         }
         if (rprof_) rprof_->gpu_end(RoundProfiler::DraftGpu, stream_);
 
+        if (!sync_d2h) {
+            return true;
+        }
         ops::memcpy_d2h_async(h_draft_ids_stage_ + 1, d_draft_ids_ + 1,
                         static_cast<size_t>(NS) * sizeof(int32_t), stream_);
         if (!ops::stream_sync(stream_, err)) return false;
@@ -1436,9 +1446,14 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
             }
         }
     }
+    bool zero_sync_dv = false;
+#if defined(INK4060_BACKEND_METAL)
+    zero_sync_dv = !used_context_copy && (sp.temperature <= 0.0f) && (d_draft_ids_ != nullptr);
+#endif
     if (!used_context_copy) {
         if (!draft_block(dseq, anchor_token, pos0, sp, draft_toks,
-                         (sp.temperature > 0.0f) ? &draft_probs : nullptr, err, ns)) {
+                         (sp.temperature > 0.0f) ? &draft_probs : nullptr, err, ns,
+                         /*sync_d2h=*/!zero_sync_dv)) {
             return false;
         }
     }
@@ -1447,15 +1462,24 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
         prof_t = RoundProfiler::Clock::now();
     }
 
-    int32_t verify_tokens[8];
-    verify_tokens[0] = anchor_token;
-    for (int i = 0; i < ns; ++i) verify_tokens[i + 1] = draft_toks[i];
-
     int accepted_kv = 0;
-    if (!runner.verify_block(seq, verify_tokens, ns + 1, sp,
-                             (sp.temperature > 0.0f) ? &draft_probs : nullptr,
-                             &accepted_kv, &out_emitted_tokens, err)) {
-        return false;
+    if (zero_sync_dv) {
+        if (!runner.verify_block(seq, nullptr, ns + 1, sp, nullptr,
+                                 &accepted_kv, &out_emitted_tokens, err, d_draft_ids_)) {
+            (void)ops::stream_sync(stream_);
+            last_ingest_async_ = false;
+            return false;
+        }
+        last_ingest_async_ = false;
+    } else {
+        int32_t verify_tokens[8];
+        verify_tokens[0] = anchor_token;
+        for (int i = 0; i < ns; ++i) verify_tokens[i + 1] = draft_toks[i];
+        if (!runner.verify_block(seq, verify_tokens, ns + 1, sp,
+                                 (sp.temperature > 0.0f) ? &draft_probs : nullptr,
+                                 &accepted_kv, &out_emitted_tokens, err)) {
+            return false;
+        }
     }
     if (rprof_) {
         rprof_->add_host(RoundProfiler::VerifyWall, RoundProfiler::ms_since(prof_t));
