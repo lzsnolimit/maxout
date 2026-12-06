@@ -1292,6 +1292,8 @@ int main(int argc, char** argv) {
     bool ctx_only = false;
     bool multi_mixed = false;  // --multi-mixed (with --multi-ctx): mixed deterministic schedule, see the multi-ctx block
     int multi_ctx = 0;    // --multi-ctx N (with --test-dspark): only the fused 4-way bench, each stream with N context tokens
+    bool scan_split = false;      // --scan-split: --chunk-scan also runs every length as two prefill calls
+    std::vector<int> chunk_scan;  // --chunk-scan L1,L2,...: per length, prefill from position 0 and print logits / token hashes
     int profile_at = -1;  // --profile-at N: prefill N tokens, then component-profile prefill(chunk) and decode(1) there
     int test_needle_ctx = 0;
     std::string kld_dump_path;
@@ -1363,6 +1365,14 @@ int main(int argc, char** argv) {
         else if (a == "--ctx-file") ctx_file = next_val();
         else if (a == "--multi-mixed") multi_mixed = true;
         else if (a == "--multi-ctx") multi_ctx = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--scan-split") scan_split = true;
+        else if (a == "--chunk-scan") {
+            std::stringstream ss(next_val());
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (!item.empty()) chunk_scan.push_back(std::max(1, std::atoi(item.c_str())));
+            }
+        }
         else if (a == "--profile-at") profile_at = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--ctx-gen") ctx_gen = std::max(8, std::atoi(next_val().c_str()));
         else if (a == "--count-tokens") count_token_files.push_back(next_val());
@@ -2291,6 +2301,70 @@ int main(int argc, char** argv) {
 
     if (test_needle_ctx > 0) {
         return run_needle_and_cache_exactness(runner, pool, pcache, tok, cfg, test_needle_ctx, drafter.get(), ssd_store);
+    }
+
+    if (!chunk_scan.empty()) {
+        // Chunk-size A/B: for every prompt length L, prefill tokens [0, L) into a new sequence and print the FNV-1a of
+        // the last-row logits bits and of 16 greedy tokens. Run it with two --chunk values and compare the lines.
+        // Variant "split" (--scan-split): the same prompt in two prefill calls (a request that extends an earlier one).
+        int max_len = 0;
+        for (int L : chunk_scan) max_len = std::max(max_len, L);
+        std::vector<int32_t> ctx;
+        if (!ctx_file.empty()) {
+            std::string text;
+            if (!read_text_file(ctx_file, text)) {
+                std::fprintf(stderr, "Failed to read --ctx-file %s\n", ctx_file.c_str());
+                return 1;
+            }
+            ctx = tok.encode(text, false);
+        }
+        const bool from_file = static_cast<int>(ctx.size()) >= max_len;
+        if (!from_file) ctx = make_synthetic_context(tok, max_len);
+        auto fnv = [](uint64_t h, const void* p, size_t n) {
+            const unsigned char* b = static_cast<const unsigned char*>(p);
+            for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+            return h;
+        };
+        SamplingParams greedy{};
+        greedy.temperature = 0.0f;
+        std::string err;
+        std::printf("[SCAN-CFG] chunk=%d src=%s lengths=%zu\n", chunk, from_file ? "file" : "synthetic", chunk_scan.size());
+        for (int L : chunk_scan) {
+            for (int variant = 0; variant < (scan_split ? 2 : 1); ++variant) {
+                SequenceKvState seq{};
+                seq.local_slot_id = pool.acquire_local_slot();
+                if (seq.local_slot_id < 0) {
+                    std::fprintf(stderr, "no local slot\n");
+                    return 1;
+                }
+                int32_t nt = -1;
+                std::vector<float> logits;
+                const int split = (variant == 1) ? (L * 2 / 3) : 0;   // not aligned to a chunk or a KV block in general
+                bool ok = true;
+                if (split > 0) ok = runner.prefill(seq, ctx.data(), split, false, &nt, nullptr, &err);
+                ok = ok && runner.prefill(seq, ctx.data() + split, L - split, true, &nt, &logits, &err);
+                if (!ok) {
+                    std::fprintf(stderr, "chunk-scan prefill(%d) failed: %s\n", L, err.c_str());
+                    return 1;
+                }
+                const uint64_t lh = fnv(1469598103934665603ULL, logits.data(), logits.size() * sizeof(float));
+                const int32_t first = nt;
+                uint64_t th = fnv(1469598103934665603ULL, &nt, sizeof(nt));
+                int32_t t = nt;
+                for (int i = 0; i < 16; ++i) {
+                    if (!runner.decode_step(seq, t, greedy, &t, nullptr, &err)) {
+                        std::fprintf(stderr, "chunk-scan decode_step failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    th = fnv(th, &t, sizeof(t));
+                }
+                std::printf("[SCAN] L=%d variant=%s logits_fnv=%016llx tokens_fnv=%016llx next=%d\n", L, variant ? "split" : "one",
+                            static_cast<unsigned long long>(lh), static_cast<unsigned long long>(th), first);
+                std::fflush(stdout);
+                seq.release_all(pool);
+            }
+        }
+        return 0;
     }
 
     if (profile_at >= 0) {
