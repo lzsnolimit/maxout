@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ink4060 {
+namespace qwen4 {
 
 namespace {
 
@@ -28,12 +28,11 @@ size_t align_metal_len(size_t bytes) {
 }
 
 std::string find_metallib_path() {
-    if (const char* env_path = std::getenv("INK4060_METALLIB_PATH")) {
+    if (const char* env_path = std::getenv("QWEN4_METALLIB_PATH")) {
         if (env_path[0] != '\0' && std::filesystem::exists(env_path)) {
             return std::string(env_path);
         }
     }
-    // Check alongside executable first (portable release bundle).
     uint32_t sz = 0;
     _NSGetExecutablePath(nullptr, &sz);
     if (sz > 0) {
@@ -41,22 +40,26 @@ std::string find_metallib_path() {
         if (_NSGetExecutablePath(exe.data(), &sz) == 0) {
             std::error_code ec;
             auto dir = std::filesystem::path(exe.c_str()).parent_path();
-            auto beside = dir / "ink4060.metallib";
+            auto beside = dir / "qwen4.metallib";
             if (std::filesystem::exists(beside, ec)) return beside.string();
-            auto parent_beside = dir.parent_path() / "ink4060.metallib";
+            auto parent_beside = dir.parent_path() / "qwen4.metallib";
             if (std::filesystem::exists(parent_beside, ec)) return parent_beside.string();
         }
     }
-#ifdef INK4060_METALLIB_PATH
+#ifdef QWEN4_METALLIB_PATH
     {
         std::error_code ec;
-        if (std::filesystem::exists(INK4060_METALLIB_PATH, ec)) {
-            return std::string(INK4060_METALLIB_PATH);
+        if (std::filesystem::exists(QWEN4_METALLIB_PATH, ec)) {
+            return std::string(QWEN4_METALLIB_PATH);
         }
     }
 #endif
-    if (std::filesystem::exists("ink4060.metallib")) return "ink4060.metallib";
+    if (std::filesystem::exists("qwen4.metallib")) return "qwen4.metallib";
     return {};
+}
+
+double mono_sec() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 }  // namespace
@@ -88,12 +91,6 @@ struct MetalStreamContext::ProfStats {
     std::unordered_map<std::string, Entry> by_kernel;
 };
 
-namespace {
-double mono_sec() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-}  // namespace
-
 MetalStreamContext::ScopedEncoder::~ScopedEncoder() {
     if (owner && prof_name) {
         owner->finish_prof_dispatch_locked(prof_name);
@@ -106,17 +103,17 @@ MetalStreamContext::MetalStreamContext(id<MTLDevice> device, id<MTLLibrary> libr
       pipelines_(std::make_unique<PipelineCache>()),
       pending_d2h_(std::make_unique<PendingList>()),
       hazards_(std::make_unique<HazardState>()) {
-    if (const char* s = std::getenv("INK4060_METAL_SERIAL"); s && s[0] == '1') {
+    if (const char* s = std::getenv("QWEN4_METAL_SERIAL"); s && s[0] == '1') {
         serial_mode_ = true;
     }
-    if (const char* t = std::getenv("INK4060_METAL_TRACE"); t && t[0] == '1') {
+    if (const char* t = std::getenv("QWEN4_METAL_TRACE"); t && t[0] == '1') {
         trace_sync_ = true;
     }
-    if (const char* ps = std::getenv("INK4060_METAL_PROF_STEP"); ps && ps[0] != '\0') {
+    if (const char* ps = std::getenv("QWEN4_METAL_PROF_STEP"); ps && ps[0] != '\0') {
         prof_step_target_ = std::atoi(ps);
         prof_ = std::make_unique<ProfStats>();
     }
-    if (const char* mf = std::getenv("INK4060_METAL_MIDFLUSH"); mf && mf[0] != '\0') {
+    if (const char* mf = std::getenv("QWEN4_METAL_MIDFLUSH"); mf && mf[0] != '\0') {
         mid_flush_threshold_ = std::atoi(mf);
     }
     @autoreleasepool {
@@ -155,33 +152,34 @@ void MetalStreamContext::set_error(const std::string& e) {
     last_error_ = e;
 }
 
-MetalStreamContext::SwaSplitSlot MetalStreamContext::swa_split_slot(int slot) {
-    SwaSplitSlot res{};
-    constexpr int kMaxSwaSplitSlots = 8;
-    if (!device_ || slot < 0 || slot >= kMaxSwaSplitSlots) return res;
-    constexpr size_t kSlotOBytes = 8ULL * 32ULL * 16ULL * 128ULL * sizeof(float);  // 2 MiB/slot (up to 32 heads)
-    constexpr size_t kSlotMlBytes = 8ULL * 32ULL * 16ULL * 2ULL * sizeof(float);   // 32 KiB/slot
+MetalStreamContext::SplitKSlot MetalStreamContext::qsa_split_slot(int slot) {
+    SplitKSlot res{};
+    constexpr int kMaxSlots = 8;
+    if (!device_ || slot < 0 || slot >= kMaxSlots) return res;
+    // rows<=8, heads=16, splits<=16, head_dim=256 => 8*16*16*256*4 = 2 MiB/slot
+    constexpr size_t kSlotOBytes = 8ULL * 16ULL * 16ULL * 256ULL * sizeof(float);
+    constexpr size_t kSlotMlBytes = 8ULL * 16ULL * 16ULL * 2ULL * sizeof(float);
     std::lock_guard<std::recursive_mutex> lk(stream_mu_);
-    if (!swa_split_o_buf_ || !swa_split_ml_buf_) {
+    if (!qsa_split_o_buf_ || !qsa_split_ml_buf_) {
         @autoreleasepool {
-            if (!swa_split_o_buf_) {
-                swa_split_o_buf_ = [device_ newBufferWithLength:static_cast<size_t>(kMaxSwaSplitSlots) * kSlotOBytes
+            if (!qsa_split_o_buf_) {
+                qsa_split_o_buf_ = [device_ newBufferWithLength:static_cast<size_t>(kMaxSlots) * kSlotOBytes
                                                         options:MTLResourceStorageModeShared];
             }
-            if (!swa_split_ml_buf_) {
-                swa_split_ml_buf_ = [device_ newBufferWithLength:static_cast<size_t>(kMaxSwaSplitSlots) * kSlotMlBytes
+            if (!qsa_split_ml_buf_) {
+                qsa_split_ml_buf_ = [device_ newBufferWithLength:static_cast<size_t>(kMaxSlots) * kSlotMlBytes
                                                          options:MTLResourceStorageModeShared];
             }
         }
     }
-    if (!swa_split_o_buf_ || !swa_split_ml_buf_) return res;
-    res.o_buf = swa_split_o_buf_;
+    if (!qsa_split_o_buf_ || !qsa_split_ml_buf_) return res;
+    res.o_buf = qsa_split_o_buf_;
     res.o_off = static_cast<size_t>(slot) * kSlotOBytes;
-    res.o_ptr = static_cast<const uint8_t*>([swa_split_o_buf_ contents]) + res.o_off;
+    res.o_ptr = static_cast<const uint8_t*>([qsa_split_o_buf_ contents]) + res.o_off;
     res.o_bytes = kSlotOBytes;
-    res.ml_buf = swa_split_ml_buf_;
+    res.ml_buf = qsa_split_ml_buf_;
     res.ml_off = static_cast<size_t>(slot) * kSlotMlBytes;
-    res.ml_ptr = static_cast<const uint8_t*>([swa_split_ml_buf_ contents]) + res.ml_off;
+    res.ml_ptr = static_cast<const uint8_t*>([qsa_split_ml_buf_ contents]) + res.ml_off;
     res.ml_bytes = kSlotMlBytes;
     return res;
 }
@@ -202,7 +200,6 @@ id<MTLComputePipelineState> MetalStreamContext::pipeline(const char* name) {
             pipelines_->ptr_map.emplace(name, it->second);
             return it->second;
         }
-
         @autoreleasepool {
             NSString* fn_name = [NSString stringWithUTF8String:name];
             id<MTLFunction> fn = [library_ newFunctionWithName:fn_name];
@@ -222,10 +219,9 @@ id<MTLComputePipelineState> MetalStreamContext::pipeline(const char* name) {
             }
         }
     }
-    // Call set_error() strictly AFTER releasing pipelines_->mu (eliminates AB-BA lock inversion).
     if (!err_msg.empty()) {
         set_error(err_msg);
-        std::fprintf(stderr, "[MetalBackend] %s\n", err_msg.c_str());
+        std::fprintf(stderr, "[Qwen4Metal] %s\n", err_msg.c_str());
     }
     return result;
 }
@@ -281,7 +277,6 @@ void MetalStreamContext::barrier_for_serial_locked(id<MTLComputeCommandEncoder> 
 
 id<MTLComputeCommandEncoder> MetalStreamContext::ensure_encoder_locked() {
     if (pending_d2h_ && !pending_d2h_->items.empty()) {
-        // Ensure any queued D2H copy sees pre-overwrite data before encoding new GPU work.
         (void)sync(nullptr);
     }
     if (active_enc_) return active_enc_;
@@ -620,7 +615,6 @@ bool MetalStreamContext::copy_h2d_async(void* dst, const void* src, size_t bytes
             return true;
         }
     }
-    // Large non-Metal host staging copy (e.g. prefix checkpoint upload): sync then direct unified memcpy.
     if (!sync(err)) return false;
     std::memcpy(dst, src, bytes);
     return true;
@@ -637,7 +631,6 @@ bool MetalStreamContext::copy_d2h_async(void* dst, const void* src, size_t bytes
         dispatch_copy_kernel_locked(pso, dref, sref, dst, src, bytes);
         return true;
     }
-    // Defer unified-memory memcpy until sync() (zero extra command buffer or encoder break).
     pending_d2h_->items.push_back(PendingD2H{dst, src, bytes});
     (void)err;
     return true;
@@ -660,7 +653,7 @@ bool MetalStreamContext::memset_async(void* dst, int value, size_t bytes, std::s
 }
 
 // =============================================================================
-// MetalRegistry (Process-wide Device + Sorted Shared-Buffer Slab Table)
+// MetalRegistry
 // =============================================================================
 struct MetalRegistry::Impl {
     struct Entry {
@@ -668,21 +661,9 @@ struct MetalRegistry::Impl {
         uintptr_t end = 0;
         __unsafe_unretained id<MTLBuffer> buf = nil;
     };
-    struct Q6KeyHash {
-        size_t operator()(const Q6RepackKey& k) const noexcept {
-            size_t h = static_cast<size_t>(k.num_projs) * 0x9e3779b97f4a7c15ULL ^ static_cast<size_t>(k.K);
-            for (int i = 0; i < k.num_projs; ++i) {
-                h ^= (static_cast<size_t>(k.ptrs[i]) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
-                h ^= static_cast<size_t>(k.Ns[i]) * 2654435761ULL;
-            }
-            return h;
-        }
-    };
     mutable std::shared_mutex mu;
     std::vector<Entry> sorted;
     std::unordered_map<uintptr_t, id<MTLBuffer>> owned;
-    mutable std::shared_mutex repack_mu;
-    std::unordered_map<Q6RepackKey, Q6RepackSlab, Q6KeyHash> repack_cache;
 };
 
 MetalRegistry& MetalRegistry::instance() {
@@ -695,13 +676,13 @@ MetalRegistry::MetalRegistry() : impl_(std::make_unique<Impl>()) {
         device_ = MTLCreateSystemDefaultDevice();
         if (!device_) {
             init_error_ = "MTLCreateSystemDefaultDevice() returned nil";
-            std::fprintf(stderr, "[MetalBackend] %s\n", init_error_.c_str());
+            std::fprintf(stderr, "[Qwen4Metal] %s\n", init_error_.c_str());
             return;
         }
         std::string lib_path = find_metallib_path();
         if (lib_path.empty()) {
-            init_error_ = "ink4060.metallib not found";
-            std::fprintf(stderr, "[MetalBackend] %s\n", init_error_.c_str());
+            init_error_ = "qwen4.metallib not found";
+            std::fprintf(stderr, "[Qwen4Metal] %s\n", init_error_.c_str());
         } else {
             NSError* ns_err = nil;
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:lib_path.c_str()]];
@@ -709,7 +690,7 @@ MetalRegistry::MetalRegistry() : impl_(std::make_unique<Impl>()) {
             if (!library_) {
                 init_error_ = ns_err ? std::string([[ns_err localizedDescription] UTF8String])
                                      : ("Failed to load metallib: " + lib_path);
-                std::fprintf(stderr, "[MetalBackend] %s\n", init_error_.c_str());
+                std::fprintf(stderr, "[Qwen4Metal] %s\n", init_error_.c_str());
             }
         }
         default_stream_ = std::make_unique<MetalStreamContext>(device_, library_);
@@ -718,10 +699,6 @@ MetalRegistry::MetalRegistry() : impl_(std::make_unique<Impl>()) {
 
 MetalRegistry::~MetalRegistry() {
     default_stream_.reset();
-    {
-        std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
-        impl_->repack_cache.clear();
-    }
     std::unique_lock<std::shared_mutex> lk(impl_->mu);
     impl_->sorted.clear();
     impl_->owned.clear();
@@ -732,13 +709,13 @@ void* MetalRegistry::alloc_shared(size_t bytes) {
     @autoreleasepool {
         const size_t alloc_len = align_metal_len(bytes);
         if (alloc_len > static_cast<size_t>([device_ maxBufferLength])) {
-            std::fprintf(stderr, "[MetalBackend] Allocation %zu B exceeds maxBufferLength %llu B\n",
+            std::fprintf(stderr, "[Qwen4Metal] Allocation %zu B exceeds maxBufferLength %llu B\n",
                          alloc_len, static_cast<unsigned long long>([device_ maxBufferLength]));
             return nullptr;
         }
         id<MTLBuffer> buf = [device_ newBufferWithLength:alloc_len options:MTLResourceStorageModeShared];
         if (!buf) {
-            std::fprintf(stderr, "[MetalBackend] newBufferWithLength(%zu) failed\n", alloc_len);
+            std::fprintf(stderr, "[Qwen4Metal] newBufferWithLength(%zu) failed\n", alloc_len);
             return nullptr;
         }
         void* ptr = [buf contents];
@@ -759,80 +736,41 @@ void MetalRegistry::free_shared(void* ptr) {
     if (!ptr) return;
     @autoreleasepool {
         if (default_stream_) {
-            // Ensure no in-flight GPU command buffer references the buffer being released.
             (void)default_stream_->sync(nullptr);
         }
         const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
-        uintptr_t freed_end = base;
-        {
-            std::unique_lock<std::shared_mutex> lk(impl_->mu);
-            auto it = std::lower_bound(impl_->sorted.begin(), impl_->sorted.end(), base,
-                                       [](const Impl::Entry& a, uintptr_t b) { return a.base < b; });
-            if (it != impl_->sorted.end() && it->base == base) {
-                freed_end = it->end;
-                impl_->sorted.erase(it);
-            }
-            impl_->owned.erase(base);
+        std::unique_lock<std::shared_mutex> lk(impl_->mu);
+        auto it = std::lower_bound(impl_->sorted.begin(), impl_->sorted.end(), base,
+                                   [](const Impl::Entry& a, uintptr_t b) { return a.base < b; });
+        if (it != impl_->sorted.end() && it->base == base) {
+            impl_->sorted.erase(it);
         }
-        if (freed_end > base) {
-            std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
-            for (auto rit = impl_->repack_cache.begin(); rit != impl_->repack_cache.end(); ) {
-                bool hit = false;
-                for (int i = 0; i < rit->first.num_projs; ++i) {
-                    if (rit->first.ptrs[i] >= base && rit->first.ptrs[i] < freed_end) {
-                        hit = true;
-                        break;
-                    }
-                }
-                if (hit) rit = impl_->repack_cache.erase(rit);
-                else ++rit;
-            }
-        }
+        impl_->owned.erase(base);
     }
 }
 
-MetalRegistry::Q6RepackSlab MetalRegistry::get_or_alloc_q6_repack(const Q6RepackKey& key, int total_N, int K) {
-    Q6RepackSlab out{};
-    if (!device_ || total_N <= 0 || K <= 0) return out;
-    {
-        std::shared_lock<std::shared_mutex> rlk(impl_->repack_mu);
-        auto it = impl_->repack_cache.find(key);
-        if (it != impl_->repack_cache.end()) {
-            out = it->second;
-            out.newly_created = false;
-            return out;
-        }
-    }
+bool MetalRegistry::register_no_copy(void* page_aligned_ptr, size_t bytes) {
+    if (!device_ || !page_aligned_ptr || bytes == 0) return false;
     @autoreleasepool {
-        std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
-        auto it = impl_->repack_cache.find(key);
-        if (it != impl_->repack_cache.end()) {
-            out = it->second;
-            out.newly_created = false;
-            return out;
-        }
-        const size_t c_bytes = align_metal_len(static_cast<size_t>(total_N) * static_cast<size_t>(K));
-        const size_t s_bytes = align_metal_len(static_cast<size_t>(total_N) * static_cast<size_t>(K >> 5) * 2);
-        id<MTLBuffer> cb = [device_ newBufferWithLength:c_bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> sb = [device_ newBufferWithLength:s_bytes options:MTLResourceStorageModeShared];
-        if (!cb || !sb) return out;
-        out.codes_buf = cb;
-        out.scales_buf = sb;
-        out.codes_ptr = [cb contents];
-        out.scales_ptr = [sb contents];
-        out.codes_bytes = c_bytes;
-        out.scales_bytes = s_bytes;
-        out.newly_created = false;
-        impl_->repack_cache.emplace(key, out);
-        out.newly_created = true;
-        return out;
+        id<MTLBuffer> buf = [device_ newBufferWithBytesNoCopy:page_aligned_ptr
+                                                       length:bytes
+                                                      options:MTLResourceStorageModeShared
+                                                  deallocator:nil];
+        if (!buf) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(page_aligned_ptr);
+        const uintptr_t end = base + bytes;
+        std::unique_lock<std::shared_mutex> lk(impl_->mu);
+        impl_->owned.emplace(base, buf);
+        Impl::Entry e{base, end, buf};
+        auto it = std::lower_bound(impl_->sorted.begin(), impl_->sorted.end(), base,
+                                   [](const Impl::Entry& a, uintptr_t b) { return a.base < b; });
+        impl_->sorted.insert(it, e);
+        return true;
     }
 }
 
-void MetalRegistry::clear_q6_repack_cache() {
-    if (default_stream_) (void)default_stream_->sync(nullptr);
-    std::unique_lock<std::shared_mutex> rlk(impl_->repack_mu);
-    impl_->repack_cache.clear();
+void MetalRegistry::unregister_no_copy(void* page_aligned_ptr) {
+    free_shared(page_aligned_ptr);
 }
 
 bool MetalRegistry::resolve(const void* ptr, MetalSlabRef& out) const {
@@ -880,101 +818,42 @@ std::string MetalRegistry::device_name() const {
 }
 
 // =============================================================================
-// MetalMemoryBackend
+// C++ wrapper functions
 // =============================================================================
-MetalMemoryBackend::MetalMemoryBackend() {
-    auto& reg = MetalRegistry::instance();
-    stream_ctx_ = reg.default_stream();
+void* metal_alloc_shared(size_t bytes) { return MetalRegistry::instance().alloc_shared(bytes); }
+void metal_free_shared(void* ptr) { MetalRegistry::instance().free_shared(ptr); }
+bool metal_register_no_copy(void* p, size_t bytes) { return MetalRegistry::instance().register_no_copy(p, bytes); }
+void metal_unregister_no_copy(void* p) { MetalRegistry::instance().unregister_no_copy(p); }
+bool metal_sync(std::string* err) {
+    auto* s = MetalRegistry::instance().default_stream();
+    return s ? s->sync(err) : false;
 }
-
-MetalMemoryBackend::~MetalMemoryBackend() = default;
-
-void* MetalMemoryBackend::alloc_vram(size_t bytes) {
-    return MetalRegistry::instance().alloc_shared(bytes);
+void metal_begin_step_batch() {
+    if (auto* s = MetalRegistry::instance().default_stream()) s->begin_step_batch();
 }
-
-void MetalMemoryBackend::free_vram(void* ptr) {
-    MetalRegistry::instance().free_shared(ptr);
+void metal_end_step_batch() {
+    if (auto* s = MetalRegistry::instance().default_stream()) s->end_step_batch();
 }
-
-void* MetalMemoryBackend::alloc_pinned_ram(size_t bytes) {
-    return MetalRegistry::instance().alloc_shared(bytes);
+bool metal_copy_d2d_async(void* dst, const void* src, size_t bytes, std::string* err) {
+    auto* s = MetalRegistry::instance().default_stream();
+    return s ? s->copy_d2d_async(dst, src, bytes, err) : false;
 }
-
-void MetalMemoryBackend::free_pinned_ram(void* ptr) {
-    MetalRegistry::instance().free_shared(ptr);
+bool metal_copy_h2d_async(void* dst, const void* src, size_t bytes, std::string* err) {
+    auto* s = MetalRegistry::instance().default_stream();
+    return s ? s->copy_h2d_async(dst, src, bytes, err) : false;
 }
-
-void* MetalMemoryBackend::alloc_mapped_ram(size_t bytes) {
-    return MetalRegistry::instance().alloc_shared(bytes);
+bool metal_copy_d2h_async(void* dst, const void* src, size_t bytes, std::string* err) {
+    auto* s = MetalRegistry::instance().default_stream();
+    return s ? s->copy_d2h_async(dst, src, bytes, err) : false;
 }
-
-void MetalMemoryBackend::free_mapped_ram(void* ptr) {
-    MetalRegistry::instance().free_shared(ptr);
+bool metal_memset_async(void* dst, int value, size_t bytes, std::string* err) {
+    auto* s = MetalRegistry::instance().default_stream();
+    return s ? s->memset_async(dst, value, bytes, err) : false;
 }
-
-void* MetalMemoryBackend::mapped_device_ptr(void* host_ptr) {
-    return host_ptr;
-}
-
-void MetalMemoryBackend::copy_d2h(void* dst_ram, const void* src_vram, size_t bytes) {
-    if (bytes == 0 || dst_ram == src_vram) return;
-    sync();
-    std::memcpy(dst_ram, src_vram, bytes);
-}
-
-void MetalMemoryBackend::copy_h2d(void* dst_vram, const void* src_ram, size_t bytes) {
-    if (bytes == 0 || dst_vram == src_ram) return;
-    sync();
-    std::memcpy(dst_vram, src_ram, bytes);
-}
-
-void MetalMemoryBackend::copy_d2h_async(void* dst_ram, const void* src_vram, size_t bytes) {
-    if (auto* ctx = static_cast<MetalStreamContext*>(stream_ctx_)) {
-        (void)ctx->copy_d2h_async(dst_ram, src_vram, bytes, nullptr);
-    } else if (bytes > 0 && dst_ram != src_vram) {
-        std::memcpy(dst_ram, src_vram, bytes);
-    }
-}
-
-void MetalMemoryBackend::copy_h2d_async(void* dst_vram, const void* src_ram, size_t bytes) {
-    if (auto* ctx = static_cast<MetalStreamContext*>(stream_ctx_)) {
-        (void)ctx->copy_h2d_async(dst_vram, src_ram, bytes, nullptr);
-    } else if (bytes > 0 && dst_vram != src_ram) {
-        std::memcpy(dst_vram, src_ram, bytes);
-    }
-}
-
-void MetalMemoryBackend::copy_d2d(void* dst_vram, const void* src_vram, size_t bytes) {
-    if (auto* ctx = static_cast<MetalStreamContext*>(stream_ctx_)) {
-        (void)ctx->copy_d2d_async(dst_vram, src_vram, bytes, nullptr);
-    } else if (bytes > 0 && dst_vram != src_vram) {
-        std::memcpy(dst_vram, src_vram, bytes);
-    }
-}
-
-void MetalMemoryBackend::zero_vram(void* ptr, size_t bytes) {
-    if (bytes == 0 || !ptr) return;
-    sync();
-    std::memset(ptr, 0, bytes);
-}
-
-void MetalMemoryBackend::sync() {
-    if (auto* ctx = static_cast<MetalStreamContext*>(stream_ctx_)) {
-        (void)ctx->sync(nullptr);
-    }
-}
-
-bool MetalMemoryBackend::query_device_memory(size_t& free_bytes, size_t& total_bytes) const {
+bool metal_query_memory(size_t& free_bytes, size_t& total_bytes) {
     return MetalRegistry::instance().query_memory(free_bytes, total_bytes);
 }
+std::string metal_device_name() { return MetalRegistry::instance().device_name(); }
+std::string metal_init_error() { return MetalRegistry::instance().init_error(); }
 
-std::string MetalMemoryBackend::device_name() const {
-    return MetalRegistry::instance().device_name();
-}
-
-DeviceStreamHandle MetalMemoryBackend::compute_stream() const {
-    return reinterpret_cast<DeviceStreamHandle>(stream_ctx_);
-}
-
-}  // namespace ink4060
+}  // namespace qwen4
