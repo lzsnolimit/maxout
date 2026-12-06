@@ -909,7 +909,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
         }
         std::printf("    [CTX-HASH] ctx=%d dspark=%d tokens=%d hash=%016llx\n", ctx, use_dspark ? 1 : 0, ctx_hash_n,
                     static_cast<unsigned long long>(ctx_hash));
-        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
+        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
 
         size_t host_used = 0;
         for (int32_t b : seq.global_blocks) {
@@ -1666,7 +1666,7 @@ int main(int argc, char** argv) {
             }
         };
         print_mc_hashes("MULTI-CTX-HASH");
-        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
+        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
         std::fflush(stdout);
         if (round_profile) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
@@ -2294,7 +2294,7 @@ int main(int argc, char** argv) {
             }
             std::printf("[HASH] greedy 32 tokens at pos %d: tokens_fnv=%016llx last=%d\n", seq.num_tokens,
                         static_cast<unsigned long long>(h), t);
-            std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()));
+            std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
         }
         {
             // Wall time of plain (not profiled) chunks at this position: the difference to the profile total is the
