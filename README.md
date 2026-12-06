@@ -2,25 +2,25 @@
 
 # ink4060ti
 
-**Zero-config single-GPU CUDA C++20 engine for Inkling-2-Mini-Unbound (26.4B MoE + Vision + DSpark) on Windows 16 GB RTX 4060 Ti / 5060 Ti**
+**Zero-config single-GPU CUDA C++20 engine for Inkling-2-Mini-Unbound (26.4B MoE + Vision + DSpark) on 16 GB RTX 4060 Ti / 5060 Ti**
 
 [![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-0969da?style=flat-square&logo=github)](https://github.com/lzsnolimit/ink4060ti/releases/tag/v1.0.0)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-nv4060ti%2013.7%20GiB-ffcc00?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-Verified-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-Untested%20%2F%20Theoretical-d97706?style=flat-square&logo=nvidia)](#1-supported-devices)
-[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-quick-start)
+[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#8-build-quick-start--cli-reference)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
-[English](README.md) · [简体中文](README_ZH.md) | [Quick Start](#5-quick-start) · [Devices](#1-supported-devices) · [Performance](#2-performance-rtx-4060-ti-16-gb) · [Quantization Loss](#3-quantization-precision--loss-vs-original) · [Security](#4-security--supply-chain-integrity)
+[English](README.md) · [简体中文](README_ZH.md) | [Devices](#1-supported-devices) · [Performance](#2-performance-rtx-4060-ti-16-gb) · [Known Issues](#3-known-issues) · [Architecture](#4-architecture-overview) · [Branches](#5-branch-layout) · [Quantization](#6-quantization-precision--loss-vs-original) · [Security](#7-security--supply-chain-integrity) · [Build & CLI](#8-build-quick-start--cli-reference)
 
 </div>
 
-| `204,560 tok` Context | `89.1–111.6 tok/s` 4-Way Decode | `1,956 → 1,136 tok/s` Prefill | `KLD 0.0216 / 96.9%` Fidelity |
+| `204K–322K+ tok` Context | `95–175.8 tok/s` 4-Way Decode | `1.30×` 299K Prefill Speedup | `KLD 0.0216 / 96.9%` Fidelity |
 | :---: | :---: | :---: | :---: |
-| Full-VRAM `k4v4` pool, `0` expert spill | Adaptive `1–4` Way Joint DSpark Batching | Beats Strata `SQ-10` by `+25%` to `+67%` | Loop-Core **100% lossless** native NVFP4 |
+| Full-VRAM `k4v4` / `k4v4-g3` pool, `0` expert spill | Adaptive `1–4` Way Joint DSpark Batching (`perf/integ`, `perf/decfix`) | `cp.async`-staged global attn + LUT MoE prefill (bit-identical) | Loop-Core **100% lossless** native NVFP4 |
 
 <div align="center">
-  <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — 204,560 tok Full-VRAM Context Pool & 89.1 tok/s 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
+  <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — Full-VRAM Context Pool & 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
 </div>
 
 > [!WARNING]
@@ -36,33 +36,97 @@
 | :--- | :---: | :--- |
 | **RTX 4060 Ti 16 GB** (`sm_89`) | ✅ Verified | Physical hardware tested (`12,553 MiB` weights + drafter, `0` expert spill) |
 | **RTX 5060 Ti 16 GB** (`sm_120a`) | 🧪 Theoretical | Compiled fatbin (`89;120a`), **untested on real 5060 Ti** |
-| **Windows 10 / 11 x64** | ✅ Verified | Recent NVIDIA driver only — **no CUDA Toolkit, Python, or VC++ redist needed** |
+| **Windows 10 / 11 x64** | ✅ Verified | Recent NVIDIA driver only for portable release — **no CUDA Toolkit, Python, or VC++ redist needed** |
+| **Linux x64 (CUDA `sm_89`)** | ✅ Build/Dev | CMake C++20 + CUDA Toolkit (`CMAKE_CUDA_ARCHITECTURES=89`) |
 | **Single-File Weight** | 📦 [`nv4060ti`](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) | `ink4060-12g-tight.ik4060` (`13.735 GiB`, uncensored/abliterated, embeds tokenizer + Vision + DSpark) |
 
 ---
 
 ## 2. Performance (RTX 4060 Ti 16 GB)
 
+### 2.1 Latest Kernel & Multi-Stream Benchmarks (2026-12-05, RTX 4060 Ti)
+
+All kernel speedups below are **bit-identical** to their reference kernels (verified by FNV-1a logit/token hashes and unit test suites):
+
+| Benchmark | Branch / Harness | Before (Ref / Baseline) | After (Optimized) | Speedup / Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **Staged Global Attention Microbench** (`rows=512`, `P=75K / 131K / 299K`) | `perf/prefill` / `perf/integ` (`pf_bench`) | `23.60 / 41.20 / 93.14 ms` (`~20.1 TF`) | **`15.31 / 26.72 / 60.16 ms`** (`30.9–31.3 TF`) | **`1.54×–1.55×`**, bit-identical (`diff=0`, hash equal) |
+| **End-to-End Prefill (`75K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 75000`) | `60.35 s` (`1,242.7 tok/s`) | **`51.53 s`** (`1,455.5 tok/s`) | **`1.17×`**, bit-identical logit FNV (`integ3` verify: `60.47s → 51.72s`) |
+| **End-to-End Prefill (`299K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 299000`) | `403.20 s` (`741.6 tok/s`) | **`310.78 s`** (`962.1 tok/s`) | **`1.30×`**, bit-identical logit FNV |
+| **HTTP Server 4-Way × `~74.1K` (`296,487` prompt tok, `k4v4-g3`)** | `perf/integ` (`integ3` A/B, `0` host KV) | Prefill `245.0–245.7 s` · Decode `77.4–77.6 tok/s` (`~74.6` earlier baseline) | Prefill **`210.6–210.8 s`** · Decode **`95.2–95.3 tok/s`** | `170.2 → 137.7 ms/round`, bit-identical 4-stream SHA |
+| **Global Verify Attention Microbench** (`rows=4`, 8-visit slab, `P=75K / 299K`) | `perf/attn2` / `perf/integ` (`ink4060_test_attn_fast --bench 8`) | `2.769 / 10.677 ms` (reference) · `1.724 / 6.619 ms` (first fast rows kernel) | **`1.233 / 4.392 ms`** | **`2.25× / 2.43×`** vs reference (`1.40× / 1.51×` vs first fast kernel), bit-identical (`quick` / `--full` / `--big`: `0` mismatching words) |
+| **CLI Fused 4-Way × `74K`, Global Verify Rows Kernel** (`--multi-ctx 74000`) | `perf/attn2` / `perf/integ` (same exe, `INK4060_ATTN_FAST=0` vs default) | `85.20 tok/s` (`174.67 ms/round`; `105.0 tok/s`, `141.8 ms/round` before `perf/attn2`) | **`117.04 tok/s`** (`127.16 ms/round`) | `14.88 tok/round`, bit-identical 4-stream token hashes |
+| **CLI Fused 4-Way × `74K` (`--multi-ctx 74000`)** | `perf/decfix` p3 (`--test-dspark --multi-ctx 74000`) | `105.00 tok/s` (`decfix` p1 CLI; `~75 tok/s` pre-integ server S4) | Prefill **`204.80 s`** (`1,445.3 tok/s`) · Decode **`115.40 tok/s`** | `128.96 ms/round`, `14.88 tok/round`, bit-identical |
+| **CLI Fused 4-Way × `2K` (`--multi-ctx 2000`)** | `perf/decfix` p3 (`INK4060_DECFIX=0` vs all) | `149.13 tok/s` (`87.99 ms/round`) | **`175.83 tok/s`** (`74.62 ms/round`) | **`1.18×`** (`177.04 tok/s` local-attn-only), bit-identical |
+
+### 2.2 Baseline Comparison (Production v1.0 / `perf/300k-150tps`)
+
 Default profile on **Windows 11 WDDM**: `k4v4` AUTO-VRAM + DSpark Block-8 ON + `0 MiB`-permanent-VRAM Vision + 3-tier `VRAM ↔ 25% RAM ↔ 200 GiB SSD` cache (no fixed `--parallel` cap).
 
 | Metric | `ink4060` (`12g-tight + k4v4`) | Strata `SQ-10` (`0.1.67`) | Strata `SQ-15` (`0.1.67`) |
 | :--- | :---: | :---: | :---: |
 | **GPU Weights + Drafter** | **`12,553 MiB`** (`0` spill) | `13,322 MiB` | Spills 189 experts (`942 MB` PCIe) |
-| **Max Full-VRAM Context** | **`201,536–204,560 tok`** (auto, `0` spill) | `100K` (manual `--ctx-size`) | `16K` (OOM beyond) |
+| **Max Full-VRAM Context** | **`201,536–204,560 tok`** (`~322K` w/ `k4v4-g3`, `0` spill) | `100K` (manual `--ctx-size`) | `16K` (OOM beyond) |
 | **Prefill (`2K / 16K / 64K / 100K / 150K`)** | **`1,956 / 1,810 / 1,497 / 1,316 / 1,136`** tok/s | `1,563 / 1,378 / 970 / 790 / —` | `962` / OOM |
 | **1-Stream Decode (DSpark ON)** | `53–68` short · `46–55` (`16K–64K`) · `28.6` (`150K`) | **`79–95`** short · `56.8` (`64K`) | `39.5–42.0` tok/s |
 | **Adaptive 1–4 Way Fused Decode** | **`80–87` (2-Way) · `90–96` (3-Way) · `89–111.6 tok/s` (4-Way)** | Single-stream or non-spec batch | — |
 | **Prefix Reuse & SSD Restart** | **`99%+` reuse · `4.9s` (`64K`) / `9.2s` (`150K`)** | Unsupported (`reused=0`) | Unsupported |
 | **Vision (Screenshots / 4K)** | **`0 MiB` permanent VRAM (`~200 ms` warm)** | Permanent VRAM | Supported |
 
-> [!NOTE]
-> **What's New (Adaptive 4-Way Joint Speculative Batching + 204K Pure-VRAM Context Pool)**:
-> - **1–4 Way Adaptive Fused Speculative Decoding (`N × 4 <= 16` verify rows)**: Dynamically fuses `1`, `2`, `3`, or `4` concurrent requests into a single WDDM CUDA Graph for both `DSparkDrafter::draft_block_multi` (sharing the `340 MiB` unembed & `3 × 51 MiB` folded Markov Q8 head reads across all active streams) and `ModelRunner::verify_block_multi` (amortizing all 48 visits of dense Q6 attention & NVFP4/NF3 MoE experts across up to 16 rows), pushing aggregate decode throughput to **`89.1–111.6 tok/s`** on a single RTX 4060 Ti 16 GB.
-> - **204,560-Token Pure-VRAM Context Pool (`0` Host Offload)**: Disjoint phase-union scratch aliasing (`ModelRunner` + `DSparkDrafter`), early reclamation of `18.6 MiB` init-only drafter weights, and `Q4_0` group-32 quantization of DSpark Layer-1 Global KV (`18.0 KiB/block`) expand the zero-spill VRAM KV capacity from `152.9K` to **`201.5K–204.5K tokens` (`12,596–12,785 blocks`)**. Full measurements: [`docs/BASELINES.md`](docs/BASELINES.md).
+Full historical measurements: [`docs/BASELINES.md`](docs/BASELINES.md).
 
 ---
 
-## 3. Quantization Precision & Loss vs Original
+## 3. Known Issues
+
+- **200K Needle-in-Haystack Retrieval Failure (Pre-Integ Production Binary)**: In the 2026-12-05 stress test (`208,062`-token prompt run concurrently with 3-way short requests on the old pre-integ binary), 200K needle retrieval **failed** (`ok=false`, empty answer after 64 completion tokens, `278.3 s` wall time). The newer kernels (`perf/integ`, `perf/decfix`, etc.) have not yet been merged into production `perf/300k-150tps`, and the 200K needle test has not yet been re-run on them.
+- **Optimization Kernels Not Yet Merged to Production**: The staged global prefill attention, LUT MoE prefill, fast `k3v3` global decode/verify attention, and `decfix` local SWA tile pipeline currently live on development branches (`perf/integ`, which now includes `perf/attn2`; `perf/decfix`; `perf/prefill2`) and have not been merged into `perf/300k-150tps`.
+- **`perf/decfix` p4 In-Flight**: Follow-up `decfix` p4 experiments are queued/in-flight.
+
+---
+
+## 4. Architecture Overview
+
+### Model Target (Inkling-2-Mini, 26.4B MoE)
+Verified in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md):
+- **Recurrent Loop-Core Transformer**: `hidden_size = 2304`, `24` physical layers executed across `48` virtual visits (`L0..5` outer once, `L6..17` loop core × `3` passes with rank-64 loop controllers, `L18..23` outer once), `AttnRes` every 6 layers, and `ShortConv` (`k=4`) on attention/MLP/KV paths.
+- **Hybrid GQA Attention**: `24` query heads / `8` KV heads (3:1 GQA), `head_dim = 128`, relative bias (`d_rel = 16`, `rel_extent = 1024`), `4` global physical layers (`8` visits: `[5, 11, 17, 23]`) and `20` local SWA-1024 layers (`40` visits).
+- **Sparse MoE**: `128` routed experts per layer, `Top-8`, `intermediate_size = 1152` (loop core in lossless native NVFP4; outer layers in `NF3_G32_E4M3`).
+- **Embedded DSpark Block-8 Drafter (`mtp`)**: `3` layers (`L0/L2` SWA-1024, `L1` global KV) + rank-256 Markov RNN head, tapping visits `[5, 23, 41, 48]`.
+- **Lazy Vision Encoder**: BF16 visual weights loaded on demand (`0 MiB` permanent VRAM).
+
+### Codebase Layout
+- **`kernels/`** — Custom CUDA C++20 kernels (`sm_89;120a`, strict IEEE-754 — no `--use_fast_math`):
+  - `ink4060_kernels.cu` / `ink4060_kernels.cuh`: Core Q6/Q8/NVFP4/NF3 GEMV/GEMM, paged KV read/write, norms, ShortConv, AttnRes, and kernel dispatch headers.
+  - `ink4060_phase4_kernels.cu`: High-throughput prefill, verify, and decode kernels — `cp.async`-staged global `k3v3` prefill attention, table-decode (LUT) NVFP4/NF3 MoE prefill, shared-memory staged Q6 `m16` dense linears, bit-identical fast global `k3v3` decode/verify attention, and (on `perf/decfix`) tile-pipelined local SWA verify attention.
+  - `ink4060_dspark_kernels.cu`, `ink4060_vision_kernels.cu`, `probe_sm89.cu`: DSpark drafter kernels, Vision kernels, and SM89 hardware probe.
+- **`src/engine/`** — Execution runtime: `ModelRunner` (48-visit prefill/decode/verify, WDDM CUDA Graph capture/replay, L2 persistence pinning, fused 1–4 way `verify_block_multi`), `DSparkDrafter` (`draft_block_multi`, `speculative_step_multi`), `CudaGraphCache`, `VisionEncoder` (`vision.cpp` / `vision_cpu.cpp`), `RoundProfiler`.
+- **`src/cache/`** — 3-tier KV & prefix memory hierarchy: `DynamicKvPool` (paged `k8v4` / `k4v4` / `k4v4-g3` / `k8v4-g3` VRAM slabs + optional GPU-mapped pinned Host RAM), `PrefixCache`, `SsdCacheStore`, `cuda_backend.cu`.
+- **`src/format/` & `src/tokenizer/`** — `.ik4060` single-file loader with strict EOF/span checks (`ik4060_loader.cpp`) and pure C++20 BPE tokenizer + hardcoded chat templates (`bpe_tokenizer.cpp`).
+- **`src/server/`** — OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE server with embedded Management Web UI (`web_ui.hpp`), protocol adapters, and request logging.
+- **`tools/`** — Binaries: `ink4060_cli` (inference, profiling, KLD, needle & multi-ctx benchmarks), `ink4060_server`, and `quantize_ik4060`.
+
+---
+
+## 5. Branch Layout
+
+| Branch | Role / Contents |
+| :--- | :--- |
+| **`perf/300k-150tps`** | **Production branch** (currently deployed baseline; new kernel branches not yet merged). |
+| **`perf/integ`** | **Main integration branch** — merges `perf/prefill` + `perf/longctx` attention + warp-barrier (`__syncwarp`) fix + prefill/fast-attn launch counters + CLI A/B diagnostics (`--profile-at`, `--multi-ctx`, token hashes) + the `perf/attn2` global verify rows kernel. |
+| **`perf/decfix`** | **Decode-fix multi-stream branch** — bit-identical tile-pipelined local SWA verify attention (`INK4060_DECFIX`), `tests/test_decfix_round.cu`, and expanded `MultiProf` per-class 4-way draft/verify diagnostics (p4 in-flight). |
+| **`perf/prefill`** | `cp.async`-staged global `k3v3` prefill attention, table-decode NVFP4/NF3 MoE prefill, and `--profile-at` CLI diagnostics. |
+| **`perf/longctx`** | Bit-identical fast kernels for global `k3v3` decode and verify attention + CLI diagnostics (`--profile-at`, `[CTX-HASH]`). |
+| **`perf/attn2`** | Bit-identical global `k3v3` verify attention kernel for `2..8` rows: 4 rows per dot warp, softmax / fetch / decode in the row warps, exact per-row launch bounds (`NT=128..384`). Merged into `perf/integ`. |
+| **`perf/prefill2`** | Transposed remainder tile (`1..8` trailing rows) for table-decode NVFP4/NF3 MoE prefill (`INK4060_MOE_PF_TR`). |
+| **`perf/dense-q6-smem`** | Shared-memory staged Q6 `m16` dense linears and grouped `q/k/v/rel/gate` launch. |
+| **`perf/moe-m16-cfg`** | Per-shape UF/NT defaults for `m16` verify MoE kernels. |
+| **`perf/s3-verify`** | Scratch guards, verify-graph replay compare, and multi-only diagnostic switches. |
+| **`t2/pi-adapter`** | Step 11 / 11.1 (T2) pi-adapted LoRA weight evaluation and `moe_plan_kernel` `__syncwarp` fix. |
+
+---
+
+## 6. Quantization Precision & Loss vs Original
 
 Derived from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound) (Apache-2.0, uncensored / abliterated). Loop-critical layers (`L6..17`, executed `3×/token`) stay **100% lossless in native NVFP4**:
 
@@ -82,9 +146,9 @@ Derived from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai
 
 ---
 
-## 4. Security & Supply-Chain Integrity
+## 7. Security & Supply-Chain Integrity
 
-Designed against recent GGUF supply-chain attacks (appended trailing malware payloads & poisoned Jinja2 `chat_template` prompts targeting Coding Agents):
+Designed against GGUF supply-chain attacks (appended trailing malware payloads & poisoned Jinja2 `chat_template` prompts targeting Coding Agents):
 
 - **No `chat_template` / No Jinja2 Interpreter**: `.ik4060` stores only tensors, numeric `config.json`, and BPE vocab (`tokenizer.json`). Chat formatting is hardcoded in pure C++ ([`bpe_tokenizer.cpp`](src/tokenizer/bpe_tokenizer.cpp)) — weight files cannot inject prompt templates or shell commands.
 - **Strict Anti-Trailing-Payload Loader**: [`ik4060_loader.cpp`](src/format/ik4060_loader.cpp) audits all binary spans at load time and rejects overlapping sections, unmapped gaps (`>= 64 B`), out-of-bounds offsets, or **any trailing bytes past EOF**.
@@ -93,8 +157,9 @@ Designed against recent GGUF supply-chain attacks (appended trailing malware pay
 
 ---
 
-## 5. Quick Start
+## 8. Build, Quick Start & CLI Reference
 
+### Quick Start (Portable Windows Release)
 1. Download **`ink4060-v1.0.0-win-x64.zip`** (`~5.6 MiB`) from [Releases](https://github.com/lzsnolimit/ink4060ti/releases).
 2. Extract to an SSD folder with `≥ 30 GB` free space (e.g. `D:\ink4060\`).
 3. Double-click **`start.bat`** — auto-picks the faster mirror ([HuggingFace](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) vs `hf-mirror.com`), downloads `ink4060-12g-tight.ik4060` with resume + SHA-256 check, and opens **`http://127.0.0.1:18088/`**.
@@ -114,16 +179,41 @@ Designed against recent GGUF supply-chain attacks (appended trailing malware pay
 
 </details>
 
-<details>
-<summary><b>Build Portable Release from Source (Windows)</b></summary>
+### Build from Source (CMake + CUDA `sm_89`)
+Requires CMake ≥ 3.24, C++20 compiler (MSVC / GCC), and CUDA Toolkit (`CMAKE_CUDA_ARCHITECTURES` defaults to `89;120a`; pass `89` for RTX 4060 Ti only):
 
-```powershell
-.\scripts\build_win.ps1
-ctest --test-dir build --output-on-failure
-.\scripts\package_release_win.ps1 -Version v1.0.0
-```
+- **Windows (Visual Studio / Portable Release)**:
+  ```powershell
+  .\scripts\build_win.ps1
+  ctest --test-dir build --output-on-failure
+  .\scripts\package_release_win.ps1 -Version v1.0.0
+  ```
+- **Linux / Generic CMake (`sm_89`)**:
+  ```bash
+  cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+  cmake --build build -j
+  ctest --test-dir build --output-on-failure
+  ```
+  Key built executables: `ink4060_server`, `ink4060_cli`, `ink4060_quantize`, `ink4060_probe`, and test suites (`ink4060_test_kernels`, `ink4060_test_attn_fast`, `ink4060_test_core_cache`, `ink4060_test_cuda_cache`, `ink4060_test_tokenizer`, `ink4060_test_server_http`, `ink4060_test_e2e_mini`; plus `ink4060_test_decfix` on `perf/decfix`).
 
-</details>
+### CLI Flags (`ink4060_cli`)
+Common runtime, profiling, and A/B verification flags (see [`tools/ink4060_cli.cpp`](tools/ink4060_cli.cpp)):
+
+| Flag | Description |
+| :--- | :--- |
+| `--model <path.ik4060>` | Model file path (embedded tokenizer used unless `--tokenizer` is set). |
+| `--kv-quant <mode>` | KV cache quantization: `k8v4`, `k4v4`, `k4v4-g3`, or `k8v4-g3` (`-g3` enables 3-bit global KV). |
+| `--max-total-ctx N` / `--kv-mib M` | KV pool size (`0` = auto-VRAM). Optional `--host-kv-mib`, `--ram-cache-mib`, `--ssd-cache-dir`, `--ssd-cache-gb`. |
+| `--chunk B` | Prefill chunk size (default `512`). `--no-graph` / `--no-l2-pin` disable CUDA Graphs / L2 persistence. |
+| `--dspark` / `--test-dspark` | Enable DSpark Block-8 speculative decoding / run DSpark parity & speed gate. |
+| `--profile-at N` | Prefill `N` synthetic tokens, print `[HASH]` (wall time + FNV-1a of last prefill row raw logits), run `ModelRunner::profile_forward` for `chunk` rows and `1` decode row at position `N` (splitting local vs global KV+Attn), then decode 32 greedy tokens and print `[HASH]` + `[LAUNCH-COUNT]`. |
+| `--multi-ctx N` | Used with `--test-dspark`: runs a fixed-schedule fused 4-way benchmark where each of 4 streams is prefilled sequentially to `N` tokens (4 windows from `--ctx-file` if large enough, else phase-shifted synthetic text) with DSpark tap ingestion, then executes synchronized 4-way `speculative_step_multi` rounds until the first stream reaches `--ctx-gen` tokens or EOS, printing per-stream `[MULTI-CTX-HASH]` and `[LAUNCH-COUNT]`. |
+| `--ctx-file <path>` / `--ctx-gen N` | Text corpus and generation target length for `--multi-ctx` / `--ctx-only`. |
+| `--test-needle N` | Run needle-in-haystack + prefix/SSD cache exactness test at context length `N`. |
+| `--eval-kld-dump` / `--eval-kld-ref` | Dump or compare token log-probs (supports `--kld-corpus`, `--kld-prefix`, `--kld-tokens`, `--kld-chunk-rows R`). |
+| `--round-profile` | Enable per-round DSpark timing breakdown. |
+
+Kernel A/B environment switches: `INK4060_PREFILL_REFERENCE=1` (force reference prefill kernels), `INK4060_ATTN_FAST=0` (disable fast global `k3v3` decode/verify kernels), `INK4060_DISABLE_SM120_FP4=1` (disable SM120 FP4 path), and on feature branches: `INK4060_DECFIX=<mask>` (`perf/decfix`), `INK4060_MOE_PF_TR=<mask>` (`perf/prefill2`).
 
 ---
 
