@@ -257,6 +257,15 @@ int test_local_attention(cudaStream_t stream, bool bench) {
         if (rig.launch(c, 0, stream)) return 1;
         CUDA_CHECK(cudaStreamSynchronize(stream));
         CHECK(decfix_launches(0) == n0);
+        if (ci % 8 == 0) {
+            // master switch: the reference kernel runs with the fast path selected
+            set_decfix_override(kDecfixLocalAttn);
+            set_reference_kernels_override(1);
+            if (rig.launch(c, 1, stream)) return 1;
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            set_reference_kernels_override(-1);
+            CHECK(decfix_launches(0) == n0);
+        }
         CUDA_CHECK(cudaMemcpy(o_ref.data(), rig.d_out[0], rig.out_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
         // the reference must have written every row (guards against an empty comparison)
         const uint16_t fill = 0xA5A5u;
@@ -313,6 +322,8 @@ int test_local_attention(cudaStream_t stream, bool bench) {
         launch_attn_k8v4_local_multi(la, c.ns, rig.d_qs, 0, 8, WIN, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, 3, stream);
         la = rig.args(c, 1);     // k8v4 tokens (208 B): reference
         launch_attn_k8v4_local_multi(la, c.ns, rig.d_qs, 0, 8, WIN / 2, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, 0, stream);
+        la = rig.args(c, 1);     // odd kv_heads count (V pieces not 16 B aligned): reference
+        launch_attn_k8v4_local_multi(la, c.ns, rig.d_qs, 0, 8, WIN, 21, 7, REXT, QK_CLIP, FLOOR_POS, ALPHA, 3, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         CHECK(decfix_launches(0) == n0);
     }
@@ -434,6 +445,12 @@ int test_kv_multi(cudaStream_t stream) {
         uint64_t n0 = decfix_launches(1);
         CHECK(!launch_kv_write_paged_k8v4_multi(wa, ns, d_slab[1], nullptr, 0, gvi, NGV, KVH, QK_CLIP, 1e-6f, code, stream));
         CHECK(decfix_launches(1) == n0);
+        // master switch: no fused launch with the fast path selected
+        set_decfix_override(kDecfixKvMulti);
+        set_reference_kernels_override(1);
+        const bool forced_ran = launch_kv_write_paged_k8v4_multi(wa, ns, d_slab[1], nullptr, 0, gvi, NGV, KVH, QK_CLIP, 1e-6f, code, stream);
+        set_reference_kernels_override(-1);
+        CHECK(!forced_ran && decfix_launches(1) == n0);
         set_decfix_override(kDecfixKvMulti);
         CHECK(launch_kv_write_paged_k8v4_multi(wa, ns, d_slab[1], nullptr, 0, gvi, NGV, KVH, QK_CLIP, 1e-6f, code, stream));
         CHECK(decfix_launches(1) == n0 + 1);
@@ -585,6 +602,18 @@ int test_moe_scale_tables(cudaStream_t stream, bool bench) {
         if (fetch(h_icnt, d_icnt, stream)) return 1;
         n_items_total += h_icnt[0];
         for (int what = 0; what < 4; ++what) {
+            {
+                // master switch: no scale-table kernel with the table variant of all 4 kernels selected
+                set_decfix_override(kDecfixMoeTab);
+                set_decfix_moe_tab_mask(15);
+                set_reference_kernels_override(1);
+                const uint64_t m0 = decfix_launches(2);
+                run(what, 1, max_items);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                set_reference_kernels_override(-1);
+                CHECK(decfix_launches(2) == m0);
+            }
             for (int k = 0; k < 2; ++k) {
                 CUDA_CHECK(cudaMemset(d_o[k], 0xA5, w2_n * sizeof(__nv_bfloat16)));
                 set_decfix_override(k == 0 ? 0 : kDecfixMoeTab);

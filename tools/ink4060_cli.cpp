@@ -1290,6 +1290,7 @@ int main(int argc, char** argv) {
     bool bench_phase4 = false;
     bool profile_diag = false;
     bool ctx_only = false;
+    bool multi_mixed = false;  // --multi-mixed (with --multi-ctx): mixed deterministic schedule, see the multi-ctx block
     int multi_ctx = 0;    // --multi-ctx N (with --test-dspark): only the fused 4-way bench, each stream with N context tokens
     int profile_at = -1;  // --profile-at N: prefill N tokens, then component-profile prefill(chunk) and decode(1) there
     int test_needle_ctx = 0;
@@ -1360,6 +1361,7 @@ int main(int argc, char** argv) {
             if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 2048);
         }
         else if (a == "--ctx-file") ctx_file = next_val();
+        else if (a == "--multi-mixed") multi_mixed = true;
         else if (a == "--multi-ctx") multi_ctx = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--profile-at") profile_at = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--ctx-gen") ctx_gen = std::max(8, std::atoi(next_val().c_str()));
@@ -1612,6 +1614,22 @@ int main(int argc, char** argv) {
                     4.0 * multi_ctx / pre_s, static_cast<int>(src.size()) >= multi_ctx ? "file" : "synthetic");
         const int gen_target = std::max(16, ctx_gen);
         int rounds = 0, emitted = 0;
+        // --multi-mixed: a deterministic schedule with the other round shapes of the server. Stream s stops after
+        // gen_target * (s + 1) / 4 tokens, so the rounds go from 4 to 3 to 2 active streams and end with single-stream
+        // steps. Each stream passes its token history, so INK4060_ADAPT_ROWS=1 gives 2..4 verify rows per stream
+        // from its own acceptance. The schedule depends on the emitted tokens only, not on timing.
+        std::vector<int32_t> hist[4];
+        int tgt[4];
+        int width_rounds[5] = {0, 0, 0, 0, 0};
+        int rows_hist[5] = {0, 0, 0, 0, 0};       // fused rounds: streams with 1..4 verify rows
+        int mixed_row_rounds = 0;                 // fused rounds in which the streams had different row counts
+        for (int s = 0; s < 4; ++s) {
+            tgt[s] = multi_mixed ? std::max(8, gen_target * (s + 1) / 4) : gen_target;
+            if (multi_mixed) {
+                hist[s] = pids[s];
+                hist[s].push_back(anchors[s]);
+            }
+        }
         RoundProfiler mc_rprof;
         if (round_profile) {
             runner.set_round_profiler(&mc_rprof);
@@ -1619,35 +1637,58 @@ int main(int argc, char** argv) {
         }
         const auto td0 = std::chrono::steady_clock::now();
         while (true) {
-            bool all_active = true;
-            for (int s = 0; s < 4; ++s) all_active = all_active && static_cast<int>(gens[s].size()) < gen_target && anchors[s] != cfg.eos_token_id;
-            if (!all_active) break;   // stop when the first stream is done: every round stays 4-way
+            int act[4], n_act = 0;
+            for (int s = 0; s < 4; ++s) {
+                if (static_cast<int>(gens[s].size()) < tgt[s] && anchors[s] != cfg.eos_token_id) act[n_act++] = s;
+            }
+            // default schedule: stop when the first stream is done, so every round stays 4-way
+            if (n_act == 0 || (!multi_mixed && n_act < 4)) break;
             std::vector<int32_t> ems[4];
             DSparkDrafter::SpeculativeStreamItem items[4]{};
-            for (int s = 0; s < 4; ++s) {
-                items[s].seq = &seqs[s];
-                items[s].dseq = &dseqs[s];
-                items[s].anchor = anchors[s];
-                items[s].sp = greedy;
-                items[s].out_emitted = &ems[s];
-                items[s].stats = &sts[s];
+            for (int k = 0; k < n_act; ++k) {
+                const int s = act[k];
+                items[k].seq = &seqs[s];
+                items[k].dseq = &dseqs[s];
+                items[k].anchor = anchors[s];
+                items[k].sp = greedy;
+                items[k].out_emitted = &ems[k];
+                items[k].stats = &sts[s];
+                if (multi_mixed) items[k].history = &hist[s];
             }
-            if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
-                std::fprintf(stderr, "speculative_step_multi(4) failed: %s\n", err.c_str());
+            if (!drafter->speculative_step_multi(runner, items, n_act, &err)) {
+                std::fprintf(stderr, "speculative_step_multi(%d) failed: %s\n", n_act, err.c_str());
                 return 1;
             }
             ++rounds;
-            for (int s = 0; s < 4; ++s) {
-                for (int32_t t : ems[s]) {
+            ++width_rounds[n_act];
+            if (n_act >= 2) {
+                bool differ = false;
+                for (int k = 0; k < n_act; ++k) {
+                    const int r = std::clamp(dseqs[act[k]].multi_ns, 1, 3) + 1;
+                    ++rows_hist[r];
+                    differ = differ || dseqs[act[k]].multi_ns != dseqs[act[0]].multi_ns;
+                }
+                if (differ) ++mixed_row_rounds;
+            }
+            for (int k = 0; k < n_act; ++k) {
+                const int s = act[k];
+                for (int32_t t : ems[k]) {
                     anchors[s] = t;
                     gens[s].push_back(t);
+                    if (multi_mixed) hist[s].push_back(t);
                     ++emitted;
                     if (t == cfg.eos_token_id) break;
                 }
             }
         }
+        if (multi_mixed) {
+            std::printf("  [MULTI-MIXED] rounds by active streams: 4-way=%d 3-way=%d 2-way=%d 1-way=%d | fused stream-rounds by verify rows: "
+                        "2 rows=%d 3 rows=%d 4 rows=%d | fused rounds with different row counts=%d | targets=%d,%d,%d,%d\n",
+                        width_rounds[4], width_rounds[3], width_rounds[2], width_rounds[1], rows_hist[2], rows_hist[3], rows_hist[4],
+                        mixed_row_rounds, tgt[0], tgt[1], tgt[2], tgt[3]);
+        }
         const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-        std::printf("  fused 4-way decode: %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate\n", emitted,
+        std::printf("  fused decode: %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate\n", emitted,
                     rounds, rounds ? dec_ms / rounds : 0.0, rounds ? static_cast<double>(emitted) / rounds : 0.0,
                     dec_ms > 0.0 ? emitted * 1000.0 / dec_ms : 0.0);
         if (round_profile) {
@@ -1668,7 +1709,7 @@ int main(int argc, char** argv) {
         print_mc_hashes("MULTI-CTX-HASH");
         std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
         std::fflush(stdout);
-        if (round_profile) {
+        if (round_profile && !multi_mixed) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
             // as in the graph rounds, so the token stream continues without change (hash line below).
             runner.set_multi_prof(true);

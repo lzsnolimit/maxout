@@ -1903,6 +1903,17 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                 CUDA_CHECK(cudaMalloc(&d_new, on * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemset(d_ref, 0x5a, on * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+                if (idx % 4 == 0) {
+                    // master switch: the reference kernel runs with the default (staged) selection
+                    set_reference_kernels_override(1);
+                    const uint64_t m0 = prefill_staged_attn_launches();
+                    launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
+                                             d_new, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
+                                             0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
+                    const uint64_t m1 = prefill_staged_attn_launches();
+                    set_reference_kernels_override(-1);
+                    CHECK(m1 == m0);
+                }
                 const bool prev_sel = set_prefill_reference_kernels(true);
                 const uint64_t n0 = prefill_staged_attn_launches();
                 launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
@@ -2043,6 +2054,28 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
             }
         }
         for (int nf3 = 0; nf3 < 2; ++nf3) {
+            {
+                // master switch: no table-decode and no transposed kernel, also with the transposed mask set
+                const int tr_before = set_moe_prefill_transposed(3);
+                set_reference_kernels_override(1);
+                const uint64_t lut0 = prefill_lut_moe_launches(), tr0 = prefill_tr_moe_launches();
+                if (nf3) {
+                    launch_moe_nf3_w13_swiglu_prefill(d_x, d_items, d_cnt, d_members, d_l13, d_h13, d_n13, d_outer,
+                                                      d_act[1], max_items, KTOP, M, C, 6.0f, 9.0f, stream);
+                    launch_moe_nf3_w2_prefill(d_act[1], d_items, d_cnt, d_members, d_l2, d_h2, d_n2, d_outer,
+                                              d_w2[1], max_items, C, M, stream);
+                } else {
+                    launch_moe_nvfp4_w13_swiglu_prefill(d_x, d_items, d_cnt, d_members, d_c13, d_s13, d_amax, d_den,
+                                                        d_act[1], max_items, KTOP, M, C, 6.0f, 9.0f, stream);
+                    launch_moe_nvfp4_w2_prefill(d_act[1], d_items, d_cnt, d_members, d_c2, d_s2, d_amax, d_den,
+                                                d_w2[1], max_items, C, M, stream);
+                }
+                const uint64_t lut1 = prefill_lut_moe_launches(), tr1 = prefill_tr_moe_launches();
+                set_reference_kernels_override(-1);
+                set_moe_prefill_transposed(tr_before);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CHECK(lut1 == lut0 && tr1 == tr0);
+            }
             for (int v = 0; v < 3; ++v) {
                 CUDA_CHECK(cudaMemset(d_act[v], 0xa5 + 0x11 * v, act_n * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemset(d_w2[v], 0xa5 + 0x11 * v, w2_n * sizeof(__nv_bfloat16)));

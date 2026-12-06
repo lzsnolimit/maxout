@@ -377,6 +377,11 @@ void launch_attn_k8v4_prefill(
 // Global k3v3 attention (decode, and verify with 1..8 rows): -1 = INK4060_ATTN_FAST environment
 // (default on), 0 = reference kernels, 1 = fast kernels (bit-identical). For tests and A/B runs.
 void set_attn_global_fast_override(int mode);
+// Master switch: true when INK4060_REFERENCE_KERNELS=1 (or the override) forces the reference kernel of every
+// path that has a kernel switch (global attention, prefill, transposed MoE tile, decode-round fast paths). It wins
+// over the individual switches and their overrides. Override: -1 = environment, 0 = not forced, 1 = forced.
+void set_reference_kernels_override(int mode);
+bool reference_kernels_forced();
 // Number of launches that used a fast kernel (tests check that a comparison is not reference against reference).
 uint64_t attn_global_fast_launches();
 

@@ -6656,6 +6656,17 @@ void launch_swa_commit_chunk_k8v4(
 // every launch outside the verified configuration (see attn_fast_ok).
 static std::atomic<int> g_attn_fast_override{-1};
 static std::atomic<uint64_t> g_attn_fast_launches{0};
+// Master switch: INK4060_REFERENCE_KERNELS=1 forces the reference kernel of every path that has one of the
+// switches INK4060_ATTN_FAST, INK4060_PREFILL_REFERENCE, INK4060_MOE_PF_TR, INK4060_DECFIX (with
+// INK4060_MOE_M16_TAB). It wins over the individual switches and over their run-time overrides.
+// set_reference_kernels_override: -1 = environment, 0 = not forced, 1 = forced (tests).
+static std::atomic<int> g_reference_kernels_override{-1};
+void set_reference_kernels_override(int mode) { g_reference_kernels_override.store(mode); }
+bool reference_kernels_forced() {
+    static const bool env_on = [] { const char* e = std::getenv("INK4060_REFERENCE_KERNELS"); return e && std::atoi(e) != 0; }();
+    const int ov = g_reference_kernels_override.load(std::memory_order_relaxed);
+    return ov < 0 ? env_on : ov != 0;
+}
 void set_attn_global_fast_override(int mode) { g_attn_fast_override.store(mode); }
 uint64_t attn_global_fast_launches() { return g_attn_fast_launches.load(); }
 // The fast kernels are verified bit for bit on compute capability 8.9 only, so they are used only there.
@@ -6672,7 +6683,7 @@ static bool attn_fast_ok(int heads, int kv_heads, int kv_code, const uint8_t* sl
     static const bool env_on = [] { const char* e = std::getenv("INK4060_ATTN_FAST"); return !(e && e[0] == '0'); }();
     const int ov = g_attn_fast_override.load();
     // k3v3 global code, 3 q heads per KV head, 16 B aligned key pieces (cp.async), VRAM-only slab
-    return (ov < 0 ? env_on : ov != 0) && (kv_code & 2) && heads == kv_heads * 3 && (kv_heads & 1) == 0 &&
+    return !reference_kernels_forced() && (ov < 0 ? env_on : ov != 0) && (kv_code & 2) && heads == kv_heads * 3 && (kv_heads & 1) == 0 &&
            host_slab == nullptr && (reinterpret_cast<uintptr_t>(slab) & 15u) == 0 && attn_fast_arch_ok();
 }
 
@@ -6813,6 +6824,7 @@ static int decfix_env_int(const char* name, int def) {
     return (e && e[0]) ? std::atoi(e) : def;
 }
 bool decfix_on(int bit) {
+    if (reference_kernels_forced()) return false;
     static const int env_mask = decfix_env_int("INK4060_DECFIX", (1 << kDecfixNumBits) - 1);
     const int ov = g_decfix_override.load(std::memory_order_relaxed);
     return (((ov < 0) ? env_mask : ov) & bit) != 0;
@@ -7530,8 +7542,9 @@ static bool launch_attn_local_k4v4_verify_fast(
     const AttnLocalMultiArgs& a, int num_streams, int max_rows, const __nv_bfloat16* q_scale,
     int visit_sub_idx, int window, int heads, int kv_heads, int rel_extent, float qk_clip, int kv_code,
     cudaStream_t stream) {
-    if (!decfix_on(kDecfixLocalAttn) || !(kv_code & 1) || heads != kv_heads * 3 || max_rows > 8 || window <= 0 ||
-        !attn_fast_arch_ok()) {
+    // an odd kv_heads count gives V pieces that are not 16 B aligned (cp.async copies 16 B pieces)
+    if (!decfix_on(kDecfixLocalAttn) || !(kv_code & 1) || heads != kv_heads * 3 || (kv_heads & 1) != 0 || max_rows > 8 ||
+        window <= 0 || !attn_fast_arch_ok()) {
         return false;
     }
     for (int s = 0; s < num_streams; ++s) {
@@ -7594,6 +7607,7 @@ void launch_attn_k8v4_local_multi(
 static std::atomic<int> g_prefill_reference{-1};
 
 static bool prefill_reference_kernels() {
+    if (reference_kernels_forced()) return true;
     int v = g_prefill_reference.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("INK4060_PREFILL_REFERENCE");
@@ -7619,12 +7633,14 @@ static std::atomic<uint64_t> g_prefill_tr_moe_launches{0};
 uint64_t prefill_tr_moe_launches() { return g_prefill_tr_moe_launches.load(); }
 
 // Transposed remainder tile in the MoE prefill kernels (template parameter TR): a mask, bit 0 = NF3 launchers,
-// bit 1 = NVFP4 launchers. Same output bits for each mask. Default: MOE_PREFILL_TR_DEFAULT, or the value of
-// INK4060_MOE_PF_TR when set.
-static constexpr int MOE_PREFILL_TR_DEFAULT = 1;
+// bit 1 = NVFP4 launchers. Same output bits for each mask in the tests. Default: MOE_PREFILL_TR_DEFAULT (off: the
+// bit identity of the transposed tile needs the mma result to be the same when A and B are swapped, which PTX does
+// not specify; the gain is about 0.3% of a prefill chunk), or the value of INK4060_MOE_PF_TR when set.
+static constexpr int MOE_PREFILL_TR_DEFAULT = 0;
 static std::atomic<int> g_moe_prefill_tr{-1};
 
 static int moe_prefill_transposed_mask() {
+    if (reference_kernels_forced()) return 0;
     int v = g_moe_prefill_tr.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("INK4060_MOE_PF_TR");
