@@ -3,7 +3,7 @@
 
   python3 tests/test_perf_gate.py
 """
-import http.server, io, json, pathlib, os, subprocess, sys, tempfile, threading, unittest
+import http.server, io, json, pathlib, os, shutil, subprocess, sys, tempfile, threading, unittest
 from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
@@ -213,7 +213,8 @@ class GateTest(unittest.TestCase):
 
     def test_deploy_hook(self):
         import perf_gate_hook
-        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        repo = os.path.join(self.tmp, "repo")                               # a copy: the repository baseline is not touched
+        shutil.copytree(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"), os.path.join(repo, "scripts"))
         post = ("#!/bin/bash\nU=%s\nO=%s\nbad=(); review=()\nmkdir -p $O\n# 4. server log since the bench start\n"
                 "for r in \"${review[@]}\"; do echo \"POSTCHECK REVIEW: FAIL $r\"; done\n"
                 "if [ ${#bad[@]} -eq 0 ]; then echo \"POSTCHECK: OK\"; else echo \"POSTCHECK: ROLLBACK NEEDED (${bad[*]})\"; fi\n"
@@ -227,24 +228,16 @@ class GateTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 perf_gate_hook.add_gate(bad_text)
         base = os.path.join(repo, "scripts", "perf_gate_baseline.json")
-        keep = pathlib.Path(base).read_text() if os.path.exists(base) else None
 
         def run():
             p = subprocess.run(["bash", sh], capture_output=True, text=True, env=dict(os.environ, PERF_GATE_SCENARIOS="short1"))
             return p.stdout
-        try:
-            pathlib.Path(base).write_text(json.dumps(self.BASE))
-            txt = run(); self.assertIn("PERF GATE: PASS", txt); self.assertTrue(txt.rstrip().endswith("POSTCHECK: OK"), txt)
-            self.fk.chunk = 512
-            txt = run(); self.assertRegex(txt, "POSTCHECK: ROLLBACK NEEDED \\(perf gate FAIL: 1 checks")
-            os.remove(base)
-            txt = run(); self.assertIn("POSTCHECK REVIEW: FAIL perf gate did not run (rc 2", txt); self.assertIn("POSTCHECK: OK", txt)
-        finally:
-            if keep is None:
-                if os.path.exists(base):
-                    os.remove(base)
-            else:
-                pathlib.Path(base).write_text(keep)
+        pathlib.Path(base).write_text(json.dumps(self.BASE))
+        txt = run(); self.assertIn("PERF GATE: PASS", txt); self.assertTrue(txt.rstrip().endswith("POSTCHECK: OK"), txt)
+        self.fk.chunk = 512
+        txt = run(); self.assertRegex(txt, "POSTCHECK: ROLLBACK NEEDED \\(perf gate FAIL: 1 checks")
+        os.remove(base)
+        txt = run(); self.assertIn("POSTCHECK REVIEW: FAIL perf gate did not run (rc 2", txt); self.assertIn("POSTCHECK: OK", txt)
 
     def test_out_file_error_keeps_the_verdict(self):
         bp = os.path.join(self.tmp, "base.json"); pathlib.Path(bp).write_text(json.dumps(self.BASE))
@@ -271,6 +264,9 @@ class GateTest(unittest.TestCase):
         return pathlib.Path(p).read_text() if os.path.exists(p) else ""
 
     def test_watch(self):
+        self.fk.host_blocks = 2
+        self.assertIn("HOST_KV_BLOCKS 2", self.watch_fresh3())   # first call of a watch: the level is logged
+        self.fk.host_blocks = 0
         self.assertEqual(self.watch(), "")                       # first call: state only
         self.assertIn("START", self.watch_fresh("--heartbeat"))
         self.fk.sched["multi_decode_tokens_fused"] += 1000; self.fk.sched["iterations"] += 5
@@ -285,8 +281,9 @@ class GateTest(unittest.TestCase):
                   "MORE_STREAMS_THAN_FUSED_WIDTH +2", "FAILED_REQUESTS +1", "JOBS_WITHOUT_FUSED_ROUNDS +1", "HOST_KV_BLOCKS 4"):
             self.assertIn(s, log)
         self.assertEqual(self.watch().count("HOST_KV_BLOCKS"), 1)   # a level: one line per change
-        self.fk.sched["iterations"] = 0; self.fk.host_blocks = 0
-        self.assertIn("RESTART", self.watch())
+        self.fk.sched["iterations"] = 0; self.fk.host_blocks = 6            # restart with another host tier
+        log = self.watch(); self.assertIn("RESTART", log); self.assertIn("HOST_KV_BLOCKS 6", log)
+        self.fk.host_blocks = 0
         pathlib.Path(self.tmp, "w", "state.json").write_text("{bad")          # damaged state: start again
         self.assertEqual(fused_watch.main(["--url", self.url, "--dir", os.path.join(self.tmp, "w")]), 0)
         self.fk.sched["rr_reason_blocks"] += 1
@@ -300,6 +297,11 @@ class GateTest(unittest.TestCase):
         self.assertEqual(len(self.watch()), len(log))            # one line per outage
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.fk))
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def watch_fresh3(self):
+        d = os.path.join(self.tmp, "w3")
+        fused_watch.main(["--url", self.url, "--dir", d])
+        return pathlib.Path(d, "watch.log").read_text()
 
     def watch_fresh(self, *extra):
         d = os.path.join(self.tmp, "w2")

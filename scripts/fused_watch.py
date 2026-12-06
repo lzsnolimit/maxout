@@ -72,6 +72,10 @@ def main(argv=None):
         pass
     prev = rj(state_p)
     wj(state_p, dict(cur, t=stamp))
+    # A level, not a delta: one line when the value is first seen or changes (a change needs a server restart, so
+    # this check comes before the START / RESTART returns).
+    if cur.get("kv_host_blocks") and cur["kv_host_blocks"] != (prev or {}).get("kv_host_blocks"):
+        log("HOST_KV_BLOCKS %s (a host-mapped KV tier is configured: the fast global attention kernels are off)" % cur["kv_host_blocks"])
     if prev is None or prev.get("unreachable"):
         if args.heartbeat:
             log("START counters=%s" % json.dumps(cur, sort_keys=True))
@@ -96,8 +100,6 @@ def main(argv=None):
         v = d(k)
         if v:
             finds.append("%s +%d" % (name, v))
-    if cur.get("kv_host_blocks") and cur["kv_host_blocks"] != prev.get("kv_host_blocks"):   # a level: one line per change
-        finds.append("HOST_KV_BLOCKS %s (a host-mapped KV tier is configured: the fast global attention kernels are off)" % cur["kv_host_blocks"])
     if os.path.exists(log_p) and os.path.getsize(log_p) > args.max_log_kb * 1024:   # keep one old file
         os.replace(log_p, log_p + ".1")
     for f in finds:
