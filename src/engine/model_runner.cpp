@@ -2522,6 +2522,41 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         hrows(v, 10, d_q_raw_, static_cast<size_t>(Q) * 2);
         hrows(v, 11, d_k_raw_, static_cast<size_t>(KV) * 2);
 
+#if defined(INK4060_BACKEND_METAL)
+        bool fused_multi_sconv_kv = fuse_kv && !save_rewind && !use_verify_meta && !d_hash_ &&
+                                    (num_streams >= 2 && num_streams <= kMaxPlainMultiStreams);
+        for (int s = 0; s < num_streams && fused_multi_sconv_kv; ++s) {
+            if (counts[s] != 1) fused_multi_sconv_kv = false;
+        }
+        if (fused_multi_sconv_kv) {
+            ops::SconvKvWriteMultiArgs skw{};
+            for (int s = 0; s < num_streams; ++s) {
+                const size_t roff = static_cast<size_t>(row_offs[s]);
+                float* v_conv = conv_base_s[s] + static_cast<size_t>(v) * conv_stride;
+                skw.k_raw[s] = d_k_raw_ + roff * KV;
+                skw.v_raw[s] = d_v_raw_ + roff * KV;
+                skw.k_state[s] = v_conv + 6 * C;
+                skw.v_state[s] = v_conv + 6 * C + 3 * KV;
+                skw.k_dyn[s] = vs.is_global ? (d_k_dyn_ + roff * KVH * 4) : nullptr;
+                skw.v_dyn[s] = vs.is_global ? (d_v_dyn_ + roff * KVH * 4) : nullptr;
+                skw.swa_ring[s] = vs.is_global ? nullptr : swa_rings_s[s];
+                skw.block_table[s] = vs.is_global ? d_block_table_multi_[s] : nullptr;
+                skw.meta[s] = nullptr;
+                skw.pos0[s] = pos0s[s];
+            }
+            ops::launch_sconv_kv_write_multi_decode1(
+                skw, num_streams,
+                reinterpret_cast<const bf16_t*>(lw.k_sconv_w->ptr),
+                reinterpret_cast<const bf16_t*>(lw.v_sconv_w->ptr),
+                vs.is_global ? global_kv_slab : nullptr,
+                vs.is_global ? 1 : 0,
+                vs.is_global ? vs.global_visit_idx : vs.local_visit_idx,
+                cfg_.num_global_visits, WIN, KVH, cfg_.qk_l2_clip_threshold, EPS,
+                stream, vs.is_global ? host_kv_slab : nullptr, vs.is_global ? vram_blocks : 0, kv_is_k4v4);
+        } else
+#else
+        constexpr bool fused_multi_sconv_kv = false;
+#endif
         if (fuse_kv) {
             // K and V ShortConv (+ optional raw-input save) of all streams in one launch; same math as the loop below.
             SconvMultiArgs ka{}, va{};
@@ -2589,7 +2624,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         const auto* rel_scale = reinterpret_cast<const bf16_t*>(lw.rel_l2_clip_scale->ptr);
         const auto* rel_proj = reinterpret_cast<const bf16_t*>(lw.rel_logits_proj->ptr);
 
-        if (!vs.is_global) {
+        if (!vs.is_global && !fused_multi_sconv_kv) {
             launch_kv_write_linear_k8v4_prefill(d_k_conv_, d_v_conv_, d_swa_chunk_kv_, rows, KVH,
                                                 cfg_.qk_l2_clip_threshold, EPS, stream, kv_is_k4v4);
         }
@@ -2619,7 +2654,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 la.sink[s] = d_sink_buf_ + roff * H;
                 la.gate[s] = d_gate_buf_ + roff * Q;
                 la.ring[s] = swa_rings_s[s];
-                la.chunk[s] = d_swa_chunk_kv_ + roff * swa_tok_bytes;
+                la.chunk[s] = fused_multi_sconv_kv ? nullptr : (d_swa_chunk_kv_ + roff * swa_tok_bytes);
                 la.out[s] = d_attn_out_ + roff * Q;
                 la.meta[s] = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
                 la.pos0[s] = pos0s[s];
@@ -2647,16 +2682,18 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         if (vs.is_global) {
             // Split global KV write and global attention into separate loops so Metal concurrent encoding
             // overlaps all 4..8 streams' global attention + split-K merges across all 20 GPU cores!
-            for (int s = 0; s < num_streams; ++s) {
-                const int ns = counts[s];
-                const int pos0_s = pos0s[s];
-                const size_t roff = static_cast<size_t>(row_offs[s]);
-                const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
-                launch_kv_write_paged_k8v4_prefill(d_k_conv_ + roff * KV, d_v_conv_ + roff * KV,
-                                                   global_kv_slab, d_block_table_multi_[s],
-                                                   pos0_s, ns, vs.global_visit_idx, cfg_.num_global_visits,
-                                                   KVH, cfg_.qk_l2_clip_threshold, EPS, stream,
-                                                   host_kv_slab, vram_blocks, kv_is_k4v4, v_meta_s);
+            if (!fused_multi_sconv_kv) {
+                for (int s = 0; s < num_streams; ++s) {
+                    const int ns = counts[s];
+                    const int pos0_s = pos0s[s];
+                    const size_t roff = static_cast<size_t>(row_offs[s]);
+                    const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
+                    launch_kv_write_paged_k8v4_prefill(d_k_conv_ + roff * KV, d_v_conv_ + roff * KV,
+                                                       global_kv_slab, d_block_table_multi_[s],
+                                                       pos0_s, ns, vs.global_visit_idx, cfg_.num_global_visits,
+                                                       KVH, cfg_.qk_l2_clip_threshold, EPS, stream,
+                                                       host_kv_slab, vram_blocks, kv_is_k4v4, v_meta_s);
+                }
             }
 #if defined(INK4060_BACKEND_METAL)
             bool all_global_rows_1 = (num_streams >= 1 && num_streams <= kMaxPlainMultiStreams);
@@ -2724,7 +2761,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 const int pos0_s = pos0s[s];
                 const size_t roff = static_cast<size_t>(row_offs[s]);
                 const DecodeStepMeta* v_meta_s = use_verify_meta ? d_step_meta_multi_[s] : nullptr;
-                uint8_t* swa_chunk_s = d_swa_chunk_kv_ + roff * swa_tok_bytes;
+                uint8_t* swa_chunk_s = fused_multi_sconv_kv ? nullptr : (d_swa_chunk_kv_ + roff * swa_tok_bytes);
                 if (!local_attn_fused)
                 launch_attn_k8v4_prefill(d_q_raw_ + roff * Q, q_scale,
                                          d_rel_tab_ + roff * H * REXT,
@@ -2736,8 +2773,10 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                          H, KVH, REXT, cfg_.qk_l2_clip_threshold,
                                          cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
                                          nullptr, 0, kv_is_k4v4, v_meta_s);
-                launch_swa_commit_chunk_k8v4(swa_chunk_s, swa_rings_s[s], pos0_s, ns,
-                                             vs.local_visit_idx, WIN, KVH, stream, kv_is_k4v4, v_meta_s);
+                if (!fused_multi_sconv_kv) {
+                    launch_swa_commit_chunk_k8v4(swa_chunk_s, swa_rings_s[s], pos0_s, ns,
+                                                 vs.local_visit_idx, WIN, KVH, stream, kv_is_k4v4, v_meta_s);
+                }
             }
         }
 

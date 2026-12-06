@@ -1141,6 +1141,39 @@ void launch_sconv_kv_write_decode1(
     int32_t vram_blocks = 0,
     int kv_is_k4v4 = 0);
 
+// 8b. Pass 15: Multi-Stream Fused K+V ShortConv + KV-Write (1..8 streams in ONE dispatch!)
+//     Collapses 6..10 launches/visit (sconv_multi + linear_kv_write + 4..8 kv_write/swa_commit) into 1!
+struct SconvKvWriteMultiArgs {
+    const bf16_t* k_raw[kMaxMultiStreams] = {};
+    const bf16_t* v_raw[kMaxMultiStreams] = {};
+    float* k_state[kMaxMultiStreams] = {};
+    float* v_state[kMaxMultiStreams] = {};
+    const float* k_dyn[kMaxMultiStreams] = {};
+    const float* v_dyn[kMaxMultiStreams] = {};
+    uint8_t* swa_ring[kMaxMultiStreams] = {};       // used when is_global == 0
+    const int32_t* block_table[kMaxMultiStreams] = {};  // used when is_global != 0
+    const DecodeStepMeta* meta[kMaxMultiStreams] = {};
+    int pos0[kMaxMultiStreams] = {};
+};
+
+void launch_sconv_kv_write_multi_decode1(
+    const SconvKvWriteMultiArgs& a,
+    int num_streams,
+    const bf16_t* k_w,
+    const bf16_t* v_w,
+    uint8_t* global_kv_slab,
+    int is_global,
+    int visit_idx,
+    int num_global_visits,
+    int window,
+    int kv_heads,
+    float qk_clip,
+    float eps,
+    DeviceStreamHandle stream,
+    uint8_t* host_kv_slab = nullptr,
+    int32_t vram_blocks = 0,
+    int kv_is_k4v4 = 0);
+
 // 9. Pass 14D: GPU Direct Embed Gather from storageModeShared HostEmbed (zero CPU memcpy + H2D!)
 // Pass either d_token_ids != nullptr (device int32_t[rows]) OR d_token_ids == nullptr with single_token_id (rows == 1).
 void launch_embed_gather_bf16(

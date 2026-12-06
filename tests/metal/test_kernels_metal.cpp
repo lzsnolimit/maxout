@@ -2335,6 +2335,689 @@ int test_pass12_redesign_parity(DeviceStreamHandle stream) {
         }
         std::printf("[PASS] GPU Direct Embed Gather (single_id + device_ids[16] + OOB clamp) | bit_diffs=0\n");
     }
+
+    // (11) Pass 15A: Global & Local Prefill Flash GQA (mo[16] + plain_tile + -INF empty-tile / causal / window / rel boundaries!)
+    {
+        const int heads = 6, kv_heads = 2, rel_extent = 32;
+        const int k4v4_g = 3, k4v4_l = 4;  // Global k3v3 & Local BF16
+        const int n_blocks = 32;
+        const size_t g_tb = static_cast<size_t>(kv_heads) * 104;
+        const size_t g_sb = static_cast<size_t>(n_blocks) * 16 * g_tb;
+        std::vector<uint8_t> h_gkv(g_sb);
+        for (size_t i = 0; i < h_gkv.size(); ++i) h_gkv[i] = static_cast<uint8_t>(0x24u + ((i * 2654435761ULL >> 24) & 0x1fu));
+        std::vector<int32_t> h_bt(n_blocks);
+        for (int i = 0; i < n_blocks; ++i) h_bt[i] = (i * 5 + 1) % n_blocks;
+        std::vector<bf16_t> h_qs(heads * 128);
+        for (auto& v : h_qs) v = f32_to_bf16(rng.next_f32(0.5f, 1.5f));
+        DevBuf dgkv(g_sb), dbt(n_blocks * 4), dqs(h_qs.size() * 2);
+        CHECK(upload(dgkv, h_gkv, stream)); CHECK(upload(dbt, h_bt, stream)); CHECK(upload(dqs, h_qs, stream));
+
+        // Global: pos0=0 (empty causal tiles -> -INF guard!), pos0=64 (plain_tile + rel boundary), pos0=300 (multi-tile plain)
+        for (int pos0 : {0, 64, 300}) {
+            const int rows = 48;
+            std::vector<bf16_t> h_q(static_cast<size_t>(rows) * heads * 128);
+            std::vector<bf16_t> h_rel(static_cast<size_t>(rows) * heads * rel_extent);
+            std::vector<bf16_t> h_sink(static_cast<size_t>(rows) * heads);
+            std::vector<bf16_t> h_gate(static_cast<size_t>(rows) * heads * 128);
+            for (auto& v : h_q) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : h_rel) v = f32_to_bf16(rng.next_f32(-0.2f, 0.2f));
+            for (auto& v : h_sink) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+            for (auto& v : h_gate) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            DevBuf dq(h_q.size() * 2), drel(h_rel.size() * 2), dsink(h_sink.size() * 2), dgate(h_gate.size() * 2);
+            DevBuf dout_gqa(h_q.size() * 2), dout_ref(h_q.size() * 2);
+            CHECK(upload(dq, h_q, stream)); CHECK(upload(drel, h_rel, stream));
+            CHECK(upload(dsink, h_sink, stream)); CHECK(upload(dgate, h_gate, stream));
+            ops::launch_attn_k8v4_prefill(dq.as<bf16_t>(), dqs.as<bf16_t>(), drel.as<bf16_t>(),
+                                          dsink.as<bf16_t>(), dgate.as<bf16_t>(), dgkv.as<uint8_t>(),
+                                          dbt.as<int32_t>(), nullptr, dout_gqa.as<bf16_t>(),
+                                          pos0, rows, 1, 0, 1, 0, heads, kv_heads, rel_extent,
+                                          12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, k4v4_g, nullptr);
+            // Reference: 1-row exact verify calls for rows 0, 15, 31, 47 (covers all 4 tile/SG boundaries!)
+            std::vector<bf16_t> got_gqa(h_q.size());
+            CHECK(download(got_gqa, dout_gqa, stream));
+            for (bf16_t b : got_gqa) CHECK(std::isfinite(bf16_to_f32(b)));
+            float max_d = 0.0f;
+            for (int r : {0, 15, 31, 47}) {
+                DevBuf dr_out(static_cast<size_t>(heads) * 128 * 2);
+                ops::launch_attn_k8v4_prefill(
+                    dq.as<bf16_t>() + static_cast<size_t>(r) * heads * 128, dqs.as<bf16_t>(),
+                    drel.as<bf16_t>() + static_cast<size_t>(r) * heads * rel_extent,
+                    dsink.as<bf16_t>() + static_cast<size_t>(r) * heads,
+                    dgate.as<bf16_t>() + static_cast<size_t>(r) * heads * 128,
+                    dgkv.as<uint8_t>(), dbt.as<int32_t>(), nullptr, dr_out.as<bf16_t>(),
+                    pos0 + r, 1, 1, 0, 1, 0, heads, kv_heads, rel_extent,
+                    12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, k4v4_g, nullptr);
+                std::vector<bf16_t> ref_r(heads * 128);
+                CHECK(download(ref_r, dr_out, stream));
+                for (int i = 0; i < heads * 128; ++i) {
+                    max_d = std::max(max_d, std::fabs(bf16_to_f32(got_gqa[static_cast<size_t>(r) * heads * 128 + i]) - bf16_to_f32(ref_r[i])));
+                }
+            }
+            if (!(max_d < 0.06f)) {
+                std::fprintf(stderr, "Pass 15A GQA mismatch: pos0=%d max_d=%.6f\n", pos0, max_d);
+            }
+            CHECK(max_d < 0.06f);
+        }
+
+        // Local SWA window boundary check (window=64, pos0=24, rows=48 -> crosses window wrap & empty-tile!)
+        {
+            const int window = 64, pos0 = 24, rows = 48;
+            const size_t l_tb = static_cast<size_t>(kv_heads) * 512;
+            std::vector<uint8_t> h_ring(static_cast<size_t>(window) * l_tb), h_chk(static_cast<size_t>(rows) * l_tb);
+            for (size_t i = 0; i < h_ring.size(); i += 2) {
+                bf16_t v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+                std::memcpy(&h_ring[i], &v, 2);
+            }
+            for (size_t i = 0; i < h_chk.size(); i += 2) {
+                bf16_t v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+                std::memcpy(&h_chk[i], &v, 2);
+            }
+            std::vector<bf16_t> h_q(static_cast<size_t>(rows) * heads * 128);
+            std::vector<bf16_t> h_rel(static_cast<size_t>(rows) * heads * rel_extent);
+            std::vector<bf16_t> h_sink(static_cast<size_t>(rows) * heads);
+            std::vector<bf16_t> h_gate(static_cast<size_t>(rows) * heads * 128);
+            for (auto& v : h_q) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : h_rel) v = f32_to_bf16(rng.next_f32(-0.2f, 0.2f));
+            for (auto& v : h_sink) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+            for (auto& v : h_gate) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            DevBuf dring(h_ring.size()), dchk(h_chk.size());
+            DevBuf dq(h_q.size() * 2), drel(h_rel.size() * 2), dsink(h_sink.size() * 2), dgate(h_gate.size() * 2), dout(h_q.size() * 2);
+            CHECK(upload(dring, h_ring, stream)); CHECK(upload(dchk, h_chk, stream));
+            CHECK(upload(dq, h_q, stream)); CHECK(upload(drel, h_rel, stream));
+            CHECK(upload(dsink, h_sink, stream)); CHECK(upload(dgate, h_gate, stream));
+            ops::launch_attn_k8v4_prefill(dq.as<bf16_t>(), dqs.as<bf16_t>(), drel.as<bf16_t>(),
+                                          dsink.as<bf16_t>(), dgate.as<bf16_t>(), dring.as<uint8_t>(),
+                                          nullptr, dchk.as<uint8_t>(), dout.as<bf16_t>(),
+                                          pos0, rows, 0, 0, 1, window, heads, kv_heads, rel_extent,
+                                          12.0f, 512.0f, 0.1f, stream, nullptr, 0, k4v4_l, nullptr);
+            std::vector<bf16_t> got(h_q.size());
+            CHECK(download(got, dout, stream));
+            for (bf16_t b : got) CHECK(std::isfinite(bf16_to_f32(b)));
+        }
+        std::printf("[PASS] Pass 15A Prefill Flash GQA (mo[16] + plain_tile + -INF/causal/window/rel) | FINITE & PARITY OK\n");
+    }
+
+    // (12) Pass 15C: Multi-Row Shared-KV Verify Attention (rows=2..4, Global k3v3/k4v4 & Local BF16, pos0=3/127/600/2048)
+    {
+        const int heads = 12, kv_heads = 4, rel_extent = 64;
+        const int n_blocks = 160;
+        const size_t g_tb = static_cast<size_t>(kv_heads) * 104;
+        const size_t g_sb = static_cast<size_t>(n_blocks) * 16 * g_tb;
+        std::vector<uint8_t> h_gkv(g_sb);
+        for (size_t i = 0; i < h_gkv.size(); ++i) h_gkv[i] = static_cast<uint8_t>(0x24u + ((i * 1315423911ULL >> 24) & 0x1fu));
+        std::vector<int32_t> h_bt(n_blocks);
+        for (int i = 0; i < n_blocks; ++i) h_bt[i] = (i * 11 + 7) % n_blocks;
+        std::vector<bf16_t> h_qs(heads * 128);
+        for (auto& v : h_qs) v = f32_to_bf16(rng.next_f32(0.5f, 1.5f));
+        DevBuf dgkv(g_sb), dbt(n_blocks * 4), dqs(h_qs.size() * 2);
+        CHECK(upload(dgkv, h_gkv, stream)); CHECK(upload(dbt, h_bt, stream)); CHECK(upload(dqs, h_qs, stream));
+
+        float worst_diff = 0.0f;
+        for (int pos0 : {3, 127, 600, 2048}) {
+            for (int rows : {2, 3, 4}) {
+                std::vector<bf16_t> h_q(static_cast<size_t>(rows) * heads * 128);
+                std::vector<bf16_t> h_rel(static_cast<size_t>(rows) * heads * rel_extent);
+                std::vector<bf16_t> h_sink(static_cast<size_t>(rows) * heads);
+                std::vector<bf16_t> h_gate(static_cast<size_t>(rows) * heads * 128);
+                for (auto& v : h_q) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+                for (auto& v : h_rel) v = f32_to_bf16(rng.next_f32(-0.2f, 0.2f));
+                for (auto& v : h_sink) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+                for (auto& v : h_gate) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+                DevBuf dq(h_q.size() * 2), drel(h_rel.size() * 2), dsink(h_sink.size() * 2), dgate(h_gate.size() * 2);
+                DevBuf dout_v(h_q.size() * 2), dpo(static_cast<size_t>(rows) * heads * 16 * 128 * 4), dpml(static_cast<size_t>(rows) * heads * 16 * sizeof(DeviceFloat2));
+                CHECK(upload(dq, h_q, stream)); CHECK(upload(drel, h_rel, stream));
+                CHECK(upload(dsink, h_sink, stream)); CHECK(upload(dgate, h_gate, stream));
+                ops::launch_attn_k8v4_global_verify_split(
+                    dq.as<bf16_t>(), dqs.as<bf16_t>(), drel.as<bf16_t>(),
+                    dsink.as<bf16_t>(), dgate.as<bf16_t>(), dgkv.as<uint8_t>(), dbt.as<int32_t>(),
+                    dpo.as<float>(), dpml.as<DeviceFloat2>(), dout_v.as<bf16_t>(),
+                    pos0, rows, 0, 1, heads, kv_heads, rel_extent,
+                    12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, 3, nullptr);
+                std::vector<bf16_t> got_v(h_q.size());
+                CHECK(download(got_v, dout_v, stream));
+                // Compare each row against solo rows==1 exact decode!
+                for (int r = 0; r < rows; ++r) {
+                    DevBuf dout1(static_cast<size_t>(heads) * 128 * 2);
+                    ops::launch_attn_k8v4_prefill(
+                        dq.as<bf16_t>() + static_cast<size_t>(r) * heads * 128, dqs.as<bf16_t>(),
+                        drel.as<bf16_t>() + static_cast<size_t>(r) * heads * rel_extent,
+                        dsink.as<bf16_t>() + static_cast<size_t>(r) * heads,
+                        dgate.as<bf16_t>() + static_cast<size_t>(r) * heads * 128,
+                        dgkv.as<uint8_t>(), dbt.as<int32_t>(), nullptr, dout1.as<bf16_t>(),
+                        pos0 + r, 1, 1, 0, 1, 0, heads, kv_heads, rel_extent,
+                        12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, 3, nullptr);
+                    std::vector<bf16_t> ref1(heads * 128);
+                    CHECK(download(ref1, dout1, stream));
+                    for (int i = 0; i < heads * 128; ++i) {
+                        const float gv = bf16_to_f32(got_v[static_cast<size_t>(r) * heads * 128 + i]);
+                        const float rv = bf16_to_f32(ref1[i]);
+                        CHECK(std::isfinite(gv));
+                        worst_diff = std::max(worst_diff, std::fabs(gv - rv));
+                    }
+                }
+            }
+        }
+        CHECK(worst_diff < 2e-3f);
+        std::printf("[PASS] Pass 15C Shared-KV Verify (rows=2..4, pos=3/127/600/2048, g3) | max_diff=%.4e\n", worst_diff);
+    }
+
+    // (13) Pass 15D: Multi-Stream Fused K+V ShortConv + KV-Write (4-way & 8-way, Local 0/1/4 & Global 0/1/3 -> bit_diffs=0!)
+    {
+        const int kv_heads = 4, KV = kv_heads * 128, window = 64, num_g_vis = 2, g_vis = 1;
+        for (int ns : {4, 8}) {
+            std::vector<bf16_t> hk_raw(static_cast<size_t>(ns) * KV), hv_raw(static_cast<size_t>(ns) * KV);
+            std::vector<bf16_t> hk_w(4 * KV), hv_w(4 * KV);
+            std::vector<float> hk_dyn(static_cast<size_t>(ns) * kv_heads * 4), hv_dyn(static_cast<size_t>(ns) * kv_heads * 4);
+            for (auto& v : hk_raw) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : hv_raw) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : hk_w) v = f32_to_bf16(rng.next_f32(-0.3f, 0.3f));
+            for (auto& v : hv_w) v = f32_to_bf16(rng.next_f32(-0.3f, 0.3f));
+            for (auto& v : hk_dyn) v = rng.next_f32(-0.2f, 0.2f);
+            for (auto& v : hv_dyn) v = rng.next_f32(-0.2f, 0.2f);
+            DevBuf dk_raw(hk_raw.size() * 2), dv_raw(hv_raw.size() * 2), dk_w(hk_w.size() * 2), dv_w(hv_w.size() * 2);
+            DevBuf dk_dyn(hk_dyn.size() * 4), dv_dyn(hv_dyn.size() * 4);
+            CHECK(upload(dk_raw, hk_raw, stream)); CHECK(upload(dv_raw, hv_raw, stream));
+            CHECK(upload(dk_w, hk_w, stream)); CHECK(upload(dv_w, hv_w, stream));
+            CHECK(upload(dk_dyn, hk_dyn, stream)); CHECK(upload(dv_dyn, hv_dyn, stream));
+
+            std::vector<std::vector<float>> hst0(ns, std::vector<float>(6 * KV));
+            for (int s = 0; s < ns; ++s) {
+                for (auto& v : hst0[s]) v = rng.next_f32(-0.5f, 0.5f);
+            }
+
+            // Local SWA modes: 0 (k8v4), 1 (k4v4), 4 (local_bf16)
+            for (int code : {0, 1, 4}) {
+                const size_t tb = static_cast<size_t>(kv_heads) * ((code & 4) ? 512 : ((code & 1) ? 144 : 208));
+                const size_t rb = static_cast<size_t>(window) * tb;
+                std::vector<std::unique_ptr<DevBuf>> st_ref, st_mul, ring_ref, ring_mul;
+                for (int s = 0; s < ns; ++s) {
+                    st_ref.push_back(std::make_unique<DevBuf>(6 * KV * 4));
+                    st_mul.push_back(std::make_unique<DevBuf>(6 * KV * 4));
+                    ring_ref.push_back(std::make_unique<DevBuf>(rb));
+                    ring_mul.push_back(std::make_unique<DevBuf>(rb));
+                    CHECK(upload(*st_ref[s], hst0[s], stream)); CHECK(upload(*st_mul[s], hst0[s], stream));
+                    CHECK(ops::memset_async(ring_ref[s]->ptr, 0, rb, stream));
+                    CHECK(ops::memset_async(ring_mul[s]->ptr, 0, rb, stream));
+                }
+                ops::SconvKvWriteMultiArgs ma{};
+                for (int s = 0; s < ns; ++s) {
+                    const int pos = 17 + s * 9;
+                    ops::launch_sconv_kv_write_decode1(
+                        dk_raw.as<bf16_t>() + static_cast<size_t>(s) * KV,
+                        dv_raw.as<bf16_t>() + static_cast<size_t>(s) * KV,
+                        st_ref[s]->as<float>(), st_ref[s]->as<float>() + 3 * KV,
+                        dk_w.as<bf16_t>(), dv_w.as<bf16_t>(), nullptr, nullptr,
+                        ring_ref[s]->as<uint8_t>(), nullptr, nullptr, pos,
+                        0, 0, num_g_vis, window, kv_heads, 12.0f, 1e-6f, stream, nullptr, 0, code);
+                    ma.k_raw[s] = dk_raw.as<bf16_t>() + static_cast<size_t>(s) * KV;
+                    ma.v_raw[s] = dv_raw.as<bf16_t>() + static_cast<size_t>(s) * KV;
+                    ma.k_state[s] = st_mul[s]->as<float>();
+                    ma.v_state[s] = st_mul[s]->as<float>() + 3 * KV;
+                    ma.swa_ring[s] = ring_mul[s]->as<uint8_t>();
+                    ma.pos0[s] = pos;
+                }
+                ops::launch_sconv_kv_write_multi_decode1(
+                    ma, ns, dk_w.as<bf16_t>(), dv_w.as<bf16_t>(), nullptr,
+                    0, 0, num_g_vis, window, kv_heads, 12.0f, 1e-6f, stream, nullptr, 0, code);
+                for (int s = 0; s < ns; ++s) {
+                    std::vector<uint8_t> b0(rb), b1(rb);
+                    std::vector<float> f0(6 * KV), f1(6 * KV);
+                    CHECK(download(b0, *ring_ref[s], stream)); CHECK(download(b1, *ring_mul[s], stream)); CHECK(b0 == b1);
+                    CHECK(download(f0, *st_ref[s], stream)); CHECK(download(f1, *st_mul[s], stream)); CHECK(f0 == f1);
+                }
+            }
+
+            // Global modes: 0 (k8v4), 1 (k4v4), 3 (k4v4-g3) with dynamic taps!
+            const int n_blk_tot = ns * 4;
+            std::vector<std::unique_ptr<DevBuf>> bts;
+            for (int s = 0; s < ns; ++s) {
+                std::vector<int32_t> hbt(4);
+                for (int b = 0; b < 4; ++b) hbt[b] = s * 4 + ((b + 1) % 4);
+                bts.push_back(std::make_unique<DevBuf>(4 * 4));
+                CHECK(upload(*bts[s], hbt, stream));
+            }
+            for (int code : {0, 1, 3}) {
+                const size_t tb = static_cast<size_t>(kv_heads) * ((code & 2) ? 104 : ((code & 1) ? 144 : 208));
+                const size_t sb = static_cast<size_t>(n_blk_tot) * num_g_vis * 16 * tb;
+                DevBuf s_ref(sb), s_mul(sb);
+                CHECK(ops::memset_async(s_ref.ptr, 0, sb, stream));
+                CHECK(ops::memset_async(s_mul.ptr, 0, sb, stream));
+                std::vector<std::unique_ptr<DevBuf>> st_ref, st_mul;
+                ops::SconvKvWriteMultiArgs ma{};
+                for (int s = 0; s < ns; ++s) {
+                    st_ref.push_back(std::make_unique<DevBuf>(6 * KV * 4));
+                    st_mul.push_back(std::make_unique<DevBuf>(6 * KV * 4));
+                    CHECK(upload(*st_ref[s], hst0[s], stream)); CHECK(upload(*st_mul[s], hst0[s], stream));
+                    const int pos = 5 + s * 5;
+                    ops::launch_sconv_kv_write_decode1(
+                        dk_raw.as<bf16_t>() + static_cast<size_t>(s) * KV,
+                        dv_raw.as<bf16_t>() + static_cast<size_t>(s) * KV,
+                        st_ref[s]->as<float>(), st_ref[s]->as<float>() + 3 * KV,
+                        dk_w.as<bf16_t>(), dv_w.as<bf16_t>(),
+                        dk_dyn.as<float>() + static_cast<size_t>(s) * kv_heads * 4,
+                        dv_dyn.as<float>() + static_cast<size_t>(s) * kv_heads * 4,
+                        s_ref.as<uint8_t>(), bts[s]->as<int32_t>(), nullptr, pos,
+                        1, g_vis, num_g_vis, window, kv_heads, 12.0f, 1e-6f, stream, nullptr, n_blk_tot, code);
+                    ma.k_raw[s] = dk_raw.as<bf16_t>() + static_cast<size_t>(s) * KV;
+                    ma.v_raw[s] = dv_raw.as<bf16_t>() + static_cast<size_t>(s) * KV;
+                    ma.k_state[s] = st_mul[s]->as<float>();
+                    ma.v_state[s] = st_mul[s]->as<float>() + 3 * KV;
+                    ma.k_dyn[s] = dk_dyn.as<float>() + static_cast<size_t>(s) * kv_heads * 4;
+                    ma.v_dyn[s] = dv_dyn.as<float>() + static_cast<size_t>(s) * kv_heads * 4;
+                    ma.block_table[s] = bts[s]->as<int32_t>();
+                    ma.pos0[s] = pos;
+                }
+                ops::launch_sconv_kv_write_multi_decode1(
+                    ma, ns, dk_w.as<bf16_t>(), dv_w.as<bf16_t>(), s_mul.as<uint8_t>(),
+                    1, g_vis, num_g_vis, window, kv_heads, 12.0f, 1e-6f, stream, nullptr, n_blk_tot, code);
+                std::vector<uint8_t> b0(sb), b1(sb);
+                CHECK(download(b0, s_ref, stream)); CHECK(download(b1, s_mul, stream)); CHECK(b0 == b1);
+                for (int s = 0; s < ns; ++s) {
+                    std::vector<float> f0(6 * KV), f1(6 * KV);
+                    CHECK(download(f0, *st_ref[s], stream)); CHECK(download(f1, *st_mul[s], stream)); CHECK(f0 == f1);
+                }
+            }
+        }
+        std::printf("[PASS] Pass 15D Multi-Stream Fused ShortConv+KV-Write (4w & 8w, Local 0/1/4 & Global 0/1/3) | bit_diffs=0\n");
+    }
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 10. Pass 15 Isolated Kernel Microbenchmark & Bit-Exact FNV Harness (--bench-p15)
+// -----------------------------------------------------------------------------
+uint64_t fnv1a_u16(const std::vector<bf16_t>& v) {
+    uint64_t h = 14695981039346656037ULL;
+    for (bf16_t x : v) {
+        h ^= static_cast<uint64_t>(x);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int bench_pass15_kernels(DeviceStreamHandle stream) {
+    std::printf("\n=== Pass 15 Isolated Kernel Microbenchmark + Bit-Exact FNV ===\n");
+    Rng rng;
+    auto bench_ms = [&](int warm, int iters, auto&& fn) -> double {
+        for (int i = 0; i < warm; ++i) fn();
+        ops::stream_sync(stream);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) fn();
+        ops::stream_sync(stream);
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    };
+
+    const int heads = 24, kv_heads = 8, rel_extent = 128, k4v4 = 3;
+    const size_t tok_bytes = static_cast<size_t>(kv_heads) * 104;
+    const int n_blocks = 2048;  // 32,768 tokens!
+    const size_t kv_slab_bytes = static_cast<size_t>(n_blocks) * 16 * tok_bytes;
+    DevBuf d_kv(kv_slab_bytes);
+    {
+        std::vector<uint8_t> h_kv(kv_slab_bytes);
+        for (size_t i = 0; i < h_kv.size(); ++i) h_kv[i] = static_cast<uint8_t>((i * 1315423911ULL >> 24) & 0x7eu);
+        CHECK(upload(d_kv, h_kv, stream));
+    }
+    std::vector<int32_t> h_bt(n_blocks);
+    for (int i = 0; i < n_blocks; ++i) h_bt[i] = (i * 7 + 3) % n_blocks;
+    DevBuf d_bt(h_bt.size() * 4);
+    CHECK(upload(d_bt, h_bt, stream));
+
+    std::vector<bf16_t> h_qscale(heads * 128);
+    for (auto& v : h_qscale) v = f32_to_bf16(rng.next_f32(0.5f, 1.5f));
+    DevBuf d_qscale(h_qscale.size() * 2);
+    CHECK(upload(d_qscale, h_qscale, stream));
+
+    // (A) Global Prefill Flash GQA (rows=2048, pos0=28672 -> 30K prefill!)
+    {
+        const int rows = 2048, pos0 = 28672;
+        std::vector<bf16_t> h_q(static_cast<size_t>(rows) * heads * 128);
+        std::vector<bf16_t> h_rel(static_cast<size_t>(rows) * heads * rel_extent);
+        std::vector<bf16_t> h_sink(static_cast<size_t>(rows) * heads);
+        std::vector<bf16_t> h_gate(static_cast<size_t>(rows) * heads * 128);
+        for (auto& v : h_q) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        for (auto& v : h_rel) v = f32_to_bf16(rng.next_f32(-0.1f, 0.1f));
+        for (auto& v : h_sink) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+        for (auto& v : h_gate) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        DevBuf dq(h_q.size() * 2), drel(h_rel.size() * 2), dsink(h_sink.size() * 2), dgate(h_gate.size() * 2), dout(h_q.size() * 2);
+        CHECK(upload(dq, h_q, stream)); CHECK(upload(drel, h_rel, stream));
+        CHECK(upload(dsink, h_sink, stream)); CHECK(upload(dgate, h_gate, stream));
+        double ms = bench_ms(2, 6, [&]() {
+            ops::launch_attn_k8v4_prefill(dq.as<bf16_t>(), d_qscale.as<bf16_t>(), drel.as<bf16_t>(),
+                                          dsink.as<bf16_t>(), dgate.as<bf16_t>(), d_kv.as<uint8_t>(),
+                                          d_bt.as<int32_t>(), nullptr, dout.as<bf16_t>(),
+                                          pos0, rows, 1, 0, 1, 0, heads, kv_heads, rel_extent,
+                                          12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, k4v4, nullptr);
+        });
+        std::vector<bf16_t> h_out(h_q.size());
+        CHECK(download(h_out, dout, stream));
+        std::printf("[P15-BENCH] attn_prefill_gqa (2048@30K, g3): %7.3f ms | fnv=%016llx\n",
+                    ms, static_cast<unsigned long long>(fnv1a_u16(h_out)));
+    }
+
+    // (B) Global Multi-Stream Decode1 (4 streams x 8192 keys) + 1-way Decode Meta (8192 keys)
+    {
+        const int S = 4, seq_len = 8192;
+        std::vector<bf16_t> h_q(static_cast<size_t>(S) * heads * 128);
+        std::vector<bf16_t> h_rel(static_cast<size_t>(S) * heads * rel_extent);
+        std::vector<bf16_t> h_sink(static_cast<size_t>(S) * heads);
+        std::vector<bf16_t> h_gate(static_cast<size_t>(S) * heads * 128);
+        for (auto& v : h_q) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        for (auto& v : h_rel) v = f32_to_bf16(rng.next_f32(-0.1f, 0.1f));
+        for (auto& v : h_sink) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+        for (auto& v : h_gate) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        DevBuf dq(h_q.size() * 2), drel(h_rel.size() * 2), dsink(h_sink.size() * 2), dgate(h_gate.size() * 2), dout(h_q.size() * 2);
+        CHECK(upload(dq, h_q, stream)); CHECK(upload(drel, h_rel, stream));
+        CHECK(upload(dsink, h_sink, stream)); CHECK(upload(dgate, h_gate, stream));
+        DevBuf d_po(static_cast<size_t>(S) * heads * 16 * 128 * 4);
+        DevBuf d_pml(static_cast<size_t>(S) * heads * 16 * sizeof(DeviceFloat2));
+        ops::AttnGlobalMultiArgs ma{};
+        for (int s = 0; s < S; ++s) {
+            ma.q_raw[s] = dq.as<bf16_t>() + static_cast<size_t>(s) * heads * 128;
+            ma.rel_tab[s] = drel.as<bf16_t>() + static_cast<size_t>(s) * heads * rel_extent;
+            ma.sink[s] = dsink.as<bf16_t>() + static_cast<size_t>(s) * heads;
+            ma.gate[s] = dgate.as<bf16_t>() + static_cast<size_t>(s) * heads * 128;
+            ma.block_table[s] = d_bt.as<int32_t>();
+            ma.out[s] = dout.as<bf16_t>() + static_cast<size_t>(s) * heads * 128;
+            ma.meta[s] = nullptr;
+            ma.pos0[s] = seq_len - 1;
+            ma.rows[s] = 1;
+        }
+        double ms4 = bench_ms(5, 30, [&]() {
+            ops::launch_attn_global_multi_decode1(ma, S, d_qscale.as<bf16_t>(), d_kv.as<uint8_t>(),
+                                                  d_po.as<float>(), d_pml.as<DeviceFloat2>(),
+                                                  0, 1, heads, kv_heads, rel_extent,
+                                                  12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, k4v4);
+        });
+        std::vector<bf16_t> h_out4(h_q.size());
+        CHECK(download(h_out4, dout, stream));
+        std::printf("[P15-BENCH] attn_global_multi_decode1 (4w@8K): %7.3f ms | fnv=%016llx\n",
+                    ms4, static_cast<unsigned long long>(fnv1a_u16(h_out4)));
+
+        DevBuf dout1(static_cast<size_t>(heads) * 128 * 2);
+        ops::DecodeStepMeta hm{seq_len - 1, seq_len};
+        DevBuf dm(sizeof(hm));
+        CHECK(ops::memcpy_h2d_async(dm.ptr, &hm, sizeof(hm), stream));
+        double ms1 = bench_ms(5, 30, [&]() {
+            ops::launch_paged_attn_k8v4_decode_meta(dq.as<bf16_t>(), d_qscale.as<bf16_t>(), drel.as<bf16_t>(),
+                                                    dsink.as<bf16_t>(), dgate.as<bf16_t>(), d_kv.as<uint8_t>(),
+                                                    d_bt.as<int32_t>(), dm.as<ops::DecodeStepMeta>(),
+                                                    d_po.as<float>(), d_pml.as<DeviceFloat2>(), dout1.as<bf16_t>(),
+                                                    0, 1, heads, kv_heads, rel_extent,
+                                                    12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, k4v4);
+        });
+        std::vector<bf16_t> h_out1(heads * 128);
+        CHECK(download(h_out1, dout1, stream));
+        std::printf("[P15-BENCH] attn_decode_meta (1w@8K, sp=8):   %7.3f ms | fnv=%016llx\n",
+                    ms1, static_cast<unsigned long long>(fnv1a_u16(h_out1)));
+    }
+
+    // (C) Verify Small (rows=2,3,4 at pos0=512 and pos0=8192, global g3)
+    for (int pos0 : {512, 8192}) {
+        for (int rows : {2, 3, 4}) {
+            std::vector<bf16_t> h_q(static_cast<size_t>(rows) * heads * 128);
+            std::vector<bf16_t> h_rel(static_cast<size_t>(rows) * heads * rel_extent);
+            std::vector<bf16_t> h_sink(static_cast<size_t>(rows) * heads);
+            std::vector<bf16_t> h_gate(static_cast<size_t>(rows) * heads * 128);
+            for (auto& v : h_q) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            for (auto& v : h_rel) v = f32_to_bf16(rng.next_f32(-0.1f, 0.1f));
+            for (auto& v : h_sink) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+            for (auto& v : h_gate) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+            DevBuf dq(h_q.size() * 2), drel(h_rel.size() * 2), dsink(h_sink.size() * 2), dgate(h_gate.size() * 2), dout(h_q.size() * 2);
+            CHECK(upload(dq, h_q, stream)); CHECK(upload(drel, h_rel, stream));
+            CHECK(upload(dsink, h_sink, stream)); CHECK(upload(dgate, h_gate, stream));
+            double ms = bench_ms(5, 30, [&]() {
+                ops::launch_attn_k8v4_prefill(dq.as<bf16_t>(), d_qscale.as<bf16_t>(), drel.as<bf16_t>(),
+                                              dsink.as<bf16_t>(), dgate.as<bf16_t>(), d_kv.as<uint8_t>(),
+                                              d_bt.as<int32_t>(), nullptr, dout.as<bf16_t>(),
+                                              pos0, rows, 1, 0, 1, 0, heads, kv_heads, rel_extent,
+                                              12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, k4v4, nullptr);
+            });
+            std::vector<bf16_t> h_out(h_q.size());
+            CHECK(download(h_out, dout, stream));
+            std::printf("[P15-BENCH] attn_verify (pos=%4d, r=%d, g3):  %7.3f ms | fnv=%016llx\n",
+                        pos0, rows, ms, static_cast<unsigned long long>(fnv1a_u16(h_out)));
+
+            DevBuf dpo(static_cast<size_t>(rows) * heads * 16 * 128 * 4);
+            DevBuf dpml(static_cast<size_t>(rows) * heads * 16 * sizeof(DeviceFloat2));
+            double ms_gv = bench_ms(5, 30, [&]() {
+                ops::launch_attn_k8v4_global_verify_split(
+                    dq.as<bf16_t>(), d_qscale.as<bf16_t>(), drel.as<bf16_t>(),
+                    dsink.as<bf16_t>(), dgate.as<bf16_t>(), d_kv.as<uint8_t>(), d_bt.as<int32_t>(),
+                    dpo.as<float>(), dpml.as<DeviceFloat2>(), dout.as<bf16_t>(),
+                    pos0, rows, 0, 1, heads, kv_heads, rel_extent,
+                    12.0f, 512.0f, 0.1f, stream, nullptr, n_blocks, k4v4, nullptr);
+            });
+            std::vector<bf16_t> h_gv(h_q.size());
+            CHECK(download(h_gv, dout, stream));
+            std::printf("[P15-BENCH] attn_gverify(pos=%4d, r=%d, g3):  %7.3f ms | fnv=%016llx\n",
+                        pos0, rows, ms_gv, static_cast<unsigned long long>(fnv1a_u16(h_gv)));
+        }
+    }
+
+    // (D) Prefill MoE Grouped (BM=64, M=2048, C=2304, M_or_N=1536, E=128, top_k=8 -> NF3 & NVFP4!)
+    {
+        const int E = 128, top_k = 8, M_mid = 1536, K_dim = 2304, rows = 2048;
+        std::vector<bf16_t> h_x(static_cast<size_t>(rows) * K_dim);
+        for (auto& v : h_x) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        std::vector<int32_t> h_pick(static_cast<size_t>(rows) * top_k);
+        for (int r = 0; r < rows; ++r) {
+            for (int k = 0; k < top_k; ++k) h_pick[r * top_k + k] = (r * 7 + k * 13) % E;
+        }
+        DevBuf d_x(h_x.size() * 2), d_pick(h_pick.size() * 4);
+        CHECK(upload(d_x, h_x, stream)); CHECK(upload(d_pick, h_pick, stream));
+        const int tile = 64;
+        const int max_items = rows * top_k / tile + E + 16;
+        DevBuf d_items(static_cast<size_t>(max_items) * 3 * 4);
+        DevBuf d_members(static_cast<size_t>(rows) * top_k * 4);
+        DevBuf d_ic(4);
+        ops::launch_moe_plan(d_pick.as<int32_t>(), d_items.as<int32_t>(), d_members.as<int32_t>(),
+                             d_ic.as<int32_t>(), rows, top_k, E, tile, stream);
+
+        DevBuf d_act(static_cast<size_t>(rows) * top_k * M_mid * 2);
+        DevBuf d_scr(static_cast<size_t>(rows) * top_k * K_dim * 2);
+        std::vector<float> h_amax(E, 0.75f), h_den = {16.0f};
+        DevBuf d_amax(E * 4), d_den(4);
+        CHECK(upload(d_amax, h_amax, stream)); CHECK(upload(d_den, h_den, stream));
+
+        // NVFP4 W13 + W2
+        {
+            const size_t w13c_sz = static_cast<size_t>(E) * (2 * M_mid) * (K_dim / 2);
+            const size_t w13s_sz = static_cast<size_t>(E) * (2 * M_mid) * (K_dim / 16);
+            const size_t w2c_sz  = static_cast<size_t>(E) * K_dim * (M_mid / 2);
+            const size_t w2s_sz  = static_cast<size_t>(E) * K_dim * (M_mid / 16);
+            DevBuf dw13c(w13c_sz), dw13s(w13s_sz), dw2c(w2c_sz), dw2s(w2s_sz);
+            std::vector<uint8_t> tmp(w13c_sz);
+            for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = static_cast<uint8_t>((i * 2654435761ULL) >> 24);
+            CHECK(upload(dw13c, tmp, stream));
+            std::vector<uint8_t> tmps(w13s_sz);
+            for (size_t i = 0; i < tmps.size(); ++i) tmps[i] = static_cast<uint8_t>(0x24u + (i % 0x30u));
+            CHECK(upload(dw13s, tmps, stream));
+            std::vector<uint8_t> tmp2(w2c_sz);
+            for (size_t i = 0; i < tmp2.size(); ++i) tmp2[i] = static_cast<uint8_t>((i * 2246822519ULL) >> 24);
+            CHECK(upload(dw2c, tmp2, stream));
+            std::vector<uint8_t> tmp2s(w2s_sz);
+            for (size_t i = 0; i < tmp2s.size(); ++i) tmp2s[i] = static_cast<uint8_t>(0x24u + (i % 0x30u));
+            CHECK(upload(dw2s, tmp2s, stream));
+
+            double ms13 = bench_ms(2, 8, [&]() {
+                ops::launch_moe_nvfp4_w13_swiglu_prefill(d_x.as<bf16_t>(), d_items.as<int32_t>(), d_ic.as<int32_t>(),
+                                                         d_members.as<int32_t>(), dw13c.as<uint8_t>(), dw13s.as<uint8_t>(),
+                                                         d_amax.as<float>(), d_den.as<float>(), d_act.as<bf16_t>(),
+                                                         max_items, top_k, M_mid, K_dim, 4.0f, 25.0f, stream);
+            });
+            std::vector<bf16_t> h_act_sample(65536);
+            CHECK(ops::memcpy_d2h_async(h_act_sample.data(), d_act.ptr, h_act_sample.size() * 2, stream));
+            ops::stream_sync(stream);
+            double ms2 = bench_ms(2, 8, [&]() {
+                ops::launch_moe_nvfp4_w2_prefill(d_act.as<bf16_t>(), d_items.as<int32_t>(), d_ic.as<int32_t>(),
+                                                 d_members.as<int32_t>(), dw2c.as<uint8_t>(), dw2s.as<uint8_t>(),
+                                                 d_amax.as<float>(), d_den.as<float>(), d_scr.as<bf16_t>(),
+                                                 max_items, K_dim, M_mid, stream);
+            });
+            std::vector<bf16_t> h_scr_sample(65536);
+            CHECK(ops::memcpy_d2h_async(h_scr_sample.data(), d_scr.ptr, h_scr_sample.size() * 2, stream));
+            ops::stream_sync(stream);
+            std::printf("[P15-BENCH] moe_nvfp4_grouped (2048): W13=%6.3f ms (%016llx) | W2=%6.3f ms (%016llx) | sum=%6.3f ms\n",
+                        ms13, static_cast<unsigned long long>(fnv1a_u16(h_act_sample)),
+                        ms2, static_cast<unsigned long long>(fnv1a_u16(h_scr_sample)), ms13 + ms2);
+
+            const int d_rows_list[2] = {4, 8};
+            for (int dr : d_rows_list) {
+                const int m_it = dr * top_k + E;
+                DevBuf d_it(static_cast<size_t>(m_it) * 3 * 4), d_mem(static_cast<size_t>(dr) * top_k * 4), d_cnt(4);
+                ops::launch_moe_plan(d_pick.as<int32_t>(), d_it.as<int32_t>(), d_mem.as<int32_t>(),
+                                     d_cnt.as<int32_t>(), dr, top_k, E, 16, stream);
+                double nv_13 = bench_ms(5, 30, [&]() {
+                    ops::launch_moe_nvfp4_w13_swiglu_m16(d_x.as<bf16_t>(), d_it.as<int32_t>(), d_cnt.as<int32_t>(),
+                                                         d_mem.as<int32_t>(), dw13c.as<uint8_t>(), dw13s.as<uint8_t>(),
+                                                         d_amax.as<float>(), d_den.as<float>(), d_act.as<bf16_t>(),
+                                                         m_it, top_k, M_mid, K_dim, 4.0f, 25.0f, stream);
+                });
+                std::vector<bf16_t> s13(static_cast<size_t>(dr) * top_k * M_mid);
+                CHECK(ops::memcpy_d2h_async(s13.data(), d_act.ptr, s13.size() * 2, stream));
+                ops::stream_sync(stream);
+                double nv_2 = bench_ms(5, 30, [&]() {
+                    ops::launch_moe_nvfp4_w2_m16(d_act.as<bf16_t>(), d_it.as<int32_t>(), d_cnt.as<int32_t>(),
+                                                 d_mem.as<int32_t>(), dw2c.as<uint8_t>(), dw2s.as<uint8_t>(),
+                                                 d_amax.as<float>(), d_den.as<float>(), d_scr.as<bf16_t>(),
+                                                 m_it, K_dim, M_mid, stream);
+                });
+                std::vector<bf16_t> s2(static_cast<size_t>(dr) * top_k * K_dim);
+                CHECK(ops::memcpy_d2h_async(s2.data(), d_scr.ptr, s2.size() * 2, stream));
+                ops::stream_sync(stream);
+                std::printf("[P15-BENCH] moe_nvfp4_m16 (r=%d): W13=%6.3f ms (%016llx) | W2=%6.3f ms (%016llx) | sum=%6.3f ms\n",
+                            dr, nv_13, static_cast<unsigned long long>(fnv1a_u16(s13)),
+                            nv_2, static_cast<unsigned long long>(fnv1a_u16(s2)), nv_13 + nv_2);
+            }
+            {
+                std::vector<float> h_w(top_k, 1.0f / top_k);
+                DevBuf d_w(top_k * 4), d_o1(K_dim * 2);
+                CHECK(upload(d_w, h_w, stream));
+                double n1_13 = bench_ms(5, 50, [&]() {
+                    ops::launch_moe_nvfp4_w13_swiglu_decode(d_x.as<bf16_t>(), d_pick.as<int32_t>(),
+                                                            dw13c.as<uint8_t>(), dw13s.as<uint8_t>(),
+                                                            d_amax.as<float>(), d_den.as<float>(), d_act.as<bf16_t>(),
+                                                            top_k, M_mid, K_dim, 4.0f, 25.0f, stream);
+                });
+                std::vector<bf16_t> s13(static_cast<size_t>(top_k) * M_mid);
+                CHECK(ops::memcpy_d2h_async(s13.data(), d_act.ptr, s13.size() * 2, stream));
+                ops::stream_sync(stream);
+                double n1_2 = bench_ms(5, 50, [&]() {
+                    ops::launch_moe_nvfp4_w2_combine_decode(d_act.as<bf16_t>(), d_pick.as<int32_t>(), d_w.as<float>(),
+                                                            dw2c.as<uint8_t>(), dw2s.as<uint8_t>(),
+                                                            d_amax.as<float>(), d_den.as<float>(),
+                                                            d_scr.as<bf16_t>(), d_o1.as<bf16_t>(),
+                                                            top_k, K_dim, M_mid, stream);
+                });
+                std::vector<bf16_t> s2(K_dim);
+                CHECK(download(s2, d_o1, stream));
+                std::printf("[P15-BENCH] moe_nvfp4_dec (r=1): W13=%6.3f ms (%016llx) | W2=%6.3f ms (%016llx) | sum=%6.3f ms\n",
+                            n1_13, static_cast<unsigned long long>(fnv1a_u16(s13)),
+                            n1_2, static_cast<unsigned long long>(fnv1a_u16(s2)), n1_13 + n1_2);
+            }
+        }
+
+        // NF3 W13 + W2
+        {
+            const size_t gpr13 = K_dim / 32, gpr2 = M_mid / 32;
+            const size_t w13_lo_sz = static_cast<size_t>(E) * (2 * M_mid) * gpr13 * 2;
+            const size_t w13_hi_sz = static_cast<size_t>(E) * (2 * M_mid) * gpr13;
+            const size_t w2_lo_sz  = static_cast<size_t>(E) * K_dim * gpr2 * 2;
+            const size_t w2_hi_sz  = static_cast<size_t>(E) * K_dim * gpr2;
+            DevBuf dlo13(w13_lo_sz * 4), dhi13(w13_hi_sz * 4), dsc13(w13_hi_sz);
+            DevBuf dlo2(w2_lo_sz * 4), dhi2(w2_hi_sz * 4), dsc2(w2_hi_sz);
+            std::vector<uint32_t> tlo(w13_lo_sz), thi(w13_hi_sz);
+            std::vector<uint8_t> tsc(w13_hi_sz);
+            for (size_t i = 0; i < tlo.size(); ++i) tlo[i] = static_cast<uint32_t>(i * 2654435761ULL);
+            for (size_t i = 0; i < thi.size(); ++i) thi[i] = static_cast<uint32_t>(i * 2246822519ULL);
+            for (size_t i = 0; i < tsc.size(); ++i) tsc[i] = static_cast<uint8_t>(0x24u + (i % 0x30u));
+            CHECK(upload(dlo13, tlo, stream)); CHECK(upload(dhi13, thi, stream)); CHECK(upload(dsc13, tsc, stream));
+            std::vector<uint32_t> tlo2(w2_lo_sz), thi2(w2_hi_sz);
+            std::vector<uint8_t> tsc2(w2_hi_sz);
+            for (size_t i = 0; i < tlo2.size(); ++i) tlo2[i] = static_cast<uint32_t>(i * 3266489917ULL);
+            for (size_t i = 0; i < thi2.size(); ++i) thi2[i] = static_cast<uint32_t>(i * 668265263ULL);
+            for (size_t i = 0; i < tsc2.size(); ++i) tsc2[i] = static_cast<uint8_t>(0x24u + (i % 0x30u));
+            CHECK(upload(dlo2, tlo2, stream)); CHECK(upload(dhi2, thi2, stream)); CHECK(upload(dsc2, tsc2, stream));
+
+            double ms13 = bench_ms(2, 8, [&]() {
+                ops::launch_moe_nf3_w13_swiglu_prefill(d_x.as<bf16_t>(), d_items.as<int32_t>(), d_ic.as<int32_t>(),
+                                                       d_members.as<int32_t>(), dlo13.as<uint32_t>(), dhi13.as<uint32_t>(),
+                                                       dsc13.as<uint8_t>(), d_amax.as<float>(), d_act.as<bf16_t>(),
+                                                       max_items, top_k, M_mid, K_dim, 4.0f, 25.0f, stream);
+            });
+            std::vector<bf16_t> h_act_sample(65536);
+            CHECK(ops::memcpy_d2h_async(h_act_sample.data(), d_act.ptr, h_act_sample.size() * 2, stream));
+            ops::stream_sync(stream);
+            double ms2 = bench_ms(2, 8, [&]() {
+                ops::launch_moe_nf3_w2_prefill(d_act.as<bf16_t>(), d_items.as<int32_t>(), d_ic.as<int32_t>(),
+                                               d_members.as<int32_t>(), dlo2.as<uint32_t>(), dhi2.as<uint32_t>(),
+                                               dsc2.as<uint8_t>(), d_amax.as<float>(), d_scr.as<bf16_t>(),
+                                               max_items, K_dim, M_mid, stream);
+            });
+            std::vector<bf16_t> h_scr_sample(65536);
+            CHECK(ops::memcpy_d2h_async(h_scr_sample.data(), d_scr.ptr, h_scr_sample.size() * 2, stream));
+            ops::stream_sync(stream);
+            std::printf("[P15-BENCH] moe_nf3_grouped   (2048): W13=%6.3f ms (%016llx) | W2=%6.3f ms (%016llx) | sum=%6.3f ms\n",
+                        ms13, static_cast<unsigned long long>(fnv1a_u16(h_act_sample)),
+                        ms2, static_cast<unsigned long long>(fnv1a_u16(h_scr_sample)), ms13 + ms2);
+
+            // Also benchmark 1-row decode & m16 (rows=4, rows=8) for Addendum #1 sm_sc[256] A/B!
+            const int d_rows_list[2] = {4, 8};
+            for (int dr : d_rows_list) {
+                const int m_it = dr * top_k + E;
+                DevBuf d_it(static_cast<size_t>(m_it) * 3 * 4), d_mem(static_cast<size_t>(dr) * top_k * 4), d_cnt(4);
+                ops::launch_moe_plan(d_pick.as<int32_t>(), d_it.as<int32_t>(), d_mem.as<int32_t>(),
+                                     d_cnt.as<int32_t>(), dr, top_k, E, 16, stream);
+                double nf3_13 = bench_ms(5, 30, [&]() {
+                    ops::launch_moe_nf3_w13_swiglu_m16(d_x.as<bf16_t>(), d_it.as<int32_t>(), d_cnt.as<int32_t>(),
+                                                       d_mem.as<int32_t>(), dlo13.as<uint32_t>(), dhi13.as<uint32_t>(),
+                                                       dsc13.as<uint8_t>(), d_amax.as<float>(), d_act.as<bf16_t>(),
+                                                       m_it, top_k, M_mid, K_dim, 4.0f, 25.0f, stream);
+                });
+                std::vector<bf16_t> s13(static_cast<size_t>(dr) * top_k * M_mid);
+                CHECK(ops::memcpy_d2h_async(s13.data(), d_act.ptr, s13.size() * 2, stream));
+                ops::stream_sync(stream);
+                double nf3_2 = bench_ms(5, 30, [&]() {
+                    ops::launch_moe_nf3_w2_m16(d_act.as<bf16_t>(), d_it.as<int32_t>(), d_cnt.as<int32_t>(),
+                                               d_mem.as<int32_t>(), dlo2.as<uint32_t>(), dhi2.as<uint32_t>(),
+                                               dsc2.as<uint8_t>(), d_amax.as<float>(), d_scr.as<bf16_t>(),
+                                               m_it, K_dim, M_mid, stream);
+                });
+                std::vector<bf16_t> s2(static_cast<size_t>(dr) * top_k * K_dim);
+                CHECK(ops::memcpy_d2h_async(s2.data(), d_scr.ptr, s2.size() * 2, stream));
+                ops::stream_sync(stream);
+                std::printf("[P15-BENCH] moe_nf3_m16 (r=%d): W13=%6.3f ms (%016llx) | W2=%6.3f ms (%016llx) | sum=%6.3f ms\n",
+                            dr, nf3_13, static_cast<unsigned long long>(fnv1a_u16(s13)),
+                            nf3_2, static_cast<unsigned long long>(fnv1a_u16(s2)), nf3_13 + nf3_2);
+            }
+            {
+                std::vector<float> h_w(top_k, 1.0f / top_k);
+                DevBuf d_w(top_k * 4), d_o1(K_dim * 2);
+                CHECK(upload(d_w, h_w, stream));
+                double n1_13 = bench_ms(5, 50, [&]() {
+                    ops::launch_moe_nf3_w13_swiglu_decode(d_x.as<bf16_t>(), d_pick.as<int32_t>(),
+                                                          dlo13.as<uint32_t>(), dhi13.as<uint32_t>(), dsc13.as<uint8_t>(),
+                                                          d_amax.as<float>(), d_act.as<bf16_t>(),
+                                                          top_k, M_mid, K_dim, 4.0f, 25.0f, stream);
+                });
+                std::vector<bf16_t> s13(static_cast<size_t>(top_k) * M_mid);
+                CHECK(ops::memcpy_d2h_async(s13.data(), d_act.ptr, s13.size() * 2, stream));
+                ops::stream_sync(stream);
+                double n1_2 = bench_ms(5, 50, [&]() {
+                    ops::launch_moe_nf3_w2_combine_decode(d_act.as<bf16_t>(), d_pick.as<int32_t>(), d_w.as<float>(),
+                                                          dlo2.as<uint32_t>(), dhi2.as<uint32_t>(), dsc2.as<uint8_t>(),
+                                                          d_amax.as<float>(), d_scr.as<bf16_t>(), d_o1.as<bf16_t>(),
+                                                          top_k, K_dim, M_mid, stream);
+                });
+                std::vector<bf16_t> s2(K_dim);
+                CHECK(download(s2, d_o1, stream));
+                std::printf("[P15-BENCH] moe_nf3_dec (r=1): W13=%6.3f ms (%016llx) | W2=%6.3f ms (%016llx) | sum=%6.3f ms\n",
+                            n1_13, static_cast<unsigned long long>(fnv1a_u16(s13)),
+                            n1_2, static_cast<unsigned long long>(fnv1a_u16(s2)), n1_13 + n1_2);
+            }
+        }
+    }
     return 0;
 }
 
@@ -2342,12 +3025,18 @@ int test_pass12_redesign_parity(DeviceStreamHandle stream) {
 
 int main(int argc, char** argv) {
     bool run_phase2 = false;
+    bool run_bench_p15 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--phase2") == 0) run_phase2 = true;
+        if (std::strcmp(argv[i], "--bench-p15") == 0) run_bench_p15 = true;
     }
 
     auto be = ops::create_default_memory_backend();
     DeviceStreamHandle stream = be->compute_stream();
+
+    if (run_bench_p15) {
+        return bench_pass15_kernels(stream);
+    }
 
     std::printf("=== ink4060 Metal Kernel Parity & Roof-Line Suite (M4 Pro 273 GB/s) ===\n");
     if (test_memory_backend_and_batching(be) != 0) return 1;

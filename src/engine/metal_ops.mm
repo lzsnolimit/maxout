@@ -2122,12 +2122,16 @@ void launch_attn_k8v4_prefill(
     auto* ctx = get_ctx(stream);
     const int G = (kv_heads > 0) ? (heads / kv_heads) : 0;
 
-    // Pass 13: Zero-SMEM Small-Row Verify Attention (rows=1..4, Global & Local, direct out when num_splits==1!)
+    // Pass 13/15: Small-Row Verify Attention (rows=1: zero-SMEM; rows=2..4: shared-KV 16-tok tile!)
     if (rows >= 1 && rows <= 4 && heads <= 32 && kv_heads > 0 && (heads % kv_heads) == 0 && G >= 1 && G <= 3) {
         const int span = d_meta ? (is_global ? 4096 : window)
                                 : (is_global ? (pos0 + rows) : std::min(pos0 + rows, window));
+        // Only use shared-KV 8 KiB tile on Global KV (heavy k3v3/k4v4 dequant); keep zero-SMEM on Local BF16 SWA!
+        const bool use_shared_kv = (is_global != 0 && rows >= 2 && span > 512);
         int num_splits = 1;
-        if (span > ((kv_heads * rows >= 16) ? 384 : 256)) {
+        if (use_shared_kv) {
+            num_splits = std::clamp((span + 255) / 256, 4, (span >= 2048) ? 16 : 8);
+        } else if (span > ((kv_heads * rows >= 16) ? 384 : 256)) {
             num_splits = std::clamp((span + 255) / 256, 2, (rows == 1) ? 8 : 4);
         }
         MetalStreamContext::SwaSplitSlot slot{};
@@ -2135,7 +2139,8 @@ void launch_attn_k8v4_prefill(
             slot = ctx->swa_split_slot(ctx->next_split_slot());
             if (!slot) num_splits = 1;
         }
-        id<MTLComputePipelineState> pso = ctx->pipeline("attn_k8v4_verify_small_kernel");
+        id<MTLComputePipelineState> pso = ctx->pipeline(
+            use_shared_kv ? "attn_k8v4_verify_shared_kv_kernel" : "attn_k8v4_verify_small_kernel");
         id<MTLComputePipelineState> pso_m = (num_splits > 1) ? ctx->pipeline("attn_k8v4_merge_meta_kernel") : nil;
         if (pso && (num_splits == 1 || pso_m)) {
             const size_t tok_bytes = is_global
@@ -2198,8 +2203,13 @@ void launch_attn_k8v4_prefill(
                 bind_buf(enc, ctx, gate, 11);
                 bind_buf(enc, ctx, out, 12);
                 [enc setBytes:&p length:sizeof(p) atIndex:13];
-                [enc dispatchThreadgroups:MTLSizeMake(kv_heads, num_splits, rows)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (use_shared_kv) {
+                    [enc dispatchThreadgroups:MTLSizeMake(kv_heads, num_splits, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc dispatchThreadgroups:MTLSizeMake(kv_heads, num_splits, rows)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
             }
             if (num_splits > 1) {
                 const MetalMemRange r2[4] = {
@@ -2405,6 +2415,17 @@ void launch_attn_k8v4_global_verify_split(
                 heads, kv_heads, rel_extent, kv_is_k4v4, vram_blocks, qk_clip, floor_pos, alpha, stream)) {
             return;
         }
+    }
+
+    // Pass 15: Multi-Row Shared-KV Verify Attention for rows=2..4 (1.5x-2.0x faster than 17.5 KiB split!)
+    const int G_gv = (kv_heads > 0) ? (heads / kv_heads) : 0;
+    if (rows >= 2 && rows <= 4 && heads <= 32 && kv_heads > 0 && (heads % kv_heads) == 0 && G_gv >= 1 && G_gv <= 3) {
+        launch_attn_k8v4_prefill(
+            q_raw, q_scale, rel_tab, sink, gate, global_kv_slab, block_table, nullptr, out,
+            pos0, rows, 1, global_visit_idx, num_global_visits, 0,
+            heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, stream,
+            host_kv_slab, vram_blocks, kv_is_k4v4, d_meta);
+        return;
     }
 
     // Fast 4-warp zero-SMEM register decode path for rows==1 (4-Way Batched Plain at 8K/30K!)
@@ -2948,7 +2969,9 @@ void launch_attn_global_multi_decode1(
                     if (!slot) num_splits = 1;
                 }
                 mp.num_splits = num_splits;
-                id<MTLComputePipelineState> pso = ctx->pipeline("attn_global_multi_decode1_kernel");
+                id<MTLComputePipelineState> pso = ctx->pipeline(
+                    ((kv_is_k4v4 & 2) != 0) ? "attn_global_multi_decode1_g3_kernel"
+                                            : "attn_global_multi_decode1_kernel");
                 id<MTLComputePipelineState> pso_m = (num_splits > 1) ? ctx->pipeline("attn_k8v4_merge_meta_kernel") : nil;
                 if (pso && (num_splits == 1 || pso_m)) {
                     const size_t q_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(heads) * 128 * 2;
@@ -5423,6 +5446,180 @@ void launch_sconv_kv_write_decode1(
     bind_buf(enc, ctx, d_meta, 11);
     [enc setBytes:&p length:sizeof(p) atIndex:12];
     [enc dispatchThreadgroups:MTLSizeMake(kv_heads, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void launch_sconv_kv_write_multi_decode1(
+    const SconvKvWriteMultiArgs& a,
+    int num_streams,
+    const bf16_t* k_w,
+    const bf16_t* v_w,
+    uint8_t* global_kv_slab,
+    int is_global,
+    int visit_idx,
+    int num_global_visits,
+    int window,
+    int kv_heads,
+    float qk_clip,
+    float eps,
+    DeviceStreamHandle stream,
+    uint8_t* host_kv_slab,
+    int32_t vram_blocks,
+    int kv_is_k4v4) {
+    if (num_streams <= 0 || kv_heads <= 0) return;
+    const int KV = kv_heads * 128;
+
+    auto run_fallback = [&]() {
+        for (int s = 0; s < num_streams; ++s) {
+            uint8_t* slab = is_global ? global_kv_slab : a.swa_ring[s];
+            launch_sconv_kv_write_decode1(
+                a.k_raw[s], a.v_raw[s], a.k_state[s], a.v_state[s], k_w, v_w,
+                a.k_dyn[s], a.v_dyn[s], slab, is_global ? a.block_table[s] : nullptr,
+                a.meta[s], a.pos0[s], is_global, visit_idx, num_global_visits, window,
+                kv_heads, qk_clip, eps, stream, is_global ? host_kv_slab : nullptr,
+                is_global ? vram_blocks : 0, kv_is_k4v4);
+        }
+    };
+
+    if (num_streams > 8 || (is_global && !global_kv_slab)) {
+        run_fallback();
+        return;
+    }
+
+    const bf16_t* k_base = a.k_raw[0];
+    const bf16_t* v_base = a.v_raw[0];
+    const float* kd_base = a.k_dyn[0];
+    const float* vd_base = a.v_dyn[0];
+    bool layout_ok = (k_base != nullptr && v_base != nullptr &&
+                      ((kd_base != nullptr) == (vd_base != nullptr)));
+    int total_rows = 0;
+
+    struct MtlSconvKvWriteMultiArgs {
+        int num_streams;
+        int is_global;
+        int visit_idx;
+        int num_global_visits;
+        int window;
+        int kv_heads;
+        int k4v4;
+        int has_host;
+        int vram_blocks;
+        int has_dyn;
+        float qk_clip;
+        float eps;
+        int pos0[8];
+        int row_offs[8];
+    } mp{};
+    mp.num_streams = num_streams;
+    mp.is_global = is_global;
+    mp.visit_idx = visit_idx;
+    mp.num_global_visits = num_global_visits;
+    mp.window = window;
+    mp.kv_heads = kv_heads;
+    mp.k4v4 = kv_is_k4v4;
+    mp.has_host = (is_global && host_kv_slab) ? 1 : 0;
+    mp.vram_blocks = is_global ? vram_blocks : 0;
+    mp.has_dyn = (kd_base && vd_base) ? 1 : 0;
+    mp.qk_clip = qk_clip;
+    mp.eps = eps;
+
+    for (int s = 0; s < num_streams && layout_ok; ++s) {
+        if (!a.k_raw[s] || !a.v_raw[s] || !a.k_state[s] || a.v_state[s] != a.k_state[s] + 3 * KV) {
+            layout_ok = false; break;
+        }
+        if (a.meta[s] != nullptr) { layout_ok = false; break; }
+        if (is_global ? (a.block_table[s] == nullptr) : (a.swa_ring[s] == nullptr)) {
+            layout_ok = false; break;
+        }
+        const ptrdiff_t dk = a.k_raw[s] - k_base;
+        const ptrdiff_t dv = a.v_raw[s] - v_base;
+        if (dk < 0 || (dk % KV) != 0 || dv != dk) { layout_ok = false; break; }
+        const int roff = static_cast<int>(dk / KV);
+        if ((a.k_dyn[s] != nullptr) != (kd_base != nullptr) ||
+            (a.v_dyn[s] != nullptr) != (vd_base != nullptr)) {
+            layout_ok = false; break;
+        }
+        if (kd_base) {
+            const ptrdiff_t dyn_off = static_cast<ptrdiff_t>(roff) * kv_heads * 4;
+            if (a.k_dyn[s] != kd_base + dyn_off || a.v_dyn[s] != vd_base + dyn_off) {
+                layout_ok = false; break;
+            }
+        }
+        mp.pos0[s] = a.pos0[s];
+        mp.row_offs[s] = roff;
+        total_rows = std::max(total_rows, roff + 1);
+    }
+
+    if (!layout_ok) {
+        run_fallback();
+        return;
+    }
+
+    auto* ctx = get_ctx(stream);
+    id<MTLComputePipelineState> pso = ctx->pipeline("sconv_kv_write_multi_decode1_kernel");
+    if (!pso) {
+        run_fallback();
+        return;
+    }
+
+    const size_t kv_rows_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(KV) * 2;
+    const size_t dyn_rows_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(kv_heads) * 4 * sizeof(float);
+    const size_t kv_state_bytes = static_cast<size_t>(KV) * 6 * sizeof(float);
+    const size_t tok_bytes = is_global
+        ? (static_cast<size_t>(kv_heads) * ((kv_is_k4v4 & 2) ? 104 : ((kv_is_k4v4 & 1) ? 144 : 208)))
+        : swa_tok_bytes_for(kv_heads, kv_is_k4v4);
+    const size_t slab_bytes = is_global
+        ? ((vram_blocks > 0) ? (static_cast<size_t>(vram_blocks) * static_cast<size_t>(std::max(1, num_global_visits)) * 16 * tok_bytes) : 1)
+        : (static_cast<size_t>(window) * tok_bytes);
+
+    MetalMemRange reads[24];
+    int nr = 0;
+    reads[nr++] = MetalMemRange::make(k_base, kv_rows_bytes);
+    reads[nr++] = MetalMemRange::make(v_base, kv_rows_bytes);
+    if (kd_base) reads[nr++] = MetalMemRange::make(kd_base, dyn_rows_bytes);
+    if (vd_base) reads[nr++] = MetalMemRange::make(vd_base, dyn_rows_bytes);
+    for (int s = 0; s < num_streams; ++s) {
+        reads[nr++] = MetalMemRange::make(a.k_state[s], kv_state_bytes);
+        if (is_global) reads[nr++] = MetalMemRange::make(a.block_table[s], 4);
+    }
+
+    MetalMemRange writes[18];
+    int nw = 0;
+    for (int s = 0; s < num_streams; ++s) {
+        writes[nw++] = MetalMemRange::make(a.k_state[s], kv_state_bytes);
+        if (!is_global) {
+            writes[nw++] = MetalMemRange::make(a.swa_ring[s] + static_cast<size_t>(visit_idx) * slab_bytes, slab_bytes);
+        }
+    }
+    if (is_global) {
+        writes[nw++] = MetalMemRange::make(global_kv_slab, slab_bytes);
+        if (host_kv_slab) writes[nw++] = MetalMemRange::make(host_kv_slab, 1);
+    }
+
+    auto se = ctx->acquire_encoder_concurrent(reads, nr, writes, nw);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (!enc) return;
+
+    [enc setComputePipelineState:pso];
+    bind_buf(enc, ctx, k_base, 0);
+    bind_buf(enc, ctx, v_base, 1);
+    bind_buf(enc, ctx, k_w, 2);
+    bind_buf(enc, ctx, v_w, 3);
+    bind_buf(enc, ctx, kd_base, 4);
+    bind_buf(enc, ctx, vd_base, 5);
+    bind_buf(enc, ctx, is_global ? global_kv_slab : nullptr, 6);
+    bind_buf(enc, ctx, is_global ? host_kv_slab : nullptr, 7);
+    for (int s = 0; s < 8; ++s) {
+        bind_buf(enc, ctx, (s < num_streams) ? a.k_state[s] : nullptr, 8 + s);
+    }
+    for (int s = 0; s < 8; ++s) {
+        const void* tgt = (s < num_streams)
+            ? (is_global ? static_cast<const void*>(a.block_table[s]) : static_cast<const void*>(a.swa_ring[s]))
+            : nullptr;
+        bind_buf(enc, ctx, tgt, 16 + s);
+    }
+    [enc setBytes:&mp length:sizeof(mp) atIndex:24];
+    [enc dispatchThreadgroups:MTLSizeMake(kv_heads, num_streams, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
