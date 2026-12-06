@@ -241,8 +241,17 @@ static int test_vision_preprocess_and_multimodal_template(const std::string& cfg
     return 0;
 }
 
+// The built-in prefill chunk limit is 1024 rows (server and runner); the live command line also passes --chunk 1024.
+static int test_prefill_chunk_default() {
+    CHECK(ServerConfig{}.prefill_chunk_tokens == 1024);
+    CHECK(RunnerConfig{}.max_prefill_chunk == 1024);
+    std::printf("[PASS] test_prefill_chunk_default (server and runner default: 1024 rows)\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cfg_path = (argc > 1) ? argv[1] : "";
+    if (test_prefill_chunk_default() != 0) return 1;
     if (test_utf8_streaming_splitter() != 0) return 1;
     if (test_chunked_http_decoder() != 0) return 1;
     if (test_fused_evict_target() != 0) return 1;

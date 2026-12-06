@@ -86,6 +86,7 @@
 - **200K 大海捞针（Needle-in-Haystack）在旧版（pre-integ）生产二进制上失败**：2026-12-05 压力测试中（`208,062` token 长上下文与 3 路短请求并发，旧版生产二进制），200K 大海捞针检索**未通过**（`ok=false`，生成 64 tokens 后答案为空，耗时 `278.3 s`）。新内核（`perf/integ`、`perf/decfix` 等）尚未合入生产分支 `perf/300k-150tps`，也尚未在其上重跑 200K 大海捞针测试。
 - **新优化内核尚未合入生产分支**：分级全局 Prefill 注意力、LUT MoE Prefill、快速 `k3v3` 全局 Decode/Verify 注意力及 `decfix` 本地 SWA 流水线内核已全部合入 `main`（经 `perf/integ`、`perf/attn2`、`perf/final`），但尚未合入生产分支 `perf/300k-150tps`，已部署的二进制不包含它们。
 - **HTTP 多路输出在多次运行间不可重复**：同一 exe、同一参数和 prompt 下，4 路 HTTP 运行的各路输出 SHA 可能不同（融合轮的组成取决于时序，而 2/3/4 路融合步与单路步给出的 token 并不相同）。尚未排查。
+- **Chunk 1024 在部分 prompt 长度上与 chunk 512 不逐位相同（所有者 2026-12-06 已接受）**：当一个 prefill 段的长度对 1024 取模为 `513..528` 时，`--chunk 1024` 的 logits 与 `--chunk 512` 不同（`513..1023` 的其他长度逐位相同）。chunk 512 下最后 1..16 行是一次单独的 launch，走小行数内核路径；chunk 1024 下它们并入一次更大的 launch。在 22 个这样的长度上实测（0.5K、1.5K、33K 上下文，真实文本）：最大 logit 差 `5.47`，最大概率差 `0.134`，argmax 22/22 相同，top-5 顺序 10/22 不同；prefill 后的第一个 token 22/22 相同，其后的 16 个贪心 token 21/22 相同（长度 `1545` 处不同），所以贪心输出可能改变。两条内核路径都没有与全精度参考对比，所以不知道哪一条更接近。严格 HTTP A/B（同一 exe、缓存开、冷 prompt、`A B B A A B`、4 x 72K）：prefill chunk 512 为 `207.30 s`（207.18..207.47），chunk 1024 为 `179.48 s`（178.55..180.08）；聚合 decode `120.2`（113.5..127.0）对 `127.5`（126.5..129.5）tok/s，区间重叠；4 x 2K 最慢一路的 TTFT `6.49 s` 对 `5.69 s`。chunk 1024 占用约 12K 到 17.5K token 的 KV 池（测试端口，三对 A/B；同一 chunk 多次启动之间池本身也有约 4K 的波动；线上池读回 `315,184` -> `303,280` token）。
 - **基线上的 CTest 失败**：完整 CTest 中 `core_cache` 与 `e2e_mini` 失败；它们在基线 `8a7708e` 上以同一断言失败，不是内核工作引入的。尚未排查。
 - **`perf/decfix` p4 队列进行中**：`decfix` p4 后续实验正在排队/运行中。
 
@@ -209,7 +210,7 @@
 | `--model <path.ik4060>` | 指定模型权重路径（默认使用内嵌分词器，可用 `--tokenizer` 覆盖）。 |
 | `--kv-quant <mode>` | KV 缓存量化：`k8v4`、`k4v4`、`k4v4-g3` 或 `k8v4-g3`（`-g3` 启用 3-bit 全局 KV）。 |
 | `--max-total-ctx N` / `--kv-mib M` | KV 池容量（`0` 为自动显存 sizing）；可选 `--host-kv-mib`、`--ram-cache-mib`、`--ssd-cache-dir`、`--ssd-cache-gb`。 |
-| `--chunk B` | Prefill 分块大小（默认 `512`）；`--no-graph` / `--no-l2-pin` 关闭 CUDA Graph / L2 固定。 |
+| `--chunk B` | Prefill 分块大小（默认 `1024`，线上服务自 2026-12-06 起也用此值；`--chunk 512` 仍可用）；`--no-graph` / `--no-l2-pin` 关闭 CUDA Graph / L2 固定。 |
 | `--dspark` / `--test-dspark` | 启用 DSpark Block-8 投机解码 / 运行 DSpark 一致性与速度门禁测试。 |
 | `--profile-at N` | Prefill `N` 个合成 token，输出 `[HASH]`（耗时与最后一行原始 logits 的 FNV-1a 哈希），随后在位置 `N` 执行 `ModelRunner::profile_forward`（分项统计 `chunk` 行 Prefill 与 `1` 行 Decode，区分 local/global KV+Attn），最后贪心解码 32 个 token 并输出 `[HASH]` 与 `[LAUNCH-COUNT]`。 |
 | `--multi-ctx N` | 配合 `--test-dspark` 使用：固定调度 4 路联合长上下文基准测试——4 路依次 Prefill 至 `N` token（`--ctx-file` 足够长时切 4 段窗口，否则使用相移合成文本）并注入 DSpark context taps，随后同步执行 4 路 `speculative_step_multi` 轮次直到首路达到 `--ctx-gen` 或 EOS，输出每路 `[MULTI-CTX-HASH]` 与 `[LAUNCH-COUNT]`。 |

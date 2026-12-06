@@ -1913,6 +1913,9 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                     const uint64_t m1 = prefill_staged_attn_launches();
                     set_reference_kernels_override(-1);
                     CHECK(m1 == m0);
+                    // poison d_new again: the staged launch below must write every output element by itself
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
                 }
                 const bool prev_sel = set_prefill_reference_kernels(true);
                 const uint64_t n0 = prefill_staged_attn_launches();
