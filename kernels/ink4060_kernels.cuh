@@ -388,6 +388,13 @@ bool set_prefill_reference_kernels(bool on);
 // NVFP4 / NF3 MoE prefill kernels (W13 and W2 count separately). For tests and A/B evidence.
 uint64_t prefill_staged_attn_launches();
 uint64_t prefill_lut_moe_launches();
+// Transposed remainder tile of the table-decode MoE prefill kernels: an item with 1..8 rows after its last full
+// 16-row tile computes these rows with the weights as the mma A operand and the rows as the B operand (same
+// products, same k order, same output bits; half of the mma work for that tile). Mask: bit 0 = NF3, bit 1 = NVFP4.
+// Default: NF3 only, or the value of INK4060_MOE_PF_TR when set. Returns the previous mask.
+int set_moe_prefill_transposed(int mask);
+// Number of MoE prefill launches (W13 and W2 count separately) with the transposed remainder tile enabled.
+uint64_t prefill_tr_moe_launches();
 
 void launch_attn_k8v4_global_verify_split(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,

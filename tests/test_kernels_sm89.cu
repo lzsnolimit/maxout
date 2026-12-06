@@ -1999,6 +1999,8 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
         upload(&d_n13, n13) || upload(&d_n2, n2) || upload(&d_l13, l13) || upload(&d_h13, h13) ||
         upload(&d_l2, l2) || upload(&d_h2, h2) || upload(&d_amax, amax) || upload(&d_den, den) ||
         upload(&d_outer, outer)) return 1;
+    // v: 0 = reference decode, 1 = table decode, 2 = table decode with the transposed remainder tile
+    size_t tr_tiles = 0, tr_after_full = 0, wide_rem = 0;
     for (int rows : {9, 40, 130, 300}) {
         const int pairs = rows * KTOP;
         std::vector<int32_t> pick(pairs);
@@ -2016,23 +2018,38 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
         for (auto& v : x) v = h_f32_to_bf16(rng.next_f32(-2.0f, 2.0f));
         const int max_items = std::min(pairs, (pairs + 63) / 64 + E);
         int32_t *d_pick, *d_items, *d_members, *d_cnt;
-        __nv_bfloat16 *d_x, *d_act[2], *d_w2[2];
+        __nv_bfloat16 *d_x, *d_act[3], *d_w2[3];
         if (upload(&d_pick, pick) || upload(&d_x, x)) return 1;
         CUDA_CHECK(cudaMalloc(&d_items, static_cast<size_t>(max_items) * 3 * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_members, static_cast<size_t>(pairs) * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int32_t)));
         const size_t act_n = static_cast<size_t>(pairs) * M, w2_n = static_cast<size_t>(pairs) * C;
-        for (int v = 0; v < 2; ++v) {
+        for (int v = 0; v < 3; ++v) {
             CUDA_CHECK(cudaMalloc(&d_act[v], act_n * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_w2[v], w2_n * sizeof(__nv_bfloat16)));
         }
         launch_moe_plan(d_pick, d_items, d_members, d_cnt, rows, KTOP, E, 64, stream);
+        {
+            // the plan must have items for each remainder class of the transposed tile
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            int32_t n_items = 0;
+            CUDA_CHECK(cudaMemcpy(&n_items, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            std::vector<int32_t> h_items(static_cast<size_t>(n_items) * 3);
+            if (download(h_items, d_items)) return 1;
+            for (int32_t i = 0; i < n_items; ++i) {
+                const int cnt = h_items[static_cast<size_t>(i) * 3 + 2], rem = cnt & 15;
+                if (rem >= 1 && rem <= 8) { ++tr_tiles; tr_after_full += (cnt >= 16) ? 1 : 0; }
+                if (rem > 8) ++wide_rem;
+            }
+        }
         for (int nf3 = 0; nf3 < 2; ++nf3) {
-            for (int v = 0; v < 2; ++v) {
-                CUDA_CHECK(cudaMemset(d_act[v], v ? 0x5a : 0xa5, act_n * sizeof(__nv_bfloat16)));
-                CUDA_CHECK(cudaMemset(d_w2[v], v ? 0x5a : 0xa5, w2_n * sizeof(__nv_bfloat16)));
+            for (int v = 0; v < 3; ++v) {
+                CUDA_CHECK(cudaMemset(d_act[v], 0xa5 + 0x11 * v, act_n * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMemset(d_w2[v], 0xa5 + 0x11 * v, w2_n * sizeof(__nv_bfloat16)));
                 const bool prev_sel = set_prefill_reference_kernels(v == 0);
+                const int prev_tr = set_moe_prefill_transposed(v == 2 ? 3 : 0);
                 const uint64_t lut0 = prefill_lut_moe_launches();
+                const uint64_t tr0 = prefill_tr_moe_launches();
                 if (nf3) {
                     launch_moe_nf3_w13_swiglu_prefill(d_x, d_items, d_cnt, d_members, d_l13, d_h13, d_n13, d_outer,
                                                       d_act[v], max_items, KTOP, M, C, 6.0f, 9.0f, stream);
@@ -2045,31 +2062,39 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
                                                 d_w2[v], max_items, C, M, stream);
                 }
                 set_prefill_reference_kernels(prev_sel);
+                set_moe_prefill_transposed(prev_tr);
                 // routing: W13 and W2 use the table-decode kernels with the default selection only (the NVFP4
                 // launchers have another path on compute capability 12.x, so that case is not checked there)
                 const uint64_t lut_n = prefill_lut_moe_launches() - lut0;
+                const uint64_t tr_n = prefill_tr_moe_launches() - tr0;
                 int cc_major = 0, cc_dev = 0;
                 CUDA_CHECK(cudaGetDevice(&cc_dev));
                 CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev));
-                if (nf3 || cc_major < 12) CHECK(lut_n == (v == 0 ? 0u : 2u));
+                if (nf3 || cc_major < 12) {
+                    CHECK(lut_n == (v == 0 ? 0u : 2u));
+                    CHECK(tr_n == (v == 2 ? 2u : 0u));
+                }
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            std::vector<__nv_bfloat16> a0(act_n), a1(act_n), w0(w2_n), w1(w2_n);
-            if (download(a0, d_act[0]) || download(a1, d_act[1]) || download(w0, d_w2[0]) || download(w1, d_w2[1])) return 1;
+            std::vector<__nv_bfloat16> a0(act_n), a1(act_n), a2(act_n), w0(w2_n), w1(w2_n), w2(w2_n);
+            if (download(a0, d_act[0]) || download(a1, d_act[1]) || download(a2, d_act[2]) ||
+                download(w0, d_w2[0]) || download(w1, d_w2[1]) || download(w2, d_w2[2])) return 1;
             size_t live = 0;
             for (size_t i = 0; i < w2_n; ++i) live += (h_bf16_to_f32(w0[i]) != 0.0f) ? 1 : 0;
             CHECK(live > w2_n / 2);  // the outputs are real values, not a skipped launch
-            if (!bits_equal(a0, a1, act_n) || !bits_equal(w0, w1, w2_n)) {
+            if (!bits_equal(a0, a1, act_n) || !bits_equal(w0, w1, w2_n) || !bits_equal(a0, a2, act_n) ||
+                !bits_equal(w0, w2, w2_n)) {
                 std::fprintf(stderr, "MoE prefill mismatch: nf3=%d rows=%d\n", nf3, rows);
                 return 1;
             }
         }
         cudaFree(d_pick); cudaFree(d_x); cudaFree(d_items); cudaFree(d_members); cudaFree(d_cnt);
-        for (int v = 0; v < 2; ++v) { cudaFree(d_act[v]); cudaFree(d_w2[v]); }
+        for (int v = 0; v < 3; ++v) { cudaFree(d_act[v]); cudaFree(d_w2[v]); }
     }
     cudaFree(d_c13); cudaFree(d_s13); cudaFree(d_c2); cudaFree(d_s2); cudaFree(d_n13); cudaFree(d_n2);
     cudaFree(d_l13); cudaFree(d_h13); cudaFree(d_l2); cudaFree(d_h2); cudaFree(d_amax); cudaFree(d_den); cudaFree(d_outer);
-    std::printf("[PASS] MoE prefill table decode (NVFP4 + NF3, W13 + W2) bit-identical to the reference decode\n");
+    CHECK(tr_tiles > 0 && tr_after_full > 0 && wide_rem > 0);
+    std::printf("[PASS] MoE prefill table decode and transposed remainder tile (NVFP4 + NF3, W13 + W2) bit-identical to the reference decode\n");
     return 0;
 }
 
