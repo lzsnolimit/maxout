@@ -124,9 +124,6 @@ if (WIN32)
 endif()
 
 if (INK4060_BACKEND STREQUAL "CUDA")
-    target_compile_definitions(ink4060_core PUBLIC
-        INK4060_BACKEND_METAL=1
-    )
     target_compile_definitions(ink4060_engine PUBLIC INK4060_BACKEND_CUDA=1)
     target_link_libraries(ink4060_engine PUBLIC ${INK4060_CUDART_LIB})
     target_compile_options(ink4060_engine PRIVATE
@@ -190,9 +187,6 @@ elseif (INK4060_BACKEND STREQUAL "METAL")
         add_dependencies(ink4060_engine ink4060_metallib)
     endif()
 elseif (INK4060_BACKEND STREQUAL "STUB")
-    target_compile_definitions(ink4060_core PUBLIC
-        INK4060_BACKEND_METAL=1
-    )
     target_compile_definitions(ink4060_engine PUBLIC INK4060_BACKEND_STUB=1)
     target_compile_options(ink4060_engine PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/O2 /W4 /wd4819>
