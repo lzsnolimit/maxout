@@ -358,8 +358,30 @@ size_t run_routing(Ctx& c) {
                         static_cast<unsigned long long>(n1 - n0), expect ? 2 : 0);
         }
     }
+    // master switch: the reference kernels run even with the fast override on
+    {
+        set_reference_kernels_override(1);
+        set_attn_global_fast_override(1);
+        const uint64_t n0 = attn_global_fast_launches();
+        for (int rows = 1; rows <= MAXR; ++rows) c.launch(1, P, rows, true);
+        c.launch(0, P, 1, true);
+        CK(cudaDeviceSynchronize());
+        const uint64_t n1 = attn_global_fast_launches();
+        set_reference_kernels_override(0);
+        c.launch(0, P, 1, true);
+        c.launch(1, P, 4, true);
+        CK(cudaDeviceSynchronize());
+        const uint64_t n2 = attn_global_fast_launches();
+        set_reference_kernels_override(-1);
+        set_attn_global_fast_override(-1);
+        if (n1 != n0 || n2 - n1 != (device_is_sm89() ? 2u : 0u)) {
+            ++errors;
+            std::printf("ROUTING ERROR master switch: fast launches %llu (forced reference), %llu (not forced)\n",
+                        static_cast<unsigned long long>(n1 - n0), static_cast<unsigned long long>(n2 - n1));
+        }
+    }
     CK(cudaFree(bt));
-    std::printf("routing: 5 configurations outside the fast path and the environment default, %zu errors\n", errors);
+    std::printf("routing: 5 configurations outside the fast path, the environment default and the master switch, %zu errors\n", errors);
     return errors;
 }
 

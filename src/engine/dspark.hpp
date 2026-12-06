@@ -126,6 +126,8 @@ public:
     size_t draft_graph_num_nodes(int ns = 4) const;
     // Diagnostics (CLI --round-profile); null by default.
     void set_round_profiler(RoundProfiler* p) { rprof_ = p; }
+    // Per-class eager profile of the fused 4-way draft (ModelRunner::multi_prof()); null = off.
+    void set_multi_prof(MultiProf* p) { mprof_ = p; }
 
     // Manage per-sequence DSpark state (unbounded concurrent sequences via virtual local rings)
     void reset_seq(DSparkSeqState& dseq, int ctx_start = 0);
@@ -359,6 +361,7 @@ private:
     std::unordered_map<int, std::unique_ptr<DecodeCudaGraph>> draft_multi_graphs_;
     DSparkSeqState* last_f_rnn_owner_ = nullptr;
     RoundProfiler* rprof_ = nullptr;
+    MultiProf* mprof_ = nullptr;
 
     // Lightweight host RAM LRU cache for warm cached-prefix DSpark restoration
     struct PrefixCheckpoint {

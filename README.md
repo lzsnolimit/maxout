@@ -54,6 +54,8 @@ All kernel speedups below are **bit-identical** to their reference kernels (veri
 | **End-to-End Prefill (`75K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 75000`) | `60.35 s` (`1,242.7 tok/s`) | **`51.53 s`** (`1,455.5 tok/s`) | **`1.17×`**, bit-identical logit FNV (`integ3` verify: `60.47s → 51.72s`) |
 | **End-to-End Prefill (`299K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 299000`) | `403.20 s` (`741.6 tok/s`) | **`310.78 s`** (`962.1 tok/s`) | **`1.30×`**, bit-identical logit FNV |
 | **HTTP Server 4-Way × `~74.1K` (`296,487` prompt tok, `k4v4-g3`)** | `perf/integ` (`integ3` A/B, `0` host KV) | Prefill `245.0–245.7 s` · Decode `77.4–77.6 tok/s` (`~74.6` earlier baseline) | Prefill **`210.6–210.8 s`** · Decode **`95.2–95.3 tok/s`** | `170.2 → 137.7 ms/round`, bit-identical 4-stream SHA |
+| **HTTP Server 4-Way × `~74.1K`, All Kernels** (`296,487` prompt tok, `k4v4-g3`) | `perf/final` / `main` (A/B against the deployed exe, order A B B A A B) | Prefill `245.9 s` · Decode `77.4 tok/s` | Prefill **`211.1 s`** · Decode **`124.6 tok/s`** | `170.8 → 104.7 ms/round` (**`+61.0%`** decode, **`-14.2%`** prefill time), bit-identical |
+| **CLI Fused 4-Way × `74K`, All Kernels** (`--multi-ctx 74000`) | `perf/final` / `main` (all fast vs `INK4060_REFERENCE_KERNELS=1`) | `85.2 tok/s` (`174.69 ms/round`) | **`136.7 tok/s`** (`108.91 ms/round`) | Prefill `241.2 → 206.6 s`, bit-identical 4-stream token hashes |
 | **HTTP Server 4-Way × `~74.1K`, Global Verify Rows Kernel** (`296,487` prompt tok) | `perf/attn2` / `main` (A/B against the `perf/integ` build, order A B B A) | Prefill `210.6–211.4 s` · Decode `95.1–95.2 tok/s` | Prefill `211.0–211.2 s` · Decode **`106.6 tok/s`** | `137.8 → 122.4 ms/round` (**`+12.0%`** decode, prefill unchanged), bit-identical 4-stream SHA |
 | **Global Verify Attention Microbench** (`rows=4`, 8-visit slab, `P=75K / 299K`) | `perf/attn2` / `perf/integ` (`ink4060_test_attn_fast --bench 8`) | `2.769 / 10.677 ms` (reference) · `1.724 / 6.619 ms` (first fast rows kernel) | **`1.233 / 4.392 ms`** | **`2.25× / 2.43×`** vs reference (`1.40× / 1.51×` vs first fast kernel), bit-identical (`quick` / `--full` / `--big`: `0` mismatching words) |
 | **CLI Fused 4-Way × `74K`, Global Verify Rows Kernel** (`--multi-ctx 74000`) | `perf/attn2` / `perf/integ` (same exe, `INK4060_ATTN_FAST=0` vs default) | `85.20 tok/s` (`174.67 ms/round`; `105.0 tok/s`, `141.8 ms/round` before `perf/attn2`) | **`117.04 tok/s`** (`127.16 ms/round`) | `14.88 tok/round`, bit-identical 4-stream token hashes |
@@ -81,7 +83,8 @@ Full historical measurements: [`docs/BASELINES.md`](docs/BASELINES.md).
 ## 3. Known Issues
 
 - **200K Needle-in-Haystack Retrieval Failure (Pre-Integ Production Binary)**: In the 2026-12-05 stress test (`208,062`-token prompt run concurrently with 3-way short requests on the old pre-integ binary), 200K needle retrieval **failed** (`ok=false`, empty answer after 64 completion tokens, `278.3 s` wall time). The newer kernels (`perf/integ`, `perf/decfix`, etc.) have not yet been merged into production `perf/300k-150tps`, and the 200K needle test has not yet been re-run on them.
-- **Optimization Kernels Not Yet Merged to Production**: The staged global prefill attention, LUT MoE prefill, fast `k3v3` global decode/verify attention, and `decfix` local SWA tile pipeline currently live on development branches (`perf/integ`, which now includes `perf/attn2`; `perf/decfix`; `perf/prefill2`) and have not been merged into `perf/300k-150tps`.
+- **Optimization Kernels Not Yet Merged to Production**: The staged global prefill attention, LUT MoE prefill, fast `k3v3` global decode/verify attention, and `decfix` local SWA tile pipeline are merged in `main` (via `perf/integ`, `perf/attn2` and `perf/final`) but have not been merged into the production branch `perf/300k-150tps`, and the deployed binary does not contain them.
+- **CTest Failures on the Baseline**: `core_cache` and `e2e_mini` fail in the full CTest run; they fail with the same assertion on the baseline `8a7708e`, so the kernel work did not introduce them. Not yet investigated.
 - **`perf/decfix` p4 In-Flight**: Follow-up `decfix` p4 experiments are queued/in-flight.
 
 ---
@@ -113,7 +116,8 @@ Verified in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md):
 
 | Branch | Role / Contents |
 | :--- | :--- |
-| **`main`** | Published integration head: equal to `perf/integ` (includes `perf/attn2`). It is not the deployed production binary. |
+| **`main`** | Published integration head: `perf/integ` + `perf/attn2` + `perf/final` (`perf/decfix`, `perf/prefill2`, master switch `INK4060_REFERENCE_KERNELS`). It is not the deployed production binary. |
+| **`perf/final`** | Second integration round: merges `perf/decfix`, `perf/attn2` and `perf/prefill2`; adds the master switch `INK4060_REFERENCE_KERNELS=1`, launch counters for the decfix and transposed-tile paths, and sets the transposed MoE tile off by default. Merged into `main`. |
 | **`perf/300k-150tps`** | **Production branch** (currently deployed baseline; new kernel branches not yet merged). |
 | **`perf/integ`** | **Main integration branch** — merges `perf/prefill` + `perf/longctx` attention + warp-barrier (`__syncwarp`) fix + prefill/fast-attn launch counters + CLI A/B diagnostics (`--profile-at`, `--multi-ctx`, token hashes) + the `perf/attn2` global verify rows kernel. |
 | **`perf/decfix`** | **Decode-fix multi-stream branch** — bit-identical tile-pipelined local SWA verify attention (`INK4060_DECFIX`), `tests/test_decfix_round.cu`, and expanded `MultiProf` per-class 4-way draft/verify diagnostics (p4 in-flight). |
@@ -215,7 +219,7 @@ Common runtime, profiling, and A/B verification flags (see [`tools/ink4060_cli.c
 | `--eval-kld-dump` / `--eval-kld-ref` | Dump or compare token log-probs (supports `--kld-corpus`, `--kld-prefix`, `--kld-tokens`, `--kld-chunk-rows R`). |
 | `--round-profile` | Enable per-round DSpark timing breakdown. |
 
-Kernel A/B environment switches: `INK4060_PREFILL_REFERENCE=1` (force reference prefill kernels), `INK4060_ATTN_FAST=0` (disable fast global `k3v3` decode/verify kernels), `INK4060_DISABLE_SM120_FP4=1` (disable SM120 FP4 path), and on feature branches: `INK4060_DECFIX=<mask>` (`perf/decfix`), `INK4060_MOE_PF_TR=<mask>` (`perf/prefill2`).
+Kernel A/B environment switches: `INK4060_REFERENCE_KERNELS=1` (master switch: all paths use the reference kernels), `INK4060_PREFILL_REFERENCE=1` (force reference prefill kernels), `INK4060_ATTN_FAST=0` (disable fast global `k3v3` decode/verify kernels), `INK4060_DISABLE_SM120_FP4=1` (disable SM120 FP4 path), and on feature branches: `INK4060_DECFIX=<mask>` (`perf/decfix`), `INK4060_MOE_PF_TR=<mask>` (`perf/prefill2`).
 
 ---
 

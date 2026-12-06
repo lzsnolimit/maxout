@@ -54,6 +54,8 @@
 | **端到端 Prefill（`75K` tokens）** | `perf/prefill2` / `perf/integ`（`--profile-at 75000`） | `60.35 s`（`1,242.7 tok/s`） | **`51.53 s`**（`1,455.5 tok/s`） | **`1.17×`**，logits FNV 逐比特一致（`integ3` 复测：`60.47s → 51.72s`） |
 | **端到端 Prefill（`299K` tokens）** | `perf/prefill2` / `perf/integ`（`--profile-at 299000`） | `403.20 s`（`741.6 tok/s`） | **`310.78 s`**（`962.1 tok/s`） | **`1.30×`**，logits FNV 逐比特一致 |
 | **HTTP 服务 4 路 × `~74.1K`**（总 prompt `296,487 tok`，`k4v4-g3`） | `perf/integ`（`integ3` A/B，`0` 主机 KV 溢出） | Prefill `245.0–245.7 s` · Decode `77.4–77.6 tok/s`（早期基线 `~74.6`） | Prefill **`210.6–210.8 s`** · Decode **`95.2–95.3 tok/s`** | `170.2 → 137.7 ms/轮`，4 路输出 SHA 逐比特一致 |
+| **HTTP 服务 4 路 × `~74.1K`，全部内核**（总 prompt `296,487 tok`，`k4v4-g3`） | `perf/final` / `main`（与已部署 exe A/B，顺序 A B B A A B） | Prefill `245.9 s` · Decode `77.4 tok/s` | Prefill **`211.1 s`** · Decode **`124.6 tok/s`** | `170.8 → 104.7 ms/轮`（Decode **`+61.0%`**，Prefill 时间 **`-14.2%`**），逐比特一致 |
+| **CLI 联合 4 路 × `74K`，全部内核**（`--multi-ctx 74000`） | `perf/final` / `main`（全部快速内核对 `INK4060_REFERENCE_KERNELS=1`） | `85.2 tok/s`（`174.69 ms/轮`） | **`136.7 tok/s`**（`108.91 ms/轮`） | Prefill `241.2 → 206.6 s`，4 路 token 哈希逐比特一致 |
 | **HTTP 服务 4 路 × `~74.1K`，全局 Verify 多行内核**（总 prompt `296,487 tok`） | `perf/attn2` / `main`（与 `perf/integ` 构建 A/B，顺序 A B B A） | Prefill `210.6–211.4 s` · Decode `95.1–95.2 tok/s` | Prefill `211.0–211.2 s` · Decode **`106.6 tok/s`** | `137.8 → 122.4 ms/轮`（Decode **`+12.0%`**，Prefill 不变），4 路输出 SHA 逐比特一致 |
 | **全局 Verify 注意力微基准**（`rows=4`，8-visit slab，`P=75K / 299K`） | `perf/attn2` / `perf/integ`（`ink4060_test_attn_fast --bench 8`） | `2.769 / 10.677 ms`（参考内核）· `1.724 / 6.619 ms`（第一版快速多行内核） | **`1.233 / 4.392 ms`** | 相对参考 **`2.25× / 2.43×`**（相对第一版快速内核 `1.40× / 1.51×`），逐比特一致（`quick` / `--full` / `--big`：`0` 个不同字） |
 | **CLI 联合 4 路 × `74K`，全局 Verify 多行内核**（`--multi-ctx 74000`） | `perf/attn2` / `perf/integ`（同一 exe，`INK4060_ATTN_FAST=0` 对默认） | `85.20 tok/s`（`174.67 ms/轮`；合入 `perf/attn2` 前为 `105.0 tok/s`、`141.8 ms/轮`） | **`117.04 tok/s`**（`127.16 ms/轮`） | `14.88 tok/轮`，4 路 token 哈希逐比特一致 |
@@ -81,7 +83,8 @@
 ## 3. 已知问题
 
 - **200K 大海捞针（Needle-in-Haystack）在旧版（pre-integ）生产二进制上失败**：2026-12-05 压力测试中（`208,062` token 长上下文与 3 路短请求并发，旧版生产二进制），200K 大海捞针检索**未通过**（`ok=false`，生成 64 tokens 后答案为空，耗时 `278.3 s`）。新内核（`perf/integ`、`perf/decfix` 等）尚未合入生产分支 `perf/300k-150tps`，也尚未在其上重跑 200K 大海捞针测试。
-- **新优化内核尚未合入生产分支**：分级全局 Prefill 注意力、LUT MoE Prefill、快速 `k3v3` 全局 Decode/Verify 注意力及 `decfix` 本地 SWA 流水线内核目前位于各开发分支，尚未合入 `perf/300k-150tps`。
+- **新优化内核尚未合入生产分支**：分级全局 Prefill 注意力、LUT MoE Prefill、快速 `k3v3` 全局 Decode/Verify 注意力及 `decfix` 本地 SWA 流水线内核已全部合入 `main`（经 `perf/integ`、`perf/attn2`、`perf/final`），但尚未合入生产分支 `perf/300k-150tps`，已部署的二进制不包含它们。
+- **基线上的 CTest 失败**：完整 CTest 中 `core_cache` 与 `e2e_mini` 失败；它们在基线 `8a7708e` 上以同一断言失败，不是内核工作引入的。尚未排查。
 - **`perf/decfix` p4 队列进行中**：`decfix` p4 后续实验正在排队/运行中。
 
 ---
@@ -110,7 +113,8 @@
 
 | 分支 | 定位 / 内容 |
 | :--- | :--- |
-| **`main`** | 已发布的集成分支头：与 `perf/integ` 相同（含 `perf/attn2`）。不是已部署的生产二进制。 |
+| **`main`** | 已发布的集成分支头：`perf/integ` + `perf/attn2` + `perf/final`（`perf/decfix`、`perf/prefill2`、总开关 `INK4060_REFERENCE_KERNELS`）。不是已部署的生产二进制。 |
+| **`perf/final`** | 第 2 轮集成：合并 `perf/decfix`、`perf/attn2`、`perf/prefill2`；新增总开关 `INK4060_REFERENCE_KERNELS=1` 和 decfix / 转置 tile 路径的启动计数器，转置 MoE tile 默认关闭。已合入 `main`。 |
 | **`perf/300k-150tps`** | **生产分支**（当前线上部署基线，新内核分支尚未合入）。 |
 | **`perf/integ`** | **主集成分支** — 集成 `perf/prefill` + `perf/longctx` 注意力 + warp barrier（`__syncwarp`）修复 + Prefill/快速注意力启动计数器 + CLI A/B 诊断（`--profile-at`、`--multi-ctx`、token 哈希） + `perf/attn2` 全局 Verify 多行内核。 |
 | **`perf/decfix`** | **Decode 优化与多路分支** — 逐比特一致的本地 SWA Verify 流水线内核（`INK4060_DECFIX`）、`tests/test_decfix_round.cu` 及扩展后的 `MultiProf` 4 路分项耗时分析（p4 进行中）。 |
