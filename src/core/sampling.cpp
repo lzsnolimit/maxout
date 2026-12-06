@@ -5,7 +5,7 @@
 #include <random>
 #include <utility>
 
-namespace ink4060 {
+namespace qwen4 {
 
 void compute_sampling_probs(const float* logits, int vocab_size, float temperature, float top_p,
                             std::vector<float>& out_probs) {
@@ -210,4 +210,4 @@ int32_t sample_logits_host(const float* logits, int vocab_size, const SamplingPa
     return probs[keep - 1].second;
 }
 
-}  // namespace ink4060
+}  // namespace qwen4

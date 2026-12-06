@@ -4,7 +4,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ink4060 {
+namespace qwen4 {
 
 struct SamplingParams {
     float temperature = 0.0f;         // 0.0 => exact greedy Top-1 on GPU (when no penalties active)
@@ -35,4 +35,4 @@ int32_t sample_logits_host(const float* logits, int vocab_size, const SamplingPa
                            uint64_t step_salt,
                            const std::unordered_map<int32_t, int>* token_counts = nullptr);
 
-}  // namespace ink4060
+}  // namespace qwen4
