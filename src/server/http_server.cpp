@@ -638,8 +638,16 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"rr_reason_ineligible\":" << p.rr_reason_ineligible
       << ",\"rr_reason_blocks\":" << p.rr_reason_blocks
       << ",\"rr_reason_width\":" << p.rr_reason_width
+      << ",\"rr_prefill_no_decoder\":" << p.rr_prefill_no_decoder
+      << ",\"jobs_no_fused\":" << p.jobs_no_fused
       << ",\"fused_evict_calls\":" << p.fused_evict_calls
       << ",\"fused_evict_blocks\":" << p.fused_evict_blocks
+      << ",\"multi_decode_tokens_fused\":" << p.multi_decode_tokens_fused
+      << ",\"multi_decode_tokens_single\":" << p.multi_decode_tokens_single
+      << ",\"single_decode_steps_multi\":" << p.single_decode_steps_multi
+      << ",\"victim_pauses\":" << p.victim_pauses
+      << ",\"headroom_evict_calls\":" << p.headroom_evict_calls
+      << ",\"headroom_evict_blocks\":" << p.headroom_evict_blocks
       << ",\"admit_ms_sum\":" << p.admit_ms
       << ",\"finish_ms_sum\":" << p.finish_ms
       << ",\"finishes\":" << p.finishes
@@ -947,7 +955,12 @@ bool ContinuousScheduler::ensure_vram_headroom(std::vector<std::unique_ptr<Activ
     auto free_blks = [&]() { return pool_.stats().free_blocks(); };
     if (free_blks() >= need_blocks) return true;
 
-    pcache_.evict_vram_to_ram(need_blocks - free_blks(), nullptr);
+    {
+        const size_t got = pcache_.evict_vram_to_ram(need_blocks - free_blks(), nullptr);
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        ++sched_.headroom_evict_calls;
+        sched_.headroom_evict_blocks += got;
+    }
     if (free_blks() >= need_blocks) return true;
 
     while (free_blks() < need_blocks && active.size() > 1) {
@@ -980,9 +993,16 @@ bool ContinuousScheduler::ensure_vram_headroom(std::vector<std::unique_ptr<Activ
         victim->resuming_prefill = victim->prefill_done;
         victim->prefill_cursor = 0;
         paused.push_front(std::move(victim));
+        {
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            ++sched_.victim_pauses;
+        }
 
         if (free_blks() < need_blocks) {
-            pcache_.evict_vram_to_ram(need_blocks - free_blks(), nullptr);
+            const size_t got = pcache_.evict_vram_to_ram(need_blocks - free_blks(), nullptr);
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            ++sched_.headroom_evict_calls;
+            sched_.headroom_evict_blocks += got;
         }
     }
     return free_blks() >= need_blocks;
@@ -1544,6 +1564,11 @@ bool ContinuousScheduler::step_decode_pair(ActiveJob& jobA, bool& finA, std::str
 }
 
 void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_reason, const std::string& err_msg) {
+    if (job.decode_started && (!job.use_dspark || !drafter_ || job.req->sampling.has_penalties() ||
+                               !job.dseq.has_f_rnn || job.dseq.ctx_origin > 256)) {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        ++sched_.jobs_no_fused;   // same permanent conditions as can_dspark_decode_job
+    }
     if (job.decode_started) {
         job.timings.predicted_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - job.decode_t0).count();
@@ -1613,7 +1638,7 @@ void ContinuousScheduler::worker_loop() {
     int it_ways = 0;
     double it_gpu_ms = 0.0, it_post_ms = 0.0, it_prefill_ms = 0.0, it_finish_ms = 0.0, it_admit_ms = 0.0;
     double it_single_ms = 0.0;
-    uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0;
+    uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0, it_single_tokens = 0, it_fused_tokens = 0;
     size_t it_active = 0, it_prefilling = 0, it_ctx = 0;
     int it_rr_reason = 0;  // 0 none, 1 prefill, 2 ineligible, 3 blocks, 4 width
     bool it_interleaved = false;
@@ -1690,12 +1715,20 @@ void ContinuousScheduler::worker_loop() {
                 }
                 sp.single_decode_steps += it_single_steps;
                 sp.single_decode_ms += it_single_ms;
+                if (it_kind == 'F') sp.multi_decode_tokens_fused += it_fused_tokens;
+                if (it_active >= it_prefilling + 2) {   // >= 2 streams were in decode in this iteration
+                    sp.multi_decode_tokens_single += it_single_tokens;
+                    sp.single_decode_steps_multi += it_single_steps;
+                }
                 sp.prefill_steps += it_prefill_steps;
                 sp.prefill_ms += it_prefill_ms;
                 if (it_interleaved) sp.prefill_steps_interleaved += it_prefill_steps;
                 if (it_kind == 'R' && it_active >= 2) {
                     ++sp.rr_iters_multi;
-                    if (it_rr_reason == 1) ++sp.rr_reason_prefill;
+                    if (it_rr_reason == 1) {
+                        ++sp.rr_reason_prefill;
+                        if (it_active == it_prefilling) ++sp.rr_prefill_no_decoder;
+                    }
                     else if (it_rr_reason == 2) ++sp.rr_reason_ineligible;
                     else if (it_rr_reason == 3) ++sp.rr_reason_blocks;
                     else if (it_rr_reason == 4) ++sp.rr_reason_width;
@@ -1708,7 +1741,7 @@ void ContinuousScheduler::worker_loop() {
         it_kind = active.empty() ? 'I' : 'R';
         it_ways = 0;
         it_gpu_ms = it_post_ms = it_prefill_ms = it_finish_ms = it_single_ms = 0.0;
-        it_emitted = it_prefill_steps = it_single_steps = it_finishes = 0;
+        it_emitted = it_prefill_steps = it_single_steps = it_finishes = it_single_tokens = it_fused_tokens = 0;
         it_rr_reason = 0;
         it_interleaved = false;
         it_active = active.size();
@@ -1750,20 +1783,22 @@ void ContinuousScheduler::worker_loop() {
             // that cannot join the fused round) do not block it; they get one step each right after it (below).
             const bool shape_ok = sched_legacy_ ? (batch_jobs.size() == active.size()) : true;
             // The fused round allocates its new KV blocks itself. Idle prefix-cache blocks can hold all free VRAM
-            // blocks (the prefill frees only what it needs), so move some of them to RAM first. Without this the
-            // scheduler uses the slower single-stream steps at each block boundary. Active sequences are not
-            // touched here: only cache blocks with no other owner are moved.
-            if (fuse_evict_ && shape_ok && batch_jobs.size() >= 2) {
-                const size_t free_now = pool_.stats().free_blocks();
-                const size_t want = fused_evict_target(free_now, total_need_blks, kFusedBlockReserve);
-                if (want > 0) {
-                    const size_t freed = pcache_.evict_vram_to_ram(want, nullptr);
+            // blocks (the prefill frees only what it needs), so the block rule moves some of them to RAM first.
+            // Without this the scheduler uses the slower single-stream steps at each block boundary. Active
+            // sequences are not touched here: only cache blocks with no other owner are moved.
+            bool blocks_ok = false;
+            if (shape_ok && batch_jobs.size() >= 2) {
+                bool ev_called = false;
+                size_t ev_freed = 0;
+                blocks_ok = fused_blocks_ready(
+                    total_need_blks, kFusedBlockReserve, fuse_evict_, [&]() { return pool_.stats().free_blocks(); },
+                    [&](size_t want) { return pcache_.evict_vram_to_ram(want, nullptr); }, &ev_called, &ev_freed);
+                if (ev_called) {
                     std::lock_guard<std::mutex> mlk(metrics_mu_);
                     ++sched_.fused_evict_calls;
-                    sched_.fused_evict_blocks += freed;
+                    sched_.fused_evict_blocks += ev_freed;
                 }
             }
-            const bool blocks_ok = shape_ok && batch_jobs.size() >= 2 && pool_.stats().free_blocks() >= total_need_blks;
             if (batch_jobs.size() >= 2 && shape_ok && blocks_ok) {
                 if (!sched_legacy_) {
                     // Stable stream order by resident slot, so the CUDA Graph key (slot tuple) depends only on
@@ -1791,7 +1826,15 @@ void ContinuousScheduler::worker_loop() {
                 std::vector<std::string> rsns, errs;
                 last_multi_gpu_ms_ = last_multi_post_ms_ = 0.0;
                 last_multi_emitted_ = 0;
+                // Tokens given to the requests (the same measure as it_single_tokens), not the drafter count.
+                auto batch_tokens = [&]() {
+                    uint64_t n = 0;
+                    for (const ActiveJob* j : batch_jobs) n += static_cast<uint64_t>(j->timings.completion_tokens);
+                    return n;
+                };
+                const uint64_t fused_tok0 = batch_tokens();
                 (void)step_decode_multi(batch_jobs, fins, rsns, errs);
+                it_fused_tokens = batch_tokens() - fused_tok0;
                 if (rprof_ && ++rprof_rounds_ % 300 == 0) {
                     rprof_->print("server");
                     rprof_->reset();
@@ -1886,8 +1929,10 @@ void ContinuousScheduler::worker_loop() {
                         finish_reason = (cur_job.next_token == cfg_.eos_token_id) ? "stop" : "length";
                     }
                 } else {
+                    const int ct0 = cur_job.timings.completion_tokens;
                     ok = step_decode(cur_job, finished, finish_reason, err);
                     ++it_single_steps;
+                    if (cur_job.timings.completion_tokens > ct0) it_single_tokens += static_cast<uint64_t>(cur_job.timings.completion_tokens - ct0);
                     it_single_ms += ms_since(st0);
                 }
             }
@@ -2528,6 +2573,20 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_kv_vram_blocks_total " << m.kv_stats.total_vram_blocks << "\n"
         << "ink4060_kv_host_blocks_used " << m.kv_stats.used_host_blocks << "\n"
         << "ink4060_kv_host_blocks_total " << m.kv_stats.total_host_blocks << "\n"
+        << "ink4060_sched_fused_tokens_total " << m.sched.multi_decode_tokens_fused << "\n"
+        << "ink4060_sched_single_tokens_multi_total " << m.sched.multi_decode_tokens_single << "\n"
+        << "ink4060_sched_single_decode_steps_total " << m.sched.single_decode_steps << "\n"
+        << "ink4060_sched_single_decode_steps_multi_total " << m.sched.single_decode_steps_multi << "\n"
+        << "ink4060_sched_rr_reason_prefill_total " << m.sched.rr_reason_prefill << "\n"
+        << "ink4060_sched_rr_reason_ineligible_total " << m.sched.rr_reason_ineligible << "\n"
+        << "ink4060_sched_rr_reason_blocks_total " << m.sched.rr_reason_blocks << "\n"
+        << "ink4060_sched_rr_reason_width_total " << m.sched.rr_reason_width << "\n"
+        << "ink4060_sched_rr_prefill_no_decoder_total " << m.sched.rr_prefill_no_decoder << "\n"
+        << "ink4060_sched_jobs_no_fused_total " << m.sched.jobs_no_fused << "\n"
+        << "ink4060_sched_fused_evict_blocks_total " << m.sched.fused_evict_blocks << "\n"
+        << "ink4060_sched_headroom_evict_blocks_total " << m.sched.headroom_evict_blocks << "\n"
+        << "ink4060_sched_victim_pauses_total " << m.sched.victim_pauses << "\n"
+        << "ink4060_sched_graph_captures_total " << m.sched.graph_captures << "\n"
         << "ink4060_attn_global_fast_launches_total " << attn_global_fast_launches() << "\n"
         << "ink4060_prefill_staged_attn_launches_total " << prefill_staged_attn_launches() << "\n"
         << "ink4060_prefill_lut_moe_launches_total " << prefill_lut_moe_launches() << "\n"

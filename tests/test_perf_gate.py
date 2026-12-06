@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Tests of scripts/perf_gate.py and scripts/fused_watch.py against a fake server (no GPU, standard library only).
+
+  python3 tests/test_perf_gate.py
+"""
+import http.server, io, json, pathlib, os, subprocess, sys, tempfile, threading, unittest
+from contextlib import redirect_stdout
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+import fused_watch  # noqa: E402
+import perf_gate  # noqa: E402
+
+
+class Fake:
+    """Server state. Each chat request adds the 'step' values to the scheduler counters."""
+
+    def __init__(self):
+        self.sched = {"fused4_rounds": 0, "fused4_iter_ms_sum": 0.0, "multi_decode_tokens_fused": 0,
+                      "multi_decode_tokens_single": 0, "rr_reason_blocks": 0, "rr_reason_width": 0,
+                      "rr_reason_ineligible": 0, "rr_reason_prefill": 0, "single_decode_steps": 0,
+                      "single_decode_steps_multi": 0, "victim_pauses": 0, "jobs_no_fused": 0, "iterations": 0}
+        self.step = {"fused4_rounds": 10, "fused4_iter_ms_sum": 1000.0, "multi_decode_tokens_fused": 100, "iterations": 10}
+        self.failed = 0
+        self.host_blocks = 0
+        self.fast_launches = 5
+        self.fail_chat = False
+        self.metrics_ok = True
+        self.chunk = 1024
+        self.drop = ()   # scheduler keys that this server does not report
+        self.no_text = False
+
+
+def make_handler(fk):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype="application/json"):
+            self.send_response(code); self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/api/status":
+                sc = {k: v for k, v in fk.sched.items() if k not in fk.drop}
+                self._send(200, json.dumps({"status": "ok", "sched": sc, "failed_requests": fk.failed,
+                                            "max_context_tokens": 300000, "prefill_chunk": fk.chunk,
+                                            "kv_quant": "k4v4-g3"}).encode())
+            elif self.path == "/metrics" and fk.metrics_ok:
+                self._send(200, ("# c\nink4060_kv_host_blocks_total %d\nink4060_attn_global_fast_launches_total %d\n"
+                                 "ink4060_bad x\n" % (fk.host_blocks, fk.fast_launches)).encode(), "text/plain")
+            else:
+                self._send(404, b"{}")
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0")); self.rfile.read(n)
+            if fk.fail_chat:
+                fk.failed += 1
+                return self._send(500, b"{}")
+            for k, v in fk.step.items():
+                fk.sched[k] += v
+            ev = [] if fk.no_text else [{"choices": [{"delta": {"reasoning_content": "a"}}]}, {"choices": [{"delta": {"content": "b"}}]},
+                  {"choices": [{"delta": {"content": "c"}}]}]
+            ev += [{"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 3,
+                                            "prompt_tokens_details": {"cached_tokens": 16}}}]
+            body = "".join("data: %s\n\n" % json.dumps(e) for e in ev) + ": note\n\ndata: [DONE]\n\n"
+            self._send(200, body.encode(), "text/event-stream")
+    return H
+
+
+class GateTest(unittest.TestCase):
+    def setUp(self):
+        self.fk = Fake()
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.fk))
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.tmp = tempfile.mkdtemp()
+        self.saved = dict(perf_gate.SCENARIOS)
+        perf_gate.SCENARIOS.update({k: (v[0], 40 * v[0], v[2], 8) for k, v in self.saved.items()})
+
+    def tearDown(self):
+        perf_gate.SCENARIOS.update(self.saved)
+        self.srv.shutdown(); self.srv.server_close()
+
+    def gate(self, base, *extra):
+        bp = os.path.join(self.tmp, "base.json"); pathlib.Path(bp).write_text(json.dumps(base))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = perf_gate.main(["--url", self.url, "--baseline", bp, "--out", os.path.join(self.tmp, "o.json"), *extra])
+        return rc, out.getvalue()
+
+    BASE = {"require_counters": True, "expect_status": {"prefill_chunk": 1024},
+            "defaults": {"max_failed_requests": 0, "max_rr_reason_blocks": 0, "max_victim_pauses": 0,
+                         "max_kv_host_blocks": 0, "min_max_context_tokens": 292000, "max_jobs_no_fused": 0,
+                         "min_cached_tokens": 1, "max_cached_tokens": 64, "max_single_decode_steps_multi": 0,
+                         "max_single_decode_steps": 0, "min_decode_tps": 0.0,
+                         "max_prefill_s": 60.0},
+            "scenarios": {"short4": {"min_fused_coverage": 0.95, "max_fused4_round_ms": 110, "min_fused4_rounds": 1}},
+            "counters_gt0": ["ink4060_attn_global_fast_launches_total"]}
+
+    def test_pass(self):
+        rc, txt = self.gate(self.BASE)
+        self.assertEqual(rc, 0, txt)
+        self.assertIn("PERF GATE: PASS", txt)
+        self.assertNotIn("FAIL", txt)
+        res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())
+        self.assertEqual([r["name"] for r in res["results"]], perf_gate.ORDER)
+        self.assertTrue(res["pass"])
+
+    def test_fallback_to_single_steps_fails(self):
+        self.fk.step = {"multi_decode_tokens_single": 100, "single_decode_steps": 30, "single_decode_steps_multi": 30,
+                        "rr_reason_blocks": 30}
+        rc, txt = self.gate(self.BASE, "--scenarios", "short4")
+        self.assertEqual(rc, 1, txt)
+        for what in ("fused coverage", "rr_reason_blocks", "single_decode_steps_multi", "single_decode_steps", "fused4 rounds"):
+            self.assertRegex(txt, "FAIL short4 +%s" % what)
+
+    def test_slow_round_and_wrong_config_fail(self):
+        self.fk.step["fused4_iter_ms_sum"] = 2000.0
+        self.fk.chunk = 512
+        self.fk.fast_launches = 0
+        self.fk.host_blocks = 3
+        rc, txt = self.gate(self.BASE, "--scenarios", "short4")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL short4 +fused4 round ms +200.000")
+        self.assertRegex(txt, "FAIL config +prefill_chunk +512")
+        self.assertRegex(txt, "FAIL counters +ink4060_attn_global_fast_launches_total")
+        self.assertRegex(txt, "FAIL short4 +kv_host_blocks_total")
+
+    def test_missing_counter(self):
+        self.fk.drop = ("multi_decode_tokens_fused", "jobs_no_fused")
+        rc, txt = self.gate(self.BASE, "--scenarios", "short4")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL short4 +fused coverage +\\(the server does not report it\\)")
+        rc, txt = self.gate(dict(self.BASE, require_counters=False), "--scenarios", "short4")
+        self.assertEqual(rc, 0, txt)
+        self.assertRegex(txt, "SKIP short4 +jobs_no_fused")
+
+    def test_missing_metrics(self):
+        self.fk.metrics_ok = False
+        rc, txt = self.gate(self.BASE, "--scenarios", "short1")
+        self.assertEqual(rc, 1, txt)
+        self.assertIn("missing in /metrics", txt)
+
+    def test_failed_request(self):
+        self.fk.fail_chat = True
+        rc, txt = self.gate(self.BASE, "--scenarios", "short1")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL short1 +requests ok")
+        self.assertRegex(txt, "FAIL short1 +failed_requests_delta")
+
+    def test_no_multi_stream_decode_is_coverage_zero(self):
+        self.fk.step = {"single_decode_steps": 0}
+        rc, txt = self.gate(self.BASE, "--scenarios", "short4")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL short4 +fused coverage +0.000")
+
+    def test_cache_hit_in_a_miss_scenario_fails(self):
+        rc, txt = self.gate(dict(self.BASE, defaults=dict(self.BASE["defaults"], max_cached_tokens=8)), "--scenarios", "short1")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL short1 +cached prompt tokens +16 \\(max 8\\)")
+
+    def test_nonce(self):
+        seen = []
+        orig = perf_gate.run_streams
+        perf_gate.run_streams = lambda url, key, prompts, mt: (seen.append(prompts[0].splitlines()[0]), orig(url, key, prompts, mt))[1]
+        try:
+            self.gate(self.BASE, "--scenarios", "long74_full,long74_hit")
+            self.gate(self.BASE, "--scenarios", "short1")
+            self.gate(self.BASE, "--scenarios", "short1", "--nonce", "")
+        finally:
+            perf_gate.run_streams = orig
+        self.assertTrue(seen[0].startswith("# gate run "))
+        self.assertEqual(seen[0], seen[1])          # same prompts in the miss and the hit scenario
+        self.assertNotEqual(seen[0], seen[2])       # new prompts per gate run
+        self.assertFalse(seen[3].startswith("# gate run"))
+
+    def test_stream_without_text_fails(self):
+        self.fk.no_text = True
+        rc, txt = self.gate(self.BASE, "--scenarios", "short1")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL short1 +requests ok")
+
+    def test_bad_arguments(self):
+        for extra in (("--scenarios", "nope"), ("--scenarios", ""), ("--scenarios", "short1,nope")):
+            rc, txt = self.gate(self.BASE, *extra)
+            self.assertEqual(rc, 2, txt); self.assertIn("PERF GATE: ERROR scenarios", txt)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = perf_gate.main(["--url", self.url, "--baseline", os.path.join(self.tmp, "none.json")])
+        self.assertEqual(rc, 2); self.assertIn("PERF GATE: ERROR baseline", out.getvalue())
+
+    def test_postcheck_script(self):
+        sh = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "perf_gate_postcheck.sh")
+        bp = os.path.join(self.tmp, "b.json")
+
+        def run(base_path, scen):
+            p = subprocess.run(["bash", sh, self.url, os.path.join(self.tmp, "pc"), base_path], capture_output=True,
+                               text=True, env=dict(os.environ, PERF_GATE_SCENARIOS=scen))
+            return p.returncode, p.stdout
+        pathlib.Path(bp).write_text(json.dumps(self.BASE))
+        rc, txt = run(bp, "short1")
+        self.assertEqual(rc, 0, txt); self.assertIn("PERF GATE: PASS", txt); self.assertNotIn("POSTCHECK", txt)
+        self.fk.chunk = 512
+        rc, txt = run(bp, "short1")
+        self.assertEqual(rc, 1, txt); self.assertIn("POSTCHECK: ROLLBACK NEEDED (perf gate FAIL", txt)
+        rc, txt = run(os.path.join(self.tmp, "none.json"), "short1")
+        self.assertEqual(rc, 2, txt); self.assertIn("POSTCHECK REVIEW: FAIL perf gate did not run", txt)
+        self.assertNotIn("ROLLBACK", txt)
+
+    def test_deploy_hook(self):
+        import perf_gate_hook
+        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        post = ("#!/bin/bash\nU=%s\nO=%s\nbad=(); review=()\nmkdir -p $O\n# 4. server log since the bench start\n"
+                "for r in \"${review[@]}\"; do echo \"POSTCHECK REVIEW: FAIL $r\"; done\n"
+                "if [ ${#bad[@]} -eq 0 ]; then echo \"POSTCHECK: OK\"; else echo \"POSTCHECK: ROLLBACK NEEDED (${bad[*]})\"; fi\n"
+                % (self.url, os.path.join(self.tmp, "post")))
+        sh = os.path.join(self.tmp, "postcheck.sh"); pathlib.Path(sh).write_text(post)
+        self.assertEqual(perf_gate_hook.main([sh, repo]), 0)
+        self.assertEqual(perf_gate_hook.main([]), 2)
+        with self.assertRaises(ValueError):
+            perf_gate_hook.main([sh])                                   # second call: the hook is there
+        for bad_text in ("no anchor", post.replace("review=()", ""), post + "# 4. server log since the bench start\n"):
+            with self.assertRaises(ValueError):
+                perf_gate_hook.add_gate(bad_text)
+        base = os.path.join(repo, "scripts", "perf_gate_baseline.json")
+        keep = pathlib.Path(base).read_text() if os.path.exists(base) else None
+
+        def run():
+            p = subprocess.run(["bash", sh], capture_output=True, text=True, env=dict(os.environ, PERF_GATE_SCENARIOS="short1"))
+            return p.stdout
+        try:
+            pathlib.Path(base).write_text(json.dumps(self.BASE))
+            txt = run(); self.assertIn("PERF GATE: PASS", txt); self.assertTrue(txt.rstrip().endswith("POSTCHECK: OK"), txt)
+            self.fk.chunk = 512
+            txt = run(); self.assertRegex(txt, "POSTCHECK: ROLLBACK NEEDED \\(perf gate FAIL: 1 checks")
+            os.remove(base)
+            txt = run(); self.assertIn("POSTCHECK REVIEW: FAIL perf gate did not run (rc 2", txt); self.assertIn("POSTCHECK: OK", txt)
+        finally:
+            if keep is None:
+                if os.path.exists(base):
+                    os.remove(base)
+            else:
+                pathlib.Path(base).write_text(keep)
+
+    def test_cannot_run(self):
+        self.srv.shutdown(); self.srv.server_close()
+        rc, txt = self.gate(self.BASE, "--scenarios", "short1")
+        self.assertEqual(rc, 2, txt)
+        self.assertIn("PERF GATE: ERROR", txt)
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.fk))
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    # ---- fused_watch ----
+    def watch(self, *extra):
+        d = os.path.join(self.tmp, "w")
+        self.assertEqual(fused_watch.main(["--url", self.url, "--dir", d, *extra]), 0)
+        p = os.path.join(d, "watch.log")
+        return pathlib.Path(p).read_text() if os.path.exists(p) else ""
+
+    def test_watch(self):
+        self.assertEqual(self.watch(), "")                       # first call: state only
+        self.assertIn("START", self.watch_fresh("--heartbeat"))
+        self.fk.sched["multi_decode_tokens_fused"] += 1000; self.fk.sched["iterations"] += 5
+        self.assertEqual(self.watch(), "")                       # all fused: no finding
+        self.assertIn("OK fused 0 single 0", self.watch("--heartbeat"))
+        for k, v in (("multi_decode_tokens_fused", 100), ("multi_decode_tokens_single", 900), ("rr_reason_blocks", 7),
+                     ("victim_pauses", 1), ("rr_reason_width", 2), ("jobs_no_fused", 1), ("iterations", 9)):
+            self.fk.sched[k] += v
+        self.fk.failed += 1; self.fk.host_blocks = 4
+        log = self.watch()
+        for s in ("LOW_FUSED_COVERAGE 0.100", "FUSED_REFUSED_FOR_BLOCKS +7", "STREAM_PAUSED_FOR_BLOCKS +1",
+                  "MORE_STREAMS_THAN_FUSED_WIDTH +2", "FAILED_REQUESTS +1", "JOBS_WITHOUT_FUSED_ROUNDS +1", "HOST_KV_BLOCKS 4"):
+            self.assertIn(s, log)
+        self.assertEqual(self.watch().count("HOST_KV_BLOCKS"), 1)   # a level: one line per change
+        self.fk.sched["iterations"] = 0; self.fk.host_blocks = 0
+        self.assertIn("RESTART", self.watch())
+        pathlib.Path(self.tmp, "w", "state.json").write_text("{bad")          # damaged state: start again
+        self.assertEqual(fused_watch.main(["--url", self.url, "--dir", os.path.join(self.tmp, "w")]), 0)
+        self.fk.sched["rr_reason_blocks"] += 1
+        big = self.watch("--max-log-kb", "0")                                 # rotation keeps one old file
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "w", "watch.log.1")))
+        self.assertEqual(big.count("\n"), 1)
+        self.fk.metrics_ok = False                               # /metrics missing: no host-block check, no error
+        n = len(self.watch())
+        self.srv.shutdown(); self.srv.server_close()
+        log = self.watch(); self.assertIn("UNREACHABLE", log[n:])
+        self.assertEqual(len(self.watch()), len(log))            # one line per outage
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.fk))
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def watch_fresh(self, *extra):
+        d = os.path.join(self.tmp, "w2")
+        fused_watch.main(["--url", self.url, "--dir", d, *extra])
+        return pathlib.Path(d, "watch.log").read_text()
+
+
+if __name__ == "__main__":
+    unittest.main()

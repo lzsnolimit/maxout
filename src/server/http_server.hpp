@@ -104,8 +104,19 @@ struct SchedProfileStats {
     uint64_t rr_reason_ineligible = 0; //   ... because fewer than 2 jobs could use the fused DSpark path
     uint64_t rr_reason_blocks = 0;     //   ... because the KV pool had too few free blocks
     uint64_t rr_reason_width = 0;      //   ... because more jobs were active than the fused width
+    uint64_t rr_prefill_no_decoder = 0;  // part of rr_reason_prefill: no stream was in decode (prefill only)
+    // Finished jobs that could not use fused rounds at their end: DSpark off ("draft": false, no drafter, too few
+    // drafter blocks), penalties in the request, or a prefix-cache hit without a restored DSpark checkpoint.
+    uint64_t jobs_no_fused = 0;
     uint64_t fused_evict_calls = 0;    // fused rounds that first moved idle prefix-cache blocks from VRAM to RAM
     uint64_t fused_evict_blocks = 0;   //   ... blocks freed by these moves
+    // Fused coverage = multi_decode_tokens_fused / (multi_decode_tokens_fused + multi_decode_tokens_single).
+    uint64_t multi_decode_tokens_fused = 0;   // tokens given to the requests by fused rounds
+    uint64_t multi_decode_tokens_single = 0;  // tokens emitted by single-stream steps while >= 2 streams were in decode
+    uint64_t single_decode_steps_multi = 0;   // single-stream steps while >= 2 streams were in decode
+    uint64_t victim_pauses = 0;               // streams paused (KV released, prefill again later) to free KV blocks
+    uint64_t headroom_evict_calls = 0;        // prefix-cache moves VRAM -> RAM for a prefill chunk or a single step
+    uint64_t headroom_evict_blocks = 0;       //   ... blocks freed by these moves
     double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
     double finish_ms = 0.0;            // finish_job + re-admission after finished jobs
     uint64_t finishes = 0;
@@ -158,6 +169,22 @@ public:
     // plus the reserve.
     static size_t fused_evict_target(size_t free_blocks, size_t need_blocks, size_t reserve_blocks) {
         return (free_blocks >= need_blocks) ? 0 : (need_blocks - free_blocks) + reserve_blocks;
+    }
+    // Block rule of a fused round: true when the pool has need_blocks free blocks, if necessary after one move
+    // of idle prefix-cache blocks (evict(want) returns the number of freed blocks). free_blocks and evict are
+    // callables, so that the rule can be tested with a mock pool. *evict_called / *freed report the move.
+    template <class FreeFn, class EvictFn>
+    static bool fused_blocks_ready(size_t need_blocks, size_t reserve_blocks, bool evict_enabled, FreeFn&& free_blocks,
+                                   EvictFn&& evict, bool* evict_called = nullptr, size_t* freed = nullptr) {
+        if (evict_called) *evict_called = false;
+        if (freed) *freed = 0;
+        const size_t free_now = free_blocks();
+        if (free_now >= need_blocks) return true;
+        if (!evict_enabled) return false;
+        const size_t got = evict(fused_evict_target(free_now, need_blocks, reserve_blocks));
+        if (evict_called) *evict_called = true;
+        if (freed) *freed = got;
+        return free_blocks() >= need_blocks;
     }
 
     ContinuousScheduler(ModelRunner& runner,

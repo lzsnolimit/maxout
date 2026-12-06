@@ -78,6 +78,74 @@ static int test_fused_evict_target() {
     return 0;
 }
 
+// Block rule of the fused round with a mock pool: free blocks, idle prefix-cache blocks in VRAM (can be moved to
+// RAM) and blocks of active sequences (cannot be moved).
+struct MockPool {
+    size_t free = 0, idle_cache = 0;
+    size_t evict_calls = 0, last_want = 0;
+    size_t free_blocks() const { return free; }
+    size_t evict(size_t want) {
+        ++evict_calls;
+        last_want = want;
+        const size_t got = (want < idle_cache) ? want : idle_cache;
+        idle_cache -= got;
+        free += got;
+        return got;
+    }
+};
+static bool mock_ready(MockPool& p, size_t need, bool enabled, bool* called, size_t* freed) {
+    return ContinuousScheduler::fused_blocks_ready(
+        need, ContinuousScheduler::kFusedBlockReserve, enabled, [&]() { return p.free_blocks(); },
+        [&](size_t w) { return p.evict(w); }, called, freed);
+}
+
+static int test_fused_blocks_ready_mock_pool() {
+    bool called = false;
+    size_t freed = 0;
+    {   // enough free blocks: no move
+        MockPool p{8, 1000};
+        CHECK(mock_ready(p, 4, true, &called, &freed));
+        CHECK(!called && freed == 0 && p.evict_calls == 0 && p.free == 8);
+    }
+    {   // cache-full case (the production failure): 0 free blocks, idle cache blocks hold the pool
+        MockPool p{0, 1000};
+        CHECK(mock_ready(p, 4, true, &called, &freed));
+        CHECK(called && freed == 68 && p.last_want == 68 && p.free == 68 && p.idle_cache == 932);
+        // the reserve serves the next rounds without a new move
+        p.free -= 4;
+        CHECK(mock_ready(p, 4, true, &called, &freed));
+        CHECK(!called && p.evict_calls == 1);
+    }
+    {   // the old behaviour (switch off): the round is refused, nothing is moved
+        MockPool p{0, 1000};
+        CHECK(!mock_ready(p, 4, false, &called, &freed));
+        CHECK(!called && p.evict_calls == 0 && p.idle_cache == 1000);
+    }
+    {   // fewer idle cache blocks than the target but enough for the round: the round runs
+        MockPool p{1, 5};
+        CHECK(mock_ready(p, 4, true, &called, &freed));
+        CHECK(called && freed == 5 && p.free == 6);
+    }
+    {   // active sequences hold the pool, nothing can be moved: the round is refused (round-robin path)
+        MockPool p{2, 0};
+        CHECK(!mock_ready(p, 4, true, &called, &freed));
+        CHECK(called && freed == 0 && p.free == 2);
+    }
+    {   // not enough idle cache blocks for the round
+        MockPool p{0, 3};
+        CHECK(!mock_ready(p, 4, true, &called, &freed));
+        CHECK(called && freed == 3);
+    }
+    {   // no new block needed; null out-pointers are allowed
+        MockPool p{0, 0};
+        CHECK(ContinuousScheduler::fused_blocks_ready(0, 64, true, [&]() { return p.free_blocks(); },
+                                                      [&](size_t w) { return p.evict(w); }));
+        CHECK(p.evict_calls == 0);
+    }
+    std::printf("[PASS] test_fused_blocks_ready_mock_pool\n");
+    return 0;
+}
+
 static int test_chunked_http_decoder() {
     std::string body;
     // Valid multi-chunk with extension & uppercase hex
@@ -255,6 +323,7 @@ int main(int argc, char** argv) {
     if (test_utf8_streaming_splitter() != 0) return 1;
     if (test_chunked_http_decoder() != 0) return 1;
     if (test_fused_evict_target() != 0) return 1;
+    if (test_fused_blocks_ready_mock_pool() != 0) return 1;
     if (test_json_escape() != 0) return 1;
     if (test_sampling_probs_top_p() != 0) return 1;
     if (test_auto_context_budget(cfg_path) != 0) return 1;
