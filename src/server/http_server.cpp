@@ -638,6 +638,8 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"rr_reason_ineligible\":" << p.rr_reason_ineligible
       << ",\"rr_reason_blocks\":" << p.rr_reason_blocks
       << ",\"rr_reason_width\":" << p.rr_reason_width
+      << ",\"fused_evict_calls\":" << p.fused_evict_calls
+      << ",\"fused_evict_blocks\":" << p.fused_evict_blocks
       << ",\"admit_ms_sum\":" << p.admit_ms
       << ",\"finish_ms_sum\":" << p.finish_ms
       << ",\"finishes\":" << p.finishes
@@ -669,6 +671,10 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
     if (const char* e = std::getenv("INK4060_SCHED_LEGACY"); e && std::string(e) == "1") {
         sched_legacy_ = true;
         std::printf("[SCHED] INK4060_SCHED_LEGACY=1: legacy fused-path rules\n");
+    }
+    if (const char* e = std::getenv("INK4060_FUSE_EVICT"); e && std::string(e) == "0") {
+        fuse_evict_ = false;
+        std::printf("[SCHED] INK4060_FUSE_EVICT=0: fused rounds do not free prefix-cache blocks\n");
     }
     if (const char* e = std::getenv("INK4060_ROUND_PROFILE"); e && std::string(e) == "1" && drafter_) {
         rprof_ = std::make_unique<RoundProfiler>();
@@ -1743,6 +1749,20 @@ void ContinuousScheduler::worker_loop() {
             // Legacy rule: only when ALL active jobs are fused-eligible. New rule: jobs in prefill (or decode jobs
             // that cannot join the fused round) do not block it; they get one step each right after it (below).
             const bool shape_ok = sched_legacy_ ? (batch_jobs.size() == active.size()) : true;
+            // The fused round allocates its new KV blocks itself. Idle prefix-cache blocks can hold all free VRAM
+            // blocks (the prefill frees only what it needs), so move some of them to RAM first. Without this the
+            // scheduler uses the slower single-stream steps at each block boundary. Active sequences are not
+            // touched here: only cache blocks with no other owner are moved.
+            if (fuse_evict_ && shape_ok && batch_jobs.size() >= 2) {
+                const size_t free_now = pool_.stats().free_blocks();
+                const size_t want = fused_evict_target(free_now, total_need_blks, kFusedBlockReserve);
+                if (want > 0) {
+                    const size_t freed = pcache_.evict_vram_to_ram(want, nullptr);
+                    std::lock_guard<std::mutex> mlk(metrics_mu_);
+                    ++sched_.fused_evict_calls;
+                    sched_.fused_evict_blocks += freed;
+                }
+            }
             const bool blocks_ok = shape_ok && batch_jobs.size() >= 2 && pool_.stats().free_blocks() >= total_need_blks;
             if (batch_jobs.size() >= 2 && shape_ok && blocks_ok) {
                 if (!sched_legacy_) {

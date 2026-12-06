@@ -63,6 +63,21 @@ static int test_utf8_streaming_splitter() {
     return 0;
 }
 
+// Rule of the fused decode round: how many idle prefix-cache blocks it moves from VRAM to RAM before it runs.
+static int test_fused_evict_target() {
+    using S = ContinuousScheduler;
+    CHECK(S::fused_evict_target(0, 0, 64) == 0);       // no new block needed
+    CHECK(S::fused_evict_target(4, 4, 64) == 0);       // exactly enough free blocks
+    CHECK(S::fused_evict_target(100, 4, 64) == 0);     // more than enough
+    CHECK(S::fused_evict_target(0, 4, 64) == 68);      // pool full: need + reserve
+    CHECK(S::fused_evict_target(3, 4, 64) == 65);      // 1 block missing + reserve
+    CHECK(S::fused_evict_target(0, 1, 0) == 1);        // no reserve: exactly the missing blocks
+    CHECK(S::fused_evict_target(2, 16, 8) == 22);
+    CHECK(S::kFusedBlockReserve >= 4);                 // at least one block per stream of a 4-way round
+    std::printf("[PASS] test_fused_evict_target\n");
+    return 0;
+}
+
 static int test_chunked_http_decoder() {
     std::string body;
     // Valid multi-chunk with extension & uppercase hex
@@ -230,6 +245,7 @@ int main(int argc, char** argv) {
     const std::string cfg_path = (argc > 1) ? argv[1] : "";
     if (test_utf8_streaming_splitter() != 0) return 1;
     if (test_chunked_http_decoder() != 0) return 1;
+    if (test_fused_evict_target() != 0) return 1;
     if (test_json_escape() != 0) return 1;
     if (test_sampling_probs_top_p() != 0) return 1;
     if (test_auto_context_budget(cfg_path) != 0) return 1;

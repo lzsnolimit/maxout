@@ -104,6 +104,8 @@ struct SchedProfileStats {
     uint64_t rr_reason_ineligible = 0; //   ... because fewer than 2 jobs could use the fused DSpark path
     uint64_t rr_reason_blocks = 0;     //   ... because the KV pool had too few free blocks
     uint64_t rr_reason_width = 0;      //   ... because more jobs were active than the fused width
+    uint64_t fused_evict_calls = 0;    // fused rounds that first moved idle prefix-cache blocks from VRAM to RAM
+    uint64_t fused_evict_blocks = 0;   //   ... blocks freed by these moves
     double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
     double finish_ms = 0.0;            // finish_job + re-admission after finished jobs
     uint64_t finishes = 0;
@@ -148,6 +150,16 @@ struct ServerMetricsSnapshot {
 // sharing resident VRAM execution slots via VirtualLocalSlot multiplexing + PrefixCache RAM parking.
 class ContinuousScheduler {
 public:
+    // Free blocks that a fused decode round keeps ready beyond its own need, so that the next rounds do not
+    // have to free blocks again (a fused round needs at most one new block per stream).
+    static constexpr size_t kFusedBlockReserve = 64;
+    // Number of idle prefix-cache blocks to move from VRAM to RAM before a fused round that needs need_blocks
+    // new KV blocks while free_blocks are free: 0 when the round already has its blocks, else the missing blocks
+    // plus the reserve.
+    static size_t fused_evict_target(size_t free_blocks, size_t need_blocks, size_t reserve_blocks) {
+        return (free_blocks >= need_blocks) ? 0 : (need_blocks - free_blocks) + reserve_blocks;
+    }
+
     ContinuousScheduler(ModelRunner& runner,
                         DSparkDrafter* drafter,
                         DynamicKvPool& pool,
@@ -269,6 +281,7 @@ private:
     uint64_t last_multi_emitted_ = 0;
     // Debug switches read once from the environment at construction.
     bool sched_legacy_ = false;        // INK4060_SCHED_LEGACY=1: old fused-path rules (A/B only)
+    bool fuse_evict_ = true;           // INK4060_FUSE_EVICT=0: a fused round does not free prefix-cache blocks (A/B only)
     std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration
     std::unique_ptr<RoundProfiler> rprof_;  // INK4060_ROUND_PROFILE=1: draft/verify/ingest split, printed every 300 rounds
     uint64_t rprof_rounds_ = 0;
