@@ -81,6 +81,36 @@ AutoRamCacheBudget compute_auto_ram_cache_budget(bool has_explicit_mib,
                                                  size_t explicit_ram_cache_mib,
                                                  double fraction_of_total_ram = 0.25);
 
+namespace detail {
+
+// Adds to `out_packs` the SSD pack id of each hash in `start_hashes` and of each of its ancestors.
+// `lookup(hash, parent_hash, pack_id)` returns false when the hash has no node; pack id 0 means "not on SSD".
+// A walk stops at a hash that an earlier walk of the same call already passed: that walk went on to its end
+// (the root or a hash with no node), so the pack ids above it are in `out_packs` already. Each node is thus
+// read one time per call. Without this stop, a start set that is a full parent chain of depth d (the usual
+// case) costs d * (d + 1) / 2 lookups.
+// The inserts into `out_packs` are the same and in the same order as with full walks.
+template <class LookupFn>
+void collect_chain_pack_ids(const std::unordered_set<uint64_t>& start_hashes,
+                            LookupFn&& lookup,
+                            std::unordered_set<uint64_t>& out_packs) {
+    std::unordered_set<uint64_t> walked;
+    walked.reserve(start_hashes.size());
+    for (uint64_t start_h : start_hashes) {
+        uint64_t cur = start_h;
+        while (cur != 0) {
+            if (!walked.insert(cur).second) break;
+            uint64_t parent_hash = 0;
+            uint64_t pack_id = 0;
+            if (!lookup(cur, parent_hash, pack_id)) break;
+            if (pack_id != 0) out_packs.insert(pack_id);
+            cur = parent_hash;
+        }
+    }
+}
+
+}  // namespace detail
+
 class PrefixCache {
 public:
     PrefixCache(DynamicKvPool& pool, size_t ram_budget_bytes);

@@ -89,6 +89,10 @@ target_link_libraries(ink4060_probe PRIVATE ${INK4060_CUDART_LIB})
 add_executable(ink4060_test_core_cache tests/test_core_cache.cpp)
 target_link_libraries(ink4060_test_core_cache PRIVATE ink4060_core)
 
+# Step 1a2: Prefix-cache eviction unit tests, random state-machine driver (--trace) and CPU benchmark (--bench)
+add_executable(ink4060_test_prefix_evict tests/test_prefix_evict.cpp)
+target_link_libraries(ink4060_test_prefix_evict PRIVATE ink4060_core)
+
 # Step 1b: Real CUDA VRAM <-> Pinned Host RAM parking/promotion test & PCIe baseline
 add_executable(ink4060_test_cuda_cache tests/test_cuda_cache_sm89.cu)
 target_link_libraries(ink4060_test_cuda_cache PRIVATE ink4060_cuda)
@@ -140,6 +144,7 @@ target_link_libraries(ink4060_test_protocols PRIVATE ink4060_core)
 # CTest registration (all self-contained unit tests run on a fresh git clone with ZERO external model/ref files)
 enable_testing()
 add_test(NAME core_cache COMMAND ink4060_test_core_cache)
+add_test(NAME prefix_evict COMMAND ink4060_test_prefix_evict)
 add_test(NAME tokenizer COMMAND ink4060_test_tokenizer)
 add_test(NAME protocols_and_logs COMMAND ink4060_test_protocols)
 add_test(NAME server_http COMMAND ink4060_test_server_http)

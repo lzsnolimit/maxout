@@ -280,19 +280,17 @@ void PrefixCache::reconcile_ssd_evictions_locked() {
 
 void PrefixCache::collect_protected_pack_ids_locked(const std::unordered_set<uint64_t>* protected_hashes,
                                                     std::unordered_set<uint64_t>& out_packs) const {
-    auto protect_chain = [&](uint64_t start_h) {
-        uint64_t cur = start_h;
-        while (cur != 0) {
-            auto it = nodes_.find(cur);
-            if (it == nodes_.end()) break;
-            if (it->second.ssd_pack_id != 0) out_packs.insert(it->second.ssd_pack_id);
-            cur = it->second.parent_hash;
-        }
-    };
     if (protected_hashes) {
-        for (uint64_t h : *protected_hashes) {
-            protect_chain(h);
-        }
+        detail::collect_chain_pack_ids(
+            *protected_hashes,
+            [&](uint64_t h, uint64_t& parent_hash, uint64_t& pack_id) {
+                auto it = nodes_.find(h);
+                if (it == nodes_.end()) return false;
+                parent_hash = it->second.parent_hash;
+                pack_id = it->second.ssd_pack_id;
+                return true;
+            },
+            out_packs);
     }
     // Also protect packs backing any active VRAM-referenced nodes (avoid evicting live ancestor packs)
     for (uint64_t vh : vram_node_hashes_) {
@@ -796,14 +794,22 @@ size_t PrefixCache::evict_vram_to_ram_locked(size_t target_blocks,
         if (vram_tier_only && pool_.is_host_block(it->second.vram_block_id)) continue;
         if (pool_.block_refcount(it->second.vram_block_id) > 1) continue;
 
-        // Protect this node and its ancestors while freeing RAM budget if needed.
+        // Protect this node and its ancestors while freeing RAM budget if needed. The set is made only when a
+        // step below reads it: a block that fits in the RAM budget needs no set, and the set costs one insert for
+        // each ancestor (about 4,500 for a 72K-token prefix, for each of the 64 blocks of a prefill chunk).
+        // nodes_ does not change between this point and the two places that make the set.
         std::unordered_set<uint64_t> prot;
-        if (protected_hashes) prot = *protected_hashes;
-        for (uint64_t cur = best_hash; cur != 0;) {
-            prot.insert(cur);
-            auto ait = nodes_.find(cur);
-            cur = (ait != nodes_.end()) ? ait->second.parent_hash : 0;
-        }
+        bool prot_made = false;
+        auto make_prot = [&]() {
+            if (prot_made) return;
+            prot_made = true;
+            if (protected_hashes) prot = *protected_hashes;
+            for (uint64_t cur = best_hash; cur != 0;) {
+                prot.insert(cur);
+                auto ait = nodes_.find(cur);
+                cur = (ait != nodes_.end()) ? ait->second.parent_hash : 0;
+            }
+        };
 
         const size_t used_before_ram_evict = tracked_used();
         bool have_ram = false;
@@ -812,6 +818,7 @@ size_t PrefixCache::evict_vram_to_ram_locked(size_t target_blocks,
                 have_ram = true;
             } else {
                 // Batch-free RAM (up to min(remaining, half RAM budget)) in one pass to avoid O(N^2) sorts!
+                make_prot();
                 const size_t rem_blks = target_blocks - freed_vram;
                 const size_t max_batch = std::max<size_t>(1, (ram_budget_bytes_ / 2) / gblk_bytes);
                 const size_t batch_bytes = std::min<size_t>(rem_blks, max_batch) * gblk_bytes;
@@ -857,6 +864,7 @@ size_t PrefixCache::evict_vram_to_ram_locked(size_t target_blocks,
         if (ssd_store_ && ssd_store_->is_open()) {
             if (it->second.ssd_pack_id == 0) {
                 std::unordered_set<uint64_t> prot_packs;
+                make_prot();
                 collect_protected_pack_ids_locked(&prot, prot_packs);
                 SsdWriteBlockInput inp{};
                 inp.hash = it->second.hash;
