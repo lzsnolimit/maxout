@@ -1293,6 +1293,7 @@ int main(int argc, char** argv) {
     bool multi_mixed = false;  // --multi-mixed (with --multi-ctx): mixed deterministic schedule, see the multi-ctx block
     int multi_ctx = 0;    // --multi-ctx N (with --test-dspark): only the fused 4-way bench, each stream with N context tokens
     bool scan_split = false;      // --scan-split: --chunk-scan also runs every length as two prefill calls
+    std::string scan_dir;         // --scan-dir DIR: --chunk-scan writes the logits of each length to DIR, or compares with the file that is there
     std::vector<int> chunk_scan;  // --chunk-scan L1,L2,...: per length, prefill from position 0 and print logits / token hashes
     int profile_at = -1;  // --profile-at N: prefill N tokens, then component-profile prefill(chunk) and decode(1) there
     int test_needle_ctx = 0;
@@ -1366,6 +1367,7 @@ int main(int argc, char** argv) {
         else if (a == "--multi-mixed") multi_mixed = true;
         else if (a == "--multi-ctx") multi_ctx = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--scan-split") scan_split = true;
+        else if (a == "--scan-dir") scan_dir = next_val();
         else if (a == "--chunk-scan") {
             std::stringstream ss(next_val());
             std::string item;
@@ -2360,6 +2362,61 @@ int main(int argc, char** argv) {
                 }
                 std::printf("[SCAN] L=%d variant=%s logits_fnv=%016llx tokens_fnv=%016llx next=%d\n", L, variant ? "split" : "one",
                             static_cast<unsigned long long>(lh), static_cast<unsigned long long>(th), first);
+                if (!scan_dir.empty()) {
+                    // First run (no file): write the logits. Later run: compare with the stored logits of the first run.
+                    const std::string path = scan_dir + "/L" + std::to_string(L) + (variant ? "-split" : "-one") + ".bin";
+                    std::vector<float> ref(logits.size());
+                    std::FILE* f = std::fopen(path.c_str(), "rb");
+                    if (!f) {
+                        f = std::fopen(path.c_str(), "wb");
+                        if (!f || std::fwrite(logits.data(), sizeof(float), logits.size(), f) != logits.size()) {
+                            std::fprintf(stderr, "chunk-scan: cannot write %s\n", path.c_str());
+                            return 1;
+                        }
+                        std::fclose(f);
+                    } else {
+                        const size_t got = std::fread(ref.data(), sizeof(float), ref.size(), f);
+                        std::fclose(f);
+                        if (got != ref.size()) {
+                            std::fprintf(stderr, "chunk-scan: %s has another size\n", path.c_str());
+                            return 1;
+                        }
+                        auto top5 = [](const std::vector<float>& v) {
+                            std::vector<int> idx(v.size());
+                            for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
+                            const size_t k = std::min<size_t>(5, idx.size());
+                            std::partial_sort(idx.begin(), idx.begin() + static_cast<ptrdiff_t>(k), idx.end(),
+                                              [&](int x, int y) { return v[x] > v[y] || (v[x] == v[y] && x < y); });
+                            idx.resize(k);
+                            return idx;
+                        };
+                        auto probs = [](const std::vector<float>& v) {
+                            double mx = -1e300;
+                            for (float x : v) mx = std::max(mx, static_cast<double>(x));
+                            double sum = 0.0;
+                            std::vector<double> pr(v.size());
+                            for (size_t i = 0; i < v.size(); ++i) { pr[i] = std::exp(static_cast<double>(v[i]) - mx); sum += pr[i]; }
+                            for (double& x : pr) x /= sum;
+                            return pr;
+                        };
+                        double max_abs = 0.0, max_rel = 0.0, max_dp = 0.0;
+                        size_t ndiff = 0;
+                        const std::vector<double> pa = probs(ref), pb = probs(logits);
+                        for (size_t i = 0; i < ref.size(); ++i) {
+                            const double d = std::fabs(static_cast<double>(logits[i]) - static_cast<double>(ref[i]));
+                            if (std::memcmp(&logits[i], &ref[i], sizeof(float)) != 0) ++ndiff;
+                            max_abs = std::max(max_abs, d);
+                            if (std::fabs(ref[i]) >= 1.0f) max_rel = std::max(max_rel, d / std::fabs(static_cast<double>(ref[i])));
+                            max_dp = std::max(max_dp, std::fabs(pa[i] - pb[i]));
+                        }
+                        const std::vector<int> ta = top5(ref), tb = top5(logits);
+                        std::printf("[SCAN-DIFF] L=%d variant=%s n=%zu differ=%zu max_abs=%.6g max_rel=%.6g max_prob_diff=%.6g "
+                                    "argmax_same=%d top5_same=%d ref_top1=%d ref_p1=%.6f ref_margin12=%.6g\n",
+                                    L, variant ? "split" : "one", ref.size(), ndiff, max_abs, max_rel, max_dp,
+                                    (ta[0] == tb[0]) ? 1 : 0, (ta == tb) ? 1 : 0, ta[0], pa[ta[0]],
+                                    ta.size() > 1 ? static_cast<double>(ref[ta[0]]) - static_cast<double>(ref[ta[1]]) : 0.0);
+                    }
+                }
                 std::fflush(stdout);
                 seq.release_all(pool);
             }
