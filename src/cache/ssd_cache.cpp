@@ -961,7 +961,7 @@ bool SsdCacheStore::write_block_pack(DynamicKvPool& pool,
 
     const size_t stage_blocks = std::max<size_t>(1, kStageBufferBytes / blk_bytes);
     const size_t stage_bytes = stage_blocks * blk_bytes;
-    auto* stage = static_cast<uint8_t*>(pool.backend().alloc_pinned_ram(stage_bytes));
+    auto* stage = static_cast<uint8_t*>(pool.backend().alloc_cold_host_ram(stage_bytes));
     if (!stage) ok = false;
 
     for (size_t base = 0; ok && base < inputs.size(); base += stage_blocks) {
@@ -984,7 +984,7 @@ bool SsdCacheStore::write_block_pack(DynamicKvPool& pool,
         if (!write_all(fp, stage, batch * blk_bytes)) ok = false;
     }
 
-    if (stage) pool.backend().free_pinned_ram(stage);
+    if (stage) pool.backend().free_cold_host_ram(stage);
 
     if (ok) {
         SsdFileFooter ftr{};
@@ -1099,7 +1099,7 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
 
     const size_t stage_blocks = std::max<size_t>(1, kStageBufferBytes / blk_bytes);
     const size_t stage_bytes = stage_blocks * blk_bytes;
-    auto* stage = static_cast<uint8_t*>(pool.backend().alloc_pinned_ram(stage_bytes));
+    auto* stage = static_cast<uint8_t*>(pool.backend().alloc_cold_host_ram(stage_bytes));
     if (!stage) return false;
 
     uint64_t bytes_read_total = 0;
@@ -1158,7 +1158,7 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
         if (!all_ok) break;
     }
 
-    pool.backend().free_pinned_ram(stage);
+    pool.backend().free_cold_host_ram(stage);
 
     {
         std::lock_guard<std::mutex> lk(mu_);

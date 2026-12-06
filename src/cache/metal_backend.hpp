@@ -256,6 +256,8 @@ public:
     void free_pinned_ram(void* ptr) override;
     void* alloc_mapped_ram(size_t bytes) override;
     void free_mapped_ram(void* ptr) override;
+    void* alloc_cold_host_ram(size_t bytes) override;
+    void free_cold_host_ram(void* ptr) override;
     void* mapped_device_ptr(void* host_ptr) override;
     void copy_d2h(void* dst_ram, const void* src_vram, size_t bytes) override;
     void copy_h2d(void* dst_vram, const void* src_ram, size_t bytes) override;

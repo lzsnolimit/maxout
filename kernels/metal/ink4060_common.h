@@ -426,6 +426,42 @@ inline void dequant_kv4_lane(
     }
 }
 
+// Pass 16: Split K-only and V-only decoders for k4v4/k8v4 so long-context multi-stream
+// decode keeps only 4 live V floats instead of 16 across the 4-token softmax block.
+inline float4 dequant_kv4_k_lane(
+    device const uchar* tok_ptr, int kvh, int lane, int g_idx, int kv_heads, int k4v4) {
+    if ((k4v4 & 1) != 0) {
+        const ulong k_scales_off = ulong(kv_heads) * 64ul;
+        const float k_sc = float((reinterpret_cast<device const half*>(tok_ptr + k_scales_off))[kvh * 4 + g_idx]);
+        const ushort k_pack = *(reinterpret_cast<device const ushort*>(tok_ptr + kvh * 64 + lane * 2));
+        return float4(float(int(k_pack & 0xfu) - 8),
+                      float(int((k_pack >> 4) & 0xfu) - 8),
+                      float(int((k_pack >> 8) & 0xfu) - 8),
+                      float(int((k_pack >> 12) & 0xfu) - 8)) * k_sc;
+    } else {
+        const ulong k_scales_off = ulong(kv_heads) * 128ul;
+        const float k_sc = float((reinterpret_cast<device const half*>(tok_ptr + k_scales_off))[kvh * 4 + g_idx]);
+        const uint k_pack = *(reinterpret_cast<device const uint*>(tok_ptr + kvh * 128 + lane * 4));
+        return float4(float(char(k_pack & 0xffu)),
+                      float(char((k_pack >> 8) & 0xffu)),
+                      float(char((k_pack >> 16) & 0xffu)),
+                      float(char((k_pack >> 24) & 0xffu))) * k_sc;
+    }
+}
+
+inline float4 dequant_kv4_v_raw_sc(
+    device const uchar* tok_ptr, int kvh, int lane, int g_idx, int kv_heads, int k4v4,
+    thread float& v_sc_out) {
+    const ulong v_codes_off = ((k4v4 & 1) != 0) ? (ulong(kv_heads) * 72ul) : (ulong(kv_heads) * 136ul);
+    const ulong v_scales_off = ((k4v4 & 1) != 0) ? (ulong(kv_heads) * 136ul) : (ulong(kv_heads) * 200ul);
+    v_sc_out = float((reinterpret_cast<device const half*>(tok_ptr + v_scales_off))[kvh * 4 + g_idx]);
+    const ushort v_pack = *(reinterpret_cast<device const ushort*>(tok_ptr + v_codes_off + kvh * 64 + lane * 2));
+    return float4(float(int(v_pack & 0xfu) - 8),
+                  float(int((v_pack >> 4) & 0xfu) - 8),
+                  float(int((v_pack >> 8) & 0xfu) - 8),
+                  float(int((v_pack >> 12) & 0xfu) - 8));
+}
+
 inline void dequant_k3v3_lane(
     device const uchar* tok_ptr, int kvh, int lane, int g_idx, int kv_heads, bool rot_domain,
     thread float& k0, thread float& k1, thread float& k2, thread float& k3,

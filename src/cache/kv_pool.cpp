@@ -132,8 +132,8 @@ DynamicKvPool::DynamicKvPool(const KvLayout& layout,
 
 DynamicKvPool::~DynamicKvPool() {
     for (auto& vs : virtual_slots_) {
-        if (vs.ram_swa) backend_->free_pinned_ram(vs.ram_swa);
-        if (vs.ram_conv) backend_->free_pinned_ram(vs.ram_conv);
+        if (vs.ram_swa) backend_->free_cold_host_ram(vs.ram_swa);
+        if (vs.ram_conv) backend_->free_cold_host_ram(vs.ram_conv);
     }
     for (auto& s : local_slots_) {
         backend_->free_vram(s.swa_rings_vram);
@@ -347,26 +347,26 @@ void DynamicKvPool::evict_phys_slot_locked(int phys_slot) {
     const size_t conv_bytes = layout_.conv_state_bytes;
 
     if (vs.ram_swa) {
-        backend_->free_pinned_ram(vs.ram_swa);
+        backend_->free_cold_host_ram(vs.ram_swa);
         vslot_ram_bytes_ -= vs.saved_swa_bytes;
         vs.ram_swa = nullptr;
         vs.saved_swa_bytes = 0;
         vs.saved_swa_len = 0;
     }
     if (vs.ram_conv) {
-        backend_->free_pinned_ram(vs.ram_conv);
+        backend_->free_cold_host_ram(vs.ram_conv);
         vslot_ram_bytes_ -= conv_bytes;
         vs.ram_conv = nullptr;
     }
 
     if (vs.current_pos > 0) {
-        vs.ram_conv = backend_->alloc_pinned_ram(conv_bytes);
+        vs.ram_conv = backend_->alloc_cold_host_ram(conv_bytes);
         if (!vs.ram_conv) throw std::bad_alloc();
         vslot_ram_bytes_ += conv_bytes;
         backend_->copy_d2h(vs.ram_conv, ps.conv_state_vram, conv_bytes);
 
         if (swa_bytes > 0) {
-            vs.ram_swa = backend_->alloc_pinned_ram(swa_bytes);
+            vs.ram_swa = backend_->alloc_cold_host_ram(swa_bytes);
             if (!vs.ram_swa) throw std::bad_alloc();
             vs.saved_swa_len = tail_len;
             vs.saved_swa_bytes = swa_bytes;
@@ -443,7 +443,7 @@ ActiveLocalSlot* DynamicKvPool::pin_virtual_slot(int vslot_id) {
     const size_t conv_bytes = layout_.conv_state_bytes;
     if (vs.ram_conv) {
         backend_->copy_h2d(ps.conv_state_vram, vs.ram_conv, conv_bytes);
-        backend_->free_pinned_ram(vs.ram_conv);
+        backend_->free_cold_host_ram(vs.ram_conv);
         vslot_ram_bytes_ -= conv_bytes;
         vs.ram_conv = nullptr;
     } else {
@@ -465,7 +465,7 @@ ActiveLocalSlot* DynamicKvPool::pin_virtual_slot(int vslot_id) {
                                    copy_per_visit);
             }
         }
-        backend_->free_pinned_ram(vs.ram_swa);
+        backend_->free_cold_host_ram(vs.ram_swa);
         vslot_ram_bytes_ -= vs.saved_swa_bytes;
         vs.ram_swa = nullptr;
         vs.saved_swa_bytes = 0;
@@ -492,14 +492,14 @@ void DynamicKvPool::release_virtual_slot(int vslot_id) {
         vs.bound_phys_slot = -1;
     }
     if (vs.ram_swa) {
-        backend_->free_pinned_ram(vs.ram_swa);
+        backend_->free_cold_host_ram(vs.ram_swa);
         vslot_ram_bytes_ -= vs.saved_swa_bytes;
         vs.ram_swa = nullptr;
         vs.saved_swa_bytes = 0;
         vs.saved_swa_len = 0;
     }
     if (vs.ram_conv) {
-        backend_->free_pinned_ram(vs.ram_conv);
+        backend_->free_cold_host_ram(vs.ram_conv);
         vslot_ram_bytes_ -= layout_.conv_state_bytes;
         vs.ram_conv = nullptr;
     }

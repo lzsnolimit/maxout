@@ -115,6 +115,11 @@ public:
     // GPU-accessible zero-copy pinned host RAM (used ONLY for Tier-1 KV & mapped overflow weights).
     virtual void* alloc_mapped_ram(size_t bytes) { return alloc_pinned_ram(bytes); }
     virtual void free_mapped_ram(void* ptr) { free_pinned_ram(ptr); }
+    // CPU-only cold host RAM (PrefixCache RAM checkpoints/blocks, virtual slots, SSD staging).
+    // On Metal unified memory, plain aligned host RAM avoids inflating IOAccelerator working set
+    // and avoids GPU sync stalls on eviction; on CUDA, defaults to pinned RAM for async DMA.
+    virtual void* alloc_cold_host_ram(size_t bytes) { return alloc_pinned_ram(bytes); }
+    virtual void free_cold_host_ram(void* ptr) { free_pinned_ram(ptr); }
     virtual void* mapped_device_ptr(void* host_ptr) { return host_ptr; }
     virtual void copy_d2h(void* dst_ram, const void* src_vram, size_t bytes) = 0;
     virtual void copy_h2d(void* dst_vram, const void* src_ram, size_t bytes) = 0;

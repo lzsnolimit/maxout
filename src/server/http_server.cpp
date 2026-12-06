@@ -1531,7 +1531,14 @@ bool ContinuousScheduler::step_prefill_multi(std::vector<ActiveJob*>& batch_jobs
 }
 
 void ContinuousScheduler::maybe_save_decode_checkpoint(ActiveJob& job) {
+#if defined(INK4060_BACKEND_METAL)
+    // On Metal with bf16swa (164 MiB/checkpoint), frequent 64-token mid-decode checkpoints stall
+    // the GPU with synchronous memcpy + SSD write-through. Save checkpoints cleanly at prefill
+    // completion, finish_job, preemption, and only every 512 decoded tokens on single-stream runs.
+    constexpr int kDecodeCkptMinStep = 512;
+#else
     constexpr int kDecodeCkptMinStep = 64;
+#endif
     const int n = job.seq.num_tokens;
     if (n < kKvBlockTokens || (n % kKvBlockTokens) != 0) return;
     if (n < job.last_decode_ckpt_tokens + kDecodeCkptMinStep) return;
@@ -1856,7 +1863,13 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
                                          rsns[static_cast<size_t>(s)], errs[static_cast<size_t>(s)]);
         fins[static_cast<size_t>(s)] = fin_s;
         if (!ok_s) all_ok = false;
+#if defined(INK4060_BACKEND_METAL)
+        // Skip inline mid-decode checkpoints during active multi-way bursts (checkpoints are still
+        // persisted at prefill completion, finish_job, and preemption without stalling all 8 streams).
+        else if (!fin_s && n_streams <= 1) maybe_save_decode_checkpoint(jb);
+#else
         else if (!fin_s) maybe_save_decode_checkpoint(jb);
+#endif
         if (jb.timings.predicted_ms > 5.0 && jb.timings.completion_tokens > 1) {
             sum_stream_tps += (jb.timings.completion_tokens - 1) * 1000.0 / jb.timings.predicted_ms;
             ++valid_streams;
@@ -2006,7 +2019,13 @@ bool ContinuousScheduler::step_decode_plain_multi(std::vector<ActiveJob*>& batch
         const bool ok_s = emit_delta_with_stop_and_utf8(jb, fin_s, rsn_s, err_s);
         fins[static_cast<size_t>(s)] = fin_s;
         if (!ok_s) all_ok = false;
+#if defined(INK4060_BACKEND_METAL)
+        // Skip inline mid-decode checkpoints during active multi-way bursts (checkpoints are still
+        // persisted at prefill completion, finish_job, and preemption without stalling all 8 streams).
+        else if (!fin_s && n_streams <= 1) maybe_save_decode_checkpoint(jb);
+#else
         else if (!fin_s) maybe_save_decode_checkpoint(jb);
+#endif
         if (jb.timings.predicted_ms > 5.0 && jb.timings.completion_tokens > 1) {
             sum_stream_tps += (jb.timings.completion_tokens - 1) * 1000.0 / jb.timings.predicted_ms;
             ++valid_streams;

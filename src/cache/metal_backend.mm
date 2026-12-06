@@ -913,6 +913,17 @@ void MetalMemoryBackend::free_mapped_ram(void* ptr) {
     MetalRegistry::instance().free_shared(ptr);
 }
 
+void* MetalMemoryBackend::alloc_cold_host_ram(size_t bytes) {
+    void* ptr = nullptr;
+    const size_t sz = (bytes == 0) ? 64 : bytes;
+    if (posix_memalign(&ptr, 64, sz) != 0) return nullptr;
+    return ptr;
+}
+
+void MetalMemoryBackend::free_cold_host_ram(void* ptr) {
+    std::free(ptr);
+}
+
 void* MetalMemoryBackend::mapped_device_ptr(void* host_ptr) {
     return host_ptr;
 }

@@ -111,6 +111,13 @@ AutoRamCacheBudget compute_auto_ram_cache_budget(bool has_explicit_mib,
 
     // Align cleanly to 1 MiB
     constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+#if defined(INK4060_BACKEND_METAL)
+    // On Apple Silicon unified memory, VRAM KV pool and Prompt Cache RAM share the same physical RAM.
+    // Cap auto RAM cache at 2048 MiB (12 x 164 MiB bf16swa checkpoints = 8 active streams + 4 spare)
+    // so multi-way long-context pools never trigger macOS VM compression / SSD swap thrashing.
+    constexpr uint64_t kMetalAutoRamCap = 2048ULL * kMiB;
+    if (target > kMetalAutoRamCap) target = kMetalAutoRamCap;
+#endif
     target = (target / kMiB) * kMiB;
     res.budget_bytes = static_cast<size_t>(std::max<uint64_t>(256ULL * kMiB, target));
     return res;
@@ -168,12 +175,12 @@ void PrefixCache::unbind_node_pack_locked(CachedNode& node) {
 
 void PrefixCache::free_node_checkpoint_ram_locked(CachedNode& node, bool clear_ssd_flag) {
     if (node.ckpt.swa_tail_ram) {
-        pool_.backend().free_pinned_ram(node.ckpt.swa_tail_ram);
+        pool_.backend().free_cold_host_ram(node.ckpt.swa_tail_ram);
         ram_used_bytes_ -= node.ckpt.swa_tail_bytes;
         node.ckpt.swa_tail_ram = nullptr;
     }
     if (node.ckpt.conv_state_ram) {
-        pool_.backend().free_pinned_ram(node.ckpt.conv_state_ram);
+        pool_.backend().free_cold_host_ram(node.ckpt.conv_state_ram);
         ram_used_bytes_ -= node.ckpt.conv_state_bytes;
         node.ckpt.conv_state_ram = nullptr;
     }
@@ -195,7 +202,7 @@ void PrefixCache::free_node_storage_locked(CachedNode& node) {
         node.vram_block_id = kInvalidBlock;
     }
     if (node.ram_block_ptr) {
-        pool_.backend().free_pinned_ram(node.ram_block_ptr);
+        pool_.backend().free_cold_host_ram(node.ram_block_ptr);
         ram_used_bytes_ -= pool_.layout().global_block_bytes();
         node.ram_block_ptr = nullptr;
     }
@@ -639,7 +646,7 @@ size_t PrefixCache::evict_ram_lru_locked(size_t needed_bytes,
             CachedNode& n = it->second;
             if (freed_bytes < needed_bytes && n.loc == BlockLocation::RAM_PARKED &&
                 n.ram_block_ptr != nullptr && n.ssd_pack_id != 0) {
-                pool_.backend().free_pinned_ram(n.ram_block_ptr);
+                pool_.backend().free_cold_host_ram(n.ram_block_ptr);
                 ram_used_bytes_ -= gblk_bytes;
                 n.ram_block_ptr = nullptr;
                 n.loc = BlockLocation::SSD_OFFLOADED;
@@ -836,7 +843,7 @@ size_t PrefixCache::evict_vram_to_ram_locked(size_t target_blocks,
         }
 
         if (have_ram) {
-            void* ram_ptr = pool_.backend().alloc_pinned_ram(gblk_bytes);
+            void* ram_ptr = pool_.backend().alloc_cold_host_ram(gblk_bytes);
             if (ram_ptr) {
                 CachedNode& node = it->second;
                 pool_.copy_block_to_ram(ram_ptr, node.vram_block_id);
@@ -1054,8 +1061,8 @@ PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& toke
     if (!ckpt_node_ref.ckpt_in_ram) {
         const size_t swa_b = ckpt_node_ref.ckpt.swa_tail_bytes;
         const size_t conv_b = ckpt_node_ref.ckpt.conv_state_bytes;
-        ssd_ckpt_swa = (swa_b > 0) ? pool_.backend().alloc_pinned_ram(swa_b) : nullptr;
-        ssd_ckpt_conv = (conv_b > 0) ? pool_.backend().alloc_pinned_ram(conv_b) : nullptr;
+        ssd_ckpt_swa = (swa_b > 0) ? pool_.backend().alloc_cold_host_ram(swa_b) : nullptr;
+        ssd_ckpt_conv = (conv_b > 0) ? pool_.backend().alloc_cold_host_ram(conv_b) : nullptr;
         bool ckpt_ok = (swa_b == 0 || ssd_ckpt_swa != nullptr) &&
                        (conv_b == 0 || ssd_ckpt_conv != nullptr) &&
                        ssd_store_ != nullptr &&
@@ -1063,8 +1070,8 @@ PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& toke
                                                           ssd_ckpt_swa, swa_b,
                                                           ssd_ckpt_conv, conv_b);
         if (!ckpt_ok) {
-            pool_.backend().free_pinned_ram(ssd_ckpt_swa);
-            pool_.backend().free_pinned_ram(ssd_ckpt_conv);
+            pool_.backend().free_cold_host_ram(ssd_ckpt_swa);
+            pool_.backend().free_cold_host_ram(ssd_ckpt_conv);
             for (BlockId rb : reserved_vram) pool_.release_vram_block(rb);
             reconcile_ssd_evictions_locked();
             return PrefixAcquireResult{};
@@ -1083,7 +1090,7 @@ PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& toke
         if (node.loc == BlockLocation::RAM_PARKED) {
             const BlockId new_bid = assigned_bid[b];
             pool_.copy_ram_to_block(new_bid, node.ram_block_ptr);
-            pool_.backend().free_pinned_ram(node.ram_block_ptr);
+            pool_.backend().free_cold_host_ram(node.ram_block_ptr);
             ram_used_bytes_ -= gblk_bytes;
             node.ram_block_ptr = nullptr;
             node.vram_block_id = new_bid;
@@ -1123,8 +1130,8 @@ PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& toke
             update_node_index_sets_locked(ckpt_node);
         } else {
             // RAM budget tight: free temporary staging buffers; checkpoint stays safely on SSD!
-            pool_.backend().free_pinned_ram(ssd_ckpt_swa);
-            pool_.backend().free_pinned_ram(ssd_ckpt_conv);
+            pool_.backend().free_cold_host_ram(ssd_ckpt_swa);
+            pool_.backend().free_cold_host_ram(ssd_ckpt_conv);
         }
         res.checkpoint_from_ssd = true;
     } else {
@@ -1209,11 +1216,11 @@ int PrefixCache::insert_checkpoint(const std::vector<int32_t>& tokens, SequenceK
         return 0;  // RAM budget too small and no SSD attached; leave cache & VRAM untouched
     }
 
-    void* swa_ram = swa_bytes > 0 ? pool_.backend().alloc_pinned_ram(swa_bytes) : nullptr;
-    void* conv_ram = conv_bytes > 0 ? pool_.backend().alloc_pinned_ram(conv_bytes) : nullptr;
+    void* swa_ram = swa_bytes > 0 ? pool_.backend().alloc_cold_host_ram(swa_bytes) : nullptr;
+    void* conv_ram = conv_bytes > 0 ? pool_.backend().alloc_cold_host_ram(conv_bytes) : nullptr;
     if ((swa_bytes > 0 && !swa_ram) || (conv_bytes > 0 && !conv_ram)) {
-        pool_.backend().free_pinned_ram(swa_ram);
-        pool_.backend().free_pinned_ram(conv_ram);
+        pool_.backend().free_cold_host_ram(swa_ram);
+        pool_.backend().free_cold_host_ram(conv_ram);
         return 0;
     }
 
@@ -1355,8 +1362,8 @@ int PrefixCache::insert_checkpoint(const std::vector<int32_t>& tokens, SequenceK
     }
 
     if (!keep_ckpt_in_ram) {
-        pool_.backend().free_pinned_ram(swa_ram);
-        pool_.backend().free_pinned_ram(conv_ram);
+        pool_.backend().free_cold_host_ram(swa_ram);
+        pool_.backend().free_cold_host_ram(conv_ram);
         if (!term.ckpt_on_ssd) return 0;
     }
 
@@ -1399,7 +1406,7 @@ size_t PrefixCache::park_prefix_to_ram(const std::vector<int32_t>& tokens) {
         if (pool_.block_refcount(node.vram_block_id) > 1) continue;
 
         if (!ensure_ram_budget_locked(gblk_bytes, &prot)) break;
-        void* ram_ptr = pool_.backend().alloc_pinned_ram(gblk_bytes);
+        void* ram_ptr = pool_.backend().alloc_cold_host_ram(gblk_bytes);
         if (!ram_ptr) break;
         pool_.copy_block_to_ram(ram_ptr, node.vram_block_id);
         pool_.release_vram_block(node.vram_block_id);

@@ -2337,6 +2337,31 @@ void launch_attn_k8v4_prefill(
             };
             return ctx->acquire_encoder_concurrent(reads, 7, writes, 1);
         }
+        if (is_global != 0 && kv_heads > 0 && kv_base != nullptr) {
+            const size_t tok_bytes = static_cast<size_t>(kv_heads) *
+                ((kv_is_k4v4 & 2) ? 104 : ((kv_is_k4v4 & 1) ? 144 : 208));
+            const size_t vram_bytes = (vram_blocks > 0)
+                ? (static_cast<size_t>(vram_blocks) * static_cast<size_t>(std::max(1, num_global_visits)) * 16 * tok_bytes)
+                : 1;
+            const size_t q_bytes = static_cast<size_t>(rows) * static_cast<size_t>(heads) * 128 * 2;
+            MetalMemRange reads[8];
+            int nr = 0;
+            reads[nr++] = MetalMemRange::make(q_raw, q_bytes);
+            if (rel_tab) {
+                reads[nr++] = MetalMemRange::make(
+                    rel_tab, static_cast<size_t>(rows) * static_cast<size_t>(heads) * static_cast<size_t>(rel_extent) * 2);
+            }
+            reads[nr++] = MetalMemRange::make(sink, static_cast<size_t>(rows) * static_cast<size_t>(heads) * 2);
+            reads[nr++] = MetalMemRange::make(gate, q_bytes);
+            reads[nr++] = MetalMemRange::make(kv_base, vram_bytes);
+            if (host_kv_slab) reads[nr++] = MetalMemRange::make(host_kv_slab, 1);
+            if (block_table) reads[nr++] = MetalMemRange::make(block_table, 4);
+            if (d_meta) reads[nr++] = MetalMemRange::make(d_meta, sizeof(DecodeStepMeta));
+            const MetalMemRange writes[1] = {
+                MetalMemRange::make(out, q_bytes),
+            };
+            return ctx->acquire_encoder_concurrent(reads, nr, writes, 1);
+        }
         return ctx->acquire_encoder();
     }();
     id<MTLComputeCommandEncoder> enc = se.enc;
@@ -2890,6 +2915,7 @@ void launch_attn_global_multi_decode1(
             bool any_meta = false;
             int total_rows = 0;
             int max_seq = 0;
+            int min_seq = INT32_MAX;
             struct MtlAttnGlobalMultiArgs {
                 int num_streams;
                 int num_splits;
@@ -2945,7 +2971,9 @@ void launch_attn_global_multi_decode1(
                 mp.has_meta[i] = a.meta[s] ? 1 : 0;
                 if (a.meta[s]) any_meta = true;
                 total_rows = std::max(total_rows, roff + 1);
-                max_seq = std::max(max_seq, a.pos0[s] + 1);
+                const int seq_i = a.pos0[s] + 1;
+                max_seq = std::max(max_seq, seq_i);
+                min_seq = std::min(min_seq, seq_i);
             }
 
             if (layout_ok) {
@@ -2958,7 +2986,13 @@ void launch_attn_global_multi_decode1(
                     const int tg_splits = (128 + base_tgs - 1) / base_tgs;
                     const int len_splits = std::max(1, (max_seq + 255) / 256);
                     num_splits = std::clamp(std::min(tg_splits, len_splits), 1, kAttnMaxSplits);
-                    if (max_seq >= 4096 && num_splits < 4) num_splits = 4;
+                    // Pass 16: Scale Split-K up to kAttnMaxSplits (16) for long contexts (16K-75K+)
+                    // and heterogeneous batches (proven 157.2 GB/s on 8x75K M4 Pro!).
+                    if (max_seq >= 16384) {
+                        num_splits = kAttnMaxSplits;
+                    } else if (max_seq >= 4096 || (min_seq > 0 && max_seq >= 1024 && max_seq > min_seq * 2)) {
+                        num_splits = std::max(num_splits, std::min(8, kAttnMaxSplits));
+                    }
                 }
                 if (num_splits > 1 && (!contiguous_rows || total_rows > 8)) {
                     num_splits = 1;

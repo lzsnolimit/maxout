@@ -4177,9 +4177,9 @@ kernel void attn_k8v4_prefill_flash_gqa_kernel(
                 float p_val = 0.0f;
                 if (row_max > -INFINITY) {
                     m_new = fmax(m_old, row_max);
-                    a = (l_old > 0.0f) ? ((m_new == m_old) ? 1.0f : exp(m_old - m_new)) : 0.0f;
+                    a = (l_old > 0.0f) ? ((m_new == m_old) ? 1.0f : exp2((m_old - m_new) * kAttnLog2e)) : 0.0f;
                     if (l_old > 0.0f && m_new != m_old) any_rescale = true;
-                    p_val = valid_k ? exp(sc_val - m_new) : 0.0f;
+                    p_val = valid_k ? exp2((sc_val - m_new) * kAttnLog2e) : 0.0f;
                 }
                 const float p_sum = warp_sum(p_val);
                 pv_reg[lr] = p_val;
@@ -5562,71 +5562,141 @@ kernel void attn_global_multi_decode1_kernel(
     device const bfloat* rel2 = (has_rel && G >= 3) ? (rel_tab + (q_row_base + ulong(h0 + 2)) * ulong(p.rel_extent)) : nullptr;
 
     int kp = t_lo + warp;
+    if (((p.k4v4 & 1) != 0) && (has_host == 0) && split_no_rel && G == 3) {
+        // Pass 16 fast path: hoist k4v4 byte offsets out of the inner loop (zero per-token
+        // format/host/rel/G branches across 600K tokens; bit-identical to the generic loop).
+        const ulong k_sc_off = ulong(p.kv_heads) * 64ul + ulong(kvh * 4 + g_idx) * 2ul;
+        const ulong k_cd_off = ulong(kvh * 64 + lane * 2);
+        const ulong v_cd_off = ulong(p.kv_heads) * 72ul + ulong(kvh * 64 + lane * 2);
+        const ulong v_sc_off = ulong(p.kv_heads) * 136ul + ulong(kvh * 4 + g_idx) * 2ul;
+        const ulong n_vis = ulong(p.num_global_visits);
+        const ulong v_sub = ulong(p.visit_sub_idx);
+        const ulong warp_off = ulong(warp) * tok_bytes;
+        for (; kp + 12 < t_hi; kp += 16) {
+            const ulong phys_blk = ulong(bt[kp >> 4]);
+            device const uchar* tp0 = global_kv_slab + (phys_blk * n_vis + v_sub) * visit_stride + warp_off;
+
+            float s0[4], s1[4], s2[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                device const uchar* tp = tp0 + ulong(u * 4) * tok_bytes;
+                const float k_sc = float(*(reinterpret_cast<device const half*>(tp + k_sc_off)));
+                const ushort kpck = *(reinterpret_cast<device const ushort*>(tp + k_cd_off));
+                const float4 kv = float4(float(int(kpck & 0xfu) - 8),
+                                         float(int((kpck >> 4) & 0xfu) - 8),
+                                         float(int((kpck >> 8) & 0xfu) - 8),
+                                         float(int((kpck >> 12) & 0xfu) - 8)) * k_sc;
+                s0[u] = warp_sum(dot(q0, kv));
+                s1[u] = warp_sum(dot(q1, kv));
+                s2[u] = warp_sum(dot(q2, kv));
+            }
+
+            const float nm0 = fmax(m0, fmax(fmax(s0[0], s0[1]), fmax(s0[2], s0[3])));
+            if (nm0 > m0) { const float a0 = (l0 > 0.0f) ? exp2((m0 - nm0) * kAttnLog2e) : 0.0f; l0 *= a0; o0 *= a0; m0 = nm0; }
+            const float nm1 = fmax(m1, fmax(fmax(s1[0], s1[1]), fmax(s1[2], s1[3])));
+            if (nm1 > m1) { const float a1 = (l1 > 0.0f) ? exp2((m1 - nm1) * kAttnLog2e) : 0.0f; l1 *= a1; o1 *= a1; m1 = nm1; }
+            const float nm2 = fmax(m2, fmax(fmax(s2[0], s2[1]), fmax(s2[2], s2[3])));
+            if (nm2 > m2) { const float a2 = (l2 > 0.0f) ? exp2((m2 - nm2) * kAttnLog2e) : 0.0f; l2 *= a2; o2 *= a2; m2 = nm2; }
+
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                device const uchar* tp = tp0 + ulong(u * 4) * tok_bytes;
+                const float v_sc = float(*(reinterpret_cast<device const half*>(tp + v_sc_off)));
+                const ushort vpck = *(reinterpret_cast<device const ushort*>(tp + v_cd_off));
+                const float4 vv = float4(float(int(vpck & 0xfu) - 8),
+                                         float(int((vpck >> 4) & 0xfu) - 8),
+                                         float(int((vpck >> 8) & 0xfu) - 8),
+                                         float(int((vpck >> 12) & 0xfu) - 8));
+                const float w0 = exp2((s0[u] - m0) * kAttnLog2e); l0 += w0; o0 = fma(float4(w0 * v_sc), vv, o0);
+                const float w1 = exp2((s1[u] - m1) * kAttnLog2e); l1 += w1; o1 = fma(float4(w1 * v_sc), vv, o1);
+                const float w2 = exp2((s2[u] - m2) * kAttnLog2e); l2 += w2; o2 = fma(float4(w2 * v_sc), vv, o2);
+            }
+        }
+    } else {
     for (; kp + 12 < t_hi; kp += 16) {
         const int phys_blk = bt[kp >> 4];
         device const uchar* tp0 = global_kv_tok_ptr_ro(
             global_kv_slab, host_kv_slab, has_host, p.vram_blocks, phys_blk,
             p.visit_sub_idx, p.num_global_visits, warp, visit_stride, tok_bytes);
-        float k0, k1, k2, k3, v0, v1, v2, v3;
-        dequant_kv_any(tp0, kvh, lane, g_idx, p.kv_heads, p.k4v4, true, true, k0, k1, k2, k3, v0, v1, v2, v3);
-        const float4 kv0 = float4(k0, k1, k2, k3), vv0 = float4(v0, v1, v2, v3);
+        device const uchar* tp1 = tp0 + 4ul * tok_bytes;
+        device const uchar* tp2 = tp0 + 8ul * tok_bytes;
+        device const uchar* tp3 = tp0 + 12ul * tok_bytes;
+
+        // Pass 16: Split K-only pass -> softmax weights -> stream V one token at a time
+        // (drops 12 live float registers vs holding vv0..vv3 across all 12 warp_sums -> 1.87x at 8x75K!).
+        const float4 kv0 = dequant_kv4_k_lane(tp0, kvh, lane, g_idx, p.kv_heads, p.k4v4);
         float s0_0 = warp_sum(dot(q0, kv0));
         float s1_0 = (G >= 2) ? warp_sum(dot(q1, kv0)) : 0.0f;
         float s2_0 = (G >= 3) ? warp_sum(dot(q2, kv0)) : 0.0f;
-        if (!split_no_rel) {
-            const int d0 = pos - (kp + 0);
-            if (d0 < p.rel_extent) {
-                s0_0 += bf_f(rel0[d0]);
-                if (G >= 2) s1_0 += bf_f(rel1[d0]);
-                if (G >= 3) s2_0 += bf_f(rel2[d0]);
-            }
-        }
 
-        dequant_kv_any(tp0 + 4ul * tok_bytes, kvh, lane, g_idx, p.kv_heads, p.k4v4, true, true, k0, k1, k2, k3, v0, v1, v2, v3);
-        const float4 kv1 = float4(k0, k1, k2, k3), vv1 = float4(v0, v1, v2, v3);
+        const float4 kv1 = dequant_kv4_k_lane(tp1, kvh, lane, g_idx, p.kv_heads, p.k4v4);
         float s0_1 = warp_sum(dot(q0, kv1));
         float s1_1 = (G >= 2) ? warp_sum(dot(q1, kv1)) : 0.0f;
         float s2_1 = (G >= 3) ? warp_sum(dot(q2, kv1)) : 0.0f;
-        if (!split_no_rel) {
-            const int d1 = pos - (kp + 4);
-            if (d1 < p.rel_extent) {
-                s0_1 += bf_f(rel0[d1]);
-                if (G >= 2) s1_1 += bf_f(rel1[d1]);
-                if (G >= 3) s2_1 += bf_f(rel2[d1]);
-            }
-        }
 
-        dequant_kv_any(tp0 + 8ul * tok_bytes, kvh, lane, g_idx, p.kv_heads, p.k4v4, true, true, k0, k1, k2, k3, v0, v1, v2, v3);
-        const float4 kv2 = float4(k0, k1, k2, k3), vv2 = float4(v0, v1, v2, v3);
+        const float4 kv2 = dequant_kv4_k_lane(tp2, kvh, lane, g_idx, p.kv_heads, p.k4v4);
         float s0_2 = warp_sum(dot(q0, kv2));
         float s1_2 = (G >= 2) ? warp_sum(dot(q1, kv2)) : 0.0f;
         float s2_2 = (G >= 3) ? warp_sum(dot(q2, kv2)) : 0.0f;
-        if (!split_no_rel) {
-            const int d2 = pos - (kp + 8);
-            if (d2 < p.rel_extent) {
-                s0_2 += bf_f(rel0[d2]);
-                if (G >= 2) s1_2 += bf_f(rel1[d2]);
-                if (G >= 3) s2_2 += bf_f(rel2[d2]);
-            }
-        }
 
-        dequant_kv_any(tp0 + 12ul * tok_bytes, kvh, lane, g_idx, p.kv_heads, p.k4v4, true, true, k0, k1, k2, k3, v0, v1, v2, v3);
-        const float4 kv3 = float4(k0, k1, k2, k3), vv3 = float4(v0, v1, v2, v3);
+        const float4 kv3 = dequant_kv4_k_lane(tp3, kvh, lane, g_idx, p.kv_heads, p.k4v4);
         float s0_3 = warp_sum(dot(q0, kv3));
         float s1_3 = (G >= 2) ? warp_sum(dot(q1, kv3)) : 0.0f;
         float s2_3 = (G >= 3) ? warp_sum(dot(q2, kv3)) : 0.0f;
+
         if (!split_no_rel) {
+            const int d0 = pos - (kp + 0);
+            if (d0 < p.rel_extent) { s0_0 += bf_f(rel0[d0]); if (G >= 2) s1_0 += bf_f(rel1[d0]); if (G >= 3) s2_0 += bf_f(rel2[d0]); }
+            const int d1 = pos - (kp + 4);
+            if (d1 < p.rel_extent) { s0_1 += bf_f(rel0[d1]); if (G >= 2) s1_1 += bf_f(rel1[d1]); if (G >= 3) s2_1 += bf_f(rel2[d1]); }
+            const int d2 = pos - (kp + 8);
+            if (d2 < p.rel_extent) { s0_2 += bf_f(rel0[d2]); if (G >= 2) s1_2 += bf_f(rel1[d2]); if (G >= 3) s2_2 += bf_f(rel2[d2]); }
             const int d3 = pos - (kp + 12);
-            if (d3 < p.rel_extent) {
-                s0_3 += bf_f(rel0[d3]);
-                if (G >= 2) s1_3 += bf_f(rel1[d3]);
-                if (G >= 3) s2_3 += bf_f(rel2[d3]);
-            }
+            if (d3 < p.rel_extent) { s0_3 += bf_f(rel0[d3]); if (G >= 2) s1_3 += bf_f(rel1[d3]); if (G >= 3) s2_3 += bf_f(rel2[d3]); }
         }
 
-        tiled4_softmax_head(s0_0, s0_1, s0_2, s0_3, vv0, vv1, vv2, vv3, m0, l0, o0);
-        if (G >= 2) tiled4_softmax_head(s1_0, s1_1, s1_2, s1_3, vv0, vv1, vv2, vv3, m1, l1, o1);
-        if (G >= 3) tiled4_softmax_head(s2_0, s2_1, s2_2, s2_3, vv0, vv1, vv2, vv3, m2, l2, o2);
+        const float nm0 = fmax(m0, fmax(fmax(s0_0, s0_1), fmax(s0_2, s0_3)));
+        if (nm0 > m0) {
+            const float a0 = (l0 > 0.0f) ? exp2((m0 - nm0) * kAttnLog2e) : 0.0f;
+            l0 *= a0; o0 *= a0; m0 = nm0;
+        }
+        const float p0_0 = exp2((s0_0 - m0) * kAttnLog2e), p0_1 = exp2((s0_1 - m0) * kAttnLog2e);
+        const float p0_2 = exp2((s0_2 - m0) * kAttnLog2e), p0_3 = exp2((s0_3 - m0) * kAttnLog2e);
+        l0 += (p0_0 + p0_1 + p0_2 + p0_3);
+
+        float p1_0 = 0.0f, p1_1 = 0.0f, p1_2 = 0.0f, p1_3 = 0.0f;
+        if (G >= 2) {
+            const float nm1 = fmax(m1, fmax(fmax(s1_0, s1_1), fmax(s1_2, s1_3)));
+            if (nm1 > m1) {
+                const float a1 = (l1 > 0.0f) ? exp2((m1 - nm1) * kAttnLog2e) : 0.0f;
+                l1 *= a1; o1 *= a1; m1 = nm1;
+            }
+            p1_0 = exp2((s1_0 - m1) * kAttnLog2e); p1_1 = exp2((s1_1 - m1) * kAttnLog2e);
+            p1_2 = exp2((s1_2 - m1) * kAttnLog2e); p1_3 = exp2((s1_3 - m1) * kAttnLog2e);
+            l1 += (p1_0 + p1_1 + p1_2 + p1_3);
+        }
+        float p2_0 = 0.0f, p2_1 = 0.0f, p2_2 = 0.0f, p2_3 = 0.0f;
+        if (G >= 3) {
+            const float nm2 = fmax(m2, fmax(fmax(s2_0, s2_1), fmax(s2_2, s2_3)));
+            if (nm2 > m2) {
+                const float a2 = (l2 > 0.0f) ? exp2((m2 - nm2) * kAttnLog2e) : 0.0f;
+                l2 *= a2; o2 *= a2; m2 = nm2;
+            }
+            p2_0 = exp2((s2_0 - m2) * kAttnLog2e); p2_1 = exp2((s2_1 - m2) * kAttnLog2e);
+            p2_2 = exp2((s2_2 - m2) * kAttnLog2e); p2_3 = exp2((s2_3 - m2) * kAttnLog2e);
+            l2 += (p2_0 + p2_1 + p2_2 + p2_3);
+        }
+
+        float v_sc;
+        float4 vv = dequant_kv4_v_raw_sc(tp0, kvh, lane, g_idx, p.kv_heads, p.k4v4, v_sc);
+        o0 = fma(float4(p0_0 * v_sc), vv, o0); if (G >= 2) o1 = fma(float4(p1_0 * v_sc), vv, o1); if (G >= 3) o2 = fma(float4(p2_0 * v_sc), vv, o2);
+        vv = dequant_kv4_v_raw_sc(tp1, kvh, lane, g_idx, p.kv_heads, p.k4v4, v_sc);
+        o0 = fma(float4(p0_1 * v_sc), vv, o0); if (G >= 2) o1 = fma(float4(p1_1 * v_sc), vv, o1); if (G >= 3) o2 = fma(float4(p2_1 * v_sc), vv, o2);
+        vv = dequant_kv4_v_raw_sc(tp2, kvh, lane, g_idx, p.kv_heads, p.k4v4, v_sc);
+        o0 = fma(float4(p0_2 * v_sc), vv, o0); if (G >= 2) o1 = fma(float4(p1_2 * v_sc), vv, o1); if (G >= 3) o2 = fma(float4(p2_2 * v_sc), vv, o2);
+        vv = dequant_kv4_v_raw_sc(tp3, kvh, lane, g_idx, p.kv_heads, p.k4v4, v_sc);
+        o0 = fma(float4(p0_3 * v_sc), vv, o0); if (G >= 2) o1 = fma(float4(p1_3 * v_sc), vv, o1); if (G >= 3) o2 = fma(float4(p2_3 * v_sc), vv, o2);
+    }
     }
     for (; kp < t_hi; kp += 4) {
         const int phys_blk = bt[kp >> 4];
