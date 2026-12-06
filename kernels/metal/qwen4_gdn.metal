@@ -1,0 +1,388 @@
+#include "qwen4_common.h"
+
+// =============================================================================
+// Gated DeltaNet (30/40 layers) Native Apple9 Metal Kernels
+// =============================================================================
+
+struct GdnConvArgs {
+    int T;        // sequence length (1 for decode, chunk for prefill)
+    int C;        // 8192 = 2 * key_dim (2048) + value_dim (4096)
+    int K;        // 4 (linear_conv_kernel_dim)
+};
+
+// Causal depthwise conv1d (k=4) + SiLU on mixed_qkv [T, C], updating conv_state [3, C] in-place.
+// One thread per channel c -> zero races, register-resident state across T!
+// Grid: ((C + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_gdn_conv_silu_kernel(
+    device bfloat* conv_out [[buffer(0)]],        // [T, C]
+    device bfloat* conv_state [[buffer(1)]],      // [K-1, C] updated in-place
+    const device bfloat* mixed_qkv [[buffer(2)]], // [T, C]
+    const device bfloat* conv_w [[buffer(3)]],    // [C, K]
+    constant GdnConvArgs& args [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    const int c = int(gid);
+    if (c >= args.C) return;
+
+    const int K = args.K;  // 4
+    const int S = K - 1;   // 3
+    const int C = args.C;
+    const int T = args.T;
+
+    float w0 = float(conv_w[size_t(c) * 4 + 0]);
+    float w1 = float(conv_w[size_t(c) * 4 + 1]);
+    float w2 = float(conv_w[size_t(c) * 4 + 2]);
+    float w3 = float(conv_w[size_t(c) * 4 + 3]);
+
+    float s0 = float(conv_state[0 * size_t(C) + size_t(c)]);
+    float s1 = float(conv_state[1 * size_t(C) + size_t(c)]);
+    float s2 = float(conv_state[2 * size_t(C) + size_t(c)]);
+
+    for (int t = 0; t < T; ++t) {
+        const size_t idx = size_t(t) * size_t(C) + size_t(c);
+        const float cur = float(mixed_qkv[idx]);
+        const float acc = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+        conv_out[idx] = bfloat(fast_silu(float(bfloat(acc))));
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+    }
+
+    if (S == 3) {
+        conv_state[0 * size_t(C) + size_t(c)] = bfloat(s0);
+        conv_state[1 * size_t(C) + size_t(c)] = bfloat(s1);
+        conv_state[2 * size_t(C) + size_t(c)] = bfloat(s2);
+    }
+}
+
+struct GdnPrepArgs {
+    int M;       // total token rows (T for single stream, ways for multi-stream)
+    int Hk;      // 16
+    int Dk;      // 128
+    int Hv;      // 32
+    int Dv;      // 128
+    int C;       // 8192 = 2*Hk*Dk + Hv*Dv
+};
+
+// In-place L2 normalization of Q (scaled by 1/sqrt(Dk)) and K inside conv_out [M, C],
+// PLUS compute g[m, hv] = exp(-exp(A_log[hv]) * softplus(a[m, hv] + dt_bias[hv]))
+// and beta[m, hv] = sigmoid(b[m, hv]).
+// Grid: (2 * Hk + 1, M, 1), TG: (32, 1, 1)
+//   tgid.x in [0 .. Hk-1]     -> Q head h
+//   tgid.x in [Hk .. 2*Hk-1]  -> K head (h - Hk)
+//   tgid.x == 2 * Hk          -> g & beta for all Hv=32 heads!
+kernel void qwen4_gdn_qk_norm_gates_kernel(
+    device bfloat* conv_out [[buffer(0)]],   // [M, C] Q and K normalized in-place
+    device float* g_out [[buffer(1)]],       // [M, Hv] FP32
+    device float* beta_out [[buffer(2)]],    // [M, Hv] FP32
+    const device bfloat* a_in [[buffer(3)]], // [M, Hv] BF16
+    const device bfloat* b_in [[buffer(4)]], // [M, Hv] BF16
+    const device float* A_log [[buffer(5)]], // [Hv] FP32
+    const device float* dt_bias [[buffer(6)]], // [Hv] FP32
+    constant GdnPrepArgs& args [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int m = int(tgid.y);
+    if (m >= args.M) return;
+
+    const int block = int(tgid.x);
+    const int Hk = args.Hk;
+    const int Dk = args.Dk;  // 128
+
+    if (block == 2 * Hk) {
+        if (int(lane) < args.Hv) {
+            const size_t idx = size_t(m) * size_t(args.Hv) + size_t(lane);
+            const float av = float(a_in[idx]) + dt_bias[lane];
+            const float sp = fast_softplus(av);
+            g_out[idx] = exp(-exp(A_log[lane]) * sp);
+            beta_out[idx] = fast_sigmoid(float(b_in[idx]));
+        }
+        return;
+    }
+
+    const bool is_q = (block < Hk);
+    const int h = is_q ? block : (block - Hk);
+    const int key_dim = Hk * Dk;
+    device bfloat* vec = conv_out + size_t(m) * size_t(args.C) +
+                         size_t(is_q ? (h * Dk) : (key_dim + h * Dk));
+
+    // Dk = 128 -> 4 elements per lane
+    float v0 = float(vec[lane * 4 + 0]);
+    float v1 = float(vec[lane * 4 + 1]);
+    float v2 = float(vec[lane * 4 + 2]);
+    float v3 = float(vec[lane * 4 + 3]);
+    const float sq = simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+    const float inv = rsqrt(sq + 1e-6f) * (is_q ? rsqrt(float(Dk)) : 1.0f);
+    vec[lane * 4 + 0] = bfloat(v0 * inv);
+    vec[lane * 4 + 1] = bfloat(v1 * inv);
+    vec[lane * 4 + 2] = bfloat(v2 * inv);
+    vec[lane * 4 + 3] = bfloat(v3 * inv);
+}
+
+struct GdnRecurArgs {
+    int T;       // sequence length (1 for decode, chunk for prefill)
+    int Hk;      // 16
+    int Dk;      // 128
+    int Hv;      // 32
+    int Dv;      // 128
+    int C;       // 8192 (stride of conv_out per timestep)
+};
+
+// Packed Apple9 Gated DeltaNet Recurrence (bit-identical reduction tree to MLX packed kernel!).
+// 8 independent Dv rows per simdgroup (4 lanes per row, 32 contiguous Dk elements per lane).
+// For Dv=128: 16 row-groups per head, Hv=32 heads => 512 simdgroups => saturates 20 Apple9 GPU cores!
+// Grid: (1, Dv / 8, Hv) = (1, 16, 32), TG: (32, 1, 1) (or 4 simdgroups/TG: Grid=(1, 4, 32), TG=(128, 1, 1)).
+kernel void qwen4_gdn_recurrence_kernel(
+    device bfloat* y_out [[buffer(0)]],        // [T, Hv * Dv]
+    device float* state_io [[buffer(1)]],      // [Hv, Dv, Dk] FP32 updated in-place
+    const device bfloat* conv_out [[buffer(2)]], // [T, C] containing [Q(2048), K(2048), V(4096)]
+    const device float* g_in [[buffer(3)]],    // [T, Hv] FP32
+    const device float* beta_in [[buffer(4)]], // [T, Hv] FP32
+    constant GdnRecurArgs& args [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int hv = int(tgid.z);
+    if (hv >= args.Hv) return;
+
+    const int hk = hv / (args.Hv / args.Hk);  // 32 / 16 = 2 -> hk = hv >> 1
+    const int row_in_sg = int(lane >> 2);     // 0..7
+    const int lane_in_row = int(lane & 3);    // 0..3
+    const int dv = (int(tgid.y) * 4 + int(sg)) * 8 + row_in_sg;
+    if (dv >= args.Dv) return;
+
+    const int key_dim = args.Hk * args.Dk;    // 2048
+    const int val_off = 2 * key_dim;          // 4096
+    const int dk_base = lane_in_row * 32;     // 0, 32, 64, 96
+
+    device float* st_ptr = state_io + (size_t(hv) * size_t(args.Dv) + size_t(dv)) * size_t(args.Dk) + dk_base;
+    float st[32];
+    for (int i = 0; i < 32; ++i) st[i] = st_ptr[i];
+
+    for (int t = 0; t < args.T; ++t) {
+        const device bfloat* row = conv_out + size_t(t) * size_t(args.C);
+        const device bfloat* q_ptr = row + hk * args.Dk + dk_base;
+        const device bfloat* k_ptr = row + key_dim + hk * args.Dk + dk_base;
+        const float v_val = float(row[val_off + hv * args.Dv + dv]);
+
+        const float gt = g_in[size_t(t) * size_t(args.Hv) + size_t(hv)];
+        const float bt = beta_in[size_t(t) * size_t(args.Hv) + size_t(hv)];
+
+        // Partials in 8 groups of 4 (ascending pairwise tree matches simd_sum order)
+        float part[8];
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] *= gt;
+                acc += st[e] * float(k_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) +
+                       ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+        const float delta = (v_val - kv_mem) * bt;
+
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] = fma(float(k_ptr[e]), delta, st[e]);
+                acc += st[e] * float(q_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float out = ((part[0] + part[1]) + (part[2] + part[3])) +
+                    ((part[4] + part[5]) + (part[6] + part[7]));
+        out += simd_shuffle_xor(out, 1);
+        out += simd_shuffle_xor(out, 2);
+
+        if (lane_in_row == 0) {
+            y_out[size_t(t) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out);
+        }
+    }
+
+    for (int i = 0; i < 32; ++i) st_ptr[i] = st[i];
+}
+
+struct GdnGatedNormArgs {
+    int M;
+    int Hv;            // 32
+    int Dv;            // 128
+    int use_sigmoid;   // 1 for Qwen4 (output_gate_type == "sigmoid")
+    float eps;         // 1e-6
+};
+
+// Qwen4ExpRMSNormGated: y_out[m, hv, d] = rms_norm(y_in[m, hv], norm_w, eps) * sigmoid(z[m, hv, d])
+// Grid: (Hv, M, 1), TG: (32, 1, 1)
+kernel void qwen4_gdn_gated_rmsnorm_kernel(
+    device bfloat* y_io [[buffer(0)]],       // [M, Hv * Dv] updated in-place
+    const device bfloat* z_in [[buffer(1)]], // [M, Hv * Dv]
+    const device float* norm_w [[buffer(2)]],// [Dv] FP32 direct gamma
+    constant GdnGatedNormArgs& args [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int hv = int(tgid.x);
+    const int m = int(tgid.y);
+    if (hv >= args.Hv || m >= args.M) return;
+
+    const int Dv = args.Dv;  // 128 -> 4 elems per lane
+    const size_t base = (size_t(m) * size_t(args.Hv) + size_t(hv)) * size_t(Dv);
+    device bfloat* y_ptr = y_io + base;
+    const device bfloat* z_ptr = z_in + base;
+
+    float v[4], z[4];
+    float sq = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int d = int(lane) * 4 + i;
+        v[i] = float(y_ptr[d]);
+        z[i] = float(z_ptr[d]);
+        sq += v[i] * v[i];
+    }
+    const float inv_rms = rsqrt(simd_sum(sq) / float(Dv) + args.eps);
+    for (int i = 0; i < 4; ++i) {
+        const int d = int(lane) * 4 + i;
+        const float yn = (v[i] * inv_rms) * norm_w[d];
+        const float g = args.use_sigmoid ? fast_sigmoid(z[i]) : fast_silu(z[i]);
+        y_ptr[d] = bfloat(yn * g);
+    }
+}
+
+// =============================================================================
+// Single-Dispatch Multi-Stream (W = 1..8) GDN Conv1D + Recurrence Kernels!
+// =============================================================================
+
+struct GdnMultiArgs {
+    int W;
+    int Hk;
+    int Dk;
+    int Hv;
+    int Dv;
+    int C;
+    int K;
+};
+
+// 1 single dispatch covers ALL W=1..8 streams for T=1 GDN Conv1D + SiLU!
+// Grid: ((C + 255) / 256, W, 1), TG: (256, 1, 1)
+kernel void qwen4_gdn_conv_silu_multi_kernel(
+    device bfloat* conv_out [[buffer(0)]],        // [W, C]
+    const device bfloat* mixed_qkv [[buffer(1)]], // [W, C]
+    const device bfloat* conv_w [[buffer(2)]],    // [C, K]
+    device bfloat* st0 [[buffer(3)]],
+    device bfloat* st1 [[buffer(4)]],
+    device bfloat* st2 [[buffer(5)]],
+    device bfloat* st3 [[buffer(6)]],
+    device bfloat* st4 [[buffer(7)]],
+    device bfloat* st5 [[buffer(8)]],
+    device bfloat* st6 [[buffer(9)]],
+    device bfloat* st7 [[buffer(10)]],
+    constant GdnMultiArgs& args [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int s = int(gid.y);
+    if (c >= args.C || s >= args.W) return;
+
+    device bfloat* st = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                      : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+    const size_t C = size_t(args.C);
+    const float w0 = float(conv_w[size_t(c) * 4 + 0]);
+    const float w1 = float(conv_w[size_t(c) * 4 + 1]);
+    const float w2 = float(conv_w[size_t(c) * 4 + 2]);
+    const float w3 = float(conv_w[size_t(c) * 4 + 3]);
+
+    const float s0 = float(st[0 * C + size_t(c)]);
+    const float s1 = float(st[1 * C + size_t(c)]);
+    const float s2 = float(st[2 * C + size_t(c)]);
+    const size_t idx = size_t(s) * C + size_t(c);
+    const float cur = float(mixed_qkv[idx]);
+    const float acc = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+    conv_out[idx] = bfloat(fast_silu(float(bfloat(acc))));
+
+    st[0 * C + size_t(c)] = bfloat(s1);
+    st[1 * C + size_t(c)] = bfloat(s2);
+    st[2 * C + size_t(c)] = bfloat(cur);
+}
+
+// 1 single dispatch covers ALL W=1..8 streams for T=1 GDN Recurrence!
+// Grid: (W, Dv / 32, Hv), TG: (128, 1, 1)
+kernel void qwen4_gdn_recurrence_multi_kernel(
+    device bfloat* y_out [[buffer(0)]],           // [W, Hv * Dv]
+    const device bfloat* conv_out [[buffer(1)]],  // [W, C]
+    const device float* g_in [[buffer(2)]],       // [W, Hv]
+    const device float* beta_in [[buffer(3)]],    // [W, Hv]
+    device float* st0 [[buffer(4)]],
+    device float* st1 [[buffer(5)]],
+    device float* st2 [[buffer(6)]],
+    device float* st3 [[buffer(7)]],
+    device float* st4 [[buffer(8)]],
+    device float* st5 [[buffer(9)]],
+    device float* st6 [[buffer(10)]],
+    device float* st7 [[buffer(11)]],
+    constant GdnMultiArgs& args [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int s = int(tgid.x);
+    const int hv = int(tgid.z);
+    if (s >= args.W || hv >= args.Hv) return;
+
+    const int hk = hv / (args.Hv / args.Hk);
+    const int row_in_sg = int(lane >> 2);
+    const int lane_in_row = int(lane & 3);
+    const int dv = (int(tgid.y) * 4 + int(sg)) * 8 + row_in_sg;
+    if (dv >= args.Dv) return;
+
+    device float* state_io = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                           : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+
+    const int key_dim = args.Hk * args.Dk;
+    const int val_off = 2 * key_dim;
+    const int dk_base = lane_in_row * 32;
+
+    device float* st_ptr = state_io + (size_t(hv) * size_t(args.Dv) + size_t(dv)) * size_t(args.Dk) + dk_base;
+    const device bfloat* row = conv_out + size_t(s) * size_t(args.C);
+    const device bfloat* q_ptr = row + hk * args.Dk + dk_base;
+    const device bfloat* k_ptr = row + key_dim + hk * args.Dk + dk_base;
+    const float v_val = float(row[val_off + hv * args.Dv + dv]);
+    const float gt = g_in[size_t(s) * size_t(args.Hv) + size_t(hv)];
+    const float bt = beta_in[size_t(s) * size_t(args.Hv) + size_t(hv)];
+
+    float st[32];
+    float part[8];
+    for (int pb = 0; pb < 8; ++pb) {
+        float acc = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const int e = pb * 4 + i;
+            st[e] = st_ptr[e] * gt;
+            acc += st[e] * float(k_ptr[e]);
+        }
+        part[pb] = acc;
+    }
+    float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) +
+                   ((part[4] + part[5]) + (part[6] + part[7]));
+    kv_mem += simd_shuffle_xor(kv_mem, 1);
+    kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+    const float delta = (v_val - kv_mem) * bt;
+
+    for (int pb = 0; pb < 8; ++pb) {
+        float acc = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const int e = pb * 4 + i;
+            st[e] = fma(float(k_ptr[e]), delta, st[e]);
+            st_ptr[e] = st[e];
+            acc += st[e] * float(q_ptr[e]);
+        }
+        part[pb] = acc;
+    }
+    float out = ((part[0] + part[1]) + (part[2] + part[3])) +
+                ((part[4] + part[5]) + (part[6] + part[7]));
+    out += simd_shuffle_xor(out, 1);
+    out += simd_shuffle_xor(out, 2);
+
+    if (lane_in_row == 0) {
+        y_out[size_t(s) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out);
+    }
+}
