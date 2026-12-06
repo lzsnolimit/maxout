@@ -54,6 +54,7 @@ All kernel speedups below are **bit-identical** to their reference kernels (veri
 | **End-to-End Prefill (`75K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 75000`) | `60.35 s` (`1,242.7 tok/s`) | **`51.53 s`** (`1,455.5 tok/s`) | **`1.17×`**, bit-identical logit FNV (`integ3` verify: `60.47s → 51.72s`) |
 | **End-to-End Prefill (`299K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 299000`) | `403.20 s` (`741.6 tok/s`) | **`310.78 s`** (`962.1 tok/s`) | **`1.30×`**, bit-identical logit FNV |
 | **HTTP Server 4-Way × `~74.1K` (`296,487` prompt tok, `k4v4-g3`)** | `perf/integ` (`integ3` A/B, `0` host KV) | Prefill `245.0–245.7 s` · Decode `77.4–77.6 tok/s` (`~74.6` earlier baseline) | Prefill **`210.6–210.8 s`** · Decode **`95.2–95.3 tok/s`** | `170.2 → 137.7 ms/round`, bit-identical 4-stream SHA |
+| **HTTP Server 4-Way × `~74.1K`, Global Verify Rows Kernel** (`296,487` prompt tok) | `perf/attn2` / `main` (A/B against the `perf/integ` build, order A B B A) | Prefill `210.6–211.4 s` · Decode `95.1–95.2 tok/s` | Prefill `211.0–211.2 s` · Decode **`106.6 tok/s`** | `137.8 → 122.4 ms/round` (**`+12.0%`** decode, prefill unchanged), bit-identical 4-stream SHA |
 | **Global Verify Attention Microbench** (`rows=4`, 8-visit slab, `P=75K / 299K`) | `perf/attn2` / `perf/integ` (`ink4060_test_attn_fast --bench 8`) | `2.769 / 10.677 ms` (reference) · `1.724 / 6.619 ms` (first fast rows kernel) | **`1.233 / 4.392 ms`** | **`2.25× / 2.43×`** vs reference (`1.40× / 1.51×` vs first fast kernel), bit-identical (`quick` / `--full` / `--big`: `0` mismatching words) |
 | **CLI Fused 4-Way × `74K`, Global Verify Rows Kernel** (`--multi-ctx 74000`) | `perf/attn2` / `perf/integ` (same exe, `INK4060_ATTN_FAST=0` vs default) | `85.20 tok/s` (`174.67 ms/round`; `105.0 tok/s`, `141.8 ms/round` before `perf/attn2`) | **`117.04 tok/s`** (`127.16 ms/round`) | `14.88 tok/round`, bit-identical 4-stream token hashes |
 | **CLI Fused 4-Way × `74K` (`--multi-ctx 74000`)** | `perf/decfix` p3 (`--test-dspark --multi-ctx 74000`) | `105.00 tok/s` (`decfix` p1 CLI; `~75 tok/s` pre-integ server S4) | Prefill **`204.80 s`** (`1,445.3 tok/s`) · Decode **`115.40 tok/s`** | `128.96 ms/round`, `14.88 tok/round`, bit-identical |
@@ -112,6 +113,7 @@ Verified in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md):
 
 | Branch | Role / Contents |
 | :--- | :--- |
+| **`main`** | Published integration head: equal to `perf/integ` (includes `perf/attn2`). It is not the deployed production binary. |
 | **`perf/300k-150tps`** | **Production branch** (currently deployed baseline; new kernel branches not yet merged). |
 | **`perf/integ`** | **Main integration branch** — merges `perf/prefill` + `perf/longctx` attention + warp-barrier (`__syncwarp`) fix + prefill/fast-attn launch counters + CLI A/B diagnostics (`--profile-at`, `--multi-ctx`, token hashes) + the `perf/attn2` global verify rows kernel. |
 | **`perf/decfix`** | **Decode-fix multi-stream branch** — bit-identical tile-pipelined local SWA verify attention (`INK4060_DECFIX`), `tests/test_decfix_round.cu`, and expanded `MultiProf` per-class 4-way draft/verify diagnostics (p4 in-flight). |

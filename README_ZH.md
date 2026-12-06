@@ -54,6 +54,7 @@
 | **端到端 Prefill（`75K` tokens）** | `perf/prefill2` / `perf/integ`（`--profile-at 75000`） | `60.35 s`（`1,242.7 tok/s`） | **`51.53 s`**（`1,455.5 tok/s`） | **`1.17×`**，logits FNV 逐比特一致（`integ3` 复测：`60.47s → 51.72s`） |
 | **端到端 Prefill（`299K` tokens）** | `perf/prefill2` / `perf/integ`（`--profile-at 299000`） | `403.20 s`（`741.6 tok/s`） | **`310.78 s`**（`962.1 tok/s`） | **`1.30×`**，logits FNV 逐比特一致 |
 | **HTTP 服务 4 路 × `~74.1K`**（总 prompt `296,487 tok`，`k4v4-g3`） | `perf/integ`（`integ3` A/B，`0` 主机 KV 溢出） | Prefill `245.0–245.7 s` · Decode `77.4–77.6 tok/s`（早期基线 `~74.6`） | Prefill **`210.6–210.8 s`** · Decode **`95.2–95.3 tok/s`** | `170.2 → 137.7 ms/轮`，4 路输出 SHA 逐比特一致 |
+| **HTTP 服务 4 路 × `~74.1K`，全局 Verify 多行内核**（总 prompt `296,487 tok`） | `perf/attn2` / `main`（与 `perf/integ` 构建 A/B，顺序 A B B A） | Prefill `210.6–211.4 s` · Decode `95.1–95.2 tok/s` | Prefill `211.0–211.2 s` · Decode **`106.6 tok/s`** | `137.8 → 122.4 ms/轮`（Decode **`+12.0%`**，Prefill 不变），4 路输出 SHA 逐比特一致 |
 | **全局 Verify 注意力微基准**（`rows=4`，8-visit slab，`P=75K / 299K`） | `perf/attn2` / `perf/integ`（`ink4060_test_attn_fast --bench 8`） | `2.769 / 10.677 ms`（参考内核）· `1.724 / 6.619 ms`（第一版快速多行内核） | **`1.233 / 4.392 ms`** | 相对参考 **`2.25× / 2.43×`**（相对第一版快速内核 `1.40× / 1.51×`），逐比特一致（`quick` / `--full` / `--big`：`0` 个不同字） |
 | **CLI 联合 4 路 × `74K`，全局 Verify 多行内核**（`--multi-ctx 74000`） | `perf/attn2` / `perf/integ`（同一 exe，`INK4060_ATTN_FAST=0` 对默认） | `85.20 tok/s`（`174.67 ms/轮`；合入 `perf/attn2` 前为 `105.0 tok/s`、`141.8 ms/轮`） | **`117.04 tok/s`**（`127.16 ms/轮`） | `14.88 tok/轮`，4 路 token 哈希逐比特一致 |
 | **CLI 联合 4 路 × `74K`**（`--multi-ctx 74000`） | `perf/decfix` p3（`--test-dspark --multi-ctx 74000`） | `105.00 tok/s`（`decfix` p1 CLI；旧版服务 S4 约 `~75 tok/s`） | Prefill **`204.80 s`**（`1,445.3 tok/s`）· Decode **`115.40 tok/s`** | `128.96 ms/轮`，`14.88 tok/轮`，逐比特一致 |
@@ -109,6 +110,7 @@
 
 | 分支 | 定位 / 内容 |
 | :--- | :--- |
+| **`main`** | 已发布的集成分支头：与 `perf/integ` 相同（含 `perf/attn2`）。不是已部署的生产二进制。 |
 | **`perf/300k-150tps`** | **生产分支**（当前线上部署基线，新内核分支尚未合入）。 |
 | **`perf/integ`** | **主集成分支** — 集成 `perf/prefill` + `perf/longctx` 注意力 + warp barrier（`__syncwarp`）修复 + Prefill/快速注意力启动计数器 + CLI A/B 诊断（`--profile-at`、`--multi-ctx`、token 哈希） + `perf/attn2` 全局 Verify 多行内核。 |
 | **`perf/decfix`** | **Decode 优化与多路分支** — 逐比特一致的本地 SWA Verify 流水线内核（`INK4060_DECFIX`）、`tests/test_decfix_round.cu` 及扩展后的 `MultiProf` 4 路分项耗时分析（p4 进行中）。 |

@@ -4217,6 +4217,9 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
                         s = (j == t) ? v : s;
                     }
                     const float mn = fmaxf(mp, s);
+                    // mp == mn: expf(mp - mn) = expf(0) = e0 for a finite max. For an infinite max the reference
+                    // gives expf(NaN), but v-acc does not use the value then: the key that made the max +inf has
+                    // b = NaN, and a max of -inf has only -inf or NaN scores, so l is 0 or NaN and a = 0.
                     float ea = e0;
                     if (mp != mn) {
                         ea = expf(mp - mn);
