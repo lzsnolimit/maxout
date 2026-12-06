@@ -79,6 +79,23 @@ Default profile on **Windows 11 WDDM**: `k4v4` AUTO-VRAM + DSpark Block-8 ON + `
 
 Full historical measurements: [`docs/BASELINES.md`](docs/BASELINES.md).
 
+### 2.3 Regression Guards (2026-12-06)
+
+A silent fallback (fused DSpark rounds -> single-stream steps, fast kernels -> reference kernels) is now visible in three places:
+
+- **Server counters** (`/api/status` `sched`, `/metrics`): `multi_decode_tokens_fused`, `multi_decode_tokens_single`, `single_decode_steps_multi`, `rr_reason_*`, `rr_prefill_no_decoder`, `jobs_no_fused`, `victim_pauses`, `headroom_evict_*`, `fused_evict_*`. Fused coverage = fused tokens / (fused tokens + single-step tokens while two or more streams decode). Measured cost of the counters: 4 x 72K fused-4 round `102.12 ms` without (2 runs: 101.92, 102.32) against `102.52 ms` with the counters (4 runs: 101.49..103.96); the difference is inside the run-to-run range.
+- **Performance gate** `scripts/perf_gate.py` (limits in `scripts/perf_gate_baseline.json`; no other traffic on the server; about 10 minutes): `4 x short`, `1 x short`, `4 x 72K`, `4 x 74.1K` with other prompts while the prefix cache holds the pool, and the same prompts again (cache hit). Each gate run uses new prompts (random first line). One `PASS`/`FAIL` line per check, then `PERF GATE: PASS|FAIL`. `scripts/perf_gate_postcheck.sh` prints `POSTCHECK: ROLLBACK NEEDED` on a FAIL; `scripts/perf_gate_hook.py` puts this step into a deploy postcheck script.
+- **Production watch** `scripts/fused_watch.py`: one `/api/status` read per call (cron), a log line when the coverage is low, a fused round was refused for KV blocks, a stream was paused, or a request failed. It creates no load and restarts nothing.
+
+Baseline (test port, `--chunk 1024`, live-equivalent flags, new server process and empty SSD cache per gate run; decode = client-side aggregate tok/s over the window first token .. last token of all streams; round = server loop iteration of a fused-4 round):
+
+| Scenario | Decode tok/s | Fused-4 round | Prefill (all streams) | Fused coverage |
+|---|---|---|---|---|
+| `4 x 1K` (4 runs) | `179.1..183.9` | `61.7..64.7 ms` | `3.85..3.98 s` | `0.995..1.000` |
+| `4 x 72K` cold (4 runs) | `123.1..130.6` | `101.5..104.0 ms` | `179.4..181.6 s` | `0.998..1.000` |
+| `4 x 74.1K` cold, cache full (2 runs) | `101.4`, `121.3` | `104.5`, `104.6 ms` | `193.2`, `194.1 s` | `0.999`, `1.000` |
+| `4 x 74.1K` same prompts again (2 runs) | `121.4`, `128.1` | `103.7`, `104.3 ms` | `2.2`, `2.6 s` (297,280 cached tokens) | `1.000` |
+
 ---
 
 ## 3. Known Issues

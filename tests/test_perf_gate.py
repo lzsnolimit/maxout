@@ -129,8 +129,12 @@ class GateTest(unittest.TestCase):
     def test_missing_counter(self):
         self.fk.drop = ("multi_decode_tokens_fused", "jobs_no_fused")
         rc, txt = self.gate(self.BASE, "--scenarios", "short4")
+        self.assertEqual(rc, 2, txt)                             # exe without the guard counters: no verdict
+        self.assertIn("PERF GATE: ERROR the server does not report the guard counters", txt)
+        self.fk.drop = ("jobs_no_fused",)
+        rc, txt = self.gate(self.BASE, "--scenarios", "short4")
         self.assertEqual(rc, 1, txt)
-        self.assertRegex(txt, "FAIL short4 +fused coverage +\\(the server does not report it\\)")
+        self.assertRegex(txt, "FAIL short4 +jobs_no_fused +\\(the server does not report it\\)")
         rc, txt = self.gate(dict(self.BASE, require_counters=False), "--scenarios", "short4")
         self.assertEqual(rc, 0, txt)
         self.assertRegex(txt, "SKIP short4 +jobs_no_fused")
@@ -241,6 +245,15 @@ class GateTest(unittest.TestCase):
                     os.remove(base)
             else:
                 pathlib.Path(base).write_text(keep)
+
+    def test_out_file_error_keeps_the_verdict(self):
+        bp = os.path.join(self.tmp, "base.json"); pathlib.Path(bp).write_text(json.dumps(self.BASE))
+        self.fk.chunk = 512
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = perf_gate.main(["--url", self.url, "--baseline", bp, "--scenarios", "short1",
+                                 "--out", os.path.join(self.tmp, "no-dir", "o.json")])
+        self.assertEqual(rc, 1); self.assertIn("PERF GATE: FAIL", out.getvalue()); self.assertIn("could not write", out.getvalue())
 
     def test_cannot_run(self):
         self.srv.shutdown(); self.srv.server_close()

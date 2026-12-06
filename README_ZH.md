@@ -79,6 +79,23 @@
 
 完整历史基线见 [`docs/BASELINES.md`](docs/BASELINES.md)。
 
+### 2.3 回退防护（2026-12-06）
+
+静默回退（融合 DSpark 轮次 -> 单流步进，快速内核 -> 参考内核）现在在三处可见：
+
+- **服务器计数器**（`/api/status` 的 `sched`、`/metrics`）：`multi_decode_tokens_fused`、`multi_decode_tokens_single`、`single_decode_steps_multi`、`rr_reason_*`、`rr_prefill_no_decoder`、`jobs_no_fused`、`victim_pauses`、`headroom_evict_*`、`fused_evict_*`。融合覆盖率 = 融合轮次的 token 数 / (融合 token 数 + 两路及以上同时解码时单流步进的 token 数)。计数器开销实测：4 x 72K 的 fused-4 轮次，无计数器 `102.12 ms`（2 次：101.92、102.32），有计数器 `102.52 ms`（4 次：101.49..103.96），差值在运行间波动范围内。
+- **性能门禁** `scripts/perf_gate.py`（阈值在 `scripts/perf_gate_baseline.json`；运行时服务器不能有其他流量；约 10 分钟）：`4 x 短`、`1 x 短`、`4 x 72K`、前缀缓存占满显存池时的另一组 `4 x 74.1K`、同一组提示再跑一次（缓存命中）。每次门禁运行使用新的提示（随机首行）。每项检查输出一行 `PASS`/`FAIL`，最后输出 `PERF GATE: PASS|FAIL`。`scripts/perf_gate_postcheck.sh` 在 FAIL 时输出 `POSTCHECK: ROLLBACK NEEDED`；`scripts/perf_gate_hook.py` 把这一步插入部署 postcheck 脚本。
+- **生产监控** `scripts/fused_watch.py`：每次调用只读一次 `/api/status`（cron），在覆盖率低、融合轮次因 KV 块不足被拒、流被暂停或请求失败时写一行日志。不产生负载，不重启任何进程。
+
+基线（测试端口，`--chunk 1024`，与线上等价的参数，每次门禁运行使用新的服务器进程和空的 SSD 缓存；解码 = 客户端聚合 tok/s，窗口为所有流的首 token 到末 token；轮次 = fused-4 轮次的服务器循环迭代时间）：
+
+| 场景 | 解码 tok/s | Fused-4 轮次 | Prefill（全部流） | 融合覆盖率 |
+|---|---|---|---|---|
+| `4 x 1K`（4 次） | `179.1..183.9` | `61.7..64.7 ms` | `3.85..3.98 s` | `0.995..1.000` |
+| `4 x 72K` 冷启动（4 次） | `123.1..130.6` | `101.5..104.0 ms` | `179.4..181.6 s` | `0.998..1.000` |
+| `4 x 74.1K` 冷启动，缓存占满（2 次） | `101.4`、`121.3` | `104.5`、`104.6 ms` | `193.2`、`194.1 s` | `0.999`、`1.000` |
+| `4 x 74.1K` 同一组提示再跑（2 次） | `121.4`、`128.1` | `103.7`、`104.3 ms` | `2.2`、`2.6 s`（297,280 个缓存 token） | `1.000` |
+
 ---
 
 ## 3. 已知问题

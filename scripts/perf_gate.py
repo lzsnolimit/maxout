@@ -219,6 +219,10 @@ def main(argv=None):
     nonce = secrets.token_hex(6) if args.nonce is None else args.nonce
     results = []
     try:
+        if base.get("require_counters"):
+            sched = json.loads(get(args.url.rstrip("/"), "/api/status", args.api_key)).get("sched", {})
+            if "multi_decode_tokens_fused" not in sched:   # an exe from before the gate: no verdict is possible
+                print("PERF GATE: ERROR the server does not report the guard counters (exe older than the gate)"); return 2
         for name in want:
             print("[gate] run %s ..." % name, flush=True)
             r = run_scenario(args.url.rstrip("/"), args.api_key, name, nonce)
@@ -232,12 +236,15 @@ def main(argv=None):
     lines, failed = check(results, base)
     for line in lines:
         print(line)
+    print("PERF GATE: %s" % ("FAIL" if failed else "PASS"), flush=True)   # the verdict comes before the JSON write
     if args.out:
         for r in results:
             r.pop("metrics", None)
-        with open(args.out, "w") as f:
-            json.dump({"baseline": args.baseline, "results": results, "checks": lines, "pass": not failed}, f, indent=1)
-    print("PERF GATE: %s" % ("FAIL" if failed else "PASS"))
+        try:
+            with open(args.out, "w") as f:
+                json.dump({"baseline": args.baseline, "results": results, "checks": lines, "pass": not failed}, f, indent=1)
+        except OSError as e:
+            print("[gate] could not write %s: %r" % (args.out, e))
     return 1 if failed else 0
 
 
