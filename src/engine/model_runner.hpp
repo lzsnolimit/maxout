@@ -92,28 +92,47 @@ struct LayerWeights {
     ControllerWeights ctrl_mlp;
 };
 
-// INK4060_MULTI_PROF=1: eager 4-way verify rounds with cudaEvent marks between kernel classes (diagnostic only).
+// INK4060_MULTI_PROF=1 (or ModelRunner::set_multi_prof): eager 4-way draft and verify rounds with a cudaEvent mark
+// after every kernel class (diagnostic only). A spin kernel holds the stream while the host queues the launches,
+// so the event deltas are device time. Each mark also adds its launch count and the weight bytes that the class
+// reads, so the report gives the launch-overhead floor and the DRAM-bandwidth bound of every class.
 struct MultiProf {
-    enum Class { kPreAttn, kDense, kStreamKvSconv, kKvWriteLocal, kStreamRel, kStreamAttn, kStreamAttnSconv,
-                 kPreMlp, kRouter, kMoe, kCombine, kStreamMlpSconv, kFinal, kMoeNf3, kNumClasses };
+    enum Class { kArPre, kCtrlPre, kNormPre, kLinQkvrg, kRowdot, kKvSconv, kKvWriteLocal, kRelTab, kAttnLocal,
+                 kSwaCommit, kKvWriteGlobal, kAttnGlobal, kWo, kAoSconv, kArMlp, kCtrlMlp, kNormMlp, kRouter, kTopk,
+                 kPlan, kMoeW13, kMoeW2, kMoeNf3W13, kMoeNf3W2, kCombine, kMlpSconv, kFinalAr, kUnembed, kTop1,
+                 kBackup, kDrInit, kDrNorm, kDrQkv, kDrAttn, kDrO, kDrMlp, kDrUnembed, kDrMarkovCtx, kDrMarkovStep,
+                 kDrMarkovTop1, kProfCopy, kNumClasses };
+    static constexpr int kFirstDraftClass = kDrInit;
     static constexpr int kMaxMarks = 4096;
     static MultiProf* from_env();
+    static MultiProf* create();
     void begin(cudaStream_t stream);
-    void mark(int cls, cudaStream_t stream);
-    void end_round(cudaStream_t stream);
+    void mark(int cls, cudaStream_t stream, int launches = 1, double weight_bytes = 0.0);
+    // Close a draft phase (is_verify = false) or a verify phase; a verify phase ends one round.
+    void end_phase(cudaStream_t stream, bool is_verify);
     void print() const;
+    void reset_stats();
     std::vector<cudaEvent_t> events_;
     int cls_[kMaxMarks] = {};
+    int launches_[kMaxMarks] = {};
+    double bytes_[kMaxMarks] = {};
     int n_ = 0;
     int rounds_ = 0;
-    double total_ms_ = 0.0;
+    int print_every_ = 32;
+    double null_launch_us_ = 0.0;       // device time of one empty 1-block kernel in a queued stream
+    double mark_us_ = 0.0;              // added device time of one event record after a kernel
+    double graph_node_us_ = 0.0;        // device time of one empty kernel node in a CUDA graph replay
+    double phase_ms_[2] = {};           // [draft, verify]
     double sum_ms_[kNumClasses] = {};
+    double sum_bytes_[kNumClasses] = {};
+    long long sum_launches_[kNumClasses] = {};
     long long count_[kNumClasses] = {};
-    // MoE bytes: distinct items (≈ distinct experts) per visit, copied D2H during profiled rounds.
+    // MoE bytes: distinct items (= distinct experts for <= 16 rows) per visit, copied D2H during profiled rounds.
     int32_t* h_items_ = nullptr;        // pinned [64]
+    int32_t* d_items_ = nullptr;        // device [64]
     int item_fmt_[64] = {};             // 0 = NVFP4, 1 = NF3
     int n_items_ = 0;
-    double moe_bytes_[2] = {};
+    double moe_items_[2] = {};
     void note_items(int fmt, const int32_t* d_item_count, cudaStream_t stream);
 };
 
@@ -238,6 +257,9 @@ public:
 
     // Diagnostics (CLI --round-profile). Null/off by default: no effect on graphs or the hot path.
     void set_round_profiler(RoundProfiler* p) { rprof_ = p; }
+    // Per-class eager profile of the fused 4-way rounds (see MultiProf). Off: graph replay as usual.
+    void set_multi_prof(bool on);
+    MultiProf* multi_prof() const { return mprof_on_ ? mprof_ : nullptr; }
     // MoE router trace: when enabled, every MoE visit with rows <= kMoeTraceMaxRows copies its top-k ids
     // (D2D) into a trace buffer, and decode_step / verify_block / verify_block_multi bypass CUDA Graph replay
     // so that no captured graph ever contains the trace copies.
@@ -343,6 +365,7 @@ private:
     // Diagnostics (see set_round_profiler / set_moe_trace)
     RoundProfiler* rprof_ = nullptr;
     MultiProf* mprof_ = MultiProf::from_env();
+    bool mprof_on_ = (mprof_ != nullptr);
     // INK4060_HASH_TRACE=<file> diagnostic: per (visit, site, stream) buffer hashes of every multi verify round.
     static constexpr int kHashSites = 12;
     static constexpr int kHashSlots = (48 + 1) * kHashSites * 4;

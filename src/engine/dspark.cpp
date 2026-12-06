@@ -1312,6 +1312,8 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
     auto rows_of = [&](__nv_bfloat16* base, int s, int width) {
         return base + static_cast<size_t>(s) * B * width;
     };
+    auto mark = [&](int cls, int launches = 1, double bytes = 0.0) { if (mprof_) mprof_->mark(cls, stream_, launches, bytes); };
+    auto wbytes = [](const LoadedTensor* t) { return t ? static_cast<double>(t->meta.data_bytes) : 0.0; };
 
     for (int s = 0; s < num_streams; ++s) {
         __nv_bfloat16* resid_s = rows_of(d_blk_resid_, s, C);
@@ -1323,6 +1325,7 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
                             static_cast<size_t>(C) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
         }
     }
+    mark(MultiProf::kDrInit, num_streams * B);
     for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
         const DSparkLayerWeights& lw = layers_[i];
         if (i == 0) {
@@ -1334,9 +1337,11 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
                                       reinterpret_cast<const __nv_bfloat16*>(lw.input_layernorm->ptr),
                                       d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
         }
+        mark(MultiProf::kDrNorm);
         launch_linear(d_blk_h_, lw.q_proj, d_blk_q_, nullptr, NR, Q, C);
         launch_linear(d_blk_h_, lw.k_proj, d_blk_k_, nullptr, NR, KV, C);
         launch_linear(d_blk_h_, lw.v_proj, d_blk_v_, nullptr, NR, KV, C);
+        mark(MultiProf::kDrQkv, 3, wbytes(lw.q_proj) + wbytes(lw.k_proj) + wbytes(lw.v_proj));
         for (int s = 0; s < num_streams; ++s) {
             const DecodeStepMeta* meta_ptr = use_meta ? d_step_meta_multi_[s] : nullptr;
             __nv_bfloat16* q_s = rows_of(d_blk_q_, s, Q);
@@ -1356,14 +1361,20 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
                                      lw.is_local ? 1 : 0, lw.local_idx, mtp_.sliding_window_size,
                                      H, KVH, stream_, meta_ptr);
         }
+        mark(MultiProf::kDrAttn, 3 * num_streams);
         launch_linear(d_blk_attn_, lw.o_proj, d_blk_o_, nullptr, NR, C, Q);
+        mark(MultiProf::kDrO, 1, wbytes(lw.o_proj));
         launch_dspark_add_rmsnorm(d_blk_o_, d_blk_resid_,
                                   reinterpret_cast<const __nv_bfloat16*>(lw.post_attention_layernorm->ptr),
                                   d_blk_h_, NR, C, mtp_.rms_norm_eps, stream_);
+        mark(MultiProf::kDrNorm);
         launch_linear(d_blk_h_, lw.gate_proj, d_blk_gate_, nullptr, NR, IM, C);
         launch_linear(d_blk_h_, lw.up_proj, d_blk_up_, nullptr, NR, IM, C);
+        mark(MultiProf::kDrMlp, 2, wbytes(lw.gate_proj) + wbytes(lw.up_proj));
         launch_dspark_silu_mul(d_blk_gate_, d_blk_up_, d_blk_mlp_mid_, static_cast<int64_t>(NR) * IM, stream_);
+        mark(MultiProf::kDrNorm);
         launch_linear(d_blk_mlp_mid_, lw.down_proj, d_blk_mlp_out_, nullptr, NR, C, IM);
+        mark(MultiProf::kDrMlp, 1, wbytes(lw.down_proj));
     }
     launch_dspark_add_rmsnorm(d_blk_mlp_out_, d_blk_resid_,
                               reinterpret_cast<const __nv_bfloat16*>(t_norm_->ptr),
@@ -1377,6 +1388,7 @@ void DSparkDrafter::enqueue_multi_layers_batched(int num_streams, bool use_meta,
                                               d_markov_ctx_in_ + static_cast<size_t>(row_offs[s]) * (2 * C),
                                               ns, C, stream_);
     }
+    mark(MultiProf::kDrNorm, 1 + 2 * num_streams);
 }
 
 bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
@@ -1571,7 +1583,11 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         }
 
         // Fused 340 MiB t_unembed_ projection across ALL active sequences (`total_ns` rows <= 12) in ONE kernel launch!
+        auto mark = [&](int cls, int launches = 1, double bytes = 0.0) {
+            if (mprof_) mprof_->mark(cls, stream_, launches, bytes);
+        };
         launch_linear(d_ctx_norm_, t_unembed_, nullptr, d_base_logits_, total_ns, V, C);
+        mark(MultiProf::kDrUnembed, 1, static_cast<double>(t_unembed_->meta.data_bytes));
         launch_gemm_bf16_prefill(d_markov_ctx_in_, d_rnn_w_ctx_, nullptr, d_markov_ctx_, total_ns, 3 * R, 2 * C, stream_);
         launch_dspark_add_bias_bf16_to_fp32(d_markov_ctx_,
                                             reinterpret_cast<const __nv_bfloat16*>(t_mh_rnn_proj_b_->ptr),
@@ -1582,6 +1598,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
             cudaMemsetAsync(d_markov_in_multi_[s], 0, static_cast<size_t>(R) * sizeof(__nv_bfloat16), stream_);
             max_step = std::max(max_step, eff_ns[s]);
         }
+        mark(MultiProf::kDrMarkovCtx, 2 + num_streams, 3.0 * R * 2.0 * C * 2.0);
 
         for (int step = 0; step < max_step; ++step) {
             const __nv_bfloat16* lat_act[4] = {};
@@ -1610,6 +1627,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
                 out_act[n_act] = d_draft_ids_multi_[s] + step + 1;
                 ++n_act;
             }
+            mark(MultiProf::kDrMarkovStep, 3 * n_act);
             // Fused N-Stream Markov Q8 Top-1: reads 51 MiB d_fold_q8_codes_ ONCE for all active streams!
             launch_dspark_markov_q8_multi_top1(
                 n_act,
@@ -1621,6 +1639,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
                 pval_act[2], pid_act[2], pval_act[3], pid_act[3],
                 out_act[0], out_act[1], out_act[2], out_act[3],
                 V, R, cfg_.final_logit_softcapping, stream_);
+            mark(MultiProf::kDrMarkovTop1, 1, static_cast<double>(V) * R + static_cast<double>(V) * R / 32.0 * 2.0);
         }
     };
 
@@ -1640,7 +1659,12 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         const char* e = std::getenv("INK4060_DRAFT_MULTI_GRAPH");
         return !(e && e[0] == '0');
     }();
-    if (use_cuda_graph_ && multi_graph_env && distinct_slots) {
+    if (mprof_ && num_streams == 4 && draft_batch_layers()) {
+        // Eager diagnostic draft (see MultiProf): the same launches as the graph, with device step meta.
+        mprof_->begin(stream_);
+        enqueue_multi_all(true);
+        mprof_->end_phase(stream_, false);
+    } else if (use_cuda_graph_ && multi_graph_env && distinct_slots) {
         // Graph key = slot tuple + per-stream draft length (1..3).
         int graph_key = slot_key;
         for (int s = 0; s < num_streams; ++s) graph_key |= ((eff_ns[s] - 1) & 7) << (12 + 3 * s);

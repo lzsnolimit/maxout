@@ -1,0 +1,684 @@
+// Bit-identity tests of the decode-round fast paths (perf/decfix) against the reference launches that they
+// replace. Each case runs the same launcher twice, with set_decfix_override(0) (reference path) and with the fast
+// path selected, and compares every output buffer bit for bit (unwritten regions included). The launch counters
+// (decfix_launches) check that the reference run used no fast kernel and that the fast run used exactly the
+// expected number.
+//
+//   ink4060_test_decfix            all suites (CTest)
+//   ink4060_test_decfix --bench    adds a timing table reference vs fast
+#include "ink4060_kernels.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace ink4060;
+
+#define CUDA_CHECK(call)                                                                           \
+    do {                                                                                           \
+        cudaError_t err__ = (call);                                                                \
+        if (err__ != cudaSuccess) {                                                                \
+            std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,                     \
+                         cudaGetErrorString(err__));                                               \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                   \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+namespace {
+
+struct Rng {
+    uint64_t s = 0x9e3779b97f4a7c15ULL;
+    uint32_t next_u32() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return static_cast<uint32_t>(s);
+    }
+    int next_int(int lo, int hi) { return lo + static_cast<int>(next_u32() % static_cast<uint32_t>(hi - lo + 1)); }
+    float next_f32(float lo = -1.0f, float hi = 1.0f) {
+        return lo + (hi - lo) * (static_cast<float>(next_u32() & 0xffffffu) / 16777216.0f);
+    }
+};
+
+template <typename T>
+int upload(T** d, const std::vector<T>& h) {
+    CUDA_CHECK(cudaMalloc(d, h.size() * sizeof(T)));
+    CUDA_CHECK(cudaMemcpy(*d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return 0;
+}
+
+std::vector<__nv_bfloat16> rand_bf(Rng& rng, size_t n, float lo, float hi) {
+    std::vector<__nv_bfloat16> v(n);
+    for (auto& x : v) x = __float2bfloat16_rn(rng.next_f32(lo, hi));
+    return v;
+}
+
+__global__ void expf_probe_kernel(float* out) {
+    out[0] = expf(0.0f);
+    out[1] = expf(-0.0f);
+}
+
+double elapsed_us(cudaEvent_t a, cudaEvent_t b) {
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, a, b);
+    return static_cast<double>(ms) * 1000.0;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Local (SWA) verify attention: attn_local_k4v4_verify_fast_kernel against attn_k8v4_local_multi_kernel<3>
+// ---------------------------------------------------------------------------------------------------------
+constexpr int H = 24, KVH = 8, REXT = 1024, WIN = 1024, QW = H * 128;
+constexpr size_t TOK = static_cast<size_t>(KVH) * 144;
+constexpr float QK_CLIP = 22.627417f, FLOOR_POS = 8192.0f, ALPHA = 0.1f;
+
+// Random k4v4 token bytes with finite fp16 group scales. scale_mode 0: scales in [0.004, 0.06] (flat softmax,
+// many keys contribute); 1: scales up to about 2 (peaked softmax, the running maximum changes often at the start);
+// 2: random bit patterns with a cleared exponent MSB (as test_multi_stream_fusion_bit_identity), with zero and
+// subnormal scales.
+void fill_tokens(Rng& rng, std::vector<uint8_t>& buf, int scale_mode) {
+    const size_t ntok = buf.size() / TOK;
+    for (auto& b : buf) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    for (size_t t = 0; t < ntok; ++t) {
+        for (int which = 0; which < 2; ++which) {
+            uint8_t* sc = buf.data() + t * TOK + (which ? static_cast<size_t>(KVH) * 136 : static_cast<size_t>(KVH) * 64);
+            for (int i = 0; i < KVH * 4; ++i) {
+                uint16_t bits;
+                if (scale_mode == 2) {
+                    bits = static_cast<uint16_t>(rng.next_u32() & 0x3fffu);
+                    if ((rng.next_u32() & 31u) == 0) bits = 0;
+                } else {
+                    const float v = (scale_mode == 0) ? rng.next_f32(0.004f, 0.06f) : rng.next_f32(0.05f, 2.0f);
+                    const __half hv = __float2half(v);
+                    std::memcpy(&bits, &hv, 2);
+                }
+                std::memcpy(sc + 2 * i, &bits, 2);
+            }
+        }
+    }
+}
+
+struct LocalCase {
+    int ns;
+    int rows[4];
+    int pos0[4];
+    bool use_meta;
+    bool use_rel;
+    int visit;
+    int scale_mode;
+};
+
+struct LocalRig {
+    static constexpr int kVisits = 3, kMaxRows = 8, kMaxStreams = 4, kRowsTotal = kMaxRows * kMaxStreams;
+    __nv_bfloat16 *d_q = nullptr, *d_qs = nullptr, *d_sink = nullptr, *d_gate = nullptr, *d_rel = nullptr;
+    __nv_bfloat16* d_out[2] = {};
+    uint8_t *d_ring = nullptr, *d_chunk = nullptr;
+    DecodeStepMeta* d_meta = nullptr;
+    size_t ring_bytes = static_cast<size_t>(kVisits) * WIN * TOK;
+    size_t out_n = static_cast<size_t>(kRowsTotal) * QW;
+
+    int init() {
+        CUDA_CHECK(cudaMalloc(&d_q, out_n * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_qs, QW * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_sink, static_cast<size_t>(kRowsTotal) * H * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_gate, out_n * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_rel, static_cast<size_t>(kRowsTotal) * H * REXT * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_ring, ring_bytes * kMaxStreams));
+        CUDA_CHECK(cudaMalloc(&d_chunk, static_cast<size_t>(kRowsTotal) * TOK));
+        CUDA_CHECK(cudaMalloc(&d_meta, kMaxStreams * sizeof(DecodeStepMeta)));
+        for (int k = 0; k < 2; ++k) CUDA_CHECK(cudaMalloc(&d_out[k], out_n * sizeof(__nv_bfloat16)));
+        return 0;
+    }
+    void free_all() {
+        cudaFree(d_q); cudaFree(d_qs); cudaFree(d_sink); cudaFree(d_gate); cudaFree(d_rel);
+        cudaFree(d_ring); cudaFree(d_chunk); cudaFree(d_meta);
+        for (int k = 0; k < 2; ++k) cudaFree(d_out[k]);
+    }
+    int fill(Rng& rng, int scale_mode) {
+        auto q = rand_bf(rng, out_n, -1.0f, 1.0f);
+        auto qs = rand_bf(rng, QW, 0.5f, 1.5f);
+        auto sink = rand_bf(rng, static_cast<size_t>(kRowsTotal) * H, -2.0f, 2.0f);
+        auto gate = rand_bf(rng, out_n, -3.0f, 3.0f);
+        auto rel = rand_bf(rng, static_cast<size_t>(kRowsTotal) * H * REXT, -2.0f, 2.0f);
+        std::vector<uint8_t> ring(ring_bytes * kMaxStreams), chunk(static_cast<size_t>(kRowsTotal) * TOK);
+        fill_tokens(rng, ring, scale_mode);
+        fill_tokens(rng, chunk, scale_mode);
+        CUDA_CHECK(cudaMemcpy(d_q, q.data(), q.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_qs, qs.data(), qs.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sink, sink.data(), sink.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_gate, gate.data(), gate.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rel, rel.data(), rel.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ring, ring.data(), ring.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_chunk, chunk.data(), chunk.size(), cudaMemcpyHostToDevice));
+        return 0;
+    }
+    AttnLocalMultiArgs args(const LocalCase& c, int which) const {
+        AttnLocalMultiArgs la{};
+        int ro = 0;
+        for (int s = 0; s < c.ns; ++s) {
+            la.q_raw[s] = d_q + static_cast<size_t>(ro) * QW;
+            la.rel_tab[s] = c.use_rel ? d_rel + static_cast<size_t>(ro) * H * REXT : nullptr;
+            la.sink[s] = d_sink + static_cast<size_t>(ro) * H;
+            la.gate[s] = d_gate + static_cast<size_t>(ro) * QW;
+            la.ring[s] = d_ring + s * ring_bytes;
+            la.chunk[s] = d_chunk + static_cast<size_t>(ro) * TOK;
+            la.out[s] = d_out[which] + static_cast<size_t>(ro) * QW;
+            la.meta[s] = c.use_meta ? d_meta + s : nullptr;
+            la.pos0[s] = c.use_meta ? 0 : c.pos0[s];
+            la.rows[s] = c.rows[s];
+            ro += c.rows[s];
+        }
+        return la;
+    }
+    int launch(const LocalCase& c, int which, cudaStream_t stream) const {
+        const AttnLocalMultiArgs la = args(c, which);
+        launch_attn_k8v4_local_multi(la, c.ns, d_qs, c.visit, 8, WIN, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, 3, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return 0;
+    }
+};
+
+int test_local_attention(cudaStream_t stream, bool bench) {
+    {
+        float* d_p = nullptr;
+        float h_p[2] = {};
+        CUDA_CHECK(cudaMalloc(&d_p, 2 * sizeof(float)));
+        expf_probe_kernel<<<1, 1, 0, stream>>>(d_p);
+        CUDA_CHECK(cudaMemcpy(h_p, d_p, sizeof(h_p), cudaMemcpyDeviceToHost));
+        cudaFree(d_p);
+        CHECK(h_p[0] == 1.0f && h_p[1] == 1.0f);   // the fast kernels use 1.0f for expf(+-0)
+    }
+    LocalRig rig;
+    if (rig.init()) return 1;
+    Rng rng;
+    std::vector<LocalCase> cases;
+    // positions: start of a sequence, inside the first window, around the window size (first wrap of the ring),
+    // around multiples of the window, around the 8-key tile boundaries, production context lengths
+    const int pos_list[] = {0, 1, 2, 5, 7, 8, 9, 15, 16, 17, 37, 300, 1015, 1016, 1017, 1019, 1020, 1021, 1022, 1023,
+                            1024, 1025, 1027, 1031, 1032, 1100, 2047, 2048, 2049, 4093, 8191, 8192, 74000, 74999, 75000,
+                            75001, 150003, 299990, 1048000};
+    const int n_pos = static_cast<int>(sizeof(pos_list) / sizeof(pos_list[0]));
+    // the production shape: 4 streams x 4 rows, every position of the list in stream 0, device meta, rel table
+    for (int i = 0; i < n_pos; ++i) {
+        LocalCase c{4, {4, 4, 4, 4}, {pos_list[i], pos_list[(i + 7) % n_pos], pos_list[(i + 13) % n_pos],
+                                      pos_list[(i + 29) % n_pos]}, true, true, i % LocalRig::kVisits, i % 3};
+        cases.push_back(c);
+    }
+    // random stream counts, row counts 1..4 (fused path) and 1..8, host positions, no rel table
+    for (int i = 0; i < 160; ++i) {
+        LocalCase c{};
+        c.ns = rng.next_int(1, 4);
+        const int max_rows = (i % 4 == 3) ? 8 : 4;
+        for (int s = 0; s < c.ns; ++s) {
+            c.rows[s] = rng.next_int(1, max_rows);
+            c.pos0[s] = (rng.next_u32() & 1u) ? pos_list[rng.next_int(0, n_pos - 1)] : rng.next_int(0, 5000);
+        }
+        c.use_meta = (rng.next_u32() & 3u) != 0;
+        c.use_rel = (rng.next_u32() & 7u) != 0;
+        c.visit = rng.next_int(0, LocalRig::kVisits - 1);
+        c.scale_mode = i % 3;
+        cases.push_back(c);
+    }
+
+    const int rpb_list[] = {4, 1, 2, 3, 8};
+    std::vector<__nv_bfloat16> o_ref(rig.out_n), o_fast(rig.out_n);
+    int n_checked = 0, last_mode = -1;
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const LocalCase& c = cases[ci];
+        if (c.scale_mode != last_mode || ci % 16 == 0) {
+            if (rig.fill(rng, c.scale_mode)) return 1;
+            last_mode = c.scale_mode;
+        }
+        DecodeStepMeta h_meta[4] = {};
+        int total_rows = 0;
+        for (int s = 0; s < c.ns; ++s) {
+            h_meta[s] = {c.pos0[s], c.pos0[s] + c.rows[s]};
+            total_rows += c.rows[s];
+        }
+        CUDA_CHECK(cudaMemcpy(rig.d_meta, h_meta, sizeof(h_meta), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(rig.d_out[0], 0xA5, rig.out_n * sizeof(__nv_bfloat16)));
+        set_decfix_override(0);
+        const uint64_t n0 = decfix_launches(0);
+        if (rig.launch(c, 0, stream)) return 1;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(decfix_launches(0) == n0);
+        CUDA_CHECK(cudaMemcpy(o_ref.data(), rig.d_out[0], rig.out_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        // the reference must have written every row (guards against an empty comparison)
+        const uint16_t fill = 0xA5A5u;
+        size_t untouched = 0;
+        for (size_t i = 0; i < static_cast<size_t>(total_rows) * QW; ++i) {
+            uint16_t b;
+            std::memcpy(&b, &o_ref[i], 2);
+            untouched += (b == fill);
+        }
+        CHECK(untouched < static_cast<size_t>(total_rows) * QW / 64);
+        // rows per block and warp layout: the default, then the other block shapes on a part of the cases
+        const int n_rpb = (ci % 4 == 0) ? 15 : 1;
+        for (int rj = 0; rj < n_rpb; ++rj) {
+            const int ri = rj % 5;
+            CUDA_CHECK(cudaMemset(rig.d_out[1], 0xA5, rig.out_n * sizeof(__nv_bfloat16)));
+            set_decfix_override(kDecfixLocalAttn);
+            set_decfix_local_rows_per_block(rpb_list[ri]);
+            set_decfix_local_split(rj < 5 ? -1 : (rj < 10 ? 1 : 0));
+            const uint64_t n1 = decfix_launches(0);
+            if (rig.launch(c, 1, stream)) return 1;
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(decfix_launches(0) == n1 + 1);
+            CUDA_CHECK(cudaMemcpy(o_fast.data(), rig.d_out[1], rig.out_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            if (std::memcmp(o_ref.data(), o_fast.data(), rig.out_n * sizeof(__nv_bfloat16)) != 0) {
+                size_t bad = 0, first = rig.out_n;
+                for (size_t i = 0; i < rig.out_n; ++i) {
+                    if (std::memcmp(&o_ref[i], &o_fast[i], 2) != 0) {
+                        if (first == rig.out_n) first = i;
+                        ++bad;
+                    }
+                }
+                std::fprintf(stderr, "FAIL local attention case %zu rpb %d layout %d: %zu words differ, first at row %zu head %zu dim %zu "
+                             "(ns %d rows %d %d %d %d pos %d %d %d %d meta %d rel %d visit %d mode %d)\n",
+                             ci, rpb_list[ri], rj < 5 ? 2 : (rj < 10 ? 1 : 0), bad, first / QW, (first % QW) / 128, first % 128, c.ns, c.rows[0], c.rows[1],
+                             c.rows[2], c.rows[3], c.pos0[0], c.pos0[1], c.pos0[2], c.pos0[3], c.use_meta ? 1 : 0,
+                             c.use_rel ? 1 : 0, c.visit, c.scale_mode);
+                return 1;
+            }
+            ++n_checked;
+        }
+        set_decfix_local_rows_per_block(0);
+        set_decfix_local_split(-1);
+    }
+    // routing: the reference kernel must run for the configurations outside the verified one
+    {
+        LocalCase c{2, {4, 4, 0, 0}, {5000, 77, 0, 0}, true, true, 0, 0};
+        set_decfix_override(kDecfixLocalAttn);
+        const uint64_t n0 = decfix_launches(0);
+        AttnLocalMultiArgs la = rig.args(c, 1);
+        la.chunk[1] = nullptr;   // no chunk: reference
+        launch_attn_k8v4_local_multi(la, c.ns, rig.d_qs, 0, 8, WIN, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, 3, stream);
+        la = rig.args(c, 1);
+        la.ring[0] += 8;         // ring not 16 B aligned: reference
+        launch_attn_k8v4_local_multi(la, c.ns, rig.d_qs, 0, 8, WIN, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, 3, stream);
+        la = rig.args(c, 1);     // k8v4 tokens (208 B): reference
+        launch_attn_k8v4_local_multi(la, c.ns, rig.d_qs, 0, 8, WIN / 2, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, 0, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(decfix_launches(0) == n0);
+    }
+    set_decfix_override(-1);
+    std::printf("[PASS] decfix local attention pipeline bit-identical to attn_k8v4_local_multi_kernel | %zu cases, %d "
+                "comparisons (rows per block 4/1/2/3/8; wide, split and unsplit warp layouts), fast launches counted, 3 fallback routes\n",
+                cases.size(), n_checked);
+
+    if (bench) {
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        LocalCase c{4, {4, 4, 4, 4}, {74000, 74100, 74200, 74300}, true, true, 1, 0};
+        DecodeStepMeta h_meta[4] = {};
+        for (int s = 0; s < 4; ++s) h_meta[s] = {c.pos0[s], c.pos0[s] + 4};
+        CUDA_CHECK(cudaMemcpy(rig.d_meta, h_meta, sizeof(h_meta), cudaMemcpyHostToDevice));
+        const int reps = 200;
+        const int modes[] = {0, 4, 2, 1, 14, 12, 24};
+        for (int m : modes) {
+            set_decfix_override(m == 0 ? 0 : kDecfixLocalAttn);
+            set_decfix_local_rows_per_block(m % 10);
+            set_decfix_local_split(m >= 20 ? 0 : (m >= 10 ? 1 : -1));
+            for (int i = 0; i < 20; ++i) rig.launch(c, 1, stream);
+            CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int i = 0; i < reps; ++i) rig.launch(c, 1, stream);
+            CUDA_CHECK(cudaEventRecord(e1, stream));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            const double us = elapsed_us(e0, e1) / reps;
+            if (m == 0) std::printf("[BENCH] local attention 4 streams x 4 rows, window 1024: reference %.1f us/launch\n", us);
+            else std::printf("[BENCH] local attention 4 streams x 4 rows, window 1024: fast rows/block %d%s: %.1f us/launch\n",
+                             m % 10, m >= 20 ? " unsplit" : (m >= 10 ? " split" : " wide"), us);
+        }
+        set_decfix_local_split(-1);
+        set_decfix_local_rows_per_block(0);
+        set_decfix_override(-1);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    rig.free_all();
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Global KV write and SWA ring commit of all streams in one launch against the per-stream launches
+// ---------------------------------------------------------------------------------------------------------
+int test_kv_multi(cudaStream_t stream) {
+    Rng rng;
+    rng.s = 0x2545f4914f6cdd1dULL;
+    const int NGV = 2, NBLK = 64, KVW = KVH * 128, MAXR = 8, NS = 4;
+    const size_t max_tok = static_cast<size_t>(KVH) * 208;
+    const size_t slab_bytes = static_cast<size_t>(NBLK) * NGV * 16 * max_tok;
+    const size_t ring_bytes = static_cast<size_t>(2) * WIN * max_tok;   // 2 local visits
+    uint8_t *d_slab[2], *d_ring[2], *d_chunk;
+    __nv_bfloat16 *d_k, *d_v;
+    int32_t* d_bt;
+    DecodeStepMeta* d_meta;
+    for (int k = 0; k < 2; ++k) {
+        CUDA_CHECK(cudaMalloc(&d_slab[k], slab_bytes));
+        CUDA_CHECK(cudaMalloc(&d_ring[k], ring_bytes * NS));
+    }
+    CUDA_CHECK(cudaMalloc(&d_chunk, static_cast<size_t>(NS) * MAXR * max_tok));
+    CUDA_CHECK(cudaMalloc(&d_k, static_cast<size_t>(NS) * MAXR * KVW * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_v, static_cast<size_t>(NS) * MAXR * KVW * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_bt, static_cast<size_t>(NS) * 16 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_meta, NS * sizeof(DecodeStepMeta)));
+    std::vector<uint8_t> init_slab(slab_bytes), init_ring(ring_bytes * NS), h_chunk(static_cast<size_t>(NS) * MAXR * max_tok);
+    std::vector<uint8_t> a_slab(slab_bytes), b_slab(slab_bytes), a_ring(ring_bytes * NS), b_ring(ring_bytes * NS);
+    int n_write = 0, n_commit = 0;
+    for (int ci = 0; ci < 60; ++ci) {
+        const int code = (ci % 3 == 0) ? 3 : ((ci % 3 == 1) ? 1 : 0);   // k3v3 global / k4v4 / k8v4 tokens
+        const int ns = rng.next_int(1, NS);
+        const bool use_meta = (ci & 1) != 0;
+        const float amp = (ci % 5 == 0) ? 40.0f : 1.5f;   // large rows reach the qk clip
+        auto hk = rand_bf(rng, static_cast<size_t>(NS) * MAXR * KVW, -amp, amp);
+        auto hv = rand_bf(rng, static_cast<size_t>(NS) * MAXR * KVW, -amp, amp);
+        if (ci % 7 == 3) {   // a zero row (zero amax, zero norm)
+            for (int i = 0; i < KVW; ++i) hk[i] = hv[i] = __float2bfloat16_rn(0.0f);
+        }
+        for (auto& b : init_slab) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& b : init_ring) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        for (auto& b : h_chunk) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        // disjoint shuffled KV blocks: 16 blocks (256 positions) per stream
+        std::vector<int32_t> perm(NBLK), h_bt(static_cast<size_t>(NS) * 16);
+        for (int i = 0; i < NBLK; ++i) perm[i] = i;
+        for (int i = NBLK - 1; i > 0; --i) std::swap(perm[i], perm[rng.next_u32() % static_cast<uint32_t>(i + 1)]);
+        for (size_t i = 0; i < h_bt.size(); ++i) h_bt[i] = perm[i];
+        DecodeStepMeta h_meta[NS] = {};
+        int rows[NS] = {}, pos0[NS] = {}, lpos0[NS] = {};
+        for (int st = 0; st < ns; ++st) {
+            rows[st] = rng.next_int(1, (ci % 4 == 0) ? MAXR : 4);
+            pos0[st] = rng.next_int(0, 256 - rows[st]);
+            lpos0[st] = (rng.next_u32() & 1u) ? rng.next_int(1016, 1030) : rng.next_int(0, 300000);
+            h_meta[st] = {pos0[st], pos0[st] + rows[st]};
+        }
+        CUDA_CHECK(cudaMemcpy(d_k, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_chunk, h_chunk.data(), h_chunk.size(), cudaMemcpyHostToDevice));
+        for (int k = 0; k < 2; ++k) {
+            CUDA_CHECK(cudaMemcpy(d_slab[k], init_slab.data(), slab_bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ring[k], init_ring.data(), init_ring.size(), cudaMemcpyHostToDevice));
+        }
+        const int gvi = ci % NGV, lvi = ci % 2;
+        const size_t ltok = static_cast<size_t>(KVH) * ((code & 1) ? 144 : 208);
+        // ---- global KV write
+        CUDA_CHECK(cudaMemcpy(d_meta, h_meta, sizeof(h_meta), cudaMemcpyHostToDevice));
+        KvWriteMultiArgs wa{};
+        for (int st = 0; st < ns; ++st) {
+            wa.k_raw[st] = d_k + static_cast<size_t>(st) * MAXR * KVW;
+            wa.v_raw[st] = d_v + static_cast<size_t>(st) * MAXR * KVW;
+            wa.block_table[st] = d_bt + st * 16;
+            wa.meta[st] = use_meta ? d_meta + st : nullptr;
+            wa.pos0[st] = use_meta ? 0 : pos0[st];
+            wa.rows[st] = rows[st];
+            launch_kv_write_paged_k8v4_prefill(wa.k_raw[st], wa.v_raw[st], d_slab[0], wa.block_table[st], wa.pos0[st], rows[st],
+                                               gvi, NGV, KVH, QK_CLIP, 1e-6f, stream, nullptr, 0, code, wa.meta[st]);
+        }
+        set_decfix_override(0);
+        uint64_t n0 = decfix_launches(1);
+        CHECK(!launch_kv_write_paged_k8v4_multi(wa, ns, d_slab[1], nullptr, 0, gvi, NGV, KVH, QK_CLIP, 1e-6f, code, stream));
+        CHECK(decfix_launches(1) == n0);
+        set_decfix_override(kDecfixKvMulti);
+        CHECK(launch_kv_write_paged_k8v4_multi(wa, ns, d_slab[1], nullptr, 0, gvi, NGV, KVH, QK_CLIP, 1e-6f, code, stream));
+        CHECK(decfix_launches(1) == n0 + 1);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(a_slab.data(), d_slab[0], slab_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(b_slab.data(), d_slab[1], slab_bytes, cudaMemcpyDeviceToHost));
+        if (std::memcmp(a_slab.data(), b_slab.data(), slab_bytes) != 0) {
+            std::fprintf(stderr, "FAIL KV write multi: case %d code %d streams %d\n", ci, code, ns);
+            return 1;
+        }
+        CHECK(std::memcmp(a_slab.data(), init_slab.data(), slab_bytes) != 0);   // the reference wrote tokens
+        ++n_write;
+        // ---- SWA ring commit (local positions)
+        for (int st = 0; st < ns; ++st) h_meta[st] = {lpos0[st], lpos0[st] + rows[st]};
+        CUDA_CHECK(cudaMemcpy(d_meta, h_meta, sizeof(h_meta), cudaMemcpyHostToDevice));
+        SwaCommitMultiArgs ca{};
+        for (int st = 0; st < ns; ++st) {
+            ca.chunk[st] = d_chunk + static_cast<size_t>(st) * MAXR * max_tok;
+            ca.ring[st] = d_ring[1] + st * ring_bytes;
+            ca.meta[st] = use_meta ? d_meta + st : nullptr;
+            ca.pos0[st] = use_meta ? 0 : lpos0[st];
+            ca.rows[st] = rows[st];
+            launch_swa_commit_chunk_k8v4(ca.chunk[st], d_ring[0] + st * ring_bytes, ca.pos0[st], rows[st], lvi, WIN, KVH, stream,
+                                         code, ca.meta[st]);
+        }
+        n0 = decfix_launches(1);
+        CHECK(launch_swa_commit_chunk_k8v4_multi(ca, ns, lvi, WIN, KVH, code, stream));
+        CHECK(decfix_launches(1) == n0 + 1);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(a_ring.data(), d_ring[0], a_ring.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(b_ring.data(), d_ring[1], b_ring.size(), cudaMemcpyDeviceToHost));
+        if (std::memcmp(a_ring.data(), b_ring.data(), a_ring.size()) != 0) {
+            std::fprintf(stderr, "FAIL SWA commit multi: case %d code %d streams %d tok %zu\n", ci, code, ns, ltok);
+            return 1;
+        }
+        CHECK(std::memcmp(a_ring.data(), init_ring.data(), a_ring.size()) != 0);
+        ++n_commit;
+        // more rows than the window: the multi launcher must refuse (the per-stream launcher keeps the last rows)
+        if (ci == 0) {
+            SwaCommitMultiArgs big = ca;
+            big.rows[0] = WIN + 1;
+            n0 = decfix_launches(1);
+            CHECK(!launch_swa_commit_chunk_k8v4_multi(big, ns, lvi, WIN, KVH, code, stream));
+            CHECK(decfix_launches(1) == n0);
+        }
+    }
+    set_decfix_override(-1);
+    for (int k = 0; k < 2; ++k) { cudaFree(d_slab[k]); cudaFree(d_ring[k]); }
+    cudaFree(d_chunk); cudaFree(d_k); cudaFree(d_v); cudaFree(d_bt); cudaFree(d_meta);
+    std::printf("[PASS] decfix multi-stream launches bit-identical to the per-stream launches | global KV write (k3v3, k4v4, "
+                "k8v4 tokens): %d slab comparisons | SWA ring commit: %d ring comparisons | off-switch and refusal routes\n",
+                n_write, n_commit);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// MoE m16 kernels (NVFP4 and NF3, W13 and W2): per-item scale tables against the per-group table build
+// ---------------------------------------------------------------------------------------------------------
+template <typename T>
+int fetch(std::vector<T>& h, const T* d, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemcpyAsync(h.data(), d, h.size() * sizeof(T), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return 0;
+}
+
+int test_moe_scale_tables(cudaStream_t stream, bool bench) {
+    Rng rng;
+    rng.s = 0x51ed270b1f3a9cc7ULL;
+    const int E = 24, top_k = 8, M = 1152, C = 2304, max_rows = 16;
+    const size_t pairs_max = static_cast<size_t>(max_rows) * top_k;
+    const size_t act_n = pairs_max * M, w2_n = pairs_max * C;
+    // every non-NaN E4M3 scale byte: zero, subnormal, negative and the largest values included
+    auto any_e4m3 = [&]() -> uint8_t {
+        const uint8_t b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        return (b & 0x7fu) == 0x7fu ? static_cast<uint8_t>(b - 1u) : b;
+    };
+    std::vector<uint8_t> c13(static_cast<size_t>(E) * 2 * M * (C / 2)), s13(static_cast<size_t>(E) * 2 * M * (C / 16));
+    std::vector<uint8_t> c2(static_cast<size_t>(E) * C * (M / 2)), s2(static_cast<size_t>(E) * C * (M / 16));
+    for (auto& b : c13) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    for (auto& b : s13) b = any_e4m3();
+    for (auto& b : c2) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    for (auto& b : s2) b = any_e4m3();
+    const size_t g13 = static_cast<size_t>(E) * 2 * M * (C / 32), g2 = static_cast<size_t>(E) * C * (M / 32);
+    std::vector<uint32_t> lo13(g13 * 2), hi13(g13), lo2(g2 * 2), hi2(g2);
+    std::vector<uint8_t> sc13(g13), sc2(g2);
+    for (auto& v : lo13) v = rng.next_u32();
+    for (auto& v : hi13) v = rng.next_u32();
+    for (auto& v : lo2) v = rng.next_u32();
+    for (auto& v : hi2) v = rng.next_u32();
+    for (auto& v : sc13) v = any_e4m3();
+    for (auto& v : sc2) v = any_e4m3();
+    std::vector<float> amax(E), outer(E);
+    for (int e = 0; e < E; ++e) {
+        amax[e] = 0.5f + 0.05f * e;
+        outer[e] = 0.01f + 0.001f * e;
+    }
+    const std::vector<float> den = {16.0f};
+    uint8_t *d_c13, *d_s13, *d_c2, *d_s2, *d_sc13, *d_sc2;
+    uint32_t *d_lo13, *d_hi13, *d_lo2, *d_hi2;
+    float *d_amax, *d_outer, *d_den;
+    int32_t *d_pick, *d_items, *d_members, *d_icnt;
+    __nv_bfloat16 *d_x, *d_act, *d_o[2];
+    if (upload(&d_c13, c13) || upload(&d_s13, s13) || upload(&d_c2, c2) || upload(&d_s2, s2) || upload(&d_lo13, lo13) ||
+        upload(&d_hi13, hi13) || upload(&d_lo2, lo2) || upload(&d_hi2, hi2) || upload(&d_sc13, sc13) || upload(&d_sc2, sc2) ||
+        upload(&d_amax, amax) || upload(&d_outer, outer) || upload(&d_den, den)) return 1;
+    CUDA_CHECK(cudaMalloc(&d_pick, pairs_max * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_items, 3 * (E + pairs_max) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_members, pairs_max * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_icnt, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(max_rows) * C * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_act, act_n * sizeof(__nv_bfloat16)));
+    for (int k = 0; k < 2; ++k) CUDA_CHECK(cudaMalloc(&d_o[k], w2_n * sizeof(__nv_bfloat16)));
+    std::vector<__nv_bfloat16> a(w2_n), b(w2_n);
+    auto run = [&](int what, int k, int max_items) {
+        // what: 0 NVFP4 W13, 1 NVFP4 W2, 2 NF3 W13, 3 NF3 W2
+        if (what == 0) launch_moe_nvfp4_w13_swiglu_m16(d_x, d_items, d_icnt, d_members, d_c13, d_s13, d_amax, d_den, d_o[k], max_items, top_k, M, C, 4.0f, 25.0f, stream);
+        else if (what == 1) launch_moe_nvfp4_w2_m16(d_act, d_items, d_icnt, d_members, d_c2, d_s2, d_amax, d_den, d_o[k], max_items, C, M, stream);
+        else if (what == 2) launch_moe_nf3_w13_swiglu_m16(d_x, d_items, d_icnt, d_members, d_lo13, d_hi13, d_sc13, d_outer, d_o[k], max_items, top_k, M, C, 4.0f, 25.0f, stream);
+        else launch_moe_nf3_w2_m16(d_act, d_items, d_icnt, d_members, d_lo2, d_hi2, d_sc2, d_outer, d_o[k], max_items, C, M, stream);
+    };
+    static const char* kNames[4] = {"NVFP4 W13", "NVFP4 W2", "NF3 W13", "NF3 W2"};
+    int n_cmp = 0, n_items_total = 0;
+    for (int ci = 0; ci < 12; ++ci) {
+        const int rows = (ci < 4) ? 16 : rng.next_int(9, 16);
+        // skewed routing: a few popular experts (items of many rows) and many rare ones (items of 1..2 rows)
+        const int hot = 2 + ci % 5;
+        std::vector<int32_t> pick(pairs_max, 0);
+        for (int r = 0; r < rows; ++r) {
+            bool used[E] = {};
+            for (int kk = 0; kk < top_k; ++kk) {
+                int e;
+                do {
+                    e = (rng.next_u32() % 3u == 0u) ? rng.next_int(0, hot - 1) : rng.next_int(0, E - 1);
+                } while (used[e]);
+                used[e] = true;
+                pick[static_cast<size_t>(r) * top_k + kk] = e;
+            }
+        }
+        auto hx = rand_bf(rng, static_cast<size_t>(max_rows) * C, -0.5f, 0.5f);
+        auto hact = rand_bf(rng, act_n, -0.5f, 0.5f);
+        CUDA_CHECK(cudaMemcpy(d_pick, pick.data(), pick.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_act, hact.data(), hact.size() * 2, cudaMemcpyHostToDevice));
+        launch_moe_plan(d_pick, d_items, d_members, d_icnt, rows, top_k, E, 16, stream);
+        const int max_items = std::min(rows * top_k, E + (rows * top_k + 15) / 16);
+        std::vector<int32_t> h_icnt(1);
+        if (fetch(h_icnt, d_icnt, stream)) return 1;
+        n_items_total += h_icnt[0];
+        for (int what = 0; what < 4; ++what) {
+            for (int k = 0; k < 2; ++k) {
+                CUDA_CHECK(cudaMemset(d_o[k], 0xA5, w2_n * sizeof(__nv_bfloat16)));
+                set_decfix_override(k == 0 ? 0 : kDecfixMoeTab);
+                set_decfix_moe_tab_mask(15);   // the table variant of all 4 kernels
+                const uint64_t n0 = decfix_launches(2);
+                run(what, k, max_items);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CHECK(decfix_launches(2) == n0 + static_cast<uint64_t>(k));
+            }
+            if (fetch(a, d_o[0], stream) || fetch(b, d_o[1], stream)) return 1;
+            if (std::memcmp(a.data(), b.data(), w2_n * sizeof(__nv_bfloat16)) != 0) {
+                size_t bad = 0;
+                for (size_t i = 0; i < w2_n; ++i) bad += (std::memcmp(&a[i], &b[i], 2) != 0);
+                std::fprintf(stderr, "FAIL MoE scale tables: case %d %s rows %d items %d: %zu words differ\n", ci, kNames[what],
+                             rows, h_icnt[0], bad);
+                return 1;
+            }
+            // the reference wrote the outputs of all pairs (guards against an empty comparison)
+            size_t untouched = 0;
+            const size_t n_out = static_cast<size_t>(rows) * top_k * ((what & 1) ? C : M);
+            for (size_t i = 0; i < n_out; ++i) {
+                uint16_t w;
+                std::memcpy(&w, &a[i], 2);
+                untouched += (w == 0xA5A5u);
+            }
+            CHECK(untouched < n_out / 64);
+            ++n_cmp;
+        }
+    }
+    {
+        // default selection: only NVFP4 W13 and NF3 W2 use the table
+        set_decfix_moe_tab_mask(-1);
+        set_decfix_override(kDecfixMoeTab);
+        const int max_items = std::min(16 * top_k, E + (16 * top_k + 15) / 16);
+        for (int what = 0; what < 4; ++what) {
+            const uint64_t n0 = decfix_launches(2);
+            run(what, 1, max_items);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(decfix_launches(2) == n0 + ((what == 0 || what == 3) ? 1u : 0u));
+        }
+    }
+    set_decfix_override(-1);
+    std::printf("[PASS] decfix MoE m16 per-item scale tables bit-identical to the per-group tables | NVFP4 + NF3, W13 + W2: %d "
+                "comparisons, %d items, all non-NaN E4M3 scale bytes\n", n_cmp, n_items_total);
+
+    if (bench) {
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        const int rows = 16, reps = 60;
+        const int max_items = std::min(rows * top_k, E + (rows * top_k + 15) / 16);
+        std::vector<int32_t> h_icnt(1);
+        if (fetch(h_icnt, d_icnt, stream)) return 1;
+        const double item_bytes[4] = {4478976.0 * 2 / 3, 4478976.0 / 3, 3234816.0 * 2 / 3, 3234816.0 / 3};
+        for (int what = 0; what < 4; ++what) {
+            for (int k = 0; k < 2; ++k) {
+                set_decfix_override(k == 0 ? 0 : kDecfixMoeTab);
+                set_decfix_moe_tab_mask(15);
+                for (int i = 0; i < 10; ++i) run(what, 1, max_items);
+                CUDA_CHECK(cudaEventRecord(e0, stream));
+                for (int i = 0; i < reps; ++i) run(what, 1, max_items);
+                CUDA_CHECK(cudaEventRecord(e1, stream));
+                CUDA_CHECK(cudaEventSynchronize(e1));
+                const double us = elapsed_us(e0, e1) / reps;
+                std::printf("[BENCH] MoE %-9s m16, 16 rows, %d items: %s %7.1f us/launch (%.1f GB/s)\n", kNames[what], h_icnt[0],
+                            k ? "item tables" : "reference  ", us, h_icnt[0] * item_bytes[what] / (us * 1e3));
+            }
+        }
+        set_decfix_moe_tab_mask(-1);
+        set_decfix_override(-1);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    cudaFree(d_c13); cudaFree(d_s13); cudaFree(d_c2); cudaFree(d_s2); cudaFree(d_sc13); cudaFree(d_sc2);
+    cudaFree(d_lo13); cudaFree(d_hi13); cudaFree(d_lo2); cudaFree(d_hi2); cudaFree(d_amax); cudaFree(d_outer); cudaFree(d_den);
+    cudaFree(d_pick); cudaFree(d_items); cudaFree(d_members); cudaFree(d_icnt); cudaFree(d_x); cudaFree(d_act);
+    for (int k = 0; k < 2; ++k) cudaFree(d_o[k]);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--bench") bench = true;
+    }
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    if (test_local_attention(stream, bench) != 0) return 1;
+    if (test_kv_multi(stream) != 0) return 1;
+    if (test_moe_scale_tables(stream, bench) != 0) return 1;
+    cudaStreamDestroy(stream);
+    std::printf("ALL DECFIX TESTS PASSED\n");
+    return 0;
+}
