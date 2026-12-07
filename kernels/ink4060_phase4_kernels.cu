@@ -5127,6 +5127,7 @@ __device__ __forceinline__ void tc_store_w2_epilogue_t8(
 }
 
 __device__ __forceinline__ void stage_nvfp4_64x128(
+    int tid,  // thread index inside the 128-thread column group (tid in the 128-thread kernels)
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     int e, int n_blk_base, int N, int k_base, int K, int k_steps,
     uint8_t (&sw_codes)[64][80], uint8_t (&sw_sc)[64][8]) {
@@ -5136,7 +5137,7 @@ __device__ __forceinline__ void stage_nvfp4_64x128(
     const size_t e_base = static_cast<size_t>(e) * N;
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
-        const int idx = threadIdx.x + pass * 128;
+        const int idx = tid + pass * 128;
         const int lr = idx >> 2;
         const int c16 = idx & 3;
         uint4 cv = make_uint4(0u, 0u, 0u, 0u);
@@ -5146,8 +5147,8 @@ __device__ __forceinline__ void stage_nvfp4_64x128(
         }
         *reinterpret_cast<uint4*>(&sw_codes[lr][c16 * 16]) = cv;
     }
-    if (threadIdx.x < 64) {
-        const int lr = threadIdx.x;
+    if (tid < 64) {
+        const int lr = tid;
         if (n_blk_base + lr < N) {
             const size_t er = e_base + static_cast<size_t>(n_blk_base + lr);
             const uint8_t* sp = scales + er * num_g16 + g16_base;
@@ -5247,7 +5248,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_kernel(
 
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
-        stage_nvfp4_64x128(codes, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_codes, sw_sc);
+        stage_nvfp4_64x128(static_cast<int>(threadIdx.x), codes, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_codes, sw_sc);
 
         for (int gg = 0; gg < k_steps; ++gg) {
             tc_load_x_indexed_64x32(x, sm_row, cnt, k_base + gg * 32, K, sx);
@@ -5342,7 +5343,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_kernel(
 
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
-        stage_nvfp4_64x128(codes, scales, e, n_blk_base, N, k_base, K, k_steps, sw_codes, sw_sc);
+        stage_nvfp4_64x128(static_cast<int>(threadIdx.x), codes, scales, e, n_blk_base, N, k_base, K, k_steps, sw_codes, sw_sc);
 
         for (int gg = 0; gg < k_steps; ++gg) {
             tc_load_x_indexed_64x32(act, sm_pair, cnt, k_base + gg * 32, K, sx);
@@ -5562,7 +5563,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w13_swiglu_prefill_sm120_kernel
 
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
-        stage_nvfp4_64x128(codes, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_codes, sw_sc);
+        stage_nvfp4_64x128(static_cast<int>(threadIdx.x), codes, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_codes, sw_sc);
         const int k_halves = (k_steps + 1) >> 1;
 
         for (int kh = 0; kh < k_halves; ++kh) {
@@ -5658,7 +5659,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_sm120_kernel(
 
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
-        stage_nvfp4_64x128(codes, scales, e, n_blk_base, N, k_base, K, k_steps, sw_codes, sw_sc);
+        stage_nvfp4_64x128(static_cast<int>(threadIdx.x), codes, scales, e, n_blk_base, N, k_base, K, k_steps, sw_codes, sw_sc);
         const int k_halves = (k_steps + 1) >> 1;
 
         for (int kh = 0; kh < k_halves; ++kh) {
@@ -5709,6 +5710,7 @@ __global__ void __launch_bounds__(128) moe_nvfp4_w2_prefill_sm120_kernel(
 }
 
 __device__ __forceinline__ void stage_nf3_64x128(
+    int tid,  // thread index inside the 128-thread column group (tid in the 128-thread kernels)
     const uint32_t* __restrict__ lo2, const uint32_t* __restrict__ hi1, const uint8_t* __restrict__ scales,
     int e, int n_blk_base, int N, int k_base, int K, int k_steps,
     uint32_t (&sw_lo2)[64][12], uint32_t (&sw_hi1)[64][4], uint8_t (&sw_sc)[64][4]) {
@@ -5716,8 +5718,8 @@ __device__ __forceinline__ void stage_nf3_64x128(
     const size_t g_base = static_cast<size_t>(k_base >> 5);
     const size_t e_base = static_cast<size_t>(e) * N;
     {
-        const int lr = threadIdx.x >> 1;
-        const int c16 = threadIdx.x & 1;  // 0 or 1 -> 2 groups (4 u32 = 16 B) each
+        const int lr = tid >> 1;
+        const int c16 = tid & 1;  // 0 or 1 -> 2 groups (4 u32 = 16 B) each
         uint4 lv = make_uint4(0u, 0u, 0u, 0u);
         if (n_blk_base + lr < N && c16 * 2 < k_steps) {
             const size_t er = e_base + static_cast<size_t>(n_blk_base + lr);
@@ -5732,8 +5734,8 @@ __device__ __forceinline__ void stage_nf3_64x128(
         }
         *reinterpret_cast<uint4*>(&sw_lo2[lr][c16 * 4]) = lv;
     }
-    if (threadIdx.x < 64) {
-        const int lr = threadIdx.x;
+    if (tid < 64) {
+        const int lr = tid;
         uint4 hv = make_uint4(0u, 0u, 0u, 0u);
         if (n_blk_base + lr < N) {
             const size_t er = e_base + static_cast<size_t>(n_blk_base + lr);
@@ -5748,7 +5750,7 @@ __device__ __forceinline__ void stage_nf3_64x128(
         }
         *reinterpret_cast<uint4*>(&sw_hi1[lr][0]) = hv;
     } else {
-        const int lr = threadIdx.x - 64;
+        const int lr = tid - 64;
         if (n_blk_base + lr < N) {
             const size_t er = e_base + static_cast<size_t>(n_blk_base + lr);
             const uint8_t* sp = scales + er * gpr + g_base;
@@ -5854,7 +5856,7 @@ __global__ void __launch_bounds__(128) moe_nf3_w13_swiglu_prefill_kernel(
 
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
-        stage_nf3_64x128(lo2, hi1, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_lo2, sw_hi1, sw_sc);
+        stage_nf3_64x128(static_cast<int>(threadIdx.x), lo2, hi1, scales, e, n_blk_base, N2, k_base, K, k_steps, sw_lo2, sw_hi1, sw_sc);
 
         for (int gg = 0; gg < k_steps; ++gg) {
             tc_load_x_indexed_64x32(x, sm_row, cnt, k_base + gg * 32, K, sx);
@@ -5950,7 +5952,7 @@ __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
 
     for (int k_base = 0; k_base < K; k_base += 128) {
         const int k_steps = min(4, (K - k_base) >> 5);
-        stage_nf3_64x128(lo2, hi1, scales, e, n_blk_base, N, k_base, K, k_steps, sw_lo2, sw_hi1, sw_sc);
+        stage_nf3_64x128(static_cast<int>(threadIdx.x), lo2, hi1, scales, e, n_blk_base, N, k_base, K, k_steps, sw_lo2, sw_hi1, sw_sc);
 
         for (int gg = 0; gg < k_steps; ++gg) {
             tc_load_x_indexed_64x32(act, sm_pair, cnt, k_base + gg * 32, K, sx);
@@ -5990,6 +5992,167 @@ __global__ void __launch_bounds__(128) moe_nf3_w2_prefill_kernel(
 
     tc_store_w2_epilogue_64(acc, sm_pair, cnt_m16, scratch_w2, n_warp_base, N, g, t);
     if (tr) tc_store_w2_epilogue_t8(acc_t, sm_pair, cnt, row_t, scratch_w2, n_warp_base, N, g, t);
+}
+
+// =============================================================================
+// Wide MoE prefill kernel (sm_89 NVFP4 and NF3, W13 + SwiGLU and W2): same output bits as the kernels above.
+// One block = 8 warps = two column groups of 64 output columns; each group is what one block of the 128-thread
+// kernels computes (same weight stage, same fragments, same mma sequence per accumulator, same epilogue).
+//  * The x tile (64 rows x 32 k) is loaded once for both groups: half of the tile loads per output column.
+//  * The 256 scale-byte decode tables (Lut8 of fmul(e4m3(byte), outer)) of the expert are built once per block in
+//    shared memory; a weight group then reads its table in place of building it (same function, same inputs).
+//  * The A fragments come from 2 ldmatrix per 16-row tile and 32 k in place of 8 word loads (same words).
+//  * __launch_bounds__(256, 4): 64 registers, so 4 blocks (32 warps) are resident on an SM.
+// Row r of an item is in the same m16 tile row and each column in the same n8 tile as in the kernels above.
+// =============================================================================
+struct MoePfNvfp4 {
+    struct W { const uint8_t* codes; const uint8_t* scales; const float* amax; const float* outer_den; };
+    struct S { uint8_t codes[64][80]; uint8_t sc[64][8]; };
+    __device__ static __forceinline__ float outer(const W& w, int e) {
+        return __fdiv_rn(bf_round(__ldg(w.amax + e)), bf_round(__ldg(w.outer_den)));
+    }
+    __device__ static __forceinline__ void stage(int tid, const W& w, int e, int nb, int N, int kb, int K, int ks, S& s) {
+        stage_nvfp4_64x128(tid, w.codes, w.scales, e, nb, N, kb, K, ks, s.codes, s.sc);
+    }
+    __device__ static __forceinline__ Lut8 lut(uint32_t byte, float outer) {
+        return e2m1_lut(__fmul_rn(e4m3_dev(static_cast<uint8_t>(byte)), outer));
+    }
+    // as decode_nvfp4_smem_frags(lut = true), with the two tables read from tab
+    __device__ static __forceinline__ void decode(const S& s, const Lut8* tab, int lr, int gg, int t,
+                                                  uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi) {
+        const Lut8 L0 = tab[s.sc[lr][2 * gg]], L1 = tab[s.sc[lr][2 * gg + 1]];
+        const uint8_t* c0p = &s.codes[lr][gg * 16];
+        const uint8_t* c1p = c0p + 8;
+        b0_lo = e2m1_pair(L0, c0p[t]);
+        b1_lo = e2m1_pair(L0, c0p[t + 4]);
+        b0_hi = e2m1_pair(L1, c1p[t]);
+        b1_hi = e2m1_pair(L1, c1p[t + 4]);
+    }
+};
+
+struct MoePfNf3 {
+    struct W { const uint32_t* lo2; const uint32_t* hi1; const uint8_t* scales; const float* outer; };
+    struct S { uint32_t lo2[64][12]; uint32_t hi1[64][4]; uint8_t sc[64][4]; };
+    __device__ static __forceinline__ float outer(const W& w, int e) { return __ldg(w.outer + e); }
+    __device__ static __forceinline__ void stage(int tid, const W& w, int e, int nb, int N, int kb, int K, int ks, S& s) {
+        stage_nf3_64x128(tid, w.lo2, w.hi1, w.scales, e, nb, N, kb, K, ks, s.lo2, s.hi1, s.sc);
+    }
+    __device__ static __forceinline__ Lut8 lut(uint32_t byte, float outer) {
+        return nf3_lut(__fmul_rn(e4m3_dev(static_cast<uint8_t>(byte)), outer));
+    }
+    // as decode_nf3_smem_frags(lut = true), with the table read from tab
+    __device__ static __forceinline__ void decode(const S& s, const Lut8* tab, int lr, int gg, int t,
+                                                  uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi) {
+        const Lut8 L = tab[s.sc[lr][gg]];
+        const uint32_t lo_x = s.lo2[lr][2 * gg], lo_y = s.lo2[lr][2 * gg + 1], hi = s.hi1[lr][gg];
+        const uint32_t xx = lo_x >> (4 * t), yy = lo_y >> (4 * t), hh = hi >> (2 * t);
+        b0_lo = L.pair(nf3_sel(xx, hh));
+        b1_lo = L.pair(nf3_sel(xx >> 16, hh >> 8));
+        b0_hi = L.pair(nf3_sel(yy, hh >> 16));
+        b1_hi = L.pair(nf3_sel(yy >> 16, hh >> 24));
+    }
+};
+
+// W13: x = hidden rows [rows][K], out = act [pairs][M], N = 2 M. W2: x = act [pairs][K], out = [pairs][N].
+template <class F, bool W13>
+__global__ void __launch_bounds__(256, 4) moe_prefill_wide_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int32_t* __restrict__ items,
+    const int32_t* __restrict__ item_count,
+    const int32_t* __restrict__ members,
+    typename F::W w,
+    __nv_bfloat16* __restrict__ out,
+    int top_k, int N, int K, int M, float gate_cap, float up_cap) {
+    __shared__ __align__(16) uint16_t sx[64][40];
+    __shared__ __align__(16) typename F::S sw[2];
+    __shared__ __align__(16) Lut8 tab[256];
+    __shared__ int32_t sm_pair[64];
+    __shared__ int32_t sm_row[64];
+
+    const int it = static_cast<int>(blockIdx.y);
+    if (it >= __ldg(item_count)) return;
+    const int e = __ldg(items + 3 * it + 0);
+    const int first = __ldg(items + 3 * it + 1);
+    const int cnt = __ldg(items + 3 * it + 2);
+
+    const int h = static_cast<int>(threadIdx.x) >> 7;     // column group of this thread
+    const int tid = static_cast<int>(threadIdx.x) & 127;  // thread index inside the column group
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int n_blk_base = static_cast<int>(blockIdx.x) * 128;
+    if (n_blk_base >= N) return;
+    const int n_grp_base = n_blk_base + h * 64;
+    const bool grp_on = n_grp_base < N;  // false: the second group of the last block when N % 128 is 1..64
+    const int n_warp_base = n_grp_base + warp * 16;
+
+    if (static_cast<int>(threadIdx.x) < cnt) {
+        const int pair = __ldg(members + first + threadIdx.x);
+        sm_pair[threadIdx.x] = pair;
+        sm_row[threadIdx.x] = pair / top_k;
+    }
+    const float outer = F::outer(w, e);
+    tab[threadIdx.x] = F::lut(threadIdx.x, outer);
+    __syncthreads();
+    const int32_t* sm_idx = W13 ? sm_row : sm_pair;
+
+    float acc[4][2][4];
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+            acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+
+    for (int k_base = 0; k_base < K; k_base += 128) {
+        const int k_steps = min(4, (K - k_base) >> 5);
+        if (grp_on) F::stage(tid, w, e, n_grp_base, N, k_base, K, k_steps, sw[h]);
+
+        for (int gg = 0; gg < k_steps; ++gg) {
+            {
+                // as tc_load_x_indexed_64x32: 256 16-byte words, one per thread
+                const int lt = static_cast<int>(threadIdx.x) >> 2;
+                const int lk = (static_cast<int>(threadIdx.x) & 3) * 8;
+                const int k0 = k_base + gg * 32;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (lt < cnt && k0 + lk < K) {
+                    v = __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(sm_idx[lt]) * K + k0 + lk));
+                }
+                *reinterpret_cast<uint4*>(&sx[lt][lk]) = v;
+            }
+            __syncthreads();
+
+            if (grp_on) {
+                uint32_t b_lo[2][2], b_hi[2][2];
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int lr = warp * 16 + nt * 8 + g;
+                    F::decode(sw[h], tab, lr, gg, t, b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
+                }
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    if (mt * 16 >= cnt) break;
+                    // as tc_load_a_frags_64: lane (j, i) gives the address of row i of 8 x 8 matrix j; matrices
+                    // 0..3 = rows mt*16 + 0..7 / + 8..15 of k 0..7, then of k 8..15; a_hi = the next 16 k
+                    uint32_t a_lo[4], a_hi[4];
+                    const int j = lane >> 3, i = lane & 7;
+                    const uint32_t addr = smem_u32(&sx[mt * 16 + (j & 1) * 8 + i][(j >> 1) * 8]);
+                    ldmatrix4(a_lo, addr);
+                    ldmatrix4(a_hi, addr + 32u);
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        mma_bf16_m16n8k16(acc[mt][nt], a_lo[0], a_lo[1], a_lo[2], a_lo[3], b_lo[nt][0], b_lo[nt][1]);
+                        mma_bf16_m16n8k16(acc[mt][nt], a_hi[0], a_hi[1], a_hi[2], a_hi[3], b_hi[nt][0], b_hi[nt][1]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (!grp_on) return;
+    if (W13) tc_store_w13_swiglu_epilogue_64(acc, sm_pair, cnt, out, n_warp_base, M, gate_cap, up_cap, g, t);
+    else tc_store_w2_epilogue_64(acc, sm_pair, cnt, out, n_warp_base, N, g, t);
 }
 
 // =============================================================================
@@ -7659,6 +7822,32 @@ int set_moe_prefill_transposed(int mask) {
     return prev;
 }
 
+// Wide MoE prefill kernel (moe_prefill_wide_kernel): a mask, bit 0 = NF3 launchers, bit 1 = NVFP4 launchers.
+// Default 3, or the value of INK4060_MOE_PF_WIDE when set (0 = the 128-thread table-decode kernels). Off under the
+// master switch and under the prefill reference selection. A launcher with its transposed-tile bit set keeps the
+// 128-thread kernel (the wide kernel has no transposed tile).
+static constexpr int MOE_PREFILL_WIDE_DEFAULT = 3;
+static std::atomic<int> g_moe_prefill_wide{-1};
+static std::atomic<uint64_t> g_prefill_wide_moe_launches{0};
+uint64_t prefill_wide_moe_launches() { return g_prefill_wide_moe_launches.load(); }
+
+static int moe_prefill_wide_mask() {
+    if (reference_kernels_forced()) return 0;
+    int v = g_moe_prefill_wide.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("INK4060_MOE_PF_WIDE");
+        v = e ? (std::atoi(e) & 3) : MOE_PREFILL_WIDE_DEFAULT;
+        g_moe_prefill_wide.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+int set_moe_prefill_wide(int mask) {
+    const int prev = moe_prefill_wide_mask();
+    g_moe_prefill_wide.store(mask < 0 ? -1 : (mask & 3), std::memory_order_relaxed);  // negative: default / environment
+    return prev;
+}
+
 void launch_attn_k8v4_prefill(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,
     const __nv_bfloat16* sink, const __nv_bfloat16* gate,
@@ -8424,6 +8613,11 @@ void launch_moe_nvfp4_w13_swiglu_prefill(
                 g_prefill_tr_moe_launches.fetch_add(1);
                 moe_nvfp4_w13_swiglu_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
                     x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+            } else if (moe_prefill_wide_mask() & 2) {
+                g_prefill_wide_moe_launches.fetch_add(1);
+                moe_prefill_wide_kernel<MoePfNvfp4, true><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
+                    x, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, act_out, top_k, 2 * M, K, M,
+                    gate_cap, up_cap);
             } else {
                 moe_nvfp4_w13_swiglu_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                     x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
@@ -8451,6 +8645,11 @@ void launch_moe_nvfp4_w2_prefill(
                 g_prefill_tr_moe_launches.fetch_add(1);
                 moe_nvfp4_w2_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
                     act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+            } else if (moe_prefill_wide_mask() & 2) {
+                g_prefill_wide_moe_launches.fetch_add(1);
+                moe_prefill_wide_kernel<MoePfNvfp4, false><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
+                    act, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, scratch_w2, 1, N, K, 0,
+                    0.0f, 0.0f);
             } else {
                 moe_nvfp4_w2_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                     act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
@@ -8475,6 +8674,11 @@ void launch_moe_nf3_w13_swiglu_prefill(
             g_prefill_tr_moe_launches.fetch_add(1);
             moe_nf3_w13_swiglu_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
                 x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+        } else if (moe_prefill_wide_mask() & 1) {
+            g_prefill_wide_moe_launches.fetch_add(1);
+            moe_prefill_wide_kernel<MoePfNf3, true><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
+                x, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, act_out, top_k, 2 * M, K, M,
+                gate_cap, up_cap);
         } else {
             moe_nf3_w13_swiglu_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                 x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
@@ -8497,6 +8701,10 @@ void launch_moe_nf3_w2_prefill(
             g_prefill_tr_moe_launches.fetch_add(1);
             moe_nf3_w2_prefill_kernel<true, true><<<grid, 128, 0, stream>>>(
                 act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+        } else if (moe_prefill_wide_mask() & 1) {
+            g_prefill_wide_moe_launches.fetch_add(1);
+            moe_prefill_wide_kernel<MoePfNf3, false><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
+                act, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, scratch_w2, 1, N, K, 0, 0.0f, 0.0f);
         } else {
             moe_nf3_w2_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                 act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
