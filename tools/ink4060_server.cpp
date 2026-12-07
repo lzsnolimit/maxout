@@ -372,11 +372,28 @@ int main(int argc, char** argv) {
     const bool use_dspark = enable_dspark && cfg.mtp.enabled && (mr.gpu_drafter_bytes > 0);
     scfg.default_use_dspark = use_dspark;
 
+    const GpuMemoryView mem_at_sizing = query_gpu_memory_view();
     const AutoContextBudget budget = compute_auto_context_budget(
         cfg, use_dspark, resident_slots, scfg.prefill_chunk_tokens,
         explicit_max_ctx, explicit_kv_mib, headroom_mib, use_k4v4, host_kv_mib,
         kv_global_k3v3, dspark_kv_window, std::max(4, scfg.max_active_requests) + 1);
     scfg.max_total_context_tokens = budget.max_total_context_tokens;
+    {
+        constexpr double MiB = 1024.0 * 1024.0;
+        VramConfigReport& vr = scfg.vram;
+        if (mem_at_sizing.has_physical) {
+            vr.physical_free_at_sizing_mib = mem_at_sizing.physical_free_mib;
+            vr.physical_total_mib = mem_at_sizing.physical_total_mib;
+        }
+        vr.budget_free_at_sizing_mib = budget.free_vram_before_pool_bytes / MiB;
+        vr.reserved_mib = budget.reserved_headroom_bytes / MiB;
+        vr.headroom_flag_mib = headroom_mib;
+        vr.headroom_mib = budget.headroom_mib_in_force;
+        vr.moe_pf_batch = budget.moe_pf_batch_extra_bytes > 0;
+        vr.moe_pf_batch_scratch_mib = budget.moe_pf_batch_extra_bytes / MiB;
+        vr.pool_tokens = budget.max_total_context_tokens;
+        vr.pool_kv_mib = budget.target_kv_vram_bytes / MiB;
+    }
 
     std::printf("[AUTO-CTX] Mode=%s | KV=%s | Free VRAM after weights=%.1f / %.1f MiB | Reserved=%.1f MiB\n",
                 (explicit_max_ctx == 0 && explicit_kv_mib == 0) ? "AUTO-VRAM" : "EXPLICIT-CAPPED",
@@ -466,6 +483,30 @@ int main(int argc, char** argv) {
     if (!runner.init(weights, pool, cuda_be, rcfg, &err)) {
         std::fprintf(stderr, "[ERROR] ModelRunner init failed: %s\n", err.c_str());
         return 1;
+    }
+    {
+        // One line with what the pool sizing saw and chose (also in /api/status "vram_config"). "Physical free" is
+        // the adapter-wide value (NVML, as nvidia-smi). "Budget free" is cudaMemGetInfo: under WDDM it is the OS
+        // budget of this process minus its own usage, and the pool is sized from it.
+        VramConfigReport& vr = scfg.vram;
+        vr.scratch_mib = runner.scratch_vram_bytes() / (1024.0 * 1024.0);
+        const GpuMemoryView now = query_gpu_memory_view();
+        char phys[96] = "not readable (NVML)";
+        if (vr.physical_free_at_sizing_mib >= 0.0) {
+            std::snprintf(phys, sizeof(phys), "%.1f / %.1f MiB", vr.physical_free_at_sizing_mib, vr.physical_total_mib);
+        }
+        std::printf("[VRAM-CFG] Physical free VRAM at sizing (adapter-wide)=%s | Budget free at sizing (cudaMemGetInfo)=%.1f MiB | "
+                    "Pool=%d tokens (%.1f MiB) | Scratch=%.2f MiB | MoE pair prefill=%s (+%.2f MiB scratch) | "
+                    "Headroom in force=%zu MiB (--vram-headroom-mib %zu) | Reserved=%.1f MiB\n",
+                    phys, vr.budget_free_at_sizing_mib, vr.pool_tokens, vr.pool_kv_mib, vr.scratch_mib,
+                    rcfg.moe_prefill_batch ? "on" : "off", vr.moe_pf_batch_scratch_mib,
+                    vr.headroom_mib, vr.headroom_flag_mib, vr.reserved_mib);
+        if (now.has_physical || now.has_process) {
+            std::printf("[VRAM-CFG] After pool and scratch: physical free=%.1f MiB | process dedicated=%.1f MiB (budget %.1f) | "
+                        "process shared=%.1f MiB (-1 = not readable)\n",
+                        now.physical_free_mib, now.process_dedicated_mib, now.process_dedicated_budget_mib,
+                        now.process_shared_mib);
+        }
     }
 
     std::unique_ptr<DSparkDrafter> drafter;

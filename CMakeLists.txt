@@ -52,6 +52,7 @@ add_library(ink4060_cuda STATIC
     kernels/ink4060_phase4_kernels.cu
     kernels/ink4060_dspark_kernels.cu
     kernels/ink4060_vision_kernels.cu
+    src/engine/gpu_warmup.cu
     src/engine/cuda_graph.cpp
     src/engine/model_runner.cpp
     src/engine/dspark.cpp
@@ -65,7 +66,7 @@ target_include_directories(ink4060_cuda PUBLIC
 )
 target_link_libraries(ink4060_cuda PUBLIC ink4060_core ${INK4060_CUDART_LIB})
 if (WIN32)
-    target_link_libraries(ink4060_cuda PUBLIC ws2_32 shell32)
+    target_link_libraries(ink4060_cuda PUBLIC ws2_32 shell32 dxgi)
 endif()
 target_compile_options(ink4060_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
@@ -134,6 +135,9 @@ add_executable(ink4060_test_d10 tests/test_d10_chain.cu)
 target_link_libraries(ink4060_test_d10 PRIVATE ink4060_cuda)
 
 # Step 4a: Native C++20 BPE Tokenizer & Chat Template verification suite
+add_executable(ink4060_test_gpu_warmup tests/test_gpu_warmup.cu)
+target_link_libraries(ink4060_test_gpu_warmup PRIVATE ink4060_cuda)
+
 add_executable(ink4060_test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(ink4060_test_tokenizer PRIVATE ink4060_core)
 
@@ -173,3 +177,4 @@ add_test(NAME decfix_round COMMAND ink4060_test_decfix)
 add_test(NAME dspark_kernels COMMAND ink4060_test_dspark)
 add_test(NAME d10_chain COMMAND ink4060_test_d10)
 add_test(NAME e2e_mini COMMAND ink4060_test_e2e_mini)
+add_test(NAME gpu_warmup COMMAND ink4060_test_gpu_warmup)

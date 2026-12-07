@@ -42,6 +42,7 @@ static void test_close_sock(TestSock s) { closesocket(s); }
 #include <arpa/inet.h>
 #include <csignal>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using TestSock = int;
@@ -1456,7 +1457,8 @@ int test_stream_pump_loopback() {
         StreamOutbox out(4 * 1024 * 1024);
         std::atomic<bool> disconnected{false}, cancel{false};
         bool slow = true;
-        std::thread conn([&]() { slow = pump_stream(static_cast<intptr_t>(p.server), out, disconnected, cancel); });
+        StreamEnd how = StreamEnd::SendFailed;
+        std::thread conn([&]() { slow = pump_stream(static_cast<intptr_t>(p.server), out, disconnected, cancel, &how); });
         std::string want;
         for (int i = 0; i < 300; ++i) {
             const std::string f = "data: {\"i\":" + std::to_string(i) + "}\n\n";
@@ -1469,6 +1471,26 @@ int test_stream_pump_loopback() {
         out.close();
         conn.join();
         CHECK(got == want && !slow && !disconnected.load() && !cancel.load());
+        CHECK(how == StreamEnd::Completed);
+        // TCP keepalive is on for a client socket (a dead network path is then seen without a send).
+        int ka = 0;
+        socklen_t ka_len = sizeof(ka);
+        CHECK(getsockopt(p.server, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<char*>(&ka), &ka_len) == 0 && ka != 0);
+        CHECK(kClientKeepaliveIdleMs == 60000 && kClientKeepaliveIntervalMs == 15000 && kClientKeepaliveProbes == 10);
+        CHECK(set_client_keepalive(static_cast<intptr_t>(p.server), 5000, 1000, 3));
+#if !defined(_WIN32)
+        int v = 0;
+        socklen_t v_len = sizeof(v);
+        CHECK(getsockopt(p.server, IPPROTO_TCP, TCP_KEEPINTVL, &v, &v_len) == 0 && v == 1);
+        CHECK(getsockopt(p.server, IPPROTO_TCP, TCP_KEEPCNT, &v, &v_len) == 0 && v == 3);
+#endif
+        CHECK(!set_client_keepalive(static_cast<intptr_t>(-1), 5000, 1000, 3));  // not a socket
+        CHECK(std::string(stream_end_name(StreamEnd::Completed)) == "completed" &&
+              std::string(stream_end_name(StreamEnd::ClientClosed)) == "client_closed" &&
+              std::string(stream_end_name(StreamEnd::SendFailed)) == "send_failed" &&
+              std::string(stream_end_name(StreamEnd::SendTimedOut)) == "send_timeout" &&
+              std::string(stream_end_name(StreamEnd::OutboxFull)) == "outbox_full" &&
+              std::string(stream_end_name(static_cast<StreamEnd>(99))) == "unknown");
         CHECK(send_all_status(static_cast<intptr_t>(p.server), "x", 1) == SendStatus::Ok);
         test_close_sock(p.server);
         test_close_sock(p.client);
@@ -1483,7 +1505,8 @@ int test_stream_pump_loopback() {
         StreamOutbox dead_out(256ULL * 1024 * 1024), live_out(256ULL * 1024 * 1024);  // large: the limit is the timeout
         std::atomic<bool> dead_disc{false}, dead_cancel{false}, live_disc{false}, live_cancel{false};
         bool dead_slow = false, live_slow = true;
-        std::thread dead_conn([&]() { dead_slow = pump_stream(static_cast<intptr_t>(dead.server), dead_out, dead_disc, dead_cancel); });
+        StreamEnd dead_how = StreamEnd::Completed;
+        std::thread dead_conn([&]() { dead_slow = pump_stream(static_cast<intptr_t>(dead.server), dead_out, dead_disc, dead_cancel, &dead_how); });
         std::thread live_conn([&]() { live_slow = pump_stream(static_cast<intptr_t>(live.server), live_out, live_disc, live_cancel); });
         const int frames = 64;  // 4 MiB for each stream
         std::string live_got;
@@ -1507,7 +1530,7 @@ int test_stream_pump_loopback() {
         live_out.close();
         dead_conn.join();
         live_conn.join();
-        CHECK(dead_slow && !dead_out.overflowed());
+        CHECK(dead_slow && !dead_out.overflowed() && dead_how == StreamEnd::SendTimedOut);
         CHECK(!live_slow && !live_disc.load() && !live_cancel.load());
         CHECK(send_all_status(static_cast<intptr_t>(dead.server), frame.data(), frame.size()) != SendStatus::Ok);
         std::printf("       dead client: %d pushes of 64 KiB to each stream in %.2f ms (longest push %.3f ms), "
@@ -1524,7 +1547,8 @@ int test_stream_pump_loopback() {
         StreamOutbox out(256 * 1024);
         std::atomic<bool> disconnected{false}, cancel{false};
         bool slow = false;
-        std::thread conn([&]() { slow = pump_stream(static_cast<intptr_t>(p.server), out, disconnected, cancel); });
+        StreamEnd how = StreamEnd::Completed;
+        std::thread conn([&]() { slow = pump_stream(static_cast<intptr_t>(p.server), out, disconnected, cancel, &how); });
         int accepted = 0;
         for (int i = 0; i < 200; ++i) {
             if (!out.push(frame)) break;
@@ -1533,7 +1557,7 @@ int test_stream_pump_loopback() {
         CHECK(accepted < 200 && out.overflowed());  // on_event returns false here: the scheduler cancels the request
         out.close();
         conn.join();
-        CHECK(slow && disconnected.load());
+        CHECK(slow && disconnected.load() && how == StreamEnd::OutboxFull);
         test_close_sock(p.server);
         test_close_sock(p.client);
     }
@@ -1544,13 +1568,14 @@ int test_stream_pump_loopback() {
         StreamOutbox out(4 * 1024 * 1024);
         std::atomic<bool> disconnected{false}, cancel{false};
         bool slow = true;
-        std::thread conn([&]() { slow = pump_stream(static_cast<intptr_t>(p.server), out, disconnected, cancel); });
+        StreamEnd how = StreamEnd::Completed;
+        std::thread conn([&]() { slow = pump_stream(static_cast<intptr_t>(p.server), out, disconnected, cancel, &how); });
         test_close_sock(p.client);
         CHECK(wait_flag(cancel, 60));
         CHECK(disconnected.load());
         out.close();
         conn.join();
-        CHECK(!slow);
+        CHECK(!slow && how == StreamEnd::ClientClosed);
         // sends to the closed peer fail (the first one can still be accepted by the local stack)
         SendStatus rc = SendStatus::Ok;
         for (int i = 0; i < 50 && rc == SendStatus::Ok; ++i) {
@@ -1591,6 +1616,30 @@ int test_stream_pump_loopback() {
         }
         CHECK(gone);
         test_close_sock(q.server);
+    }
+    {   // 7. The connection is reset while the connection thread waits in send(): the stream ends as a failed
+        //    send (not a timeout, not "slow").
+        LoopPair p;
+        CHECK(make_loop_pair(p, true));
+        configure_client_socket(static_cast<intptr_t>(p.server), 30000, 30000);
+        StreamOutbox out(256ULL * 1024 * 1024);
+        std::atomic<bool> disconnected{false}, cancel{false};
+        bool slow = true;
+        StreamEnd how = StreamEnd::Completed;
+        std::thread conn([&]() { slow = pump_stream(static_cast<intptr_t>(p.server), out, disconnected, cancel, &how); });
+        for (int i = 0; i < 64; ++i) CHECK(out.push(frame));  // 4 MiB: the client does not read, send() waits
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(!cancel.load());
+        linger lg{};
+        lg.l_onoff = 1;
+        lg.l_linger = 0;
+        setsockopt(p.client, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
+        test_close_sock(p.client);
+        CHECK(wait_flag(cancel, 60));
+        out.close();
+        conn.join();
+        CHECK(!slow && disconnected.load() && how == StreamEnd::SendFailed);
+        test_close_sock(p.server);
     }
     {   // 5. send_bytes status of a send timeout
         LoopPair p;

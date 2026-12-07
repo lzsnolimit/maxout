@@ -28,6 +28,7 @@ class Fake:
         self.chunk = 1024
         self.drop = ()   # scheduler keys that this server does not report
         self.no_text = False
+        self.status_extra = {}   # more /api/status fields (GPU clocks and memory)
 
 
 def make_handler(fk):
@@ -42,9 +43,9 @@ def make_handler(fk):
         def do_GET(self):
             if self.path == "/api/status":
                 sc = {k: v for k, v in fk.sched.items() if k not in fk.drop}
-                self._send(200, json.dumps({"status": "ok", "sched": sc, "failed_requests": fk.failed,
-                                            "max_context_tokens": 300000, "prefill_chunk": fk.chunk,
-                                            "kv_quant": "k4v4-g3"}).encode())
+                self._send(200, json.dumps(dict({"status": "ok", "sched": sc, "failed_requests": fk.failed,
+                                                 "max_context_tokens": 300000, "prefill_chunk": fk.chunk,
+                                                 "kv_quant": "k4v4-g3"}, **fk.status_extra)).encode())
             elif self.path == "/metrics" and fk.metrics_ok:
                 self._send(200, ("# c\nink4060_kv_host_blocks_total %d\nink4060_attn_global_fast_launches_total %d\n"
                                  "ink4060_bad x\n" % (fk.host_blocks, fk.fast_launches)).encode(), "text/plain")
@@ -297,6 +298,85 @@ class GateTest(unittest.TestCase):
         self.assertEqual(len(self.watch()), len(log))            # one line per outage
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.fk))
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def test_watch_gpu(self):
+        MiB = 1024 * 1024
+        gpu = {"gpu_clock_mem_mhz": 405, "gpu_clock_sm_mhz": 210, "gpu_power_w": 8.7,
+               "gpu_load_samples": 0, "gpu_load_clock_mem_mhz": 0, "gpu_load_clock_sm_mhz": 0, "gpu_load_power_w": 0.0,
+               "gpu_process_dedicated_mib": 15087.4, "gpu_process_shared_mib": 952.0, "vram_physical_free_mib": 679.0,
+               "ram_used_bytes": 0}
+        self.fk.status_extra = gpu
+        d = os.path.join(self.tmp, "wg")
+        logp = pathlib.Path(d, "watch.log")
+
+        def run(*extra):
+            n = len(logp.read_text()) if logp.exists() else 0
+            self.assertEqual(fused_watch.main(["--url", self.url, "--dir", d, *extra]), 0)
+            return logp.read_text()[n:] if logp.exists() else ""
+
+        # Idle GPU, no under-load reading: the idle clocks are not a finding; the values are in the heartbeat line.
+        first = run("--heartbeat")
+        self.assertIn("START", first)
+        self.assertIn("gpu now mem_clk=405 sm_clk=210 power=9W | under load (0 readings) mem_clk=0 sm_clk=0 power=0W | "
+                      "dedicated=15087 shared=952 (excess 0) physical_free=679 MiB", first)
+        self.assertEqual(run(), "")
+        # Under-load reading with the offset: no finding. Without it: one line, and one line when it is back.
+        gpu.update(gpu_load_samples=1, gpu_load_clock_mem_mhz=9951, gpu_load_clock_sm_mhz=2805, gpu_load_power_w=158.0)
+        self.assertEqual(run(), "")
+        self.assertIn("under load (1 readings) mem_clk=9951 sm_clk=2805 power=158W", run("--heartbeat"))
+        gpu.update(gpu_load_samples=2, gpu_load_clock_mem_mhz=8751, gpu_load_clock_sm_mhz=2790)
+        self.assertIn("MEM_CLOCK_LOW 8751 MHz at SM clock 2790 MHz under load (limit 9900", run())
+        self.assertEqual(run(), "")                                   # a level: one line
+        gpu.update(gpu_load_clock_mem_mhz=0)                          # a reading without a memory clock: no check
+        self.assertEqual(run(), "")
+        gpu.update(gpu_load_clock_mem_mhz=8751)
+        del gpu["gpu_load_clock_sm_mhz"]                              # no SM clock: the finding is still written
+        self.assertEqual(run(), "")
+        gpu.update(gpu_load_clock_sm_mhz=2790)
+        self.assertEqual(run("--min-mem-clock-mhz", "0"), "")         # check off: the level stays
+        gpu.update(gpu_load_samples=3, gpu_load_clock_mem_mhz=9951)
+        self.assertIn("MEM_CLOCK_OK 9951 MHz", run())
+        self.assertEqual(run(), "")
+        self.assertIn("MEM_CLOCK_LOW 9951", run("--min-mem-clock-mhz", "10200"))   # another limit (P0 state)
+        self.assertIn("MEM_CLOCK_OK", run())
+        # Shared memory: the RAM tier of the prefix cache and the slack are not a finding; more is.
+        gpu.update(gpu_process_shared_mib=952.0 + 2000.0 + 64.0, ram_used_bytes=2000 * MiB)
+        self.assertEqual(run(), "")
+        gpu.update(gpu_process_shared_mib=952.0 + 2000.0 + 128.0, gpu_process_dedicated_mib=15023.4)
+        out = run()
+        self.assertIn("SHARED_GPU_MEMORY_HIGH shared 3080 MiB = 128 above pinned base 952 + RAM tier 2000 MiB "
+                      "(dedicated 15023 MiB, physical free 679 MiB)", out)
+        self.assertEqual(run(), "")
+        self.assertIn("(excess 128)", run("--heartbeat"))
+        self.assertEqual(run("--shared-slack-mib", "-1"), "")         # check off: the level stays
+        self.assertIn("SHARED_GPU_MEMORY_OK shared 3080 MiB (128 above", run("--shared-slack-mib", "200"))
+        self.assertIn("SHARED_GPU_MEMORY_HIGH", run("--shared-base-mib", "900"))
+        gpu.update(gpu_process_shared_mib=952.0 + 2000.0)
+        self.assertIn("SHARED_GPU_MEMORY_OK shared 2952 MiB (0 above", run())
+        # A server restart starts the levels again: a low clock that is still there gives a new line.
+        gpu.update(gpu_load_samples=4, gpu_load_clock_mem_mhz=8751)
+        self.assertIn("MEM_CLOCK_LOW", run())
+        self.fk.sched["iterations"] += 50
+        self.assertEqual(run(), "")
+        self.fk.sched["iterations"] = 0
+        gpu.update(gpu_load_samples=1)
+        out = run()
+        self.assertIn("RESTART", out)
+        self.assertIn("MEM_CLOCK_LOW", out)
+        # Values that the server cannot read (-1), that are missing, or that are not numbers: no check, no error.
+        gpu.update(gpu_process_shared_mib=-1, gpu_process_dedicated_mib=-1, vram_physical_free_mib=-1,
+                   gpu_load_clock_mem_mhz="x", gpu_power_w=True)
+        del gpu["ram_used_bytes"]
+        out = run("--heartbeat")
+        self.assertIn("power=?W", out)
+        self.assertIn("mem_clk=? sm_clk=2790", out)
+        self.assertIn("dedicated=? shared=? (excess ?) physical_free=? MiB", out)
+        self.assertNotIn("MEM_CLOCK", out)
+        self.assertNotIn("SHARED_GPU", out)
+        self.fk.status_extra = {}                                    # an older server: the levels stay, no line
+        self.assertEqual(run(), "")
+        self.assertEqual(fused_watch.num(None), None)
+        self.assertEqual(fused_watch.fmt(None), "?")
 
     def watch_fresh3(self):
         d = os.path.join(self.tmp, "w3")

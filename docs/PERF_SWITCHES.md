@@ -30,13 +30,17 @@ that stays 0 while its path is selected shows a fallback (shape, alignment or de
 | Drafter fast block attention | drafter | `INK4060_DSPARK_ATTN_FAST` (on) | `0`: reference kernel | `dspark_attn_fast` | yes |
 | Drafter Markov top-1 fast kernel; persistent kernel with one reduce launch | drafter | `INK4060_DSPARK_MARKOV_FAST` (on), `INK4060_DSPARK_MARKOV_PERSIST` (on) | `0`: reference kernel / per-group kernel | `dspark_markov_fast` (one counter for the two) | yes |
 | Drafter 32-row Q6 kernel (N <= 4096, K >= 8192: the `down` projection) | drafter | `INK4060_DSPARK_LINEAR_M32` (on) | `0`: dense prefill launcher | `dspark_linear_m32` | yes |
-| Batched MoE prefill of two streams (one plan + W13 + W2 + combine for the chunks of two prefilling streams; scheduler pairs the jobs, `src/server/prefill_pairing.hpp`). Extra scratch VRAM 63.0 MiB at chunk 1024 with DSpark, taken from the KV pool (9,928 tokens) | prefill, 2 or more streams | `INK4060_MOE_PF_BATCH` (**off**) | not `1`: one call for each stream (default) | `moe_pf_batch` (unit `pairs`); `/api/status` `sched.prefill_pair_steps`, `prefill_pair_fallbacks` | yes |
+| Batched MoE prefill of two streams (one plan + W13 + W2 + combine for the chunks of two prefilling streams; scheduler pairs the jobs, `src/server/prefill_pairing.hpp`). Extra scratch VRAM 63.0 MiB at chunk 1024 with DSpark, taken from the KV pool (9,936 tokens measured at equal free VRAM) | prefill, 2 or more streams | `INK4060_MOE_PF_BATCH` (**off**) | not `1`: one call for each stream (default) | `moe_pf_batch` (unit `pairs`); `/api/status` `sched.prefill_pair_steps`, `prefill_pair_fallbacks` | yes |
 | Drafter batched ingest of the fused rounds (host code in `dspark.cpp`) | drafter | `INK4060_DSPARK_INGEST_BATCH` (on) | `0`: per-stream ingest loop | `dspark_ingest_batch` (rounds) | yes |
 
 Routing rule without a switch: a single dense Q6 launch with rows <= 32 and N in 8192..16384 (drafter `gate` / `up`)
 stays on the 64x64-tile kernel, because the wide tile is slower for that shape.
 
 The wide MoE prefill kernel is not used by a launcher whose transposed-tile bit is set.
+
+A prefill chunk launch of the rel table that starts before position `rel_extent - 1` (short rows) keeps the reference
+rel kernel also when bit 0 of `INK4060_D10` is on. With `INK4060_REL_INLINE` bit 0 on, the local visits launch no rel
+table; their bias time is in the local attention kernel.
 
 ## Paths that change output bits (off by default)
 
@@ -58,3 +62,49 @@ KV head, compute capability 8.9, VRAM-only slab); if one is not met, the FP32 ke
 | Per-stream output queue (stream bytes are sent by the connection thread) | none | - | `ink4060_stream_slow_client_cancels_total` |
 | Fused rounds free prefix-cache blocks | `INK4060_FUSE_EVICT` (on) | `0`: no eviction by fused rounds (A/B only) | `sched.fused_evict_blocks` |
 | Fused-path rules | `INK4060_SCHED_LEGACY` (off) | `1`: old rules (A/B only) | - |
+| GPU clock warm-up at admission (`src/engine/gpu_warmup.hpp`): when a generation request comes in or a cache restore runs, and no model work runs, and the GPU has been idle for 250 ms or more, a thread launches a one-block spin kernel (0.4 ms, clock registers only, no memory access) again and again until the first model step, at most 1 s after the last trigger | `INK4060_ADMIT_WARMUP` (on) | `0`: no warm-up | `/metrics` `ink4060_admit_warmup_starts_total`, `ink4060_admit_warmup_kernels_total`; `/api/status` `admit_warmup`, `admit_warmup_starts` |
+| TCP keepalive on client connections (first probe after 60 s without traffic, then each 15 s, 10 probes: a dead path is seen after 150..210 s, a drop of up to 150 s is survived) and one `[CONN]` line on stdout for each request whose connection died before the request ended | none | - | `/metrics` `ink4060_stream_client_disconnects_total` (all causes: closed by the client, failed send, send timeout, full outbox); `/api/status` `stream_client_disconnects` |
+
+The warm-up changes no output bit: its kernel reads the GPU timer and the cycle counter only. It is not in the
+launch counter list and the master switch does not turn it off.
+
+## Memory report of the server (no switch)
+
+At start the server prints two `[VRAM-CFG]` lines, and `/api/status` has the same values:
+
+| Field of `/api/status` | Meaning |
+|---|---|
+| `vram_config.physical_free_at_sizing_mib`, `physical_total_mib` | Adapter-wide free and total VRAM (NVML, the value of nvidia-smi) after the weight load, before the pool. `-1`: not readable |
+| `vram_config.budget_free_at_sizing_mib` | `cudaMemGetInfo` free at the same time. Under WDDM this is the OS budget of the process minus its own usage; the pool is sized from this value |
+| `vram_config.pool_tokens`, `pool_kv_mib` | KV pool as sized |
+| `vram_config.scratch_mib` | ModelRunner scratch as allocated |
+| `vram_config.moe_pf_batch`, `moe_pf_batch_scratch_mib` | `INK4060_MOE_PF_BATCH` in force for the sizing, and the scratch that it adds |
+| `vram_config.headroom_mib`, `headroom_flag_mib`, `reserved_mib` | Headroom in force (the flag default 512 means 215), `--vram-headroom-mib` as given, and the full reserve (local slots + scratch estimate + DSpark estimate + headroom) |
+| `vram_physical_free_mib`, `vram_physical_used_mib`, `vram_physical_total_mib` | Adapter-wide values of this moment (NVML) |
+| `gpu_process_dedicated_mib`, `gpu_process_dedicated_budget_mib`, `gpu_process_shared_mib` | Memory of the server process on the adapter (DXGI): VRAM, its OS budget, and shared system memory (pinned host buffers by design; a higher value can be VRAM that WDDM demoted) |
+| `gpu_load_samples`, `gpu_load_clock_mem_mhz`, `gpu_load_clock_sm_mhz`, `gpu_load_power_w` | Clocks and power read right after the last request with generated tokens, kept only when the SM clock was 2000 MHz or more (work state). `scripts/fused_watch.py` uses them: the clocks of an idle GPU do not show whether the memory clock offset is active |
+
+`/metrics` has `ink4060_vram_physical_free_mib`, `ink4060_gpu_process_dedicated_mib`, `ink4060_gpu_process_shared_mib`,
+`ink4060_gpu_load_samples_total`, `ink4060_gpu_load_clock_sm_mhz`, `ink4060_gpu_load_clock_mem_mhz`.
+
+The production candidate configuration (MoE pair prefill with a lower headroom) is in `docs/PROD_CANDIDATE_CONFIG.md`.
+
+## Older switches (not changed by the integrations)
+
+These are tuning, diagnostic and fallback switches of the code before the node work. The master switch does not
+change them, and they have no launch counter of their own.
+
+| Switch (default) | Effect |
+|---|---|
+| `INK4060_MULTI_FUSE=<mask>` (31; production sets 31) | Fused launches of a multi-stream round: 1 K/V ShortConv, 2 rel table, 4 local attention, 8 attention-out ShortConv, 16 MLP ShortConv; `0`: no fused launch |
+| `INK4060_MULTI_VERIFY_GRAPH` (1) | `0` / `2`: multi-stream verify runs eagerly (see `multi_verify_graph_mode` in `src/engine/model_runner.cpp`) |
+| `INK4060_SINGLE_GRAPH` (on) | `0`: single-stream decode and verify run eagerly |
+| `INK4060_DRAFT_BATCH` (on), `INK4060_DRAFT_MULTI_GRAPH` (on) | `0`: per-stream drafter layers / eager multi-stream draft |
+| `INK4060_MULTI_NS` (3) | Drafts for each stream in a fused round (1..3) |
+| `INK4060_ADAPT_ROWS` (off), `INK4060_NGRAM` (off) | `1`: per-stream draft lengths 1..3 / prompt-lookup drafts |
+| `INK4060_MOE16` (m16), `INK4060_MOE_M16_MIN_ROWS` (16) | MoE kernel family of multi-row verify (`verify`, `prefill`) and the smallest row count for the m16 kernels |
+| `INK4060_MOE_M16_LUT` (on), `INK4060_MOE_M16_GY` (0), `INK4060_MOE_M16_UF`, `INK4060_MOE_M16_NT` | Tuning of the m16 MoE kernels (table decode, grid rows, load-ahead groups, threads) |
+| `INK4060_LOCAL_RPB` (4) | Rows for each block of the fast local attention |
+| `INK4060_DISABLE_SM120_FP4` (off) | `1`: no native FP4 path on compute capability 12.0 |
+| `INK4060_ROUND_PROFILE`, `INK4060_MULTI_PROF`, `INK4060_SCHED_TRACE`, `INK4060_HASH_SITES`, `INK4060_HASH_TRACE`, `INK4060_POISON`, `INK4060_GRAPH_AUDIT`, `INK4060_GRAPH_DOT`, `INK4060_MULTI_REPEAT` (all off) | Diagnostics (profiles, traces, hashes, graph dumps) |
+| `INK4060_NO_OPEN` (off) | `1`: the server does not open the browser |

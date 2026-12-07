@@ -4,6 +4,7 @@
 #include "cache/prefix_cache.hpp"
 #include "core/config.hpp"
 #include "engine/dspark.hpp"
+#include "engine/gpu_warmup.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/vision.hpp"
 #include "server/prefill_pairing.hpp"
@@ -11,6 +12,7 @@
 #include "server/protocol_utils.hpp"
 #include "server/request_log.hpp"
 #include "server/stream_outbox.hpp"
+#include "server/stream_socket.hpp"
 #include "tokenizer/bpe_tokenizer.hpp"
 
 #include <atomic>
@@ -29,6 +31,34 @@
 
 namespace ink4060 {
 
+// What the pool sizing saw and chose at start (printed as "[VRAM-CFG]" and shown in /api/status "vram_config").
+// A value of -1 means "not readable on this system".
+struct VramConfigReport {
+    double physical_free_at_sizing_mib = -1.0;   // adapter-wide (NVML), after the weight load, before the pool
+    double physical_total_mib = -1.0;
+    double budget_free_at_sizing_mib = 0.0;      // cudaMemGetInfo of this process (WDDM: OS budget - own usage)
+    double reserved_mib = 0.0;                   // local slots + scratch estimate + DSpark estimate + headroom
+    size_t headroom_flag_mib = 0;                // --vram-headroom-mib as given (512 = default)
+    size_t headroom_mib = 0;                     // headroom in force (the default 512 means 215)
+    bool moe_pf_batch = false;                   // INK4060_MOE_PF_BATCH in force for the sizing
+    double moe_pf_batch_scratch_mib = 0.0;       // scratch that the pair prefill adds (0 when off)
+    int pool_tokens = 0;
+    double pool_kv_mib = 0.0;
+    double scratch_mib = 0.0;                    // ModelRunner scratch as allocated
+};
+
+// Memory of the GPU as the system sees it now. has_physical: NVML (all processes of the adapter). has_process:
+// DXGI QueryVideoMemoryInfo of this process on the NVIDIA adapter (dedicated = VRAM, shared = system memory that
+// the GPU can address: pinned host buffers by design, and VRAM that WDDM demoted).
+struct GpuMemoryView {
+    bool has_physical = false;
+    double physical_total_mib = -1.0, physical_used_mib = -1.0, physical_free_mib = -1.0;
+    bool has_process = false;
+    double process_dedicated_mib = -1.0, process_dedicated_budget_mib = -1.0;
+    double process_shared_mib = -1.0, process_shared_budget_mib = -1.0;
+};
+GpuMemoryView query_gpu_memory_view();
+
 struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 18088;
@@ -45,6 +75,7 @@ struct ServerConfig {
     std::string config_path;           // <app_dir>/ink4060.config.json
     std::string kv_quant_label = "k4v4";
     std::string gpu_name;
+    VramConfigReport vram{};           // filled by the server tool at start; read-only after that
 };
 
 struct RequestTimings {
@@ -155,6 +186,10 @@ struct ServerMetricsSnapshot {
     PrefixCacheStats prefix_stats{};
     double vram_used_mib = 0.0;
     double vram_total_mib = 0.0;
+    GpuMemoryView gpu_mem{};
+    uint64_t admit_warmup_starts = 0;
+    uint64_t admit_warmup_kernels = 0;
+    bool admit_warmup_enabled = false;
     int gpu_util_pct = 0;
     int mem_util_pct = 0;
     int gpu_temp_c = 0;
@@ -162,6 +197,13 @@ struct ServerMetricsSnapshot {
     double gpu_power_limit_w = 0.0;
     int gpu_clock_sm_mhz = 0;
     int gpu_clock_mem_mhz = 0;
+    // Last reading taken right after a request with generated tokens, while the GPU was still in its work state
+    // (SM clock >= kGpuLoadMinSmMhz). An idle GPU shows its idle clocks, so the plain values above cannot tell
+    // whether the memory clock offset is active.
+    uint64_t gpu_load_samples = 0;
+    int gpu_load_clock_sm_mhz = 0;
+    int gpu_load_clock_mem_mhz = 0;
+    double gpu_load_power_w = 0.0;
 };
 
 // Continuous dynamic total-context-pool scheduler (ZERO fixed --parallel cap!).
@@ -223,6 +265,14 @@ public:
     ServerMetricsSnapshot metrics() const;
     void set_max_active_requests(int n);
     int max_active_requests() const { return max_active_requests_.load(); }
+    // GPU clock warm-up for a generation request that has just come in (INK4060_ADMIT_WARMUP). Never waits; does
+    // nothing while model work runs or when the GPU worked a moment ago.
+    void admit_warmup_kick() { admit_warmup_.kick(); }
+    // Reads the GPU clocks and power on the calling thread and keeps them as the "under load" reading when the
+    // SM clock shows the work state. Call it right after a request that generated tokens (not on the scheduler thread).
+    static constexpr int kGpuLoadMinSmMhz = 2000;
+    static bool gpu_load_reading_ok(int clock_sm_mhz) { return clock_sm_mhz >= kGpuLoadMinSmMhz; }
+    void sample_gpu_under_load();
 
 private:
     struct ActiveJob {
@@ -323,6 +373,7 @@ private:
     std::atomic<int> max_active_requests_{0};
     std::atomic<uint64_t> next_req_id_{1};
     std::thread worker_;
+    GpuWarmup admit_warmup_;
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
@@ -343,6 +394,10 @@ private:
     double last_decode_tps_ = 0.0;
     double last_stream_decode_tps_ = 0.0;
     int last_decode_ways_ = 1;
+    uint64_t gpu_load_samples_ = 0;      // under metrics_mu_, as the values above
+    int gpu_load_clock_sm_mhz_ = 0;
+    int gpu_load_clock_mem_mhz_ = 0;
+    double gpu_load_power_w_ = 0.0;
     DSparkStats dspark_stats_{};
     SchedProfileStats sched_{};        // guarded by metrics_mu_
 
@@ -438,6 +493,9 @@ private:
     std::condition_variable clients_cv_;
     int active_clients_ = 0;
     std::atomic<uint64_t> slow_client_cancels_{0};  // streams cancelled: send timeout or full outbox
+    std::atomic<uint64_t> client_disconnects_{0};   // requests whose connection died before the request ended
+    // Counts and logs ("[CONN] ...", also with --log-dir off) a request whose connection died while it ran.
+    void note_stream_end(uint64_t req_id, StreamEnd how, bool is_stream, double seconds);
 };
 
 // Auto-size total dynamic context pool from usable CUDA VRAM (+ optional Tier-1 mapped Host RAM) when explicit_tokens == 0.
@@ -445,11 +503,32 @@ struct AutoContextBudget {
     size_t free_vram_before_pool_bytes = 0;
     size_t total_vram_bytes = 0;
     size_t reserved_headroom_bytes = 0;
+    size_t headroom_mib_in_force = 0;        // WDDM headroom part of the reserve (512 means 215)
+    size_t moe_pf_batch_extra_bytes = 0;     // pair prefill scratch part of the reserve (0 when the switch is off)
     size_t target_kv_vram_bytes = 0;
     size_t host_kv_bytes = 0;
     size_t dspark_kv_vram_bytes = 0;
     int max_total_context_tokens = 0;
 };
+
+// The sizing rule for a given free / total VRAM reading and a given state of the MoE pair prefill switch (no CUDA
+// call, no environment read).
+AutoContextBudget compute_auto_context_budget_for(
+    size_t free_b,
+    size_t total_b,
+    bool moe_pf_batch,
+    const InklingConfig& cfg,
+    bool enable_dspark,
+    int resident_local_slots,
+    int max_prefill_chunk,
+    int explicit_max_total_tokens = 0,
+    size_t explicit_kv_mib = 0,
+    size_t wddm_headroom_mib = 512,
+    bool use_k4v4 = false,
+    size_t host_kv_mib = 0,
+    bool global_k3v3 = false,
+    int dspark_kv_window = 0,
+    int dspark_window_seqs = 1);
 
 AutoContextBudget compute_auto_context_budget(
     const InklingConfig& cfg,

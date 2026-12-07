@@ -9,6 +9,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 using SockType = SOCKET;
 static bool sock_would_block() {
     int e = WSAGetLastError();
@@ -58,6 +59,44 @@ void configure_client_socket(intptr_t sock, int recv_timeout_ms, int send_timeou
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     set_sock_timeout_ms(s, SO_RCVTIMEO, recv_timeout_ms);
     set_sock_timeout_ms(s, SO_SNDTIMEO, send_timeout_ms);
+    (void)set_client_keepalive(sock, kClientKeepaliveIdleMs, kClientKeepaliveIntervalMs, kClientKeepaliveProbes);
+}
+
+bool set_client_keepalive(intptr_t sock, int idle_ms, int interval_ms, int probes) {
+    const SockType s = static_cast<SockType>(sock);
+#if defined(_WIN32)
+    // SIO_KEEPALIVE_VALS turns keepalive on and sets both times; the probe count is fixed at 10 by the system.
+    (void)probes;
+    tcp_keepalive ka{};
+    ka.onoff = 1;
+    ka.keepalivetime = static_cast<ULONG>(idle_ms);
+    ka.keepaliveinterval = static_cast<ULONG>(interval_ms);
+    DWORD got = 0;
+    return WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &got, nullptr, nullptr) == 0;
+#else
+    int on = 1;
+    bool ok = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) == 0;
+    int idle_s = std::max(1, idle_ms / 1000), intvl_s = std::max(1, interval_ms / 1000);
+#if defined(TCP_KEEPIDLE)
+    ok = (setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle_s, sizeof(idle_s)) == 0) && ok;
+#elif defined(TCP_KEEPALIVE)
+    ok = (setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &idle_s, sizeof(idle_s)) == 0) && ok;
+#endif
+    ok = (setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl_s, sizeof(intvl_s)) == 0) && ok;
+    ok = (setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) == 0) && ok;
+    return ok;
+#endif
+}
+
+const char* stream_end_name(StreamEnd e) {
+    switch (e) {
+        case StreamEnd::Completed: return "completed";
+        case StreamEnd::ClientClosed: return "client_closed";
+        case StreamEnd::SendFailed: return "send_failed";
+        case StreamEnd::SendTimedOut: return "send_timeout";
+        case StreamEnd::OutboxFull: return "outbox_full";
+    }
+    return "unknown";
 }
 
 SendStatus send_all_status(intptr_t sock, const char* data, size_t len) {
@@ -102,8 +141,9 @@ bool is_client_socket_disconnected(intptr_t sock) {
 }
 
 bool pump_stream(intptr_t sock, StreamOutbox& out, std::atomic<bool>& disconnected,
-                 std::atomic<bool>& cancel_request) {
+                 std::atomic<bool>& cancel_request, StreamEnd* end) {
     bool send_timed_out = false;
+    StreamEnd how = StreamEnd::Completed;
     auto drop = [&]() {
         disconnected.store(true);
         cancel_request.store(true);
@@ -114,11 +154,21 @@ bool pump_stream(intptr_t sock, StreamOutbox& out, std::atomic<bool>& disconnect
             const SendStatus st = send_all_status(sock, data, len);
             if (st == SendStatus::Ok) return true;
             send_timed_out = (st == SendStatus::TimedOut);
+            how = send_timed_out ? StreamEnd::SendTimedOut : StreamEnd::SendFailed;
             return drop();
         },
-        [&]() { return is_client_socket_disconnected(sock) ? drop() : true; },
+        [&]() {
+            if (!is_client_socket_disconnected(sock)) return true;
+            how = StreamEnd::ClientClosed;
+            return drop();
+        },
         std::chrono::milliseconds(50));
-    if (out.overflowed()) disconnected.store(true);
+    if (out.overflowed()) {
+        // The full outbox is the cause, also when a waiting send() timed out after it.
+        disconnected.store(true);
+        how = StreamEnd::OutboxFull;
+    }
+    if (end) *end = how;
     return out.overflowed() || send_timed_out;
 }
 

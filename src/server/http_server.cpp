@@ -24,6 +24,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <dxgi1_4.h>
 using SockType = SOCKET;
 constexpr SockType kInvalidSock = INVALID_SOCKET;
 static void close_sock(SockType s) {
@@ -336,6 +337,73 @@ void query_gpu_telemetry(ServerMetricsSnapshot& snap) {
 #endif
 }
 
+#if defined(_WIN32)
+// Adapter-wide memory from NVML (the value that nvidia-smi shows). false when NVML is not there.
+bool query_nvml_memory(double& total_mib, double& used_mib, double& free_mib) {
+    struct NvmlMemory { unsigned long long total, free, used; };
+    using fn_init_t = int (*)();
+    using fn_get_handle_t = int (*)(unsigned int, void**);
+    using fn_get_mem_t = int (*)(void*, NvmlMemory*);
+    struct Lib { void* dev = nullptr; fn_get_mem_t get_mem = nullptr; };
+    static const Lib lib = []() {
+        Lib l{};
+        HMODULE h = LoadLibraryA("nvml.dll");
+        if (!h) h = LoadLibraryA("C:\\Windows\\System32\\nvml.dll");
+        if (!h) return l;
+        auto init_fn = reinterpret_cast<fn_init_t>(GetProcAddress(h, "nvmlInit_v2"));
+        if (!init_fn) init_fn = reinterpret_cast<fn_init_t>(GetProcAddress(h, "nvmlInit"));
+        auto h_fn = reinterpret_cast<fn_get_handle_t>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2"));
+        if (!h_fn) h_fn = reinterpret_cast<fn_get_handle_t>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex"));
+        if (init_fn && h_fn && init_fn() == 0 && h_fn(0, &l.dev) == 0) {
+            l.get_mem = reinterpret_cast<fn_get_mem_t>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
+        }
+        return l;
+    }();
+    NvmlMemory m{};
+    if (!lib.dev || !lib.get_mem || lib.get_mem(lib.dev, &m) != 0) return false;
+    constexpr double MiB = 1024.0 * 1024.0;
+    total_mib = m.total / MiB;
+    used_mib = m.used / MiB;
+    free_mib = m.free / MiB;
+    return true;
+}
+
+// Memory of this process on the NVIDIA adapter from DXGI: local = dedicated (VRAM), non-local = shared.
+bool query_dxgi_process_memory(GpuMemoryView& v) {
+    static std::mutex mu;
+    static IDXGIAdapter3* adapter = nullptr;
+    static bool tried = false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!tried) {
+        tried = true;
+        IDXGIFactory1* f = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f))) && f) {
+            IDXGIAdapter1* a = nullptr;
+            for (UINT i = 0; !adapter && f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
+                DXGI_ADAPTER_DESC1 d{};
+                if (SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x10DE) {
+                    a->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter));
+                }
+                a->Release();
+            }
+            f->Release();
+        }
+    }
+    if (!adapter) return false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO loc{}, non{};
+    if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &loc)) ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non))) {
+        return false;
+    }
+    constexpr double MiB = 1024.0 * 1024.0;
+    v.process_dedicated_mib = loc.CurrentUsage / MiB;
+    v.process_dedicated_budget_mib = loc.Budget / MiB;
+    v.process_shared_mib = non.CurrentUsage / MiB;
+    v.process_shared_budget_mib = non.Budget / MiB;
+    return true;
+}
+#endif
+
 // Decode a data:image/...;base64,... URI into raw bytes + media_type + RgbImage
 bool decode_data_uri_image(const std::string& url_str,
                            RgbImage& out_rgb,
@@ -455,6 +523,32 @@ SockType create_bound_listener(const std::string& host, int port, std::string* e
 
 }  // namespace
 
+GpuMemoryView query_gpu_memory_view() {
+    GpuMemoryView v{};
+#if defined(_WIN32)
+    v.has_physical = query_nvml_memory(v.physical_total_mib, v.physical_used_mib, v.physical_free_mib);
+    v.has_process = query_dxgi_process_memory(v);
+#endif
+    return v;
+}
+
+// JSON object of the start-time sizing report and of the memory view of this moment (/api/status).
+static std::string vram_config_json(const VramConfigReport& r) {
+    std::ostringstream o;
+    o << "{\"physical_free_at_sizing_mib\":" << r.physical_free_at_sizing_mib
+      << ",\"physical_total_mib\":" << r.physical_total_mib
+      << ",\"budget_free_at_sizing_mib\":" << r.budget_free_at_sizing_mib
+      << ",\"reserved_mib\":" << r.reserved_mib
+      << ",\"headroom_flag_mib\":" << r.headroom_flag_mib
+      << ",\"headroom_mib\":" << r.headroom_mib
+      << ",\"moe_pf_batch\":" << (r.moe_pf_batch ? "true" : "false")
+      << ",\"moe_pf_batch_scratch_mib\":" << r.moe_pf_batch_scratch_mib
+      << ",\"pool_tokens\":" << r.pool_tokens
+      << ",\"pool_kv_mib\":" << r.pool_kv_mib
+      << ",\"scratch_mib\":" << r.scratch_mib << "}";
+    return o.str();
+}
+
 // =============================================================================
 // Auto-VRAM Total Context Pool Sizing
 // =============================================================================
@@ -471,12 +565,34 @@ AutoContextBudget compute_auto_context_budget(
     bool global_k3v3,
     int dspark_kv_window,
     int dspark_window_seqs) {
-    AutoContextBudget res{};
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         free_b = 2048ULL * 1024ULL * 1024ULL;
         total_b = 16384ULL * 1024ULL * 1024ULL;
     }
+    return compute_auto_context_budget_for(free_b, total_b, ModelRunner::moe_prefill_batch_env(), cfg, enable_dspark,
+                                           resident_local_slots, max_prefill_chunk, explicit_max_total_tokens,
+                                           explicit_kv_mib, wddm_headroom_mib, use_k4v4, host_kv_mib, global_k3v3,
+                                           dspark_kv_window, dspark_window_seqs);
+}
+
+AutoContextBudget compute_auto_context_budget_for(
+    size_t free_b,
+    size_t total_b,
+    bool moe_pf_batch,
+    const InklingConfig& cfg,
+    bool enable_dspark,
+    int resident_local_slots,
+    int max_prefill_chunk,
+    int explicit_max_total_tokens,
+    size_t explicit_kv_mib,
+    size_t wddm_headroom_mib,
+    bool use_k4v4,
+    size_t host_kv_mib,
+    bool global_k3v3,
+    int dspark_kv_window,
+    int dspark_window_seqs) {
+    AutoContextBudget res{};
     res.free_vram_before_pool_bytes = free_b;
     res.total_vram_bytes = total_b;
 
@@ -484,13 +600,14 @@ AutoContextBudget compute_auto_context_budget(
     const size_t per_local_slot = layout.local_ring_full_bytes() + 2ULL * layout.conv_state_bytes;
     const size_t local_slots_bytes = static_cast<size_t>(std::max(1, resident_local_slots)) * per_local_slot;
 
+    // INK4060_MOE_PF_BATCH=1: the pair prefill scratch of the runner comes out of the KV pool.
+    const size_t moe_pf_batch_extra =
+        moe_pf_batch ? ModelRunner::moe_prefill_batch_extra_bytes(cfg, max_prefill_chunk, enable_dspark) : 0ULL;
     const size_t runner_scratch_est =
         16ULL * 1024ULL * 1024ULL +
         static_cast<size_t>(std::max(1, max_prefill_chunk)) * 124ULL * 1024ULL +
         (enable_dspark ? (18ULL * 1024ULL * 1024ULL + static_cast<size_t>(std::max(1, max_prefill_chunk)) * 18ULL * 1024ULL) : 0ULL) +
-        // INK4060_MOE_PF_BATCH=1: the pair prefill scratch of the runner comes out of the KV pool.
-        (ModelRunner::moe_prefill_batch_env()
-             ? ModelRunner::moe_prefill_batch_extra_bytes(cfg, max_prefill_chunk, enable_dspark) : 0ULL);
+        moe_pf_batch_extra;
 
     // Note: drafter->init() releases ~18.6 MiB of init-only drafter weights right after folding Markov LM head,
     // and DSpark scratch uses a disjoint ingest/draft union (~15 MiB total), so net permanent DSpark fixed overhead
@@ -503,6 +620,8 @@ AutoContextBudget compute_auto_context_budget(
     const size_t wddm_headroom = eff_headroom_mib * 1024ULL * 1024ULL;
 
     res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom;
+    res.headroom_mib_in_force = eff_headroom_mib;
+    res.moe_pf_batch_extra_bytes = moe_pf_batch_extra;
 
     const size_t target_blk_bytes = layout.global_block_bytes();
     const size_t dspark_one_blk_bytes = static_cast<size_t>(kDsparkBlockTokens) *
@@ -647,6 +766,16 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         std::printf("[SCHED] INK4060_FUSE_EVICT=0: fused rounds do not free prefix-cache blocks\n");
     }
     moe_pf_batch_ = ModelRunner::moe_prefill_batch_env() && runner_.moe_prefill_batch_ready();
+    {
+        GpuWarmup::Options wo{};
+        wo.enabled = GpuWarmup::env_enabled();
+        std::string werr;
+        if (!wo.enabled) {
+            std::printf("[SCHED] INK4060_ADMIT_WARMUP=0: no GPU clock warm-up at admission\n");
+        } else if (!admit_warmup_.start(wo, &werr)) {
+            std::printf("[SCHED] GPU clock warm-up at admission is off: %s\n", werr.c_str());
+        }
+    }
     if (const char* e = std::getenv("INK4060_RESTORE_ASYNC"); e && std::string(e) == "0") {
         restore_async_ = false;
         std::printf("[SCHED] INK4060_RESTORE_ASYNC=0: cache hits with SSD data use the synchronous acquire\n");
@@ -687,6 +816,7 @@ void ContinuousScheduler::stop() {
     if (!running_.exchange(false)) return;
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    admit_warmup_.stop();
 }
 
 void ContinuousScheduler::set_max_active_requests(int n) {
@@ -734,14 +864,33 @@ ServerMetricsSnapshot ContinuousScheduler::metrics() const {
         snap.last_decode_ways = last_decode_ways_;
         snap.dspark_stats = dspark_stats_;
         snap.sched = sched_;
+        snap.gpu_load_samples = gpu_load_samples_;
+        snap.gpu_load_clock_sm_mhz = gpu_load_clock_sm_mhz_;
+        snap.gpu_load_clock_mem_mhz = gpu_load_clock_mem_mhz_;
+        snap.gpu_load_power_w = gpu_load_power_w_;
     }
     snap.sched.graph_captures = DecodeCudaGraph::total_captures();
     snap.sched.graph_capture_ms = DecodeCudaGraph::total_capture_ms();
     snap.kv_stats = pool_.stats();
     snap.prefix_stats = pcache_.stats();
     query_gpu_vram_mib(snap.vram_used_mib, snap.vram_total_mib);
+    snap.gpu_mem = query_gpu_memory_view();
+    snap.admit_warmup_enabled = admit_warmup_.enabled();
+    snap.admit_warmup_starts = admit_warmup_.starts();
+    snap.admit_warmup_kernels = admit_warmup_.kernels();
     query_gpu_telemetry(snap);
     return snap;
+}
+
+void ContinuousScheduler::sample_gpu_under_load() {
+    ServerMetricsSnapshot t{};
+    query_gpu_telemetry(t);
+    if (!gpu_load_reading_ok(t.gpu_clock_sm_mhz) || t.gpu_clock_mem_mhz <= 0) return;   // no reading of the work state
+    std::lock_guard<std::mutex> mlk(metrics_mu_);
+    ++gpu_load_samples_;
+    gpu_load_clock_sm_mhz_ = t.gpu_clock_sm_mhz;
+    gpu_load_clock_mem_mhz_ = t.gpu_clock_mem_mhz;
+    gpu_load_power_w_ = t.gpu_power_w;
 }
 
 size_t ContinuousScheduler::reserved_blocks_for_job(const ActiveJob& j) const {
@@ -1841,6 +1990,15 @@ void ContinuousScheduler::worker_loop() {
 
         try_admit(active, paused);
 
+        // GPU clock warm-up: model work of this iteration starts now (the warm-up launches nothing more), or the
+        // scheduler is idle. While only a cache restore runs, keep the clock up for the first chunk after it.
+        if (!active.empty()) {
+            admit_warmup_.work_begin();
+        } else {
+            admit_warmup_.work_end();
+            if (restoring_job_) admit_warmup_.kick();
+        }
+
         {
             size_t tot_toks = 0;
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
@@ -2538,6 +2696,16 @@ void HttpServer::handle_api_status(intptr_t sock, bool keep_alive) {
         << ",\"sched\":" << sched_profile_json(m.sched)
         << ",\"vram_used_mib\":" << m.vram_used_mib
         << ",\"vram_total_mib\":" << m.vram_total_mib
+        << ",\"vram_physical_free_mib\":" << m.gpu_mem.physical_free_mib
+        << ",\"vram_physical_used_mib\":" << m.gpu_mem.physical_used_mib
+        << ",\"vram_physical_total_mib\":" << m.gpu_mem.physical_total_mib
+        << ",\"gpu_process_dedicated_mib\":" << m.gpu_mem.process_dedicated_mib
+        << ",\"gpu_process_dedicated_budget_mib\":" << m.gpu_mem.process_dedicated_budget_mib
+        << ",\"gpu_process_shared_mib\":" << m.gpu_mem.process_shared_mib
+        << ",\"vram_config\":" << vram_config_json(sc.vram)
+        << ",\"admit_warmup\":" << (m.admit_warmup_enabled ? "true" : "false")
+        << ",\"admit_warmup_starts\":" << m.admit_warmup_starts
+        << ",\"stream_client_disconnects\":" << client_disconnects_.load()
         << ",\"gpu_util_pct\":" << m.gpu_util_pct
         << ",\"mem_util_pct\":" << m.mem_util_pct
         << ",\"gpu_temp_c\":" << m.gpu_temp_c
@@ -2545,6 +2713,10 @@ void HttpServer::handle_api_status(intptr_t sock, bool keep_alive) {
         << ",\"gpu_power_limit_w\":" << m.gpu_power_limit_w
         << ",\"gpu_clock_sm_mhz\":" << m.gpu_clock_sm_mhz
         << ",\"gpu_clock_mem_mhz\":" << m.gpu_clock_mem_mhz
+        << ",\"gpu_load_samples\":" << m.gpu_load_samples
+        << ",\"gpu_load_clock_sm_mhz\":" << m.gpu_load_clock_sm_mhz
+        << ",\"gpu_load_clock_mem_mhz\":" << m.gpu_load_clock_mem_mhz
+        << ",\"gpu_load_power_w\":" << m.gpu_load_power_w
         << ",\"kv_vram_used_blocks\":" << m.kv_stats.used_vram_blocks
         << ",\"kv_vram_total_blocks\":" << m.kv_stats.total_vram_blocks
         << ",\"ram_blocks_parked\":" << m.prefix_stats.ram_blocks_parked
@@ -2788,6 +2960,9 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_max_active_requests " << scheduler_.max_active_requests() << "\n"
         << "ink4060_queued_requests " << m.queued_requests << "\n"
         << "ink4060_stream_slow_client_cancels_total " << slow_client_cancels_.load() << "\n"
+        << "ink4060_stream_client_disconnects_total " << client_disconnects_.load() << "\n"
+        << "ink4060_admit_warmup_starts_total " << m.admit_warmup_starts << "\n"
+        << "ink4060_admit_warmup_kernels_total " << m.admit_warmup_kernels << "\n"
         << "ink4060_context_pool_active_tokens " << m.active_context_tokens << "\n"
         << "ink4060_context_pool_max_tokens " << m.max_context_tokens << "\n"
         << "ink4060_kv_vram_blocks_used " << m.kv_stats.used_vram_blocks << "\n"
@@ -2847,22 +3022,38 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_last_decode_ways " << m.last_decode_ways << "\n"
         << "ink4060_vram_used_mib " << m.vram_used_mib << "\n"
         << "ink4060_vram_total_mib " << m.vram_total_mib << "\n"
+        << "ink4060_vram_physical_free_mib " << m.gpu_mem.physical_free_mib << "\n"
+        << "ink4060_gpu_process_dedicated_mib " << m.gpu_mem.process_dedicated_mib << "\n"
+        << "ink4060_gpu_process_shared_mib " << m.gpu_mem.process_shared_mib << "\n"
         << "ink4060_gpu_utilization_percent " << m.gpu_util_pct << "\n"
         << "ink4060_gpu_memory_utilization_percent " << m.mem_util_pct << "\n"
         << "ink4060_gpu_temperature_celsius " << m.gpu_temp_c << "\n"
         << "ink4060_gpu_power_watts " << m.gpu_power_w << "\n"
         << "ink4060_gpu_power_limit_watts " << m.gpu_power_limit_w << "\n"
         << "ink4060_gpu_clock_sm_mhz " << m.gpu_clock_sm_mhz << "\n"
-        << "ink4060_gpu_clock_mem_mhz " << m.gpu_clock_mem_mhz << "\n";
+        << "ink4060_gpu_clock_mem_mhz " << m.gpu_clock_mem_mhz << "\n"
+        << "ink4060_gpu_load_samples_total " << m.gpu_load_samples << "\n"
+        << "ink4060_gpu_load_clock_sm_mhz " << m.gpu_load_clock_sm_mhz << "\n"
+        << "ink4060_gpu_load_clock_mem_mhz " << m.gpu_load_clock_mem_mhz << "\n";
     send_http_text(static_cast<SockType>(sock), 200, "OK", oss.str(), keep_alive);
 }
 
 // =============================================================================
 // OpenAI POST /v1/chat/completions & POST /v1/completions
 // =============================================================================
+void HttpServer::note_stream_end(uint64_t req_id, StreamEnd how, bool is_stream, double seconds) {
+    if (how == StreamEnd::Completed) return;
+    const uint64_t n = client_disconnects_.fetch_add(1) + 1;
+    std::printf("[CONN] request %llu lost its client after %.1f s: %s (%s response, %llu since start)\n",
+                static_cast<unsigned long long>(req_id), seconds, stream_end_name(how),
+                is_stream ? "stream" : "one-part", static_cast<unsigned long long>(n));
+    std::fflush(stdout);
+}
+
 bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hreq, bool is_chat) {
     SockType s = static_cast<SockType>(sock);
     const bool keep_alive = hreq.keep_alive;
+    scheduler_.admit_warmup_kick();   // the GPU clock ramps while this thread parses and tokenises
     JsonParser parser{hreq.body, 0};
     JsonVal root;
     if (!parser.parse_val(root) || root.type != JsonVal::J_OBJ) {
@@ -3339,11 +3530,16 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
         }
     };
 
+    const auto pump_t0 = std::chrono::steady_clock::now();
     scheduler_.enqueue(req);
 
     // Send the stream bytes and poll the client socket every 50ms (immediate GPU cancellation on disconnect),
     // until the request is done.
-    if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled)) slow_client_cancels_.fetch_add(1);
+    StreamEnd stream_end = StreamEnd::Completed;
+    if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled, &stream_end)) slow_client_cancels_.fetch_add(1);
+    note_stream_end(req->id, stream_end, is_stream,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - pump_t0).count());
+    if (sync->final_timings.completion_tokens > 0) scheduler_.sample_gpu_under_load();
 
     int final_http_status = 200;
     bool conn_ok = !sync->disconnected.load();
@@ -3461,6 +3657,8 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
                                   "\",\"message\":\"" + json_escape(msg) + "\"}}",
                               keep_alive);
     };
+
+    if (!count_tokens_only) scheduler_.admit_warmup_kick();   // as in handle_chat_or_completion
 
     JsonParser parser{hreq.body, 0};
     JsonVal root;
@@ -4055,9 +4253,14 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
         };
     }
 
+    const auto pump_t0 = std::chrono::steady_clock::now();
     scheduler_.enqueue(req);
 
-    if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled)) slow_client_cancels_.fetch_add(1);
+    StreamEnd stream_end = StreamEnd::Completed;
+    if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled, &stream_end)) slow_client_cancels_.fetch_add(1);
+    note_stream_end(req->id, stream_end, is_stream,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - pump_t0).count());
+    if (sync->final_timings.completion_tokens > 0) scheduler_.sample_gpu_under_load();
 
     int final_http_status = 200;
     bool conn_ok = !sync->disconnected.load();

@@ -232,6 +232,70 @@ static int test_auto_context_budget(const std::string& cfg_path) {
     return 0;
 }
 
+// Sizing rule with a fixed free-VRAM value (no CUDA call): the reserve parts that the server reports, and the
+// production candidate of docs/PROD_CANDIDATE_CONFIG.md (MoE pair prefill on, headroom lowered by its scratch).
+static int test_context_budget_rule(const std::string& cfg_path) {
+    InklingConfig cfg{};
+    std::string err;
+    CHECK(test_fixture::load_test_config(cfg_path, cfg, nullptr, &err));
+    constexpr size_t MiB = 1024ULL * 1024ULL;
+    const size_t total_b = 16379ULL * MiB;
+    const size_t extra = ModelRunner::moe_prefill_batch_extra_bytes(cfg, 1024, true);
+    CHECK(extra > 0);
+    // Server flags: k4v4-g3, chunk 1024, DSpark window 8192, 4 resident slots, 5 window sequences.
+    auto size_for = [&](size_t free_b, bool batch, size_t headroom) {
+        return compute_auto_context_budget_for(free_b, total_b, batch, cfg, true, 4, 1024, 0, 0, headroom, true, 0, true, 8192, 5);
+    };
+    int max_gap_tokens = 0;
+    for (size_t free_b = 2600ULL * MiB; free_b <= 2760ULL * MiB; free_b += 7ULL * MiB + 12345ULL) {
+        const AutoContextBudget off = size_for(free_b, false, 512);        // today: default headroom, switch off
+        const AutoContextBudget off215 = size_for(free_b, false, 215);
+        const AutoContextBudget on = size_for(free_b, true, 512);          // switch on, headroom not changed
+        const AutoContextBudget cand = size_for(free_b, true, 152);        // the candidate
+        const AutoContextBudget cand151 = size_for(free_b, true, 151);
+        CHECK(off.headroom_mib_in_force == 215 && off.moe_pf_batch_extra_bytes == 0);
+        CHECK(off215.max_total_context_tokens == off.max_total_context_tokens);   // 512 means 215
+        CHECK(on.moe_pf_batch_extra_bytes == extra && on.headroom_mib_in_force == 215);
+        CHECK(on.reserved_headroom_bytes == off.reserved_headroom_bytes + extra);
+        CHECK(cand.headroom_mib_in_force == 152 && cand.moe_pf_batch_extra_bytes == extra);
+        CHECK(cand.reserved_headroom_bytes + 63ULL * MiB == off.reserved_headroom_bytes + extra);
+        CHECK(off.free_vram_before_pool_bytes == free_b && off.total_vram_bytes == total_b);
+        // The pair scratch costs pool tokens when the headroom stays; with the candidate headroom the pool is that
+        // of today or one block (16 tokens) below it, and with 151 it is not below it.
+        CHECK(on.max_total_context_tokens < off.max_total_context_tokens - 9000);
+        const int gap = off.max_total_context_tokens - cand.max_total_context_tokens;
+        CHECK(gap == 0 || gap == kKvBlockTokens);
+        max_gap_tokens = std::max(max_gap_tokens, gap);
+        CHECK(cand151.max_total_context_tokens >= off.max_total_context_tokens);
+        CHECK(cand151.max_total_context_tokens - off.max_total_context_tokens <= 11 * kKvBlockTokens);
+    }
+    // The under-load clock reading: idle states (P8 210 MHz, P5 up to about 1065 MHz) do not count.
+    CHECK(!ContinuousScheduler::gpu_load_reading_ok(210) && !ContinuousScheduler::gpu_load_reading_ok(1065));
+    CHECK(ContinuousScheduler::gpu_load_reading_ok(2000) && ContinuousScheduler::gpu_load_reading_ok(2805));
+    // Memory view: values are consistent when the system gives them (NVML and DXGI on Windows; nothing elsewhere).
+    const GpuMemoryView mv = query_gpu_memory_view();
+    if (mv.has_physical) {
+        CHECK(mv.physical_total_mib > 1024.0 && mv.physical_free_mib >= 0.0 && mv.physical_free_mib <= mv.physical_total_mib);
+        CHECK(mv.physical_used_mib >= 0.0 && mv.physical_used_mib <= mv.physical_total_mib);
+    } else {
+        CHECK(mv.physical_free_mib == -1.0 && mv.physical_total_mib == -1.0);
+    }
+    if (mv.has_process) {
+        CHECK(mv.process_dedicated_mib >= 0.0 && mv.process_shared_mib >= 0.0 && mv.process_dedicated_budget_mib > 0.0);
+    } else {
+        CHECK(mv.process_dedicated_mib == -1.0 && mv.process_shared_mib == -1.0);
+    }
+    std::printf("       memory view: physical %d (free %.1f of %.1f MiB), process %d (dedicated %.1f, budget %.1f, shared %.1f MiB)\n",
+                mv.has_physical ? 1 : 0, mv.physical_free_mib, mv.physical_total_mib, mv.has_process ? 1 : 0,
+                mv.process_dedicated_mib, mv.process_dedicated_budget_mib, mv.process_shared_mib);
+    const AutoContextBudget ref = size_for(2662ULL * MiB, false, 512);
+    const AutoContextBudget ref_on = size_for(2662ULL * MiB, true, 512);
+    std::printf("[PASS] test_context_budget_rule (pair scratch %zu B = %.4f MiB; at 2662 MiB free: pool %d tokens, %d with the "
+                "switch and the default headroom; candidate headroom 152: largest difference to today %d tokens)\n",
+                extra, extra / (1024.0 * 1024.0), ref.max_total_context_tokens, ref_on.max_total_context_tokens, max_gap_tokens);
+    return 0;
+}
+
 static int test_vision_preprocess_and_multimodal_template(const std::string& cfg_path) {
     InklingConfig cfg{};
     std::string err;
@@ -327,6 +391,7 @@ int main(int argc, char** argv) {
     if (test_json_escape() != 0) return 1;
     if (test_sampling_probs_top_p() != 0) return 1;
     if (test_auto_context_budget(cfg_path) != 0) return 1;
+    if (test_context_budget_rule(cfg_path) != 0) return 1;
     if (test_vision_preprocess_and_multimodal_template(cfg_path) != 0) return 1;
     std::printf("\nALL HTTP/SAMPLING/AUTO-CTX/VISION UNIT TESTS PASSED!\n");
     return 0;
