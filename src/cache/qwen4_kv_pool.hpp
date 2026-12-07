@@ -2,8 +2,10 @@
 
 #include "core/qwen4_config.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -84,15 +86,21 @@ struct Qwen4KvPool {
 };
 
 // =============================================================================
-// Qwen4HybridPrefixCache: Hybrid Prefix Checkpoint Cache (QSA CoW Pages + GDN + PLE)
+// Qwen4HybridPrefixCache: Page-Granularity Hybrid Prefix Trie
 // =============================================================================
-// Caches page-aligned (multiple of 16 tokens) prefixes so subsequent requests sharing
-// the same system prompt / conversation prefix skip prefill in < 1 ms with ZERO KV copy!
+// Organizes cached prefixes as a 16-token page-granularity Prefix Trie:
+//   - QSA KV pages (16 tokens/page) are deduplicated and retained ONCE per trie node
+//     via Copy-on-Write refcounting in Qwen4KvPool (zero redundant page retention!).
+//   - Sparse recurrent checkpoints (30-layer GDN conv/SSM + PLE conv, ~61.5 MiB each)
+//     are attached only at checkpoint nodes (turn boundaries, shared LCPs, and periodic
+//     4K-token strides), bounded cleanly by `max_entries_`.
+//   - `lookup_longest()` walks page-by-page in O(len / 16) time and restores from the
+//     deepest matching checkpoint node, refreshing LRU ticks along the entire matched path.
 struct HybridPrefixEntry {
     uint64_t hash = 0;
     std::vector<int32_t> tokens;        // exact prefix tokens (length is multiple of 16)
     std::vector<int32_t> pages;         // retained physical page IDs in Qwen4KvPool
-    // Snapshot of recurrent states at exact length `tokens.size()` (CPU RAM, ~61.5 MiB/entry):
+    // Snapshot of recurrent states at exact length `tokens.size()` (CPU RAM, ~61.5 MiB/ckpt):
     std::vector<std::vector<bf16_t>> gdn_conv;
     std::vector<std::vector<float>> gdn_ssm;
     int32_t ple_token_history[2] = {0, 0};
@@ -105,33 +113,81 @@ public:
     Qwen4HybridPrefixCache() = default;
     ~Qwen4HybridPrefixCache();
 
-    void init(Qwen4KvPool* pool, int max_entries = 16);
+    void init(Qwen4KvPool* pool, int max_entries = 32);
     void clear();
 
-    // Find the longest cached prefix matching `tokens[0 .. len-1]` (must leave >= 1 token to prefill).
+    // Find the longest cached checkpoint prefix matching `tokens[0 .. len-1]` (leaving >= 1 token to prefill).
     // Returns matched token count (multiple of 16) and fills `out_entry` copy (retaining its pages).
     // Caller owns the retained pages in `out_entry.pages`!
     int lookup_longest(const int32_t* tokens, int len, HybridPrefixEntry& out_entry);
 
-    // Insert a page-aligned prefix checkpoint (retains pages in pool; evicts LRU if full or under page pressure).
+    // Insert a page-aligned prefix checkpoint into the Trie (retains new pages once; evicts LRU if full
+    // or under KV pool page pressure).
     void insert(const HybridPrefixEntry& entry);
 
-    // Evict least-recently-used cached prefix entry, returning true if an entry was evicted.
+    // Evict least-recently-used cached checkpoint / leaf branch, returning true if anything was evicted.
     bool evict_lru_one();
 
-    // Evict LRU cached prefixes until pool_->free_token_capacity() >= target_free_tokens (or cache empty).
+    // Evict LRU cached leaf branches until pool_->free_token_capacity() >= target_free_tokens (or empty).
     void evict_until_free_tokens(int target_free_tokens);
 
+    // Number of active recurrent checkpoints currently stored in the Trie.
     size_t size() const;
 
+    // Number of non-root 16-token KV page nodes currently retained in the Trie.
+    size_t node_count() const;
+
+    // Exact count of tokens in Trie nodes whose physical pages are unpinned (ref_count == 1)
+    // and would actually be freed back to Qwen4KvPool upon eviction.
+    int evictable_token_capacity() const;
+
 private:
-    static uint64_t hash_tokens(const int32_t* tokens, int len);
+    struct PageKey {
+        std::array<int32_t, Qwen4KvPool::kPageTokens> toks{};
+        bool operator==(const PageKey& o) const { return toks == o.toks; }
+    };
+    struct PageKeyHash {
+        size_t operator()(const PageKey& k) const noexcept {
+            uint64_t h = 14695981039346656037ULL;
+            for (int32_t t : k.toks) {
+                h ^= static_cast<uint64_t>(static_cast<uint32_t>(t));
+                h *= 1099511628211ULL;
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
+    struct RecurrentCheckpoint {
+        std::vector<std::vector<bf16_t>> gdn_conv;
+        std::vector<std::vector<float>> gdn_ssm;
+        int32_t ple_token_history[2] = {0, 0};
+        std::vector<bf16_t> ple_conv;
+    };
+
+    struct TrieNode {
+        bool alive = false;
+        int parent = -1;
+        int depth_pages = 0;
+        PageKey key{};
+        int32_t page_id = -1;
+        uint64_t last_used_tick = 0;
+        std::unordered_map<PageKey, int, PageKeyHash> children;
+        std::unique_ptr<RecurrentCheckpoint> ckpt;
+    };
+
+    int alloc_node_locked();
+    void prune_upward_locked(int node_idx);
+    bool evict_lru_checkpoint_locked(int skip_node = -1);
+    bool evict_lru_leaf_branch_locked(int skip_node = -1, bool skip_pinned = false);
 
     Qwen4KvPool* pool_ = nullptr;
-    int max_entries_ = 16;
+    int max_entries_ = 32;
     uint64_t tick_ = 0;
+    size_t ckpt_count_ = 0;
+    size_t live_nodes_ = 0;  // excludes root (node 0)
     mutable std::mutex mu_;
-    std::unordered_map<uint64_t, HybridPrefixEntry> entries_;
+    std::vector<TrieNode> nodes_;
+    std::vector<int> free_node_ids_;
 };
 
 }  // namespace qwen4

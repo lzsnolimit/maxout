@@ -641,14 +641,175 @@ void test_kv_pool_and_prefix_cache(bool test_500k) {
             pool.release_pages(ent.pages);
         }
         p2.evict_until_free_tokens(pool.capacity_tokens());
-        if (p2.size() != 0 || pool.used_page_count() != 0) {
-            std::fprintf(stderr, "[FAIL] prefix_cache evict_until_free_tokens: size=%zu used=%d\n",
-                         p2.size(), pool.used_page_count());
+        if (p2.size() != 0 || p2.node_count() != 0 || pool.used_page_count() != 0) {
+            std::fprintf(stderr, "[FAIL] prefix_cache evict_until_free_tokens: size=%zu nodes=%zu used=%d\n",
+                         p2.size(), p2.node_count(), pool.used_page_count());
             ++g_failures;
             return;
         }
     }
-    std::printf("[PASS] kv_pool_cow_and_prefix_cache: 0 leaks (incl. pressure eviction)\n");
+
+    // Verify Page-Granularity Hybrid Prefix Trie:
+    //   1) Shared ancestor pages are deduplicated (retained ONCE across sibling branches),
+    //   2) Deepest matching checkpoint is returned even when query diverges after checkpoint,
+    //   3) Internal checkpoint LRU eviction drops only recurrent state while keeping shared KV pages alive,
+    //   4) Leaf branch eviction frees only unique tail pages and preserves sibling branches with 0 leaks.
+    {
+        Qwen4HybridPrefixCache trie;
+        trie.init(&pool, 3);
+
+        // Shared 32-token (2-page) prefix A
+        std::vector<int32_t> tok_a(32);
+        for (int i = 0; i < 32; ++i) tok_a[i] = 500 + i;
+        HybridPrefixEntry ea;
+        ea.tokens = tok_a;
+        ea.ple_token_history[0] = 11;
+        pool.alloc_pages(2, ea.pages);
+        trie.insert(ea);
+
+        // Branch B: A + 16 tokens (total 3 pages) sharing A's exact physical pages
+        HybridPrefixEntry eb;
+        eb.tokens = tok_a;
+        for (int i = 0; i < 16; ++i) eb.tokens.push_back(700 + i);
+        eb.pages = ea.pages;
+        pool.retain_pages(ea.pages);
+        pool.alloc_pages(1, eb.pages);
+        eb.ple_token_history[0] = 22;
+        trie.insert(eb);
+
+        // Release caller handles; Trie alone should hold exactly 3 unique physical pages (2 shared + 1 tail)
+        pool.release_pages(ea.pages);
+        pool.release_pages(eb.pages);
+        if (trie.node_count() != 3 || pool.used_page_count() != 3 || trie.size() != 2) {
+            std::fprintf(stderr, "[FAIL] prefix_trie dedup: nodes=%zu used=%d ckpts=%zu (expected 3,3,2)\n",
+                         trie.node_count(), pool.used_page_count(), trie.size());
+            ++g_failures;
+            return;
+        }
+
+        // Branch C: A + 16 different tokens with distinct caller pages -> Trie deduplicates A's 2 pages!
+        HybridPrefixEntry ec;
+        ec.tokens = tok_a;
+        for (int i = 0; i < 16; ++i) ec.tokens.push_back(900 + i);
+        pool.alloc_pages(3, ec.pages);
+        ec.ple_token_history[0] = 33;
+        trie.insert(ec);
+        pool.release_pages(ec.pages);
+
+        if (trie.node_count() != 4 || pool.used_page_count() != 4 || trie.size() != 3) {
+            std::fprintf(stderr, "[FAIL] prefix_trie branch_c: nodes=%zu used=%d ckpts=%zu (expected 4,4,3)\n",
+                         trie.node_count(), pool.used_page_count(), trie.size());
+            ++g_failures;
+            return;
+        }
+
+        // Lookup matching B + extra tokens -> must match all 48 tokens of B (and touch B hotter than C)!
+        std::vector<int32_t> qb = eb.tokens;
+        qb.push_back(9999);
+        HybridPrefixEntry hb;
+        int mb = trie.lookup_longest(qb.data(), static_cast<int>(qb.size()), hb);
+        if (mb != 48 || hb.ple_token_history[0] != 22 || hb.pages.size() != 3) {
+            std::fprintf(stderr, "[FAIL] prefix_trie lookup B: matched=%d hist=%d\n", mb, hb.ple_token_history[0]);
+            ++g_failures;
+            return;
+        }
+        pool.release_pages(hb.pages);
+
+        // Evict one LRU leaf (C, since B was just touched!) -> frees C's 1 unique page, A+B (3 pages) stay intact!
+        if (!trie.evict_lru_one() || trie.node_count() != 3 || pool.used_page_count() != 3 || trie.size() != 2) {
+            std::fprintf(stderr, "[FAIL] prefix_trie evict_lru_one: nodes=%zu used=%d ckpts=%zu (expected 3,3,2)\n",
+                         trie.node_count(), pool.used_page_count(), trie.size());
+            ++g_failures;
+            return;
+        }
+        trie.clear();
+
+        // Linear chain A (2 pages) -> B (3 pages) -> D (4 pages) with max_entries=2:
+        // inserting D must evict an internal checkpoint while keeping ALL 4 KV pages alive!
+        trie.init(&pool, 2);
+        ea.pages.clear();
+        pool.alloc_pages(2, ea.pages);
+        trie.insert(ea);
+        pool.release_pages(ea.pages);
+        if (trie.size() != 1 || trie.node_count() != 2) {
+            std::fprintf(stderr, "[FAIL] prefix_trie insert A: ckpts=%zu nodes=%zu (expected 1,2)\n",
+                         trie.size(), trie.node_count());
+            ++g_failures;
+            return;
+        }
+
+        eb.pages.clear();
+        pool.alloc_pages(3, eb.pages);
+        trie.insert(eb);
+        pool.release_pages(eb.pages);
+        if (trie.size() != 2 || trie.node_count() != 3) {
+            std::fprintf(stderr, "[FAIL] prefix_trie insert B: ckpts=%zu nodes=%zu (expected 2,3)\n",
+                         trie.size(), trie.node_count());
+            ++g_failures;
+            return;
+        }
+
+        HybridPrefixEntry ed;
+        ed.tokens = eb.tokens;
+        for (int i = 0; i < 16; ++i) ed.tokens.push_back(1100 + i);
+        pool.alloc_pages(4, ed.pages);
+        ed.ple_token_history[0] = 44;
+        trie.insert(ed);
+        pool.release_pages(ed.pages);
+
+        if (trie.node_count() != 4 || pool.used_page_count() != 4 || trie.size() != 2) {
+            std::fprintf(stderr, "[FAIL] prefix_trie internal_ckpt_evict: nodes=%zu used=%d ckpts=%zu (expected 4,4,2)\n",
+                         trie.node_count(), pool.used_page_count(), trie.size());
+            ++g_failures;
+            return;
+        }
+        // Verify A's internal checkpoint was evicted while D's 64-token prefix and all 4 KV pages stay intact!
+        std::vector<int32_t> qa_only = ea.tokens;
+        qa_only.push_back(7777);
+        HybridPrefixEntry ha_check;
+        if (trie.lookup_longest(qa_only.data(), static_cast<int>(qa_only.size()), ha_check) != 0) {
+            pool.release_pages(ha_check.pages);
+            std::fprintf(stderr, "[FAIL] prefix_trie expected A internal checkpoint to be evicted!\n");
+            ++g_failures;
+            return;
+        }
+        // Also verify pinned-prefix protection in evict_until_free_tokens()!
+        std::vector<int32_t> qd = ed.tokens;
+        qd.push_back(4242);
+        HybridPrefixEntry hd;
+        int md = trie.lookup_longest(qd.data(), static_cast<int>(qd.size()), hd);
+        if (md != 64 || hd.ple_token_history[0] != 44 || hd.pages.size() != 4) {
+            std::fprintf(stderr, "[FAIL] prefix_trie lookup D: matched=%d hist=%d\n", md, hd.ple_token_history[0]);
+            ++g_failures;
+            return;
+        }
+        // While `hd` pins all 4 pages (ref_count == 2), evictable_token_capacity must be 0 and eviction must not wipe D!
+        if (trie.evictable_token_capacity() != 0) {
+            std::fprintf(stderr, "[FAIL] prefix_trie pinned evictable_token_capacity=%d (expected 0)\n",
+                         trie.evictable_token_capacity());
+            pool.release_pages(hd.pages);
+            ++g_failures;
+            return;
+        }
+        trie.evict_until_free_tokens(pool.capacity_tokens());
+        if (trie.node_count() != 4 || trie.size() != 2) {
+            std::fprintf(stderr, "[FAIL] prefix_trie evict_until_free_tokens wiped pinned branch: nodes=%zu ckpts=%zu\n",
+                         trie.node_count(), trie.size());
+            pool.release_pages(hd.pages);
+            ++g_failures;
+            return;
+        }
+        pool.release_pages(hd.pages);
+
+        trie.clear();
+        if (trie.node_count() != 0 || trie.size() != 0 || pool.used_page_count() != 0) {
+            std::fprintf(stderr, "[FAIL] prefix_trie clear leak: nodes=%zu ckpts=%zu used=%d\n",
+                         trie.node_count(), trie.size(), pool.used_page_count());
+            ++g_failures;
+            return;
+        }
+    }
+    std::printf("[PASS] kv_pool_cow_and_prefix_trie: 0 leaks (dedup + sparse ckpt + LRU branch eviction)\n");
 }
 
 void test_paged_qsa_vs_contiguous() {

@@ -146,7 +146,7 @@ bool Qwen4KvPool::copy_page_sync(int32_t dst_page, int32_t src_page, std::string
 }
 
 // =============================================================================
-// Qwen4HybridPrefixCache
+// Qwen4HybridPrefixCache (Page-Granularity Hybrid Prefix Trie)
 // =============================================================================
 
 Qwen4HybridPrefixCache::~Qwen4HybridPrefixCache() {
@@ -158,124 +158,276 @@ void Qwen4HybridPrefixCache::init(Qwen4KvPool* pool, int max_entries) {
     std::lock_guard<std::mutex> lk(mu_);
     pool_ = pool;
     max_entries_ = std::max(1, max_entries);
+    nodes_.clear();
+    free_node_ids_.clear();
+    TrieNode root;
+    root.alive = true;
+    root.parent = -1;
+    root.depth_pages = 0;
+    root.page_id = -1;
+    nodes_.push_back(std::move(root));
+    ckpt_count_ = 0;
+    live_nodes_ = 0;
 }
 
 void Qwen4HybridPrefixCache::clear() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (pool_) {
-        for (auto& [k, e] : entries_) {
-            pool_->release_pages(e.pages);
+    if (pool_ && !nodes_.empty()) {
+        std::vector<int32_t> to_release;
+        to_release.reserve(live_nodes_);
+        for (size_t i = 1; i < nodes_.size(); ++i) {
+            if (nodes_[i].alive && nodes_[i].page_id >= 0) {
+                to_release.push_back(nodes_[i].page_id);
+            }
         }
+        pool_->release_pages(to_release);
     }
-    entries_.clear();
+    nodes_.clear();
+    free_node_ids_.clear();
+    if (pool_) {
+        TrieNode root;
+        root.alive = true;
+        root.parent = -1;
+        root.depth_pages = 0;
+        root.page_id = -1;
+        nodes_.push_back(std::move(root));
+    }
+    ckpt_count_ = 0;
+    live_nodes_ = 0;
 }
 
-uint64_t Qwen4HybridPrefixCache::hash_tokens(const int32_t* tokens, int len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (int i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(static_cast<uint32_t>(tokens[i]));
-        h *= 1099511628211ULL;
+int Qwen4HybridPrefixCache::alloc_node_locked() {
+    if (!free_node_ids_.empty()) {
+        int id = free_node_ids_.back();
+        free_node_ids_.pop_back();
+        nodes_[id] = TrieNode{};
+        nodes_[id].alive = true;
+        return id;
     }
-    return h;
+    int id = static_cast<int>(nodes_.size());
+    TrieNode n;
+    n.alive = true;
+    nodes_.push_back(std::move(n));
+    return id;
+}
+
+void Qwen4HybridPrefixCache::prune_upward_locked(int node_idx) {
+    int cur = node_idx;
+    while (cur > 0 && cur < static_cast<int>(nodes_.size())) {
+        TrieNode& n = nodes_[cur];
+        if (!n.alive || !n.children.empty() || n.ckpt != nullptr) break;
+        const int parent = n.parent;
+        if (parent >= 0 && parent < static_cast<int>(nodes_.size())) {
+            nodes_[parent].children.erase(n.key);
+        }
+        if (pool_ && n.page_id >= 0) {
+            std::vector<int32_t> single{n.page_id};
+            pool_->release_pages(single);
+        }
+        n.alive = false;
+        n.parent = -1;
+        n.page_id = -1;
+        n.children.clear();
+        free_node_ids_.push_back(cur);
+        if (live_nodes_ > 0) --live_nodes_;
+        cur = parent;
+    }
+}
+
+bool Qwen4HybridPrefixCache::evict_lru_checkpoint_locked(int skip_node) {
+    int victim = -1;
+    uint64_t best_tick = UINT64_MAX;
+    bool victim_is_leaf = false;
+    for (int i = 1; i < static_cast<int>(nodes_.size()); ++i) {
+        if (i == skip_node) continue;
+        const TrieNode& n = nodes_[i];
+        if (!n.alive || !n.ckpt) continue;
+        const bool is_leaf = n.children.empty();
+        if (victim < 0 || n.last_used_tick < best_tick ||
+            (n.last_used_tick == best_tick && is_leaf && !victim_is_leaf)) {
+            victim = i;
+            best_tick = n.last_used_tick;
+            victim_is_leaf = is_leaf;
+        }
+    }
+    if (victim < 0) return false;
+    nodes_[victim].ckpt.reset();
+    if (ckpt_count_ > 0) --ckpt_count_;
+    prune_upward_locked(victim);
+    return true;
+}
+
+bool Qwen4HybridPrefixCache::evict_lru_leaf_branch_locked(int skip_node, bool skip_pinned) {
+    int victim = -1;
+    uint64_t best_tick = UINT64_MAX;
+    for (int i = 1; i < static_cast<int>(nodes_.size()); ++i) {
+        if (i == skip_node) continue;
+        const TrieNode& n = nodes_[i];
+        if (!n.alive || !n.children.empty()) continue;
+        if (skip_pinned && pool_ && n.page_id >= 0 && pool_->ref_count(n.page_id) > 1) continue;
+        if (victim < 0 || n.last_used_tick < best_tick) {
+            victim = i;
+            best_tick = n.last_used_tick;
+        }
+    }
+    if (victim < 0) return false;
+    if (nodes_[victim].ckpt) {
+        nodes_[victim].ckpt.reset();
+        if (ckpt_count_ > 0) --ckpt_count_;
+    }
+    prune_upward_locked(victim);
+    return true;
 }
 
 int Qwen4HybridPrefixCache::lookup_longest(const int32_t* tokens, int len, HybridPrefixEntry& out_entry) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!pool_ || !tokens || len <= Qwen4KvPool::kPageTokens) return 0;
+    if (!pool_ || nodes_.empty() || !tokens || len <= Qwen4KvPool::kPageTokens) return 0;
 
     // Leave at least 1 token to prefill so logits are computed freshly for the last token.
-    const int max_match = ((len - 1) / Qwen4KvPool::kPageTokens) * Qwen4KvPool::kPageTokens;
-    int best_len = 0;
-    HybridPrefixEntry* best = nullptr;
+    const int max_pages = (len - 1) / Qwen4KvPool::kPageTokens;
+    int cur = 0;
+    int best = -1;
 
-    for (auto& [k, e] : entries_) {
-        const int elen = static_cast<int>(e.tokens.size());
-        if (elen <= best_len || elen > max_match) continue;
-        if (std::memcmp(e.tokens.data(), tokens, static_cast<size_t>(elen) * sizeof(int32_t)) == 0) {
-            best_len = elen;
-            best = &e;
+    for (int p = 0; p < max_pages; ++p) {
+        PageKey key;
+        std::memcpy(key.toks.data(), tokens + static_cast<size_t>(p) * Qwen4KvPool::kPageTokens,
+                    static_cast<size_t>(Qwen4KvPool::kPageTokens) * sizeof(int32_t));
+        auto it = nodes_[cur].children.find(key);
+        if (it == nodes_[cur].children.end()) break;
+        cur = it->second;
+        if (nodes_[cur].ckpt) {
+            best = cur;
         }
     }
-    if (!best) return 0;
+    if (best <= 0) return 0;
 
-    best->last_used_tick = ++tick_;
-    out_entry = *best;
+    const uint64_t now_tick = ++tick_;
+    const int depth = nodes_[best].depth_pages;
+    out_entry = HybridPrefixEntry{};
+    out_entry.tokens.resize(static_cast<size_t>(depth) * Qwen4KvPool::kPageTokens);
+    out_entry.pages.resize(static_cast<size_t>(depth));
+
+    int walk = best;
+    for (int p = depth - 1; p >= 0; --p) {
+        TrieNode& n = nodes_[walk];
+        n.last_used_tick = now_tick;
+        out_entry.pages[p] = n.page_id;
+        std::memcpy(out_entry.tokens.data() + static_cast<size_t>(p) * Qwen4KvPool::kPageTokens,
+                    n.key.toks.data(),
+                    static_cast<size_t>(Qwen4KvPool::kPageTokens) * sizeof(int32_t));
+        walk = n.parent;
+    }
+
+    const RecurrentCheckpoint& ck = *nodes_[best].ckpt;
+    out_entry.gdn_conv = ck.gdn_conv;
+    out_entry.gdn_ssm = ck.gdn_ssm;
+    out_entry.ple_token_history[0] = ck.ple_token_history[0];
+    out_entry.ple_token_history[1] = ck.ple_token_history[1];
+    out_entry.ple_conv = ck.ple_conv;
+    out_entry.last_used_tick = now_tick;
+
     pool_->retain_pages(out_entry.pages);
-    return best_len;
+    return depth * Qwen4KvPool::kPageTokens;
 }
 
 void Qwen4HybridPrefixCache::insert(const HybridPrefixEntry& entry) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!pool_ || entry.tokens.empty() ||
+    if (!pool_ || nodes_.empty() || entry.tokens.empty() ||
         (entry.tokens.size() % Qwen4KvPool::kPageTokens) != 0) {
         return;
     }
-    const uint64_t h = hash_tokens(entry.tokens.data(), static_cast<int>(entry.tokens.size()));
-    auto it = entries_.find(h);
-    if (it != entries_.end()) {
-        if (it->second.tokens == entry.tokens) {
-            it->second.last_used_tick = ++tick_;
-            return;
+    const int n_pages = static_cast<int>(entry.tokens.size() / Qwen4KvPool::kPageTokens);
+    if (static_cast<int>(entry.pages.size()) != n_pages) return;
+
+    const uint64_t now_tick = ++tick_;
+    int cur = 0;
+    std::vector<int32_t> newly_retained;
+    newly_retained.reserve(static_cast<size_t>(n_pages));
+
+    for (int p = 0; p < n_pages; ++p) {
+        PageKey key;
+        std::memcpy(key.toks.data(), entry.tokens.data() + static_cast<size_t>(p) * Qwen4KvPool::kPageTokens,
+                    static_cast<size_t>(Qwen4KvPool::kPageTokens) * sizeof(int32_t));
+        auto it = nodes_[cur].children.find(key);
+        if (it != nodes_[cur].children.end()) {
+            cur = it->second;
+            nodes_[cur].last_used_tick = now_tick;
+        } else {
+            const int child_id = alloc_node_locked();
+            TrieNode& child = nodes_[child_id];
+            child.parent = cur;
+            child.depth_pages = p + 1;
+            child.key = key;
+            child.page_id = entry.pages[p];
+            child.last_used_tick = now_tick;
+            nodes_[cur].children.emplace(key, child_id);
+            newly_retained.push_back(entry.pages[p]);
+            ++live_nodes_;
+            cur = child_id;
         }
-        pool_->release_pages(it->second.pages);
-        entries_.erase(it);
+    }
+    if (!newly_retained.empty()) {
+        pool_->retain_pages(newly_retained);
     }
 
-    // Also enforce soft page budget: never let cached-only prefixes leave < 25% of pool free
-    // (or exceed max_entries_) so active streams are never starved!
+    if (!nodes_[cur].ckpt) {
+        nodes_[cur].ckpt = std::make_unique<RecurrentCheckpoint>();
+        ++ckpt_count_;
+    }
+    RecurrentCheckpoint& ck = *nodes_[cur].ckpt;
+    ck.gdn_conv = entry.gdn_conv;
+    ck.gdn_ssm = entry.gdn_ssm;
+    ck.ple_token_history[0] = entry.ple_token_history[0];
+    ck.ple_token_history[1] = entry.ple_token_history[1];
+    ck.ple_conv = entry.ple_conv;
+    nodes_[cur].last_used_tick = now_tick;
+
+    // Enforce checkpoint RAM budget after path insertion (never evicting `cur` itself).
+    while (static_cast<int>(ckpt_count_) > max_entries_) {
+        if (!evict_lru_checkpoint_locked(cur)) break;
+    }
+
+    // Enforce soft KV pool free-page floor (>= 25% free), never evicting `cur` or pinned leaves.
     const int min_free_pages = std::max(16, pool_->num_pages / 4);
-    while (!entries_.empty() &&
-           (static_cast<int>(entries_.size()) >= max_entries_ ||
-            pool_->free_page_count() < min_free_pages)) {
-        auto victim = entries_.begin();
-        for (auto iter = entries_.begin(); iter != entries_.end(); ++iter) {
-            if (iter->second.last_used_tick < victim->second.last_used_tick) {
-                victim = iter;
-            }
-        }
-        pool_->release_pages(victim->second.pages);
-        entries_.erase(victim);
+    while (live_nodes_ > 0 && pool_->free_page_count() < min_free_pages) {
+        if (!evict_lru_leaf_branch_locked(cur, true)) break;
     }
-
-    HybridPrefixEntry stored = entry;
-    stored.hash = h;
-    stored.last_used_tick = ++tick_;
-    pool_->retain_pages(stored.pages);
-    entries_.emplace(h, std::move(stored));
 }
 
 bool Qwen4HybridPrefixCache::evict_lru_one() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!pool_ || entries_.empty()) return false;
-    auto victim = entries_.begin();
-    for (auto iter = entries_.begin(); iter != entries_.end(); ++iter) {
-        if (iter->second.last_used_tick < victim->second.last_used_tick) {
-            victim = iter;
-        }
-    }
-    pool_->release_pages(victim->second.pages);
-    entries_.erase(victim);
-    return true;
+    if (!pool_ || live_nodes_ == 0) return false;
+    return evict_lru_leaf_branch_locked(-1, false);
 }
 
 void Qwen4HybridPrefixCache::evict_until_free_tokens(int target_free_tokens) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pool_) return;
-    while (!entries_.empty() && pool_->free_token_capacity() < target_free_tokens) {
-        auto victim = entries_.begin();
-        for (auto iter = entries_.begin(); iter != entries_.end(); ++iter) {
-            if (iter->second.last_used_tick < victim->second.last_used_tick) {
-                victim = iter;
-            }
-        }
-        pool_->release_pages(victim->second.pages);
-        entries_.erase(victim);
+    while (live_nodes_ > 0 && pool_->free_token_capacity() < target_free_tokens) {
+        if (!evict_lru_leaf_branch_locked(-1, true)) break;
     }
 }
 
 size_t Qwen4HybridPrefixCache::size() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return entries_.size();
+    return ckpt_count_;
+}
+
+size_t Qwen4HybridPrefixCache::node_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return live_nodes_;
+}
+
+int Qwen4HybridPrefixCache::evictable_token_capacity() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!pool_ || live_nodes_ == 0) return 0;
+    int unpinned_pages = 0;
+    for (size_t i = 1; i < nodes_.size(); ++i) {
+        if (nodes_[i].alive && nodes_[i].page_id >= 0 && pool_->ref_count(nodes_[i].page_id) == 1) {
+            ++unpinned_pages;
+        }
+    }
+    return unpinned_pages * Qwen4KvPool::kPageTokens;
 }
 
 }  // namespace qwen4
