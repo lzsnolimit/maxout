@@ -8086,10 +8086,11 @@ void launch_attn_k8v4_prefill(
             return;
         }
         // Local 4-bit keys: cp.async-staged kernel (bit-identical). 16 B pieces need even kv_heads (144 B per KV
-        // head and token) and 16 B aligned ring, chunk and bias rows; the slot arithmetic needs window >= 64.
+        // head and token) and 16 B aligned ring, chunk and bias rows (rel_extent >= 8, a multiple of 8); the slot
+        // arithmetic needs window >= 64.
         const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
         if (!is_global && (kv_is_k4v4 & 1) && (kv_heads % 2 == 0) && window >= 64 && a16(kv_base) && a16(swa_chunk_kv) &&
-            (rel_tab == nullptr || (a16(rel_tab) && rel_extent % 8 == 0)) && local_pf_staged_on()) {
+            (rel_tab == nullptr || (a16(rel_tab) && rel_extent >= 8 && rel_extent % 8 == 0)) && local_pf_staged_on()) {
             const bool done =
                 G == 3 ? launch_local_pf_staged<3>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv,
                                                    out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip)
