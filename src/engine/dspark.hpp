@@ -19,6 +19,9 @@
 
 namespace ink4060 {
 
+// Fused rounds whose drafter ingest used the batched multi-stream form (tests, A/B evidence).
+uint64_t dspark_ingest_batch_rounds();
+
 // Per-sequence DSpark drafter KV & recurrent-context state (ZERO fixed --parallel cap!).
 struct DSparkSeqState {
     int ctx_start = 0;                 // absolute position of the first context tap still held (moves with the L1 window)
@@ -268,6 +271,10 @@ private:
     int global_window_ = 0;
     int window_seqs_ = 1;
     void apply_global_window(DSparkSeqState& dseq);
+    // Fused-round ingest of up to 4 streams with the rows of all streams gathered per layer (same per-row kernels,
+    // same bits as ingest_context_taps per stream). *handled = false: not applicable, nothing done, use the loop.
+    bool ingest_taps_multi(DSparkSeqState* const* dseqs, const __nv_bfloat16* const* taps, const int* pos0s,
+                           const int* counts, int n, bool* handled, std::string* err);
 
     // Target shared weights
     const LoadedTensor* t_embed_ = nullptr;

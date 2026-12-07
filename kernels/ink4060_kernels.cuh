@@ -788,6 +788,33 @@ void launch_dspark_kv_write_global_q8(
     int rel_pos0, int rows, int kv_heads, int head_dim,
     cudaStream_t stream);
 
+// Multi-stream drafter ingest (up to 4 streams x 4 accepted rows): gathered rows with per-row source / position /
+// stream. The row kernels run the same per-row code as the per-sequence kernels (same bits).
+constexpr int kDsparkIngestMaxRows = 16;
+struct DsparkMixRows {
+    int n;
+    const __nv_bfloat16* src[kDsparkIngestMaxRows];  // tap row (num_taps x C)
+    __nv_bfloat16* dst[kDsparkIngestMaxRows];        // C outputs
+};
+struct DsparkIngestRows {
+    int n;
+    int pos[kDsparkIngestMaxRows];       // absolute position (RoPE, local ring slot)
+    int rel_pos[kDsparkIngestMaxRows];   // position - ctx_start of the stream (global block table index)
+    int stream[kDsparkIngestMaxRows];    // 0..3
+    __nv_bfloat16* ring[4];              // local SWA rings of the streams
+    const int32_t* btab[4];              // global block tables of the streams
+};
+void launch_dspark_mix_rmsnorm_rows(const DsparkMixRows& rows, const float* alpha, const __nv_bfloat16* weight,
+                                    int num_taps, int C, float eps, cudaStream_t stream);
+void launch_dspark_k_norm_rope_rows(__nv_bfloat16* k_bf16, const __nv_bfloat16* k_norm_w, const DsparkIngestRows& rows,
+                                    int num_kv_heads, int head_dim, float rope_theta, float eps, cudaStream_t stream);
+void launch_dspark_kv_write_local_bf16_rows(const __nv_bfloat16* k_bf16, const __nv_bfloat16* v_bf16,
+                                            const DsparkIngestRows& rows, int local_idx, int window, int kv_heads,
+                                            int head_dim, cudaStream_t stream);
+void launch_dspark_kv_write_global_q8_rows(const __nv_bfloat16* k_bf16, const __nv_bfloat16* v_bf16,
+                                           uint8_t* global_kv_slab, const DsparkIngestRows& rows, int kv_heads,
+                                           cudaStream_t stream);
+
 // Bidirectional block-8 attention over [ctx_kv (max(ctx_start, lo)..pos0-1)] UNION [blk_kv (0..block_size-1)]
 void launch_dspark_block_attn(
     const __nv_bfloat16* q_bf16,   // [block_size, heads * 128]
@@ -803,6 +830,10 @@ void launch_dspark_block_attn(
     int heads, int kv_heads,
     cudaStream_t stream,
     const DecodeStepMeta* d_meta = nullptr);
+// Drafter block attention kernel choice: -1 = INK4060_DSPARK_ATTN_FAST environment (default on), 0 = reference,
+// 1 = fast (same part_o / part_ml bits). Launch counter of the fast kernel (tests, A/B evidence).
+void set_dspark_attn_fast_override(int mode);
+uint64_t dspark_attn_fast_launches();
 
 // DSpark init helpers: dequant Q6/Q8 rows to BF16, quantize FP32 to Q8_G32, transpose BF16, split Q8 rnn_proj
 void launch_dspark_dequant_q6_rows(
@@ -928,9 +959,26 @@ void launch_dspark_markov_q8_multi_top1(
     int32_t* out_top1_id3,
     int vocab, int rank, float softcap,
     cudaStream_t stream);
+// Markov top-1 kernel choice: -1 = INK4060_DSPARK_MARKOV_FAST environment (default on), 0 = reference, 1 = fast
+// (padded latent smem, exact byte conversion: same bits). Launch counter of the fast kernel.
+void set_dspark_markov_fast_override(int mode);
+// Persistent fast Markov kernel + one reduce launch (rank 256): -1 = INK4060_DSPARK_MARKOV_PERSIST (default on), 0, 1.
+void set_dspark_markov_persist_override(int mode);
+uint64_t dspark_markov_fast_launches();
 
 // Coalesced 128-bit Multi-Row (2 <= rows <= 16) Dense & MoE Verify/Draft Kernels
 // Eliminates BM=32 TC tile waste & uncoalesced byte loads AND preserves exact FP32 decode(1) parity!
+// Drafter Q6 linear for 17..32 rows, N <= 4096, K >= 8192 (the down projection), bit-identical to
+// launch_gemm_q6_g32_prefill for these rows.
+// Returns false (nothing launched) when the shape or the switch does not allow it: -1 = INK4060_DSPARK_LINEAR_M32
+// (default on), 0 = off, 1 = on; INK4060_REFERENCE_KERNELS=1 forces off. Launch counter for tests.
+bool launch_dspark_q6_m32(
+    const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
+    __nv_bfloat16* out_bf16, float* out_fp32, int rows, int N, int K, cudaStream_t stream);
+void set_dspark_linear_m32_override(int mode);
+void set_dspark_linear_m32_split(int on);  // 1 (default) = two warps per n8 tile, 0 = one warp (A/B)
+uint64_t dspark_linear_m32_launches();
+
 void launch_gemv_batch_q6_g32(
     const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
     __nv_bfloat16* out_bf16, float* out_fp32, int rows, int N, int K, cudaStream_t stream);

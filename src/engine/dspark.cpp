@@ -3,6 +3,7 @@
 #include "kernels/ink4060_kernels.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -44,7 +45,11 @@ inline void prof_draft_begin(RoundProfiler* p, RoundProfiler::Clock::time_point 
     p->gpu_begin(RoundProfiler::DraftGpu, stream);
 }
 
+std::atomic<uint64_t> g_dspark_ingest_batch_rounds{0};
+
 }  // namespace
+
+uint64_t dspark_ingest_batch_rounds() { return g_dspark_ingest_batch_rounds.load(); }
 
 DSparkDrafter::~DSparkDrafter() { shutdown(); }
 
@@ -552,6 +557,8 @@ void DSparkDrafter::launch_linear(const __nv_bfloat16* x, const LoadedTensor* w,
         const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(2));
         if (rows >= 2 && rows <= gemv_max) {
             launch_gemv_batch_q6_g32(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream_);
+        } else if (launch_dspark_q6_m32(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream_)) {
+            // 17..32 rows (batched drafter layers): same bits as launch_gemm_q6_g32_prefill
         } else {
             launch_gemm_q6_g32_prefill(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream_);
         }
@@ -955,6 +962,163 @@ bool DSparkDrafter::ingest_context_taps(DSparkSeqState& dseq,
     dseq.ctx_len = std::max(dseq.ctx_len, rel_pos0 + count);
     apply_global_window(dseq);
     return true;
+}
+
+// INK4060_DSPARK_INGEST_BATCH=0 keeps the per-stream ingest loop of the fused rounds (and 3 stream syncs).
+static bool dspark_ingest_batch_on() {
+    static const bool v = [] { const char* e = std::getenv("INK4060_DSPARK_INGEST_BATCH"); return !(e && e[0] == '0'); }();
+    return v && !reference_kernels_forced();
+}
+
+bool DSparkDrafter::ingest_taps_multi(DSparkSeqState* const* dseqs, const __nv_bfloat16* const* taps,
+                                      const int* pos0s, const int* counts, int n, bool* handled, std::string* err) {
+    *handled = false;
+    if (!ready_ || n < 2 || n > 4 || !dspark_ingest_batch_on()) return true;
+    const int C = mtp_.hidden_size;
+    const int KVH = mtp_.num_key_value_heads;
+    const int KV = KVH * mtp_.head_dim;
+    const int num_taps = static_cast<int>(mtp_.target_layer_ids.size());
+    int total = 0;
+    for (int s = 0; s < n; ++s) {
+        if (counts[s] < 1 || counts[s] > 4 || pos0s[s] < dseqs[s]->ctx_start) return true;
+        total += counts[s];
+        for (int j = 0; j < s; ++j) {
+            if (dseqs[j] == dseqs[s]) return true;
+        }
+    }
+    for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
+        for (const LoadedTensor* w : {layers_[i].k_proj_ctx, layers_[i].v_proj_ctx}) {
+            if (w->meta.qtype != QuantType::Q6_G32 && w->meta.qtype != QuantType::Q8_G32) return true;
+        }
+    }
+    // gathered rows live in d_ctx_norm_ / d_k_ctx_ / d_v_ctx_ (max_prefill_chunk_ rows each)
+    if (total > kDsparkIngestMaxRows || total > max_prefill_chunk_) return true;
+    // Every stream must get its blocks without the blocks the window slides of earlier streams free: then
+    // ensure_global_blocks below cannot fail after state changed (else the per-stream loop handles it).
+    size_t need_blocks = 0;
+    for (int s = 0; s < n; ++s) {
+        const size_t need = static_cast<size_t>((pos0s[s] - dseqs[s]->ctx_start + counts[s] + kDsparkBlockTokens - 1) /
+                                                kDsparkBlockTokens);
+        if (need > dseqs[s]->global_blocks.size()) need_blocks += need - dseqs[s]->global_blocks.size();
+    }
+    if (need_blocks > free_global_blocks_.size()) return true;
+    // Pin all rings first; the batch needs every stream resident in its own slot at launch time.
+    __nv_bfloat16* rings[4] = {};
+    for (int s = 0; s < n; ++s) rings[s] = pin_local_ring(*dseqs[s]);
+    for (int s = 0; s < n; ++s) {
+        const int slot = dseqs[s]->resident_local_slot;
+        if (slot < 0 || resident_owners_[static_cast<size_t>(slot)] != dseqs[s] ||
+            resident_local_rings_[static_cast<size_t>(slot)] != rings[s]) {
+            return true;
+        }
+    }
+    *handled = true;
+
+    // A dirty d_f_rnn_ (= d_f_rnn_multi_[0]) of a sequence outside this batch goes to its host copy first.
+    if (last_f_rnn_owner_ != nullptr && last_f_rnn_owner_->has_f_rnn) {
+        bool in_batch = false;
+        for (int s = 0; s < n; ++s) in_batch = in_batch || (last_f_rnn_owner_ == dseqs[s]);
+        if (!in_batch) {
+            last_f_rnn_owner_->f_rnn_bf16.resize(static_cast<size_t>(C));
+            cudaMemcpyAsync(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
+                            static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
+        }
+    }
+    last_f_rnn_owner_ = nullptr;  // d_f_rnn_ (= d_f_rnn_multi_[0]) is overwritten below; all host copies are fresh after
+
+    // Host bookkeeping in the order of the per-stream loop: blocks, block table upload (before the window slide),
+    // context length and window slide. Gathered rows: streams with 2..4 rows first, then 1-row streams.
+    DsparkIngestRows rows{};
+    DsparkMixRows mix{};
+    int order[4] = {};
+    int no = 0;
+    for (int pass = 0; pass < 2; ++pass)
+        for (int s = 0; s < n; ++s)
+            if ((counts[s] >= 2) == (pass == 0)) order[no++] = s;
+    int rows_multi = 0;  // rows of streams with >= 2 rows (the head of the gathered rows)
+    int stream_rel0[4] = {};
+    for (int s = 0; s < n; ++s) {
+        DSparkSeqState& d = *dseqs[s];
+        const int rel_pos0 = pos0s[s] - d.ctx_start;
+        if (!ensure_global_blocks(d, rel_pos0 + counts[s])) {
+            if (err) *err = "DSparkDrafter Layer-1 Global KV pool exhausted";
+            return false;
+        }
+        const int nblk = static_cast<int>(d.global_blocks.size());
+        int32_t* h_bt = h_block_table_stage_ + static_cast<size_t>(s) * max_blocks_;
+        std::memcpy(h_bt, d.global_blocks.data(), static_cast<size_t>(nblk) * sizeof(int32_t));
+        cudaMemcpyAsync(d_block_table_multi_[s], h_bt, static_cast<size_t>(nblk) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_);
+        rows.ring[s] = rings[s];
+        rows.btab[s] = d_block_table_multi_[s];
+        stream_rel0[s] = rel_pos0;  // rows use the position relative to ctx_start before the slide (as the loop)
+        d.ctx_len = std::max(d.ctx_len, rel_pos0 + counts[s]);
+        apply_global_window(d);
+    }
+    int r = 0;
+    for (int k = 0; k < n; ++k) {
+        const int s = order[k];
+        for (int j = 0; j < counts[s]; ++j, ++r) {
+            rows.pos[r] = pos0s[s] + j;
+            rows.rel_pos[r] = stream_rel0[s] + j;
+            rows.stream[r] = s;
+            mix.src[r] = taps[s] + static_cast<size_t>(j) * num_taps * C;
+            mix.dst[r] = d_ctx_norm_ + static_cast<size_t>(r) * C;
+        }
+        if (counts[s] >= 2) rows_multi += counts[s];
+    }
+    rows.n = mix.n = total;
+
+    for (int i = 0; i < mtp_.num_hidden_layers; ++i) {
+        const DSparkLayerWeights& lw = layers_[i];
+        launch_dspark_mix_rmsnorm_rows(mix, d_fuse_alpha_ + i * num_taps,
+                                       reinterpret_cast<const __nv_bfloat16*>(lw.dflare_norm->ptr), num_taps, C,
+                                       mtp_.rms_norm_eps, stream_);
+        // Rows of streams with 2..4 rows: batched GEMV in chunks of 2..8 rows (per-row result independent of the
+        // chunk, the same kernel family as the per-stream launch); 1-row streams: their own 1-row launch.
+        const int n_chunks = (rows_multi + 7) / 8;
+        int off = 0;
+        for (int c = 0; c < n_chunks; ++c) {
+            const int len = rows_multi / n_chunks + (c < rows_multi % n_chunks ? 1 : 0);
+            launch_linear(d_ctx_norm_ + static_cast<size_t>(off) * C, lw.k_proj_ctx, d_k_ctx_ + static_cast<size_t>(off) * KV,
+                          nullptr, len, KV, C);
+            launch_linear(d_ctx_norm_ + static_cast<size_t>(off) * C, lw.v_proj_ctx, d_v_ctx_ + static_cast<size_t>(off) * KV,
+                          nullptr, len, KV, C);
+            off += len;
+        }
+        for (; off < total; ++off) {
+            launch_linear(d_ctx_norm_ + static_cast<size_t>(off) * C, lw.k_proj_ctx, d_k_ctx_ + static_cast<size_t>(off) * KV,
+                          nullptr, 1, KV, C);
+            launch_linear(d_ctx_norm_ + static_cast<size_t>(off) * C, lw.v_proj_ctx, d_v_ctx_ + static_cast<size_t>(off) * KV,
+                          nullptr, 1, KV, C);
+        }
+        launch_dspark_k_norm_rope_rows(d_k_ctx_, reinterpret_cast<const __nv_bfloat16*>(lw.k_norm_ctx->ptr), rows, KVH,
+                                       mtp_.head_dim, mtp_.rope_theta, mtp_.rms_norm_eps, stream_);
+        if (lw.is_local) {
+            launch_dspark_kv_write_local_bf16_rows(d_k_ctx_, d_v_ctx_, rows, lw.local_idx, mtp_.sliding_window_size, KVH,
+                                                   mtp_.head_dim, stream_);
+        } else {
+            launch_dspark_kv_write_global_q8_rows(d_k_ctx_, d_v_ctx_, d_global_kv_slab_, rows, KVH, stream_);
+        }
+    }
+    // f_rnn of every stream from its last tap row into its own buffer, then to the host copies.
+    DsparkMixRows fr{};
+    fr.n = n;
+    for (int s = 0; s < n; ++s) {
+        fr.src[s] = taps[s] + static_cast<size_t>(counts[s] - 1) * num_taps * C;
+        fr.dst[s] = d_f_rnn_multi_[s];
+    }
+    launch_dspark_mix_rmsnorm_rows(fr, d_fuse_alpha_ + mtp_.num_hidden_layers * num_taps,
+                                   reinterpret_cast<const __nv_bfloat16*>(t_mh_dflare_norm_->ptr), num_taps, C,
+                                   mtp_.rms_norm_eps, stream_);
+    for (int s = 0; s < n; ++s) {
+        dseqs[s]->f_rnn_bf16.resize(static_cast<size_t>(C));
+        cudaMemcpyAsync(dseqs[s]->f_rnn_bf16.data(), d_f_rnn_multi_[s], static_cast<size_t>(C) * sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost, stream_);
+        dseqs[s]->has_f_rnn = true;
+    }
+    g_dspark_ingest_batch_rounds.fetch_add(1, std::memory_order_relaxed);
+    return check_cuda(cudaStreamSynchronize(stream_), "DSpark ingest_taps_multi sync", err);
 }
 
 // Slide the layer-1 window: drop whole blocks older than global_window_ tokens and move ctx_start
@@ -1844,12 +2008,17 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
 
     const int C = mtp_.hidden_size;
     const int num_taps = static_cast<int>(mtp_.target_layer_ids.size());
+    const __nv_bfloat16* taps_arr[4] = {};
     size_t tap_row_off = 0;
     for (int s = 0; s < num_streams; ++s) {
-        const __nv_bfloat16* taps_s = runner.d_tap_buf() + tap_row_off * num_taps * C;
+        taps_arr[s] = runner.d_tap_buf() + tap_row_off * num_taps * C;
         tap_row_off += static_cast<size_t>(ns_arr[s] + 1);
+    }
+    bool batched = false;
+    if (!ingest_taps_multi(dseqs, taps_arr, pos0s, acc_kvs, num_streams, &batched, err)) return false;
+    for (int s = 0; s < num_streams; ++s) {
         const bool sync_after = (s + 1 < num_streams);
-        if (!ingest_context_taps(*dseqs[s], taps_s, pos0s[s], acc_kvs[s], true, err, sync_after)) {
+        if (!batched && !ingest_context_taps(*dseqs[s], taps_arr[s], pos0s[s], acc_kvs[s], true, err, sync_after)) {
             return false;
         }
         const int acc_drafts = std::max(0, acc_kvs[s] - 1);
