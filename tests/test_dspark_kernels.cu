@@ -262,7 +262,9 @@ static int test_q6_m32(cudaStream_t st) {
                         CUDA_CHECK(cudaMemset(ob[v], 0x77, size_t(32) * w.N * 2));
                         CUDA_CHECK(cudaMemset(of[v], 0x77, size_t(32) * w.N * 4));
                     }
+                    set_dense_pf_wide_override(0);   // reference = the 64x64-tile kernel, not the wide-tile kernel
                     launch_gemm_q6_g32_prefill(x, w.lo4, w.hi2, w.sc, fp ? nullptr : ob[0], fp ? of[0] : nullptr, rows, w.N, w.K, st);
+                    set_dense_pf_wide_override(-1);
                     set_dspark_linear_m32_split(split);
                     const uint64_t c0 = dspark_linear_m32_launches();
                     CHECK(launch_dspark_q6_m32(x, w.lo4, w.hi2, w.sc, fp ? nullptr : ob[1], fp ? of[1] : nullptr, rows, w.N, w.K, st));

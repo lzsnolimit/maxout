@@ -4,6 +4,7 @@
 #include "cache/ssd_cache.hpp"
 #include "core/config.hpp"
 #include "engine/dspark.hpp"
+#include "engine/launch_counters.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/round_profile.hpp"
 #include "engine/vision.hpp"
@@ -30,6 +31,13 @@
 using namespace ink4060;
 
 namespace {
+
+// "[LAUNCH-COUNT]" line: every fast-path launch counter (engine/launch_counters.hpp), "name=value" fields.
+void print_launch_counts() {
+    std::printf("    [LAUNCH-COUNT]");
+    for (const LaunchCounter& c : launch_counters()) std::printf(" %s=%llu", c.name, static_cast<unsigned long long>(c.value));
+    std::printf(" (a graph capture counts once, a replay does not count)\n");
+}
 
 void query_vram_mib(double& used_mib, double& total_mib, double& free_mib) {
     size_t free_b = 0, total_b = 0;
@@ -909,7 +917,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
         }
         std::printf("    [CTX-HASH] ctx=%d dspark=%d tokens=%d hash=%016llx\n", ctx, use_dspark ? 1 : 0, ctx_hash_n,
                     static_cast<unsigned long long>(ctx_hash));
-        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
+        print_launch_counts();
 
         size_t host_used = 0;
         for (int32_t b : seq.global_blocks) {
@@ -1719,7 +1727,7 @@ int main(int argc, char** argv) {
             }
         };
         print_mc_hashes("MULTI-CTX-HASH");
-        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
+        print_launch_counts();
         std::fflush(stdout);
         if (round_profile && !multi_mixed) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
@@ -2466,7 +2474,7 @@ int main(int argc, char** argv) {
             }
             std::printf("[HASH] greedy 32 tokens at pos %d: tokens_fnv=%016llx last=%d\n", seq.num_tokens,
                         static_cast<unsigned long long>(h), t);
-            std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
+            print_launch_counts();
         }
         {
             // Wall time of plain (not profiled) chunks at this position: the difference to the profile total is the

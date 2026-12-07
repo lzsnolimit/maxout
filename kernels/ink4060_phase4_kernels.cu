@@ -7901,7 +7901,9 @@ static std::atomic<int> g_attn_fast_override{-1};
 static std::atomic<uint64_t> g_attn_fast_launches{0};
 // Master switch: INK4060_REFERENCE_KERNELS=1 forces the reference kernel of every path that has one of the
 // switches INK4060_ATTN_FAST, INK4060_PREFILL_REFERENCE, INK4060_LOCAL_PF_STAGED, INK4060_MOE_PF_TR, INK4060_DECFIX (with
-// INK4060_MOE_M16_TAB), INK4060_DENSE_PF. It wins over the individual switches and over their run-time overrides.
+// INK4060_MOE_M16_TAB, INK4060_LOCAL_SPLIT), INK4060_DENSE_PF, INK4060_PREFILL_ATTN_IL, INK4060_MOE_PF_WIDE,
+// INK4060_D10, the INK4060_DSPARK_* fast paths and INK4060_DSPARK_INGEST_BATCH (docs/PERF_SWITCHES.md has the
+// table). It wins over the individual switches and over their run-time overrides.
 // set_reference_kernels_override: -1 = environment, 0 = not forced, 1 = forced (tests).
 static std::atomic<int> g_reference_kernels_override{-1};
 void set_reference_kernels_override(int mode) { g_reference_kernels_override.store(mode); }
@@ -9021,7 +9023,7 @@ static std::atomic<uint64_t> g_prefill_wide_moe_launches{0};
 uint64_t prefill_wide_moe_launches() { return g_prefill_wide_moe_launches.load(); }
 
 static int moe_prefill_wide_mask() {
-    if (reference_kernels_forced()) return 0;
+    if (reference_kernels_forced() || !attn_fast_arch_ok()) return 0;   // verified bit for bit on compute capability 8.9 only
     int v = g_moe_prefill_wide.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("INK4060_MOE_PF_WIDE");
@@ -9240,6 +9242,17 @@ static bool dense_pf_wide_on(int K) {
     const int ov = g_dense_pf_override.load(std::memory_order_relaxed);
     return K > 0 && (K & 63) == 0 && !reference_kernels_forced() && (ov < 0 ? env_on : ov != 0) && attn_fast_arch_ok();
 }
+// Few rows with many columns stay on the 64x64-tile kernel: the single wide launch (64 x 128 tiles) is slower there.
+// Measured with 32 rows, cold L2: N 9216, K 2304 (drafter gate / up) 0.186 ms wide against 0.143 ms; N <= 3072 is
+// faster on the wide kernel at every row count (bench i2_dense, perf/integ2). The grouped launch is not affected
+// (its matrices have N <= kQ6PfWideFewRowsMinN in the engine, and it is not used by the drafter).
+// N above kQ6PfWideFewRowsMaxN (the unembed) was not measured and keeps the wide kernel.
+constexpr int kQ6PfWideFewRows = 32;
+constexpr int kQ6PfWideFewRowsMinN = 8192;
+constexpr int kQ6PfWideFewRowsMaxN = 16384;
+static bool q6_pf_wide_few_rows(int rows, int N) {
+    return rows <= kQ6PfWideFewRows && N >= kQ6PfWideFewRowsMinN && N <= kQ6PfWideFewRowsMaxN;
+}
 static bool q6_pf_wide_desc_ok(const Q6LinearDesc& d) {
     const uintptr_t a16 = reinterpret_cast<uintptr_t>(d.x) | reinterpret_cast<uintptr_t>(d.lo4) | reinterpret_cast<uintptr_t>(d.hi2);
     return d.N > 0 && (a16 & 15u) == 0 && (reinterpret_cast<uintptr_t>(d.scales) & 3u) == 0;
@@ -9295,7 +9308,8 @@ void launch_gemm_q6_g32_prefill(
         gemm_q6_g32_m16_kernel<8><<<(tiles + 3) / 4, 128, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
         return;
     }
-    if (rows > 16 && dense_pf_wide_on(K)) {   // rows <= 16 (INK4060_DENSE_M16=0, N > 16384) keep the 64x64 kernel
+    // rows <= 16 (INK4060_DENSE_M16=0, N > 16384) and few rows with many columns keep the 64x64 kernel
+    if (rows > 16 && !q6_pf_wide_few_rows(rows, N) && dense_pf_wide_on(K)) {
         const Q6LinearDesc d{x, lo4, hi2, scales, out_bf16, out_fp32, N};
         if (q6_pf_wide_desc_ok(d)) {
             q6_pf_wide_launch<8, 4, 2, 3>(&d, 1, rows, K, stream);   // 64 x 128 tiles

@@ -3152,11 +3152,13 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
         }
 
         measure(t_qkv_proj, [&] {
-            launch_linear(uq_ptr, lw.wq_du, d_q_raw_, nullptr, rows, Q, C, stream_);
-            launch_linear(uk_ptr, lw.wk_dv, d_k_raw_, nullptr, rows, KV, C, stream_);
-            launch_linear(uv_ptr, lw.wv_dv, d_v_raw_, nullptr, rows, KV, C, stream_);
-            launch_linear(uq_ptr, lw.wr_du, d_rel_raw_, nullptr, rows, H * DREL, C, stream_);
-            launch_linear(uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, rows, Q, C, stream_);
+            // the same grouped launch as the prefill path (launch_linears), so the profile times the production kernels
+            const LinearJob jobs[5] = {{uq_ptr, lw.wq_du, d_q_raw_, nullptr, Q},
+                                       {uk_ptr, lw.wk_dv, d_k_raw_, nullptr, KV},
+                                       {uv_ptr, lw.wv_dv, d_v_raw_, nullptr, KV},
+                                       {uq_ptr, lw.wr_du, d_rel_raw_, nullptr, H * DREL},
+                                       {uq_ptr, lw.gate_attn, d_gate_buf_, nullptr, Q}};
+            launch_linears(jobs, 5, rows, C, stream_);
             launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
                                d_sink_buf_, nullptr, rows, H, C, 0, stream_);
         });

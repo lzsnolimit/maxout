@@ -1,5 +1,6 @@
 #include "server/http_server.hpp"
 #include "server/stream_socket.hpp"
+#include "engine/launch_counters.hpp"
 #include "server/web_ui.hpp"
 
 #include <cuda_runtime.h>
@@ -640,6 +641,10 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         fuse_evict_ = false;
         std::printf("[SCHED] INK4060_FUSE_EVICT=0: fused rounds do not free prefix-cache blocks\n");
     }
+    if (const char* e = std::getenv("INK4060_RESTORE_ASYNC"); e && std::string(e) == "0") {
+        restore_async_ = false;
+        std::printf("[SCHED] INK4060_RESTORE_ASYNC=0: cache hits with SSD data use the synchronous acquire\n");
+    }
     if (const char* e = std::getenv("INK4060_ROUND_PROFILE"); e && std::string(e) == "1" && drafter_) {
         rprof_ = std::make_unique<RoundProfiler>();
         runner_.set_round_profiler(rprof_.get());
@@ -906,7 +911,9 @@ bool ContinuousScheduler::start_admit(std::unique_ptr<ActiveJob> job) {
     PrefixAcquireResult acq{};
     if (target_len > 1 && key_src.size() >= target_len - 1) {
         std::vector<int32_t> probe(key_src.begin(), key_src.begin() + static_cast<ptrdiff_t>(target_len - 1));
-        if (restore_runner_.start(std::move(probe), job->seq, acq)) {
+        if (!restore_async_) {
+            acq = pcache_.acquire_prefix(probe, job->seq);   // the path before the asynchronous restore
+        } else if (restore_runner_.start(std::move(probe), job->seq, acq)) {
             restoring_job_ = std::move(job);
             return true;
         }
@@ -2608,6 +2615,10 @@ void HttpServer::handle_models(intptr_t sock, bool keep_alive) {
 
 void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
     auto m = scheduler_.metrics();
+    std::string launch_counter_lines;   // every fast-path launch counter (engine/launch_counters.hpp)
+    for (const LaunchCounter& c : launch_counters()) {
+        launch_counter_lines += std::string("ink4060_") + c.name + "_" + c.unit + "_total " + std::to_string(c.value) + "\n";
+    }
     std::ostringstream oss;
     oss << "# ink4060 RTX 4060 Ti / 5060 Ti 16 GB Native C++20 Engine Metrics\n"
         << "ink4060_requests_total " << m.total_requests << "\n"
@@ -2640,13 +2651,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_restore_sync_fallbacks_total " << m.sched.restore_sync_fallbacks << "\n"
         << "ink4060_sched_restore_preempts_total " << m.sched.restore_preempts << "\n"
         << "ink4060_sched_graph_captures_total " << m.sched.graph_captures << "\n"
-        << "ink4060_attn_global_fast_launches_total " << attn_global_fast_launches() << "\n"
-        << "ink4060_prefill_staged_attn_launches_total " << prefill_staged_attn_launches() << "\n"
-        << "ink4060_prefill_lut_moe_launches_total " << prefill_lut_moe_launches() << "\n"
-        << "ink4060_prefill_tr_moe_launches_total " << prefill_tr_moe_launches() << "\n"
-        << "ink4060_decfix_local_attn_launches_total " << decfix_launches(0) << "\n"
-        << "ink4060_decfix_kv_multi_launches_total " << decfix_launches(1) << "\n"
-        << "ink4060_decfix_moe_tab_launches_total " << decfix_launches(2) << "\n"
+        << launch_counter_lines
         << "ink4060_virtual_slots_active " << m.kv_stats.active_virtual_slots << "\n"
         << "ink4060_virtual_slot_swaps_total " << m.kv_stats.virtual_slot_swaps << "\n"
         << "ink4060_prefix_reused_tokens_total " << m.total_reused_tokens << "\n"

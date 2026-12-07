@@ -2124,7 +2124,13 @@ static void set_env_moe_pf_wide(const char* v) {
 }
 
 static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
-    {
+    // the wide kernel is used on compute capability 8.9 only
+    int cc_major = 0, cc_minor = 0, cc_dev = 0;
+    CUDA_CHECK(cudaGetDevice(&cc_dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, cc_dev));
+    const bool wide_arch = cc_major == 8 && cc_minor == 9;
+    if (wide_arch) {
         // switch: environment value (bit 0 = NF3, bit 1 = NVFP4), setter, default, master switch
         const int prev = set_moe_prefill_wide(-1);
         set_env_moe_pf_wide("2");
@@ -2138,7 +2144,15 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
         CHECK(set_moe_prefill_wide(prev) == 3);
     }
     Rng rng;
-    const int E = 12, KTOP = 4, C = 288, M = 160;
+    // Shapes. A: K 288 / 160 (short last k stage, byte-wise stage loads), N 320 / 288. B and C: K 256 (the vector
+    // stage loads that the production K 2304 / 1152 use), N 448 and 352 (last block with a second column group that
+    // is on and not full), 20 experts, and the wide-kernel mask bits one at a time.
+    struct Cfg { int E, KTOP, C, M; int rows[4]; bool one_bit; };
+    const Cfg cfgs[] = {{12, 4, 288, 160, {9, 40, 130, 300}, false}, {20, 4, 256, 224, {9, 100, 125, 150}, true},
+                        {20, 4, 352, 256, {9, 100, 125, 150}, true}};
+    size_t tr_tiles = 0, tr_after_full = 0, wide_rem = 0, mt_class[4] = {0, 0, 0, 0};
+    for (const Cfg& cfg : cfgs) {
+    const int E = cfg.E, KTOP = cfg.KTOP, C = cfg.C, M = cfg.M;
     auto rand_bytes = [&](size_t n, uint8_t mask) {
         std::vector<uint8_t> v(n);
         for (auto& b : v) b = static_cast<uint8_t>(rng.next_u32() >> 11) & mask;
@@ -2184,18 +2198,17 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
         upload(&d_outer, outer)) return 1;
     // v: 0 = reference decode, 1 = default (wide kernel), 2 = table decode with the transposed remainder tile,
     // 3 = 128-thread table decode (wide kernel off)
-    size_t tr_tiles = 0, tr_after_full = 0, wide_rem = 0;
-    for (int rows : {9, 40, 130, 300}) {
+    for (int rows : cfg.rows) {
         const int pairs = rows * KTOP;
         std::vector<int32_t> pick(pairs);
         for (int r = 0; r < rows; ++r) {
             // distinct ascending experts per row; rows >= 130 put most rows on experts 0..3 (items of 64 rows)
-            int ids[E];
+            std::vector<int> ids(E);
             for (int i = 0; i < E; ++i) ids[i] = i;
             if (rows < 130 || (r % 5) == 0) {
                 for (int i = E; i > 1; --i) std::swap(ids[i - 1], ids[rng.next_u32() % i]);
             }
-            std::sort(ids, ids + KTOP);
+            std::sort(ids.begin(), ids.begin() + KTOP);
             for (int k = 0; k < KTOP; ++k) pick[static_cast<size_t>(r) * KTOP + k] = ids[k];
         }
         std::vector<__nv_bfloat16> x(static_cast<size_t>(rows) * C);
@@ -2224,6 +2237,7 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
                 const int cnt = h_items[static_cast<size_t>(i) * 3 + 2], rem = cnt & 15;
                 if (rem >= 1 && rem <= 8) { ++tr_tiles; tr_after_full += (cnt >= 16) ? 1 : 0; }
                 if (rem > 8) ++wide_rem;
+                ++mt_class[(cnt - 1) / 16];
             }
         }
         for (int nf3 = 0; nf3 < 2; ++nf3) {
@@ -2258,7 +2272,9 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
                 CUDA_CHECK(cudaMemset(d_w2[v], 0xa5 + 0x11 * v, w2_n * sizeof(__nv_bfloat16)));
                 const bool prev_sel = set_prefill_reference_kernels(v == 0);
                 const int prev_tr = set_moe_prefill_transposed(v == 2 ? 3 : 0);
-                const int prev_wide = set_moe_prefill_wide(v == 3 ? 0 : 3);
+                // one_bit: v 1 sets only the bit of this format, v 3 sets only the bit of the other format
+                const int own_bit = nf3 ? 1 : 2;
+                const int prev_wide = set_moe_prefill_wide(cfg.one_bit ? (v == 3 ? (3 ^ own_bit) : own_bit) : (v == 3 ? 0 : 3));
                 const uint64_t lut0 = prefill_lut_moe_launches();
                 const uint64_t tr0 = prefill_tr_moe_launches();
                 const uint64_t wd0 = prefill_wide_moe_launches();
@@ -2282,13 +2298,10 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
                 const uint64_t lut_n = prefill_lut_moe_launches() - lut0;
                 const uint64_t tr_n = prefill_tr_moe_launches() - tr0;
                 const uint64_t wd_n = prefill_wide_moe_launches() - wd0;
-                int cc_major = 0, cc_dev = 0;
-                CUDA_CHECK(cudaGetDevice(&cc_dev));
-                CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev));
                 if (nf3 || cc_major < 12) {
                     CHECK(lut_n == (v == 0 ? 0u : 2u));
                     CHECK(tr_n == (v == 2 ? 2u : 0u));
-                    CHECK(wd_n == (v == 1 ? 2u : 0u));
+                    CHECK(wd_n == ((v == 1 && wide_arch) ? 2u : 0u));
                 }
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2300,7 +2313,7 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
             CHECK(live > w2_n / 2);  // the outputs are real values, not a skipped launch
             if (!bits_equal(a0, a1, act_n) || !bits_equal(w0, w1, w2_n) || !bits_equal(a0, a2, act_n) ||
                 !bits_equal(w0, w2, w2_n) || !bits_equal(a0, a3, act_n) || !bits_equal(w0, w3, w2_n)) {
-                std::fprintf(stderr, "MoE prefill mismatch: nf3=%d rows=%d\n", nf3, rows);
+                std::fprintf(stderr, "MoE prefill mismatch: nf3=%d rows=%d C=%d M=%d\n", nf3, rows, C, M);
                 return 1;
             }
         }
@@ -2309,7 +2322,9 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
     }
     cudaFree(d_c13); cudaFree(d_s13); cudaFree(d_c2); cudaFree(d_s2); cudaFree(d_n13); cudaFree(d_n2);
     cudaFree(d_l13); cudaFree(d_h13); cudaFree(d_l2); cudaFree(d_h2); cudaFree(d_amax); cudaFree(d_den); cudaFree(d_outer);
+    }
     CHECK(tr_tiles > 0 && tr_after_full > 0 && wide_rem > 0);
+    CHECK(mt_class[0] > 0 && mt_class[1] > 0 && mt_class[2] > 0 && mt_class[3] > 0);   // items of 1..16, 17..32, 33..48, 49..64 rows
     std::printf("[PASS] MoE prefill wide kernel, table decode and transposed remainder tile (NVFP4 + NF3, W13 + W2) bit-identical to the reference decode\n");
     return 0;
 }
@@ -2441,6 +2456,37 @@ static int test_dense_pf_wide_bit_identity(cudaStream_t stream) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         CHECK(dense_pf_wide_launches() == c0);
         cudaFree(obb); cudaFree(xb); cudaFree(big.lo); cudaFree(big.hi); cudaFree(big.sc);
+    }
+    // ---- few rows with many columns (drafter gate / up: N 9216, 17..32 rows) keep the 64x64-tile kernel; 33 rows
+    // and N below the limit use the wide kernel; the bits are the same on both sides of each limit
+    {
+        struct Fr { int N, rows; bool wide; };
+        const Fr cases[] = {{9216, 17, false}, {9216, 32, false}, {9216, 33, true}, {8192, 32, false}, {8128, 32, true}, {3072, 32, true},
+                            {16384, 32, false}, {16448, 32, true}};
+        const int K = 2304;
+        __nv_bfloat16* x;
+        CHECK(q6_make_x(rng, 33, K, x) == 0);
+        for (const Fr& c : cases) {
+            Q6Mat m;
+            CHECK(q6_make(rng, c.N, K, m) == 0);
+            const size_t n = static_cast<size_t>(33) * c.N;
+            __nv_bfloat16* ob;
+            float* of;
+            CUDA_CHECK(cudaMalloc(&ob, n * 2));
+            CUDA_CHECK(cudaMalloc(&of, n * 4));
+            std::vector<uint16_t> rb, nb;
+            std::vector<uint32_t> rf, nf;
+            set_dense_pf_wide_override(0);
+            CHECK(q6_run([&] { launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc, ob, of, c.rows, c.N, K, stream); }, ob, of, n, rb, rf, stream) == 0);
+            set_dense_pf_wide_override(1);
+            const uint64_t c0 = dense_pf_wide_launches();
+            CHECK(q6_run([&] { launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc, ob, of, c.rows, c.N, K, stream); }, ob, of, n, nb, nf, stream) == 0);
+            CHECK(dense_pf_wide_launches() == c0 + (c.wide ? 1 : 0));
+            CHECK(rb == nb);
+            CHECK(rf == nf);
+            cudaFree(ob); cudaFree(of); cudaFree(m.lo); cudaFree(m.hi); cudaFree(m.sc);
+        }
+        cudaFree(x);
     }
     // ---- grouped launch (q / k / v / rel / gate shapes, separate x for k and v) vs separate reference launches
     {
