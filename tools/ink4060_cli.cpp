@@ -1299,6 +1299,7 @@ int main(int argc, char** argv) {
     bool profile_diag = false;
     bool ctx_only = false;
     bool multi_mixed = false;  // --multi-mixed (with --multi-ctx): mixed deterministic schedule, see the multi-ctx block
+    int multi_pairs = 2;  // --multi-pairs N (with --multi-ctx and INK4060_MOE_PF_BATCH=1): streams (0,1) [and (2,3)] prefill as pairs
     int multi_ctx = 0;    // --multi-ctx N (with --test-dspark): only the fused 4-way bench, each stream with N context tokens
     bool scan_split = false;      // --scan-split: --chunk-scan also runs every length as two prefill calls
     std::string scan_dir;         // --scan-dir DIR: --chunk-scan writes the logits of each length to DIR, or compares with the file that is there
@@ -1373,6 +1374,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--ctx-file") ctx_file = next_val();
         else if (a == "--multi-mixed") multi_mixed = true;
+        else if (a == "--multi-pairs") multi_pairs = std::max(0, std::min(2, std::atoi(next_val().c_str())));
         else if (a == "--multi-ctx") multi_ctx = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--scan-split") scan_split = true;
         else if (a == "--scan-dir") scan_dir = next_val();
@@ -1549,6 +1551,7 @@ int main(int argc, char** argv) {
     rcfg.use_cuda_graph = use_graph;
     rcfg.use_l2_pinning = use_l2;
     rcfg.enable_dspark = dspark_active;
+    rcfg.moe_prefill_batch = ModelRunner::moe_prefill_batch_env();
 
     ModelRunner runner;
     if (!runner.init(weights, pool, cuda_be, rcfg, &err)) {
@@ -1620,18 +1623,48 @@ int main(int argc, char** argv) {
             }
             seqs[s].virtual_slot_id = pool.acquire_virtual_slot();
             drafter->reset_seq(dseqs[s], 0);
-            auto tap_s = [&, s](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+        }
+        // INK4060_MOE_PF_BATCH=1: streams (0,1) and (2,3) (--multi-pairs 1: only (0,1)) run their full chunks as
+        // pairs with batched MoE launches. Chunk boundaries are those of the single call: full chunks, then the
+        // last chunk (with the logits) alone. Each stream must give the same bits as without the switch.
+        const int n_pairs = runner.moe_prefill_batch_ready() ? multi_pairs : 0;
+        int pair_done[4] = {0, 0, 0, 0};
+        const uint64_t pairs0 = ModelRunner::moe_prefill_batch_pairs();
+        auto make_tap = [&](int s) {
+            return [&, s](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
                 return drafter->ingest_context_taps(dseqs[s], d_taps, pos0, cnt, pos0 + cnt == static_cast<int>(pids[s].size()), cerr);
             };
-            if (!runner.prefill_with_taps(seqs[s], pids[s].data(), static_cast<int>(pids[s].size()), true, tap_s, &anchors[s], nullptr, &err)) {
+        };
+        for (int p = 0; p < n_pairs; ++p) {
+            const int sa = 2 * p, sb = 2 * p + 1;
+            const int na = static_cast<int>(pids[sa].size()), nb = static_cast<int>(pids[sb].size());
+            while (na - pair_done[sa] > chunk && nb - pair_done[sb] > chunk) {
+                ModelRunner::PrefillPairSlice xa, xb;
+                xa.seq = &seqs[sa]; xa.tokens = pids[sa].data() + pair_done[sa]; xa.num_tokens = chunk; xa.tap_cb = make_tap(sa);
+                xb.seq = &seqs[sb]; xb.tokens = pids[sb].data() + pair_done[sb]; xb.num_tokens = chunk; xb.tap_cb = make_tap(sb);
+                runner.prefill_pair_with_taps(xa, xb, nullptr);
+                if (!xa.ok || !xb.ok) {
+                    std::fprintf(stderr, "multi-ctx pair prefill failed (s=%d,%d): %s %s\n", sa, sb, xa.err.c_str(), xb.err.c_str());
+                    return 1;
+                }
+                pair_done[sa] += chunk;
+                pair_done[sb] += chunk;
+            }
+        }
+        for (int s = 0; s < 4; ++s) {
+            if (!runner.prefill_with_taps(seqs[s], pids[s].data() + pair_done[s], static_cast<int>(pids[s].size()) - pair_done[s], true,
+                                          make_tap(s), &anchors[s], nullptr, &err)) {
                 std::fprintf(stderr, "multi-ctx prefill failed (s=%d): %s\n", s, err.c_str());
                 return 1;
             }
             gens[s].push_back(anchors[s]);
         }
         const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
-        std::printf("  prefill 4 x %d tokens (one stream after the other): %.2f s (%.1f tok/s), src=%s\n", multi_ctx, pre_s,
-                    4.0 * multi_ctx / pre_s, static_cast<int>(src.size()) >= multi_ctx ? "file" : "synthetic");
+        std::printf("  prefill 4 x %d tokens (%s): %.2f s (%.1f tok/s), src=%s, moe_pf_batch pairs=%llu\n", multi_ctx,
+                    n_pairs > 0 ? (n_pairs == 2 ? "streams (0,1) and (2,3) in pairs" : "streams (0,1) in pairs, 2 and 3 alone")
+                                : "one stream after the other",
+                    pre_s, 4.0 * multi_ctx / pre_s, static_cast<int>(src.size()) >= multi_ctx ? "file" : "synthetic",
+                    static_cast<unsigned long long>(ModelRunner::moe_prefill_batch_pairs() - pairs0));
         const int gen_target = std::max(16, ctx_gen);
         int rounds = 0, emitted = 0;
         // --multi-mixed: a deterministic schedule with the other round shapes of the server. Stream s stops after

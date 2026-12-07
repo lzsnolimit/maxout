@@ -1301,6 +1301,141 @@ int main() {
         for (int b = 0; b < kD10NumBits; ++b) CHECK(d10_launches(b) > fast_before[b]);
     }
 
+    // GATE 3c (perf/node-mb, INK4060_MOE_PF_BATCH): prefill chunks of two streams in lockstep with batched MoE
+    // launches (prefill_pair_with_taps) against the same chunks through prefill_with_taps. Each stream must give
+    // the same tap bytes for each chunk, the same last-token logits and the same decode logits.
+    {
+        RunnerConfig bcfg = rcfg;
+        bcfg.enable_dspark = true;
+        ModelRunner ref_runner, pair_runner;
+        CHECK(ref_runner.init(weights, pool, cuda_be, bcfg, &err));
+        CHECK(!ref_runner.moe_prefill_batch_ready());
+        bcfg.moe_prefill_batch = true;
+        CHECK(pair_runner.init(weights, pool, cuda_be, bcfg, &err));
+        CHECK(pair_runner.moe_prefill_batch_ready());
+        CHECK(pair_runner.scratch_vram_bytes() - ref_runner.scratch_vram_bytes() ==
+              ModelRunner::moe_prefill_batch_extra_bytes(cfg, bcfg.max_prefill_chunk, true));
+        CHECK(ModelRunner::moe_prefill_batch_extra_bytes(cfg, 8, true) == 0);
+        CHECK(ModelRunner::prefill_pair_rows_ok(13, 64, 64) && !ModelRunner::prefill_pair_rows_ok(12, 64, 64) &&
+              !ModelRunner::prefill_pair_rows_ok(64, 12, 64) && !ModelRunner::prefill_pair_rows_ok(65, 64, 64) &&
+              !ModelRunner::prefill_pair_rows_ok(64, 65, 64));
+        const int kS = 3, kDec = 3;
+        // Chunks of each stream; the last one is the final chunk (logits). Stream lengths 200 / 162 / 145.
+        const std::vector<int> chunks[kS] = {{64, 64, 37, 20, 15}, {64, 13, 64, 12, 9}, {50, 64, 13, 13, 5}};
+        // Pair schedule: (stream a, stream b). The fifth pair has a 12-row chunk and must run as two single calls.
+        // After the schedule one call gives the same sequence two times (two 13-row chunks of stream 2): it must
+        // run them as single calls, one after the other.
+        const int sched[5][2] = {{0, 1}, {0, 1}, {0, 1}, {0, 2}, {2, 1}};
+        const bool sched_batched[5] = {true, true, true, true, false};
+        std::vector<int32_t> toks[kS];
+        for (int s = 0; s < kS; ++s) {
+            int n = 0;
+            for (int c : chunks[s]) n += c;
+            for (int i = 0; i < n; ++i) toks[s].push_back(static_cast<int32_t>((i * 37 + 11 * s + (i / 7) * 13 + 3) % 500));
+        }
+        std::vector<uint8_t> taps[2][kS];
+        std::vector<float> logits[2][kS];
+        std::vector<int32_t> nexts[2][kS];
+        const uint64_t pairs0 = ModelRunner::moe_prefill_batch_pairs();
+        for (int mode = 0; mode < 2; ++mode) {
+            ModelRunner& r = (mode == 0) ? ref_runner : pair_runner;
+            SequenceKvState sq[kS]{};
+            size_t next_chunk[kS] = {};
+            int done[kS] = {};
+            for (int s = 0; s < kS; ++s) {
+                sq[s].seq_id = 300 + s;
+                sq[s].local_slot_id = pool.acquire_local_slot();
+                CHECK(sq[s].local_slot_id >= 0);
+            }
+            auto tap_of = [&](int s) {
+                return [&, s](const __nv_bfloat16* d, int, int cnt, std::string*) -> bool {
+                    const size_t nb = static_cast<size_t>(cnt) * 4 * cfg.hidden_size * sizeof(__nv_bfloat16);
+                    const size_t at = taps[mode][s].size();
+                    taps[mode][s].resize(at + nb);
+                    return cudaStreamSynchronize(r.stream()) == cudaSuccess &&
+                           cudaMemcpy(taps[mode][s].data() + at, d, nb, cudaMemcpyDeviceToHost) == cudaSuccess;
+                };
+            };
+            auto single = [&](int s) -> bool {
+                const int c = chunks[s][next_chunk[s]];
+                const bool last = next_chunk[s] + 1 == chunks[s].size();
+                int32_t nt = -1;
+                std::vector<float> lg;
+                if (!r.prefill_with_taps(sq[s], toks[s].data() + done[s], c, last, tap_of(s), last ? &nt : nullptr,
+                                         last ? &lg : nullptr, &err)) return false;
+                if (last) {
+                    nexts[mode][s].push_back(nt);
+                    logits[mode][s] = lg;
+                }
+                done[s] += c;
+                ++next_chunk[s];
+                return true;
+            };
+            if (mode == 0) {
+                for (int s = 0; s < kS; ++s) {
+                    while (next_chunk[s] < chunks[s].size()) CHECK(single(s));
+                }
+            } else {
+                for (int e = 0; e < 5; ++e) {
+                    const int a = sched[e][0], b = sched[e][1];
+                    ModelRunner::PrefillPairSlice xa, xb;
+                    xa.seq = &sq[a]; xa.tokens = toks[a].data() + done[a]; xa.num_tokens = chunks[a][next_chunk[a]]; xa.tap_cb = tap_of(a);
+                    xb.seq = &sq[b]; xb.tokens = toks[b].data() + done[b]; xb.num_tokens = chunks[b][next_chunk[b]]; xb.tap_cb = tap_of(b);
+                    bool batched = !sched_batched[e];
+                    r.prefill_pair_with_taps(xa, xb, &batched);
+                    CHECK(xa.ok && xb.ok);
+                    CHECK(batched == sched_batched[e]);
+                    CHECK(sq[a].num_tokens == done[a] + xa.num_tokens && sq[b].num_tokens == done[b] + xb.num_tokens);
+                    done[a] += xa.num_tokens; ++next_chunk[a];
+                    done[b] += xb.num_tokens; ++next_chunk[b];
+                }
+                {   // the same sequence two times is not a pair (the row rule alone allows it: 13 + 13 rows)
+                    ModelRunner::PrefillPairSlice xa, xb;
+                    CHECK(chunks[2][next_chunk[2]] == 13 && chunks[2][next_chunk[2] + 1] == 13);
+                    xa.seq = &sq[2]; xa.tokens = toks[2].data() + done[2]; xa.num_tokens = 13; xa.tap_cb = tap_of(2);
+                    xb.seq = &sq[2]; xb.tokens = toks[2].data() + done[2] + 13; xb.num_tokens = 13; xb.tap_cb = tap_of(2);
+                    bool batched = true;
+                    r.prefill_pair_with_taps(xa, xb, &batched);
+                    CHECK(!batched && xa.ok && xb.ok && sq[2].num_tokens == done[2] + 26);
+                    done[2] += 26;
+                    next_chunk[2] += 2;
+                }
+                for (int s = 0; s < kS; ++s) {
+                    while (next_chunk[s] < chunks[s].size()) CHECK(single(s));
+                }
+            }
+            for (int s = 0; s < kS; ++s) {
+                CHECK(done[s] == static_cast<int>(toks[s].size()) && nexts[mode][s].size() == 1);
+                SamplingParams g{};
+                g.temperature = 0.0f;
+                int32_t cur = nexts[mode][s][0];
+                for (int d = 0; d < kDec; ++d) {
+                    int32_t nt = -1;
+                    std::vector<float> lg;
+                    CHECK(r.decode_step(sq[s], cur, g, &nt, &lg, &err));
+                    logits[mode][s].insert(logits[mode][s].end(), lg.begin(), lg.end());
+                    nexts[mode][s].push_back(nt);
+                    cur = nt;
+                }
+                sq[s].release_all(pool);
+            }
+        }
+        size_t tap_total = 0, logit_total = 0;
+        for (int s = 0; s < kS; ++s) {
+            CHECK(taps[0][s].size() == toks[s].size() * 4 * cfg.hidden_size * sizeof(__nv_bfloat16));
+            CHECK(taps[0][s] == taps[1][s]);
+            CHECK(nexts[0][s] == nexts[1][s]);
+            CHECK(logits[0][s].size() == logits[1][s].size() && !logits[0][s].empty());
+            CHECK(std::memcmp(logits[0][s].data(), logits[1][s].data(), logits[0][s].size() * sizeof(float)) == 0);
+            tap_total += taps[0][s].size();
+            logit_total += logits[0][s].size();
+        }
+        CHECK(ModelRunner::moe_prefill_batch_pairs() - pairs0 == 4);
+        std::printf("[GATE 3c] batched MoE prefill pairs vs single calls: 3 streams, %zu tap bytes, %zu logit values and "
+                    "the next tokens identical; 4 pairs batched, 2 pair calls ran as single calls\n",
+                    tap_total, logit_total);
+    }
+
     // -------------------------------------------------------------------------
     // GATE 4: Priority-B End-to-End Proofs (System Prompt Reuse, RAM Parking, Dynamic Concurrency)
     // -------------------------------------------------------------------------

@@ -99,6 +99,10 @@ target_link_libraries(ink4060_test_prefix_evict PRIVATE ink4060_core)
 add_executable(ink4060_test_sched_stall tests/test_sched_stall.cpp)
 target_link_libraries(ink4060_test_sched_stall PRIVATE ink4060_core)
 
+# Step 1a4: pairing rules of the batched MoE prefill (INK4060_MOE_PF_BATCH); CPU only, header only
+add_executable(ink4060_test_prefill_pairing tests/test_prefill_pairing.cpp)
+target_include_directories(ink4060_test_prefill_pairing PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
 # Step 1b: Real CUDA VRAM <-> Pinned Host RAM parking/promotion test & PCIe baseline
 add_executable(ink4060_test_cuda_cache tests/test_cuda_cache_sm89.cu)
 target_link_libraries(ink4060_test_cuda_cache PRIVATE ink4060_cuda)
@@ -158,6 +162,7 @@ enable_testing()
 add_test(NAME core_cache COMMAND ink4060_test_core_cache)
 add_test(NAME prefix_evict COMMAND ink4060_test_prefix_evict)
 add_test(NAME sched_stall COMMAND ink4060_test_sched_stall)
+add_test(NAME prefill_pairing COMMAND ink4060_test_prefill_pairing)
 add_test(NAME tokenizer COMMAND ink4060_test_tokenizer)
 add_test(NAME protocols_and_logs COMMAND ink4060_test_protocols)
 add_test(NAME server_http COMMAND ink4060_test_server_http)

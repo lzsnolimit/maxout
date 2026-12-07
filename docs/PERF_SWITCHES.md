@@ -28,6 +28,7 @@ that stays 0 while its path is selected shows a fallback (shape, alignment or de
 | Drafter fast block attention | drafter | `INK4060_DSPARK_ATTN_FAST` (on) | `0`: reference kernel | `dspark_attn_fast` | yes |
 | Drafter Markov top-1 fast kernel; persistent kernel with one reduce launch | drafter | `INK4060_DSPARK_MARKOV_FAST` (on), `INK4060_DSPARK_MARKOV_PERSIST` (on) | `0`: reference kernel / per-group kernel | `dspark_markov_fast` (one counter for the two) | yes |
 | Drafter 32-row Q6 kernel (N <= 4096, K >= 8192: the `down` projection) | drafter | `INK4060_DSPARK_LINEAR_M32` (on) | `0`: dense prefill launcher | `dspark_linear_m32` | yes |
+| Batched MoE prefill of two streams (one plan + W13 + W2 + combine for the chunks of two prefilling streams; scheduler pairs the jobs, `src/server/prefill_pairing.hpp`). Extra scratch VRAM 63.0 MiB at chunk 1024 with DSpark, taken from the KV pool (9,928 tokens) | prefill, 2 or more streams | `INK4060_MOE_PF_BATCH` (**off**) | not `1`: one call for each stream (default) | `moe_pf_batch` (unit `pairs`); `/api/status` `sched.prefill_pair_steps`, `prefill_pair_fallbacks` | yes |
 | Drafter batched ingest of the fused rounds (host code in `dspark.cpp`) | drafter | `INK4060_DSPARK_INGEST_BATCH` (on) | `0`: per-stream ingest loop | `dspark_ingest_batch` (rounds) | yes |
 
 Routing rule without a switch: a single dense Q6 launch with rows <= 32 and N in 8192..16384 (drafter `gate` / `up`)

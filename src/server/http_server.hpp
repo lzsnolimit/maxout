@@ -6,6 +6,7 @@
 #include "engine/dspark.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/vision.hpp"
+#include "server/prefill_pairing.hpp"
 #include "server/prefix_restore_runner.hpp"
 #include "server/protocol_utils.hpp"
 #include "server/request_log.hpp"
@@ -119,6 +120,8 @@ struct SchedProfileStats {
     uint64_t victim_pauses = 0;               // streams paused (KV released, prefill again later) to free KV blocks
     uint64_t headroom_evict_calls = 0;        // prefix-cache moves VRAM -> RAM for a prefill chunk or a single step
     uint64_t headroom_evict_blocks = 0;       //   ... blocks freed by these moves
+    uint64_t prefill_pair_steps = 0;          // INK4060_MOE_PF_BATCH: chunk pairs with batched MoE launches
+    uint64_t prefill_pair_fallbacks = 0;      // pairs chosen by the scheduler that the runner ran as two single calls
     uint64_t async_restores = 0;              // cache-hit admissions that started an SSD read on the I/O thread (all ends)
     uint64_t restore_sync_fallbacks = 0;      //   ... that then needed the synchronous acquire on the scheduler thread
     uint64_t restore_preempts = 0;            //   ... cancelled to free KV blocks for an active stream (client still there)
@@ -269,6 +272,32 @@ private:
                               size_t need_blocks);
     bool emit_delta_with_stop_and_utf8(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
     bool step_prefill(ActiveJob& job, std::string& err);
+    // step_prefill = prefill_prepare + prefill_run + prefill_commit.
+    struct PrefillTarget {
+        int target_end = 0;
+        bool do_ckpt = false;
+        bool sys_ckpt = false;   // the chunk ends at the system prefix
+    };
+    struct PrefillStep {
+        bool run = false;        // false: nothing to run (a resume that is complete)
+        bool resume = false;
+        const int32_t* tokens = nullptr;
+        int chunk = 0;
+        int target_end = 0;
+        bool is_final = false;   // logits + first token (never in a resume)
+        bool need_logits = false;
+        bool do_ckpt = false;
+        const std::vector<ImageEmbedSpan>* img = nullptr;
+        std::vector<float> logits;
+    };
+    PrefillTarget prefill_target(const ActiveJob& job) const;
+    bool prefill_prepare(ActiveJob& job, PrefillStep& st, std::string& err);
+    ModelRunner::TapChunkCallback prefill_tap_cb(ActiveJob& job, const PrefillStep& st);
+    bool prefill_run(ActiveJob& job, PrefillStep& st, std::string& err);
+    bool prefill_commit(ActiveJob& job, PrefillStep& st, std::string& err);
+    // INK4060_MOE_PF_BATCH: read-only look at the next chunk of a job, and one chunk for each of two jobs.
+    PrefillPeek peek_prefill(const ActiveJob& job, bool fused) const;
+    void step_prefill_pair(ActiveJob& a, ActiveJob& b, bool& ok_a, std::string& err_a, bool& ok_b, std::string& err_b);
     bool step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
     bool can_dspark_decode_job(ActiveJob& job) const;
     bool step_decode_pair(ActiveJob& jobA, bool& finA, std::string& rsnA, std::string& errA,
@@ -324,6 +353,7 @@ private:
     // Debug switches read once from the environment at construction.
     bool sched_legacy_ = false;        // INK4060_SCHED_LEGACY=1: old fused-path rules (A/B only)
     bool fuse_evict_ = true;           // INK4060_FUSE_EVICT=0: a fused round does not free prefix-cache blocks (A/B only)
+    bool moe_pf_batch_ = false;   // INK4060_MOE_PF_BATCH=1 and the runner has the pair scratch
     bool restore_async_ = true;   // INK4060_RESTORE_ASYNC=0: SSD-hit admissions use the synchronous cache acquire
     std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration
     std::unique_ptr<RoundProfiler> rprof_;  // INK4060_ROUND_PROFILE=1: draft/verify/ingest split, printed every 300 rounds

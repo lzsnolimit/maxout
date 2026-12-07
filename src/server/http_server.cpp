@@ -487,7 +487,10 @@ AutoContextBudget compute_auto_context_budget(
     const size_t runner_scratch_est =
         16ULL * 1024ULL * 1024ULL +
         static_cast<size_t>(std::max(1, max_prefill_chunk)) * 124ULL * 1024ULL +
-        (enable_dspark ? (18ULL * 1024ULL * 1024ULL + static_cast<size_t>(std::max(1, max_prefill_chunk)) * 18ULL * 1024ULL) : 0ULL);
+        (enable_dspark ? (18ULL * 1024ULL * 1024ULL + static_cast<size_t>(std::max(1, max_prefill_chunk)) * 18ULL * 1024ULL) : 0ULL) +
+        // INK4060_MOE_PF_BATCH=1: the pair prefill scratch of the runner comes out of the KV pool.
+        (ModelRunner::moe_prefill_batch_env()
+             ? ModelRunner::moe_prefill_batch_extra_bytes(cfg, max_prefill_chunk, enable_dspark) : 0ULL);
 
     // Note: drafter->init() releases ~18.6 MiB of init-only drafter weights right after folding Markov LM head,
     // and DSpark scratch uses a disjoint ingest/draft union (~15 MiB total), so net permanent DSpark fixed overhead
@@ -595,6 +598,8 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"victim_pauses\":" << p.victim_pauses
       << ",\"headroom_evict_calls\":" << p.headroom_evict_calls
       << ",\"headroom_evict_blocks\":" << p.headroom_evict_blocks
+      << ",\"prefill_pair_steps\":" << p.prefill_pair_steps
+      << ",\"prefill_pair_fallbacks\":" << p.prefill_pair_fallbacks
       << ",\"async_restores\":" << p.async_restores
       << ",\"restore_sync_fallbacks\":" << p.restore_sync_fallbacks
       << ",\"restore_preempts\":" << p.restore_preempts
@@ -641,6 +646,7 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         fuse_evict_ = false;
         std::printf("[SCHED] INK4060_FUSE_EVICT=0: fused rounds do not free prefix-cache blocks\n");
     }
+    moe_pf_batch_ = ModelRunner::moe_prefill_batch_env() && runner_.moe_prefill_batch_ready();
     if (const char* e = std::getenv("INK4060_RESTORE_ASYNC"); e && std::string(e) == "0") {
         restore_async_ = false;
         std::printf("[SCHED] INK4060_RESTORE_ASYNC=0: cache hits with SSD data use the synchronous acquire\n");
@@ -1110,7 +1116,35 @@ bool ContinuousScheduler::emit_delta_with_stop_and_utf8(ActiveJob& job,
     return true;
 }
 
-bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
+// The end of the next chunk of a normal (not resumed) prefill. Read-only: prefill_prepare sets sys_ckpt_saved.
+ContinuousScheduler::PrefillTarget ContinuousScheduler::prefill_target(const ActiveJob& job) const {
+    PrefillTarget t{};
+    const int total_p = static_cast<int>(job.req->prompt_ids.size());
+    int target_end = std::min(total_p, job.prefill_cursor + scfg_.prefill_chunk_tokens);
+    bool do_ckpt = false;
+    const int prompt_aligned = ((total_p - 1) / kKvBlockTokens) * kKvBlockTokens;
+    if (!job.sys_ckpt_saved && job.req->system_prefix_aligned >= kKvBlockTokens &&
+        job.req->system_prefix_aligned < total_p &&
+        job.prefill_cursor < job.req->system_prefix_aligned &&
+        target_end >= job.req->system_prefix_aligned) {
+        target_end = job.req->system_prefix_aligned;
+        do_ckpt = true;
+        t.sys_ckpt = true;
+    } else if (prompt_aligned >= kKvBlockTokens &&
+               prompt_aligned < total_p &&
+               job.prefill_cursor < prompt_aligned &&
+               target_end >= prompt_aligned) {
+        target_end = prompt_aligned;
+        do_ckpt = true;
+    }
+    t.target_end = target_end;
+    t.do_ckpt = do_ckpt;
+    return t;
+}
+
+// Everything of a prefill step before the runner call. true with st.run == false: nothing to run.
+bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::string& err) {
+    st = PrefillStep{};
     if (job.req->cancelled.load()) {
         err = "client_disconnected";
         return false;
@@ -1162,9 +1196,7 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
         }
         const int target_end = std::min(target_total, job.prefill_cursor + scfg_.prefill_chunk_tokens);
         const int chunk = target_end - job.prefill_cursor;
-        const bool is_last_resume = (target_end == target_total);
 
-        bool ok = false;
         if (job.use_dspark && drafter_) {
             const size_t dneed = static_cast<size_t>((chunk + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
             if (drafter_->free_global_blocks() < dneed) {
@@ -1172,20 +1204,12 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
                 job.use_dspark = false;
             }
         }
-        if (job.use_dspark && drafter_) {
-            auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
-                const bool is_last_sub = (pos0 + cnt == target_end);
-                return drafter_->ingest_context_taps(job.dseq, d_taps, pos0, cnt, is_last_sub, cerr);
-            };
-            ok = runner_.prefill_with_taps(job.seq, toks.data() + job.prefill_cursor, chunk,
-                                           false, tap_cb, nullptr, nullptr, &err, img_ptr);
-        } else {
-            ok = runner_.prefill(job.seq, toks.data() + job.prefill_cursor, chunk,
-                                 false, nullptr, nullptr, &err, img_ptr);
-        }
-        if (!ok) return false;
-        job.prefill_cursor = target_end;
-        if (is_last_resume) job.resuming_prefill = false;
+        st.run = true;
+        st.resume = true;
+        st.tokens = toks.data() + job.prefill_cursor;
+        st.chunk = chunk;
+        st.target_end = target_end;
+        st.img = img_ptr;
         return true;
     }
 
@@ -1231,27 +1255,12 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
         }
     }
 
-    int target_end = std::min(total_p, job.prefill_cursor + scfg_.prefill_chunk_tokens);
-    bool do_ckpt = false;
-    const int prompt_aligned = ((total_p - 1) / kKvBlockTokens) * kKvBlockTokens;
-    if (!job.sys_ckpt_saved && job.req->system_prefix_aligned >= kKvBlockTokens &&
-        job.req->system_prefix_aligned < total_p &&
-        job.prefill_cursor < job.req->system_prefix_aligned &&
-        target_end >= job.req->system_prefix_aligned) {
-        target_end = job.req->system_prefix_aligned;
-        do_ckpt = true;
-        job.sys_ckpt_saved = true;
-    } else if (prompt_aligned >= kKvBlockTokens &&
-               prompt_aligned < total_p &&
-               job.prefill_cursor < prompt_aligned &&
-               target_end >= prompt_aligned) {
-        target_end = prompt_aligned;
-        do_ckpt = true;
-    }
+    const PrefillTarget tgt = prefill_target(job);
+    const int target_end = tgt.target_end;
+    if (tgt.sys_ckpt) job.sys_ckpt_saved = true;
 
     const int chunk = target_end - job.prefill_cursor;
     const bool is_final_chunk = (target_end == total_p);
-    std::vector<float> logits;
     const bool need_logits = is_final_chunk && job.req->sampling.needs_host_sampling();
 
     if (job.use_dspark && drafter_) {
@@ -1262,27 +1271,50 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
             job.timings.used_dspark = false;
         }
     }
+    st.run = true;
+    st.tokens = pids.data() + job.prefill_cursor;
+    st.chunk = chunk;
+    st.target_end = target_end;
+    st.is_final = is_final_chunk;
+    st.need_logits = need_logits;
+    st.do_ckpt = tgt.do_ckpt;
+    st.img = img_ptr;
+    return true;
+}
 
-    bool ok = false;
-    if (job.use_dspark) {
-        auto tap_cb = [&](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
-            // Always update f_rnn at chunk end (~0.01ms) so even mid-prefill cancel preserves DSpark checkpoint!
-            const bool need_f_rnn = (pos0 + cnt == target_end);
-            return drafter_->ingest_context_taps(job.dseq, d_taps, pos0, cnt, need_f_rnn, cerr);
-        };
-        ok = runner_.prefill_with_taps(job.seq, pids.data() + job.prefill_cursor, chunk,
-                                       is_final_chunk, tap_cb, &job.next_token,
-                                       need_logits ? &logits : nullptr, &err, img_ptr);
-    } else {
-        ok = runner_.prefill(job.seq, pids.data() + job.prefill_cursor, chunk,
-                             is_final_chunk, &job.next_token,
-                             need_logits ? &logits : nullptr, &err, img_ptr);
+// The DSpark tap ingest of the chunk; empty when the job does not use the drafter.
+ModelRunner::TapChunkCallback ContinuousScheduler::prefill_tap_cb(ActiveJob& job, const PrefillStep& st) {
+    if (!(job.use_dspark && (drafter_ || !st.resume))) return ModelRunner::TapChunkCallback{};
+    ActiveJob* jp = &job;
+    const int target_end = st.target_end;
+    return [this, jp, target_end](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+        // Always update f_rnn at chunk end (~0.01ms) so even mid-prefill cancel preserves DSpark checkpoint!
+        const bool need_f_rnn = (pos0 + cnt == target_end);
+        return drafter_->ingest_context_taps(jp->dseq, d_taps, pos0, cnt, need_f_rnn, cerr);
+    };
+}
+
+bool ContinuousScheduler::prefill_run(ActiveJob& job, PrefillStep& st, std::string& err) {
+    const ModelRunner::TapChunkCallback tap_cb = prefill_tap_cb(job, st);
+    if (st.resume) {
+        return runner_.prefill_with_taps(job.seq, st.tokens, st.chunk, false, tap_cb, nullptr, nullptr, &err, st.img);
     }
-    if (!ok) return false;
+    return runner_.prefill_with_taps(job.seq, st.tokens, st.chunk, st.is_final, tap_cb, &job.next_token,
+                                     st.need_logits ? &st.logits : nullptr, &err, st.img);
+}
 
+// Everything of a prefill step after a successful runner call.
+bool ContinuousScheduler::prefill_commit(ActiveJob& job, PrefillStep& st, std::string& err) {
+    const int target_end = st.target_end;
+    if (st.resume) {
+        job.prefill_cursor = target_end;
+        const int target_total = (job.all_tokens.size() > 1) ? static_cast<int>(job.all_tokens.size() - 1) : 0;
+        if (target_end == target_total) job.resuming_prefill = false;
+        return true;
+    }
     job.prefill_cursor = target_end;
 
-    if (do_ckpt && job.all_cache_keys.size() >= static_cast<size_t>(target_end)) {
+    if (st.do_ckpt && job.all_cache_keys.size() >= static_cast<size_t>(target_end)) {
         std::vector<int32_t> ckpt_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + target_end);
         pcache_.insert_checkpoint(ckpt_slice, job.seq);
         if (job.use_dspark && drafter_ && job.dseq.has_f_rnn &&
@@ -1297,10 +1329,10 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
         }
     }
 
-    if (is_final_chunk) {
-        if (need_logits) {
+    if (st.is_final) {
+        if (st.need_logits) {
             job.next_token = ModelRunner::sample_logits_host(
-                logits.data(), cfg_.unpadded_vocab_size, job.req->sampling, 0,
+                st.logits.data(), cfg_.unpadded_vocab_size, job.req->sampling, 0,
                 job.req->sampling.has_penalties() ? &job.token_counts : nullptr);
         }
         job.timings.prompt_ms = std::chrono::duration<double, std::milli>(
@@ -1335,6 +1367,75 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
         }
     }
     return true;
+}
+
+
+bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
+    PrefillStep st;
+    if (!prefill_prepare(job, st, err)) return false;
+    if (!st.run) return true;
+    if (!prefill_run(job, st, err)) return false;
+    return prefill_commit(job, st, err);
+}
+
+// Read-only look at the next chunk of a job (INK4060_MOE_PF_BATCH pairing rule, src/server/prefill_pairing.hpp).
+PrefillPeek ContinuousScheduler::peek_prefill(const ActiveJob& job, bool fused) const {
+    PrefillPeek p{};
+    p.fused = fused;
+    p.prefilling = !job.prefill_done || job.resuming_prefill;
+    if (!p.prefilling || job.req->cancelled.load() || !job.req->images.empty()) return p;
+    int target_end = 0;
+    if (job.resuming_prefill) {
+        const int target_total = (job.all_tokens.size() > 1) ? static_cast<int>(job.all_tokens.size() - 1) : 0;
+        if (job.prefill_cursor >= target_total) return p;
+        target_end = std::min(target_total, job.prefill_cursor + scfg_.prefill_chunk_tokens);
+    } else {
+        const int total_p = static_cast<int>(job.req->prompt_ids.size());
+        if (job.prefill_cursor >= total_p) return p;   // restart from position 0
+        target_end = prefill_target(job).target_end;
+        p.is_final = (target_end == total_p);
+    }
+    // The runner starts the chunk at seq.num_tokens: pair only in the usual state.
+    if (job.seq.num_tokens != job.prefill_cursor) return p;
+    p.plain = true;
+    p.rows = target_end - job.prefill_cursor;
+    if (job.use_dspark && drafter_) {
+        p.dspark_blocks = static_cast<size_t>((p.rows + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
+    }
+    return p;
+}
+
+// One chunk for each of two jobs that prefill_pair_partner chose. The runner batches the MoE launches of the two
+// chunks; all other work of each job is as in step_prefill.
+void ContinuousScheduler::step_prefill_pair(ActiveJob& a, ActiveJob& b, bool& ok_a, std::string& err_a,
+                                            bool& ok_b, std::string& err_b) {
+    PrefillStep sa, sb;
+    ok_a = prefill_prepare(a, sa, err_a);
+    ok_b = prefill_prepare(b, sb, err_b);
+    const bool pair = ok_a && ok_b && sa.run && sb.run && !sa.is_final && !sb.is_final && !sa.img && !sb.img &&
+                      ModelRunner::prefill_pair_rows_ok(sa.chunk, sb.chunk, scfg_.prefill_chunk_tokens);
+    if (!pair) {
+        // Not expected after peek_prefill; each job then runs as in step_prefill, A first.
+        if (ok_a && sa.run) ok_a = prefill_run(a, sa, err_a) && prefill_commit(a, sa, err_a);
+        if (ok_b && sb.run) ok_b = prefill_run(b, sb, err_b) && prefill_commit(b, sb, err_b);
+        return;
+    }
+    ModelRunner::PrefillPairSlice xa, xb;
+    xa.seq = &a.seq; xa.tokens = sa.tokens; xa.num_tokens = sa.chunk; xa.tap_cb = prefill_tap_cb(a, sa);
+    xb.seq = &b.seq; xb.tokens = sb.tokens; xb.num_tokens = sb.chunk; xb.tap_cb = prefill_tap_cb(b, sb);
+    bool batched = false;
+    runner_.prefill_pair_with_taps(xa, xb, &batched);
+    {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        if (batched) ++sched_.prefill_pair_steps;
+        else ++sched_.prefill_pair_fallbacks;
+    }
+    ok_a = xa.ok;
+    if (!ok_a) err_a = xa.err;
+    ok_b = xb.ok;
+    if (!ok_b) err_b = xb.err;
+    if (ok_a) ok_a = prefill_commit(a, sa, err_a);
+    if (ok_b) ok_b = prefill_commit(b, sb, err_b);
 }
 
 bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err) {
@@ -1928,10 +2029,75 @@ void ContinuousScheduler::worker_loop() {
         }
 
         const int quantum = (!rest_only && active.size() > res_slots) ? 8 : 1;
+        // New KV blocks of the next prefill chunk of a job (upper limit: a full chunk).
+        auto prefill_need_blks = [&](const ActiveJob& job) -> size_t {
+            const int cur_len = job.seq.num_tokens;
+            const int target_total = job.resuming_prefill
+                                         ? ((job.all_tokens.size() > 1) ? static_cast<int>(job.all_tokens.size() - 1) : cur_len)
+                                         : static_cast<int>(job.req->prompt_ids.size());
+            const int next_end = std::min(std::max(cur_len, target_total), cur_len + scfg_.prefill_chunk_tokens);
+            const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
+            return (tot_blks > job.seq.global_blocks.size()) ? (tot_blks - job.seq.global_blocks.size()) : 0;
+        };
         for (size_t i = 0; i < active.size() && running_.load();) {
             if (rest_only && std::find(fused_set.begin(), fused_set.end(), active[i].get()) != fused_set.end()) {
                 ++i;
                 continue;
+            }
+            // INK4060_MOE_PF_BATCH: this job and the next job of the pass run their prefill chunks as a pair
+            // (rules in src/server/prefill_pairing.hpp). Each job gets its one chunk in this pass, as without the
+            // switch; only the MoE expert launches of the two chunks are shared.
+            if (moe_pf_batch_ && quantum == 1) {
+                std::vector<PrefillPeek> peeks;
+                peeks.reserve(active.size());
+                for (const auto& j : active) {
+                    peeks.push_back(peek_prefill(
+                        *j, rest_only && std::find(fused_set.begin(), fused_set.end(), j.get()) != fused_set.end()));
+                }
+                const size_t k = prefill_pair_partner(peeks, i, scfg_.prefill_chunk_tokens, true,
+                                                      drafter_ ? drafter_->free_global_blocks() : 0);
+                if (k != kNoPrefillPartner) {
+                    ActiveJob* const ja = active[i].get();
+                    ActiveJob* const jb = active[k].get();
+                    // KV blocks for the two chunks together. Idle prefix-cache blocks can move to RAM for a pair; no
+                    // job is paused for a pair: without the blocks, job i takes the single-job path below (with its
+                    // own headroom rule, as without the switch) and the partner is looked at again at its turn.
+                    const size_t need = prefill_need_blks(*ja) + prefill_need_blks(*jb);
+                    if (pool_.stats().free_blocks() < need) {
+                        const size_t got = pcache_.evict_vram_to_ram(need - pool_.stats().free_blocks(), nullptr);
+                        std::lock_guard<std::mutex> mlk(metrics_mu_);
+                        ++sched_.headroom_evict_calls;
+                        sched_.headroom_evict_blocks += got;
+                    }
+                    const size_t ia = i, ib = k;
+                    if (pool_.stats().free_blocks() >= need) {
+                        std::string err_a, err_b;
+                        bool ok_a = true, ok_b = true;
+                        const Clk::time_point st0 = Clk::now();
+                        step_prefill_pair(*ja, *jb, ok_a, err_a, ok_b, err_b);
+                        it_prefill_steps += 2;
+                        it_prefill_ms += ms_since(st0);
+                        int removed = 0;
+                        // The higher index first, so that the lower index stays valid.
+                        const std::pair<size_t, ActiveJob*> ends[2] = {{ib, jb}, {ia, ja}};
+                        for (const auto& e : ends) {
+                            const bool ok = (e.second == ja) ? ok_a : ok_b;
+                            const std::string& er = (e.second == ja) ? err_a : err_b;
+                            const ActiveJob& j = *e.second;
+                            const bool fin = ok && j.prefill_done && !j.resuming_prefill &&
+                                             (j.next_token == cfg_.eos_token_id ||
+                                              j.timings.completion_tokens >= j.req->max_tokens);
+                            if (!ok || fin) {
+                                const std::string reason =
+                                    !ok ? "error" : ((j.next_token == cfg_.eos_token_id) ? "stop" : "length");
+                                finish_and_readmit(e.first, reason, ok ? "" : er);
+                                ++removed;
+                            }
+                        }
+                        i = prefill_pair_next_index(ib, removed);
+                        continue;
+                    }
+                }
             }
             std::string err;
             bool finished = false;
@@ -1948,13 +2114,7 @@ void ContinuousScheduler::worker_loop() {
                 const bool in_prefill = (!job.prefill_done || job.resuming_prefill);
                 size_t need_blks = 0;
                 if (in_prefill) {
-                    const int cur_len = job.seq.num_tokens;
-                    const int target_total = job.resuming_prefill
-                                                 ? ((job.all_tokens.size() > 1) ? static_cast<int>(job.all_tokens.size() - 1) : cur_len)
-                                                 : static_cast<int>(job.req->prompt_ids.size());
-                    const int next_end = std::min(std::max(cur_len, target_total), cur_len + scfg_.prefill_chunk_tokens);
-                    const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
-                    need_blks = (tot_blks > job.seq.global_blocks.size()) ? (tot_blks - job.seq.global_blocks.size()) : 0;
+                    need_blks = prefill_need_blks(job);
                 } else {
                     const int next_end = job.seq.num_tokens + 8;
                     const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
@@ -2647,6 +2807,8 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_fused_evict_blocks_total " << m.sched.fused_evict_blocks << "\n"
         << "ink4060_sched_headroom_evict_blocks_total " << m.sched.headroom_evict_blocks << "\n"
         << "ink4060_sched_victim_pauses_total " << m.sched.victim_pauses << "\n"
+        << "ink4060_sched_prefill_pair_steps_total " << m.sched.prefill_pair_steps << "\n"
+        << "ink4060_sched_prefill_pair_fallbacks_total " << m.sched.prefill_pair_fallbacks << "\n"
         << "ink4060_sched_async_restores_total " << m.sched.async_restores << "\n"
         << "ink4060_sched_restore_sync_fallbacks_total " << m.sched.restore_sync_fallbacks << "\n"
         << "ink4060_sched_restore_preempts_total " << m.sched.restore_preempts << "\n"

@@ -38,6 +38,9 @@ struct RunnerConfig {
     bool use_cuda_graph = true;
     bool use_l2_pinning = true;
     bool enable_dspark = false;    // allocates ~39 MiB extra scratch for DSpark taps + Block-8 verify rewind
+    // INK4060_MOE_PF_BATCH: scratch for prefill_pair_with_taps (two streams' chunks share each MoE expert launch).
+    // Costs ModelRunner::moe_prefill_batch_extra_bytes of VRAM (63.0 MiB at chunk 1024 with DSpark).
+    bool moe_prefill_batch = false;
 };
 
 struct RunnerTimings {
@@ -195,6 +198,39 @@ public:
                            std::string* err = nullptr,
                            const std::vector<ImageEmbedSpan>* image_embeds = nullptr);
 
+    // ---- INK4060_MOE_PF_BATCH (off by default): one prefill chunk of two streams in lockstep ----
+    // Each visit runs the attention part of stream A, then of stream B (each with its own rows, position, KV and
+    // ShortConv state, as in prefill_with_taps), then ONE MoE plan + W13 + W2 + combine over the rows of both, so
+    // the weights of an expert are staged and decoded once for both streams. MoE has no dependence on position.
+    // The members of an expert stay in ascending row order, so the rows of A keep their position in the 64-row
+    // items and the rows of B move by the count of A; a row's result does not depend on that position
+    // (bench/mb_bench.cu, tests/test_e2e_mini.cu GATE 3c).
+    struct PrefillPairSlice {
+        SequenceKvState* seq = nullptr;
+        const int32_t* tokens = nullptr;
+        int num_tokens = 0;
+        TapChunkCallback tap_cb;
+        bool ok = false;
+        std::string err;
+    };
+    // True when INK4060_MOE_PF_BATCH is exactly "1", the master switch INK4060_REFERENCE_KERNELS is off and
+    // INK4060_MOE_PF_TR is not set to a mask.
+    static bool moe_prefill_batch_env();
+    // Extra scratch VRAM of RunnerConfig::moe_prefill_batch (0 when the chunk is too small to pair).
+    static size_t moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark);
+    // Row rule of a pair: each chunk uses the 64-row-tile MoE prefill kernels in its own call (more than 12 rows)
+    // and fits in one chunk.
+    static bool prefill_pair_rows_ok(int rows_a, int rows_b, int max_prefill_chunk) {
+        return rows_a > 12 && rows_b > 12 && rows_a <= max_prefill_chunk && rows_b <= max_prefill_chunk;
+    }
+    bool moe_prefill_batch_ready() const { return d_pair_x_ != nullptr; }
+    // Number of chunk pairs that ran with the batched MoE launches (process total).
+    static uint64_t moe_prefill_batch_pairs();
+    // One chunk (no logits) for each of two sequences. Each slice gets `ok` / `err`. When the pair cannot run
+    // batched (scratch not allocated, row rule, same or missing resident slot, MoE trace on) each slice runs
+    // through prefill_with_taps, A then B, and *batched is false.
+    void prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& b, bool* batched = nullptr);
+
     // Single-token decode step at position `seq.num_tokens` for `token_id`.
     // Uses WDDM CUDA Graph when enabled; advances `seq.num_tokens` by 1.
     bool decode_step(SequenceKvState& seq,
@@ -314,6 +350,14 @@ private:
     // Same results as launch_linear for each job; Q6_G32 jobs with rows 9..16 run as one grouped launch.
     void launch_linears(const LinearJob* jobs, int n, int rows, int K, cudaStream_t stream) const;
 
+    // Pair prefill: run only visit `visit` up to the router top-k (MoE input, picks and weights go to x / pick /
+    // wts), or with visit == num_visits only the part after the visits.
+    struct PrefillPairCtx {
+        int visit;
+        __nv_bfloat16* x;
+        int32_t* pick;
+        float* wts;
+    };
     void enqueue_48_visits(int rows,
                            int pos0,
                            bool use_decode_meta,
@@ -323,7 +367,17 @@ private:
                            ActiveLocalSlot* slot,
                            cudaStream_t stream,
                            bool use_verify_meta = false,
-                           bool skip_embed_norm = false);
+                           bool skip_embed_norm = false,
+                           const PrefillPairCtx* pair = nullptr);
+    // MoE experts of a prefill chunk (rows > 12): plan with 64-row items, W13 + SwiGLU, W2, combine.
+    void enqueue_moe_prefill(const LayerWeights& lw, const __nv_bfloat16* x, const int32_t* pick, const float* wts,
+                             int32_t* items, int32_t* members, int32_t* item_count,
+                             __nv_bfloat16* act, __nv_bfloat16* w2, __nv_bfloat16* out, int rows, cudaStream_t stream);
+    // MLP ShortConv of visit v (the last launch of a visit).
+    void enqueue_mlp_sconv(int v, int rows, const __nv_bfloat16* moe_out, ActiveLocalSlot* slot, cudaStream_t stream);
+    // Exchanges the per-stream buffers (blocks, partial, residual, message banks, taps, block table, embed stage)
+    // with the second set of the pair prefill.
+    void swap_pair_stream_bufs();
 
     void enqueue_48_visits_multi(int num_streams,
                                  const int* counts,
@@ -444,6 +498,26 @@ private:
     float* d_verify_logits_ = nullptr;                   // [16, VOCAB] FP32 verify logits
     float* d_verify_top1_val_ = nullptr;                 // [16]
     int32_t* d_verify_top1_id_ = nullptr;                // [16]
+
+    // Pair prefill scratch (allocated only when rcfg_.moe_prefill_batch)
+    __nv_bfloat16* d_pair_blocks_[8] = {};       // second stream: blocks
+    __nv_bfloat16* d_pair_partial_ = nullptr;    // second stream: [B, C]
+    float* d_pair_resid_ = nullptr;              // second stream: [B, C]
+    __nv_bfloat16* d_pair_bank0_ = nullptr;      // second stream: [B, C]
+    __nv_bfloat16* d_pair_bank1_ = nullptr;      // second stream: [B, C]
+    __nv_bfloat16* d_pair_taps_ = nullptr;       // second stream: [B, 4, C] (DSpark only; in the verify rewind buffers when it fits)
+    int32_t* d_pair_block_table_ = nullptr;      // second stream: alias of d_block_table_multi_[1]
+    __nv_bfloat16* h_pair_embed_stage_ = nullptr;  // second stream: host-pinned [B, C]
+    int32_t* h_pair_block_table_stage_ = nullptr;  // second stream: alias inside h_block_table_stage_
+    __nv_bfloat16* d_pair_x_ = nullptr;          // [2B, C] MoE input of both streams (outside the phase union)
+    int32_t* d_pair_pick_ = nullptr;             // [2B, top_k]
+    float* d_pair_wts_ = nullptr;                // [2B, top_k]
+    int32_t* d_pair_items_ = nullptr;            // 2B-row MoE work area inside the phase union (from d_uq_ on)
+    int32_t* d_pair_members_ = nullptr;
+    int32_t* d_pair_item_count_ = nullptr;
+    __nv_bfloat16* d_pair_act_ = nullptr;        // [2B * top_k, M]
+    __nv_bfloat16* d_pair_w2_ = nullptr;         // [2B * top_k, C]
+    __nv_bfloat16* d_pair_out_ = nullptr;        // [2B, C] MoE output = d_pair_x_ (the combine overwrites the input)
 };
 
 }  // namespace ink4060

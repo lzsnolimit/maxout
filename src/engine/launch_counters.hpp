@@ -3,6 +3,7 @@
 // A CUDA graph capture counts once; a graph replay does not count. A counter that stays 0 while its path should
 // run shows a fallback to the reference path (or a switch that is off).
 #include "engine/dspark.hpp"
+#include "engine/model_runner.hpp"
 #include "ink4060_kernels.cuh"
 
 #include <cstdint>
@@ -12,7 +13,7 @@ namespace ink4060 {
 
 struct LaunchCounter {
     const char* name;   // CLI: "<name>=<value>"; /metrics: "ink4060_<name>_<unit>_total <value>"
-    const char* unit;   // "launches" or "rounds"
+    const char* unit;   // "launches", "rounds" or "pairs"
     uint64_t value;
 };
 
@@ -39,6 +40,7 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"dspark_markov_fast", "launches", dspark_markov_fast_launches()},
         {"dspark_linear_m32", "launches", dspark_linear_m32_launches()},
         {"dspark_ingest_batch", "rounds", dspark_ingest_batch_rounds()},
+        {"moe_pf_batch", "pairs", ModelRunner::moe_prefill_batch_pairs()},
     };
 }
 
