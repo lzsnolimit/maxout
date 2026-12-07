@@ -330,7 +330,7 @@ class GateTest(unittest.TestCase):
         gpu.update(gpu_load_clock_mem_mhz=0)                          # a reading without a memory clock: no check
         self.assertEqual(run(), "")
         gpu.update(gpu_load_clock_mem_mhz=8751)
-        del gpu["gpu_load_clock_sm_mhz"]                              # no SM clock: the finding is still written
+        del gpu["gpu_load_clock_sm_mhz"]                              # no SM clock: no error (the level is low already, so no new line)
         self.assertEqual(run(), "")
         gpu.update(gpu_load_clock_sm_mhz=2790)
         self.assertEqual(run("--min-mem-clock-mhz", "0"), "")         # check off: the level stays

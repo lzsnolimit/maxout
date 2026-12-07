@@ -24,7 +24,7 @@ ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-w
 | Setting | Today | Candidate | Why |
 |---|---|---|---|
 | `INK4060_MOE_PF_BATCH` | not set (off) | `1` | One MoE call for the chunks of two prefilling streams. Measured in situ (CLI): cold prefill of 4 x 72K 138.09 s -> 130.75 s (-5.3 %), token output identical |
-| `--vram-headroom-mib` | not given (215 in force) | `152` | The pair prefill needs PAIR_MIB of scratch VRAM, and the sizing takes it out of the KV pool (-9,936 tokens at equal free VRAM). A headroom that is lower by the same amount keeps the pool at the size of today |
+| `--vram-headroom-mib` | not given (215 in force) | `152` | The pair prefill needs 63.02 MiB of scratch VRAM, and the sizing takes it out of the KV pool (-9,936 tokens at equal free VRAM). A headroom that is lower by the same amount keeps the pool at the size of today |
 
 ## The number 152
 
@@ -35,10 +35,10 @@ reserve = local slots + scratch estimate + DSpark estimate + headroom  (+ pair s
 pool    = floor((free VRAM after the weights - reserve - DSpark window) / block bytes) blocks of 16 tokens
 ```
 
-- Pair scratch at chunk 1024 with DSpark: PAIR_BYTES bytes = PAIR_MIB MiB (`ModelRunner::moe_prefill_batch_extra_bytes`; the
+- Pair scratch at chunk 1024 with DSpark: 66,084,608 bytes = 63.02 MiB (`ModelRunner::moe_prefill_batch_extra_bytes`; the
   runner refuses to start when its allocation plan differs from this value).
-- Equal pool needs headroom = 215 - PAIR_MIB = HEADROOM_EXACT MiB. The flag takes whole MiB.
-- `152`: the reserve is PAIR_REST MiB (PAIR_REST_BYTES bytes) larger than today. One block is 104 KiB of KV, so the pool is that of
+- Equal pool needs headroom = 215 - 63.02 = 151.98 MiB. The flag takes whole MiB.
+- `152`: the reserve is 0.02 MiB (24,320 bytes) larger than today. One block is 104 KiB of KV, so the pool is that of
   today or one block (16 tokens) smaller. This is the candidate.
 - `151`: the reserve is smaller than today by less than 1 MiB; the pool is that of today or up to 10 blocks (160 tokens)
   larger.
@@ -46,7 +46,7 @@ pool    = floor((free VRAM after the weights - reserve - DSpark window) / block 
 
 ## What the candidate does with real VRAM
 
-The pool does not change, and the scratch grows by PAIR_MIB MiB. So the server holds about 63 MiB more VRAM than today.
+The pool does not change, and the scratch grows by 63.02 MiB. So the server holds about 63 MiB more VRAM than today.
 Measured before (WDDM analysis, 2026-12-07): about 679 MiB of VRAM are physically free beside the server of today;
 with a reserve of 356..456 MiB for the system, 223..323 MiB are unused. The candidate uses about 63 MiB of them and
 leaves about 160..260 MiB. The room for test programs beside the live server becomes smaller by the same 63 MiB.
@@ -66,7 +66,7 @@ leaves about 160..260 MiB. The room for test programs beside the live server bec
 The server prints (and `/api/status` has in `vram_config`):
 
 ```
-[VRAM-CFG] Physical free VRAM at sizing (adapter-wide)=... / ... MiB | Budget free at sizing (cudaMemGetInfo)=... MiB | Pool=... tokens (... MiB) | Scratch=... MiB | MoE pair prefill=on (+PAIR_MIB2 MiB scratch) | Headroom in force=152 MiB (--vram-headroom-mib 152) | Reserved=... MiB
+[VRAM-CFG] Physical free VRAM at sizing (adapter-wide)=... / ... MiB | Budget free at sizing (cudaMemGetInfo)=... MiB | Pool=... tokens (... MiB) | Scratch=... MiB | MoE pair prefill=on (+63.02 MiB scratch) | Headroom in force=152 MiB (--vram-headroom-mib 152) | Reserved=... MiB
 [VRAM-CFG] After pool and scratch: physical free=... MiB | process dedicated=... MiB (budget ...) | process shared=... MiB
 ```
 
