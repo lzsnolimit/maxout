@@ -3,8 +3,12 @@
 #include "cache/kv_pool.hpp"
 #include "cache/ssd_cache.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -62,6 +66,51 @@ struct PrefixCacheStats {
     uint64_t total_ssd_evictions = 0;
     uint64_t total_ssd_bytes_written = 0;
     uint64_t total_ssd_bytes_read = 0;
+};
+
+// A prefix acquire whose SSD data is read by another thread (PrefixCache::acquire_prefix_async).
+// The owner thread is the thread that calls the PrefixCache (the GPU thread in the server). It makes the
+// object, moves the read data into the reserved blocks (restore_pump) and completes it (restore_finish).
+// The I/O thread only runs restore_read: file reads and checksums into the stage buffers, no backend call.
+// The nodes of the prefix stay SSD_OFFLOADED until restore_finish, so a block is not visible to another
+// acquire before its checksum is correct and its data is in its block.
+struct PrefixRestore {
+    // Called by the I/O thread, with no lock held, when a run is ready for restore_pump or the read has ended.
+    std::function<void()> notify;
+
+    // --- owner thread only ---
+    std::vector<uint64_t> hashes;      // the matched prefix, block 0 .. checkpoint block
+    std::vector<BlockId> blocks;       // one block reference per hash, owned by this object until the end
+    std::vector<uint8_t> pending;      // 1: the block is reserved for SSD data (its node was SSD_OFFLOADED)
+    size_t ram_promoted_blocks = 0;
+    int ckpt_pos = 0;
+    int ckpt_swa_tail_len = 0;
+    size_t ckpt_swa_bytes = 0;
+    size_t ckpt_conv_bytes = 0;
+    bool need_ckpt_read = false;
+    bool cancelled = false;
+    std::vector<uint8_t*> stage_bufs;  // all stage buffers (pinned RAM), freed by restore_finish
+
+    // --- written by the owner thread before restore_read starts, then read by the I/O thread ---
+    std::shared_ptr<SsdCacheStore> store;
+    std::vector<SsdReadBlockReq> ssd_reqs;
+    uint64_t ckpt_hash = 0;
+    void* ckpt_swa = nullptr;          // pinned RAM for the checkpoint read (need_ckpt_read)
+    void* ckpt_conv = nullptr;
+    size_t block_bytes = 0;
+
+    // --- shared, guarded by mu ---
+    struct Run {
+        uint8_t* buf = nullptr;
+        std::vector<BlockId> dst;      // block j of the run is at buf + j * block_bytes
+    };
+    std::mutex mu;
+    std::condition_variable cv_free;
+    std::vector<uint8_t*> free_bufs;
+    std::deque<Run> ready;
+    bool stop = false;                 // set by restore_cancel: the I/O thread ends at the next run
+    bool io_done = false;
+    bool io_ok = false;
 };
 
 // Deterministic chained 64-bit hash over 16-token blocks.
@@ -134,6 +183,27 @@ public:
     // into `seq`, and restores SWA-1024 + ShortConv FP32 state into `seq.local_slot_id`.
     PrefixAcquireResult acquire_prefix(const std::vector<int32_t>& tokens, SequenceKvState& seq);
 
+    // The same match as acquire_prefix. When the matched prefix needs no SSD read (or no SSD store is attached)
+    // the call is acquire_prefix: it returns nullptr and `out` has the result. Else it returns a PrefixRestore
+    // and `out` is empty: `seq` is not changed, the blocks of the prefix that are in VRAM are held, the blocks
+    // parked in RAM are moved to VRAM and held, and one block is reserved for each SSD block. The caller then
+    //   1. sets `notify` (optional) and runs restore_read on another thread,
+    //   2. calls restore_pump on the owner thread until it returns true (it never blocks),
+    //   3. calls restore_finish, which gives the result of the acquire. An empty result means that the restore
+    //      was cancelled, a read failed or the cache changed in a way that the restore can not use; all blocks
+    //      are released then and the caller can call acquire_prefix (the cache state is valid).
+    // restore_cancel (owner thread) releases the blocks at once and stops the read; steps 2 and 3 stay necessary.
+    // The cache mutex is not held between the calls: other acquires, inserts, evictions and stats() can run.
+    static constexpr size_t kRestoreStageBuffers = 4;
+    std::unique_ptr<PrefixRestore> acquire_prefix_async(const std::vector<int32_t>& tokens, SequenceKvState& seq,
+                                                        PrefixAcquireResult& out);
+    static void restore_read(PrefixRestore& r);
+    bool restore_pump(PrefixRestore& r);
+    void restore_cancel(PrefixRestore& r);
+    // Takes `r` (it is null after the call) unless it throws std::logic_error: `seq` is not empty or has no slot,
+    // or restore_pump has not returned true.
+    PrefixAcquireResult restore_finish(std::unique_ptr<PrefixRestore>&& r, SequenceKvState& seq);
+
     // Record complete 16-token blocks from `seq` into the prefix tree and save a HybridCheckpoint
     // at the terminal full block (e.g. System Prompt boundary or end of turn).
     // When SSD store is attached with write_through, persists unpersisted blocks & checkpoint to SSD.
@@ -191,6 +261,12 @@ private:
     void reconcile_ssd_evictions_locked();
     void collect_protected_pack_ids_locked(const std::unordered_set<uint64_t>* protected_hashes,
                                            std::unordered_set<uint64_t>& out_packs) const;
+    PrefixAcquireResult acquire_prefix_impl(const std::vector<int32_t>& tokens, SequenceKvState& seq,
+                                            std::unique_ptr<PrefixRestore>* out_restore);
+    std::unique_ptr<PrefixRestore> begin_restore_locked(const std::vector<uint64_t>& matched_hashes,
+                                                        size_t reuse_blocks,
+                                                        const std::vector<BlockId>& assigned_bid,
+                                                        std::vector<SsdReadBlockReq>&& ssd_reqs);
     void restore_checkpoint_to_slot(ActiveLocalSlot* slot,
                                     const void* swa_ram,
                                     const void* conv_ram,

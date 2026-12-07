@@ -864,6 +864,7 @@ bool SsdCacheStore::evict_for_space_locked(uint64_t needed_bytes,
     cands.reserve(disk_entries_.size());
     for (const auto& kv : disk_entries_) {
         const DiskEntry& de = kv.second;
+        if (reading_entries_.count(de.entry_id)) continue;
         if (de.kind == EntryKind::PACK && protected_pack_ids && protected_pack_ids->count(de.key)) continue;
         if (de.kind == EntryKind::CKPT && protected_ckpt_hash != 0 && de.key == protected_ckpt_hash) continue;
         if (de.kind == EntryKind::DSPARK && protected_dspark_hash != 0 && de.key == protected_dspark_hash) continue;
@@ -1059,9 +1060,24 @@ bool SsdCacheStore::write_block_pack(DynamicKvPool& pool,
     return true;
 }
 
-bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
-                                        const std::vector<SsdReadBlockReq>& reqs,
-                                        uint64_t* out_bytes_read) {
+void SsdCacheStore::pin_entry_locked(uint64_t entry_id) {
+    ++reading_entries_[entry_id];
+}
+
+void SsdCacheStore::unpin_entry_locked(uint64_t entry_id) {
+    auto it = reading_entries_.find(entry_id);
+    if (it == reading_entries_.end()) return;
+    if (--it->second == 0) reading_entries_.erase(it);
+}
+
+size_t SsdCacheStore::stage_buffer_bytes() const {
+    const size_t blk_bytes = layout_.global_block_bytes();
+    return std::max<size_t>(1, kStageBufferBytes / blk_bytes) * blk_bytes;
+}
+
+template <class BeginFn, class BlockFn, class EndFn>
+bool SsdCacheStore::read_block_runs(const std::vector<SsdReadBlockReq>& reqs, BeginFn&& begin_run,
+                                    BlockFn&& on_block, EndFn&& end_run, uint64_t* out_bytes_read) {
     if (out_bytes_read) *out_bytes_read = 0;
     if (!open_ || reqs.empty()) return true;
 
@@ -1070,6 +1086,7 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
     // Group requests by pack_id and snapshot pack metadata under lock
     struct PackWork {
         uint64_t pack_id = 0;
+        uint64_t entry_id = 0;
         std::string path;
         uint64_t payload_offset = 0;
         std::vector<std::pair<SsdReadBlockReq, uint64_t>> items;  // (req, expected_checksum)
@@ -1088,21 +1105,21 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
             auto& pw = by_pack[r.pack_id];
             if (pw.pack_id == 0) {
                 pw.pack_id = r.pack_id;
+                pw.entry_id = pi.entry_id;
                 pw.path = pi.path;
                 pw.payload_offset = pi.payload_offset;
             }
             pw.items.emplace_back(r, pi.blocks[r.slot_index].payload_checksum);
         }
+        for (const auto& kv : by_pack) pin_entry_locked(kv.second.entry_id);
     }
 
     const size_t stage_blocks = std::max<size_t>(1, kStageBufferBytes / blk_bytes);
-    const size_t stage_bytes = stage_blocks * blk_bytes;
-    auto* stage = static_cast<uint8_t*>(pool.backend().alloc_pinned_ram(stage_bytes));
-    if (!stage) return false;
 
     uint64_t bytes_read_total = 0;
     uint64_t bad_pack_id = 0;
     bool all_ok = true;
+    std::vector<SsdReadBlockReq> run_reqs;
 
     for (auto& kv : by_pack) {
         PackWork& pw = kv.second;
@@ -1131,6 +1148,11 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
             const size_t run_bytes = run_len * blk_bytes;
             const uint64_t file_off = pw.payload_offset + static_cast<uint64_t>(run_start_slot) * blk_bytes;
 
+            uint8_t* stage = begin_run();
+            if (!stage) {  // stopped by the caller: the pack is not bad
+                all_ok = false;
+                break;
+            }
             if (!seek64(fp, file_off) || !read_all(fp, stage, run_bytes)) {
                 bad_pack_id = pw.pack_id;
                 all_ok = false;
@@ -1138,6 +1160,7 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
             }
             bytes_read_total += run_bytes;
 
+            run_reqs.clear();
             for (size_t j = 0; j < run_len; ++j) {
                 const uint8_t* ptr = stage + j * blk_bytes;
                 const uint64_t csum = fast_checksum64(ptr, blk_bytes);
@@ -1146,9 +1169,10 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
                     all_ok = false;
                     break;
                 }
-                pool.copy_ram_to_block_async(pw.items[idx + j].first.dst_block_id, ptr);
+                on_block(ptr, pw.items[idx + j].first);
+                run_reqs.push_back(pw.items[idx + j].first);
             }
-            pool.backend().sync();
+            end_run(stage, run_reqs.data(), run_reqs.size(), all_ok);
             if (!all_ok) break;
             idx = run_end;
         }
@@ -1156,10 +1180,9 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
         if (!all_ok) break;
     }
 
-    pool.backend().free_pinned_ram(stage);
-
     {
         std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& kv : by_pack) unpin_entry_locked(kv.second.entry_id);
         total_bytes_read_ += bytes_read_total;
         if (!all_ok) {
             if (bad_pack_id != 0) remove_pack_locked(bad_pack_id, false);
@@ -1178,6 +1201,36 @@ bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
 
     if (out_bytes_read) *out_bytes_read = bytes_read_total;
     return true;
+}
+
+bool SsdCacheStore::read_blocks_to_pool(DynamicKvPool& pool,
+                                        const std::vector<SsdReadBlockReq>& reqs,
+                                        uint64_t* out_bytes_read) {
+    if (out_bytes_read) *out_bytes_read = 0;
+    if (!open_ || reqs.empty()) return true;
+
+    auto* stage = static_cast<uint8_t*>(pool.backend().alloc_pinned_ram(stage_buffer_bytes()));
+    if (!stage) return false;
+    // Each block is copied directly after its checksum (the copy runs while the next block is checked); one sync
+    // for each run.
+    const bool ok = read_block_runs(
+        reqs, [stage]() { return stage; },
+        [&pool](const uint8_t* ptr, const SsdReadBlockReq& r) { pool.copy_ram_to_block_async(r.dst_block_id, ptr); },
+        [&pool](uint8_t*, const SsdReadBlockReq*, size_t, bool) { pool.backend().sync(); }, out_bytes_read);
+    pool.backend().free_pinned_ram(stage);
+    return ok;
+}
+
+bool SsdCacheStore::read_blocks_staged(const std::vector<SsdReadBlockReq>& reqs,
+                                       const StageBeginFn& begin_run,
+                                       const StageEndFn& end_run,
+                                       uint64_t* out_bytes_read) {
+    return read_block_runs(
+        reqs, begin_run, [](const uint8_t*, const SsdReadBlockReq&) {},
+        [&end_run](uint8_t* stage, const SsdReadBlockReq* run_reqs, size_t n, bool run_ok) {
+            if (run_ok) end_run(stage, run_reqs, n);
+        },
+        out_bytes_read);
 }
 
 bool SsdCacheStore::write_hybrid_checkpoint(uint64_t node_hash,
@@ -1339,17 +1392,18 @@ bool SsdCacheStore::read_hybrid_checkpoint(uint64_t node_hash,
         auto it = ckpts_.find(node_hash);
         if (it == ckpts_.end()) return false;
         ci = it->second;
-    }
-
-    if (ci.meta.pos != expected_pos ||
-        ci.meta.swa_tail_bytes != expected_swa_bytes ||
-        ci.meta.conv_state_bytes != expected_conv_bytes) {
-        return false;
+        if (ci.meta.pos != expected_pos ||
+            ci.meta.swa_tail_bytes != expected_swa_bytes ||
+            ci.meta.conv_state_bytes != expected_conv_bytes) {
+            return false;
+        }
+        pin_entry_locked(ci.entry_id);  // not evicted by a write of another thread while the file is read
     }
 
     FILE* fp = fopen_path(ci.path, "rb");
     if (!fp) {
         std::lock_guard<std::mutex> lk(mu_);
+        unpin_entry_locked(ci.entry_id);
         remove_ckpt_locked(node_hash, false);
         return false;
     }
@@ -1370,6 +1424,7 @@ bool SsdCacheStore::read_hybrid_checkpoint(uint64_t node_hash,
     const uint64_t bread = expected_swa_bytes + expected_conv_bytes;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        unpin_entry_locked(ci.entry_id);
         total_bytes_read_ += bread;
         if (!ok) {
             remove_ckpt_locked(node_hash, false);

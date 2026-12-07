@@ -31,11 +31,12 @@ add_library(ink4060_core STATIC
     src/format/ik4060_loader.cpp
     src/server/protocol_utils.cpp
     src/server/request_log.cpp
+    src/server/stream_socket.cpp
     src/tokenizer/bpe_tokenizer.cpp
 )
 target_include_directories(ink4060_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if (WIN32)
-    target_link_libraries(ink4060_core PUBLIC windowscodecs ole32)
+    target_link_libraries(ink4060_core PUBLIC windowscodecs ole32 ws2_32)
 endif()
 target_compile_options(ink4060_core PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/O2 /W4 /wd4819>
@@ -92,6 +93,11 @@ target_link_libraries(ink4060_test_core_cache PRIVATE ink4060_core)
 # Step 1a2: Prefix-cache eviction unit tests, random state-machine driver (--trace) and CPU benchmark (--bench)
 add_executable(ink4060_test_prefix_evict tests/test_prefix_evict.cpp)
 target_link_libraries(ink4060_test_prefix_evict PRIVATE ink4060_core)
+
+# Step 1a3: Scheduler-stall unit tests (async SSD restore of a cache hit, per-stream output queue) and the
+# admission benchmark (--bench); CPU only
+add_executable(ink4060_test_sched_stall tests/test_sched_stall.cpp)
+target_link_libraries(ink4060_test_sched_stall PRIVATE ink4060_core)
 
 # Step 1b: Real CUDA VRAM <-> Pinned Host RAM parking/promotion test & PCIe baseline
 add_executable(ink4060_test_cuda_cache tests/test_cuda_cache_sm89.cu)
@@ -151,6 +157,7 @@ target_link_libraries(ink4060_test_protocols PRIVATE ink4060_core)
 enable_testing()
 add_test(NAME core_cache COMMAND ink4060_test_core_cache)
 add_test(NAME prefix_evict COMMAND ink4060_test_prefix_evict)
+add_test(NAME sched_stall COMMAND ink4060_test_sched_stall)
 add_test(NAME tokenizer COMMAND ink4060_test_tokenizer)
 add_test(NAME protocols_and_logs COMMAND ink4060_test_protocols)
 add_test(NAME server_http COMMAND ink4060_test_server_http)

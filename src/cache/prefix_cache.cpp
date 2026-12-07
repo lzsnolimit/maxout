@@ -951,6 +951,19 @@ size_t PrefixCache::evict_ram_lru(size_t needed_bytes,
 }
 
 PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& tokens, SequenceKvState& seq) {
+    return acquire_prefix_impl(tokens, seq, nullptr);
+}
+
+std::unique_ptr<PrefixRestore> PrefixCache::acquire_prefix_async(const std::vector<int32_t>& tokens,
+                                                                 SequenceKvState& seq,
+                                                                 PrefixAcquireResult& out) {
+    std::unique_ptr<PrefixRestore> restore;
+    out = acquire_prefix_impl(tokens, seq, &restore);
+    return restore;
+}
+
+PrefixAcquireResult PrefixCache::acquire_prefix_impl(const std::vector<int32_t>& tokens, SequenceKvState& seq,
+                                                     std::unique_ptr<PrefixRestore>* out_restore) {
     PrefixAcquireResult res{};
     if (seq.local_slot_id < 0 && seq.virtual_slot_id < 0) {
         throw std::logic_error("PrefixCache::acquire_prefix requires an active local_slot_id or virtual_slot_id");
@@ -994,8 +1007,18 @@ PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& toke
     const size_t reuse_blocks = static_cast<size_t>(best_ckpt_idx + 1);
     std::unordered_set<uint64_t> protected_set(matched_hashes.begin(), matched_hashes.begin() + reuse_blocks);
 
-    ActiveLocalSlot* slot = seq.pin_active_slot(pool_);
-    if (!slot) return PrefixAcquireResult{};
+    // Asynchronous mode (acquire_prefix_async): when the prefix needs an SSD read, this call only reserves the
+    // blocks; another thread reads the data and restore_finish completes the acquire (and pins the slot).
+    bool defer = false;
+    if (out_restore && ssd_store_) {
+        defer = !nodes_.at(matched_hashes[reuse_blocks - 1]).ckpt_in_ram;
+        for (size_t b = 0; b < reuse_blocks && !defer; ++b) {
+            defer = (nodes_.at(matched_hashes[b]).loc == BlockLocation::SSD_OFFLOADED);
+        }
+    }
+
+    ActiveLocalSlot* slot = defer ? nullptr : seq.pin_active_slot(pool_);
+    if (!defer && !slot) return PrefixAcquireResult{};
 
     // Pre-reserve all VRAM blocks required for promoting RAM-parked & SSD-offloaded nodes
     // so any failure leaves ZERO partial promotions or leaked blocks.
@@ -1044,6 +1067,11 @@ PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& toke
             assigned_bid[b] = bid;
             ssd_reqs.push_back(SsdReadBlockReq{node.hash, node.ssd_pack_id, node.ssd_slot_index, bid});
         }
+    }
+
+    if (defer) {
+        *out_restore = begin_restore_locked(matched_hashes, reuse_blocks, assigned_bid, std::move(ssd_reqs));
+        return res;
     }
 
     // Phase 1 (Fallible SSD I/O): read all SSD-offloaded blocks + SSD HybridCheckpoint BEFORE mutating nodes_!
@@ -1151,6 +1179,278 @@ PrefixAcquireResult PrefixCache::acquire_prefix(const std::vector<int32_t>& toke
     slot->current_pos = ckpt_node.ckpt.pos;
 
     res.reused_tokens = ckpt_node.ckpt.pos;
+    res.restored_checkpoint = true;
+    total_reused_tokens_ += static_cast<uint64_t>(res.reused_tokens);
+    return res;
+}
+
+std::unique_ptr<PrefixRestore> PrefixCache::begin_restore_locked(const std::vector<uint64_t>& matched_hashes,
+                                                                 size_t reuse_blocks,
+                                                                 const std::vector<BlockId>& assigned_bid,
+                                                                 std::vector<SsdReadBlockReq>&& ssd_reqs) {
+    auto r = std::make_unique<PrefixRestore>();
+    const size_t gblk_bytes = pool_.layout().global_block_bytes();
+    r->store = ssd_store_;
+    r->block_bytes = gblk_bytes;
+    r->ssd_reqs = std::move(ssd_reqs);
+    {
+        const CachedNode& ck = nodes_.at(matched_hashes[reuse_blocks - 1]);
+        r->ckpt_hash = ck.hash;
+        r->ckpt_pos = ck.ckpt.pos;
+        r->ckpt_swa_tail_len = ck.ckpt.swa_tail_len;
+        r->ckpt_swa_bytes = ck.ckpt.swa_tail_bytes;
+        r->ckpt_conv_bytes = ck.ckpt.conv_state_bytes;
+        r->need_ckpt_read = !ck.ckpt_in_ram;
+    }
+
+    // All buffers first (on this thread: the I/O thread makes no backend call). A failure here leaves the cache
+    // as it was, as in the synchronous path.
+    bool ok = true;
+    if (r->need_ckpt_read) {
+        r->ckpt_swa = (r->ckpt_swa_bytes > 0) ? pool_.backend().alloc_pinned_ram(r->ckpt_swa_bytes) : nullptr;
+        r->ckpt_conv = (r->ckpt_conv_bytes > 0) ? pool_.backend().alloc_pinned_ram(r->ckpt_conv_bytes) : nullptr;
+        ok = (r->ckpt_swa_bytes == 0 || r->ckpt_swa != nullptr) && (r->ckpt_conv_bytes == 0 || r->ckpt_conv != nullptr);
+    }
+    if (ok && !r->ssd_reqs.empty()) {
+        const size_t stage_bytes = r->store->stage_buffer_bytes();
+        const size_t stage_blocks = stage_bytes / gblk_bytes;
+        const size_t n_stage = std::min(kRestoreStageBuffers, (r->ssd_reqs.size() + stage_blocks - 1) / stage_blocks);
+        for (size_t i = 0; i < n_stage; ++i) {
+            auto* buf = static_cast<uint8_t*>(pool_.backend().alloc_pinned_ram(stage_bytes));
+            if (buf) r->stage_bufs.push_back(buf);
+        }
+        ok = !r->stage_bufs.empty();
+    }
+    if (!ok) {
+        pool_.backend().free_pinned_ram(r->ckpt_swa);
+        pool_.backend().free_pinned_ram(r->ckpt_conv);
+        for (uint8_t* buf : r->stage_bufs) pool_.backend().free_pinned_ram(buf);
+        for (BlockId rb : assigned_bid) {
+            if (rb != kInvalidBlock) pool_.release_vram_block(rb);
+        }
+        return nullptr;
+    }
+    r->free_bufs = r->stage_bufs;
+
+    // Hold each block that is not on SSD, so that no eviction can move it during the read: a block in VRAM gets
+    // one more reference; a block parked in RAM is moved to VRAM now (an eviction could drop the RAM copy).
+    // The prefix is in use from now on: its nodes get a new access tick, so that a RAM eviction during the read
+    // takes the entries of other prefixes before the RAM copy of this checkpoint.
+    const uint64_t now_tick = ++clock_;
+    r->hashes.assign(matched_hashes.begin(), matched_hashes.begin() + static_cast<ptrdiff_t>(reuse_blocks));
+    r->blocks.assign(reuse_blocks, kInvalidBlock);
+    r->pending.assign(reuse_blocks, 0);
+    for (size_t b = 0; b < reuse_blocks; ++b) {
+        CachedNode& node = nodes_.at(matched_hashes[b]);
+        node.last_access_tick = now_tick;
+        if (node.loc == BlockLocation::RAM_PARKED) {
+            const BlockId new_bid = assigned_bid[b];
+            pool_.copy_ram_to_block(new_bid, node.ram_block_ptr);
+            pool_.backend().free_pinned_ram(node.ram_block_ptr);
+            ram_used_bytes_ -= gblk_bytes;
+            node.ram_block_ptr = nullptr;
+            node.vram_block_id = new_bid;
+            node.loc = BlockLocation::VRAM;
+            update_node_index_sets_locked(node);
+            ++total_ram_to_vram_promotions_;
+            ++r->ram_promoted_blocks;
+        }
+        if (node.loc == BlockLocation::VRAM) {
+            pool_.retain_vram_block(node.vram_block_id);
+            r->blocks[b] = node.vram_block_id;
+        } else {
+            r->blocks[b] = assigned_bid[b];
+            r->pending[b] = 1;
+        }
+    }
+    return r;
+}
+
+void PrefixCache::restore_read(PrefixRestore& r) {
+    bool ok = true;
+    if (!r.ssd_reqs.empty()) {
+        ok = r.store->read_blocks_staged(
+            r.ssd_reqs,
+            [&r]() -> uint8_t* {
+                std::unique_lock<std::mutex> lk(r.mu);
+                r.cv_free.wait(lk, [&r]() { return r.stop || !r.free_bufs.empty(); });
+                if (r.stop) return nullptr;
+                uint8_t* buf = r.free_bufs.back();
+                r.free_bufs.pop_back();
+                return buf;
+            },
+            [&r](uint8_t* stage, const SsdReadBlockReq* run_reqs, size_t n) {
+                PrefixRestore::Run run;
+                run.buf = stage;
+                run.dst.reserve(n);
+                for (size_t j = 0; j < n; ++j) run.dst.push_back(run_reqs[j].dst_block_id);
+                {
+                    std::lock_guard<std::mutex> lk(r.mu);
+                    r.ready.push_back(std::move(run));
+                }
+                if (r.notify) r.notify();
+            });
+    }
+    if (ok && r.need_ckpt_read) {
+        bool stopped = false;
+        {
+            std::lock_guard<std::mutex> lk(r.mu);
+            stopped = r.stop;
+        }
+        ok = !stopped && r.store->read_hybrid_checkpoint(r.ckpt_hash, r.ckpt_pos, r.ckpt_swa, r.ckpt_swa_bytes,
+                                                         r.ckpt_conv, r.ckpt_conv_bytes);
+    }
+    {
+        std::lock_guard<std::mutex> lk(r.mu);
+        r.io_ok = ok;
+        r.io_done = true;
+    }
+    if (r.notify) r.notify();
+}
+
+bool PrefixCache::restore_pump(PrefixRestore& r) {
+    for (;;) {
+        PrefixRestore::Run run;
+        {
+            std::lock_guard<std::mutex> lk(r.mu);
+            if (r.ready.empty()) return r.io_done;
+            run = std::move(r.ready.front());
+            r.ready.pop_front();
+        }
+        if (!r.cancelled) {  // after a cancel the blocks are released: drop the data
+            for (size_t j = 0; j < run.dst.size(); ++j) {
+                pool_.copy_ram_to_block_async(run.dst[j], run.buf + j * r.block_bytes);
+            }
+            pool_.backend().sync();
+        }
+        {
+            std::lock_guard<std::mutex> lk(r.mu);
+            r.free_bufs.push_back(run.buf);
+        }
+        r.cv_free.notify_one();
+    }
+}
+
+void PrefixCache::restore_cancel(PrefixRestore& r) {
+    if (r.cancelled) return;
+    r.cancelled = true;
+    {
+        std::lock_guard<std::mutex> lk(r.mu);
+        r.stop = true;
+    }
+    r.cv_free.notify_all();
+    for (BlockId b : r.blocks) pool_.release_vram_block(b);
+    r.blocks.clear();
+}
+
+PrefixAcquireResult PrefixCache::restore_finish(std::unique_ptr<PrefixRestore>&& rp, SequenceKvState& seq) {
+    PrefixRestore& r = *rp;
+    if (seq.local_slot_id < 0 && seq.virtual_slot_id < 0) {
+        throw std::logic_error("PrefixCache::restore_finish requires an active local_slot_id or virtual_slot_id");
+    }
+    if (!seq.global_blocks.empty() || seq.num_tokens != 0) {
+        throw std::logic_error("PrefixCache::restore_finish requires an empty SequenceKvState");
+    }
+    std::unique_ptr<PrefixRestore> owned;  // freed at the end of this call (after the locks below)
+    std::unique_lock<std::mutex> rlk(r.mu);
+    if (!r.io_done || !r.ready.empty()) {
+        throw std::logic_error("PrefixCache::restore_finish before restore_pump returned true");
+    }
+    const bool io_ok = r.io_ok;
+    rlk.unlock();
+    owned = std::move(rp);
+
+    std::lock_guard<std::mutex> lk(mu_);
+    reconcile_ssd_evictions_locked();
+    for (uint8_t* buf : r.stage_bufs) pool_.backend().free_pinned_ram(buf);
+    r.stage_bufs.clear();
+
+    // The cache was not locked during the read. Use the restore only if each node is in a state that it can
+    // complete: a held block is still the block of its node; a node read from SSD is still on SSD (it gets the
+    // read block now) or was put in VRAM by another path (its block is used, the read block is dropped).
+    PrefixAcquireResult res{};
+    const size_t n = r.hashes.size();
+    bool ok = !r.cancelled && io_ok;
+    for (size_t b = 0; ok && b < n; ++b) {
+        auto it = nodes_.find(r.hashes[b]);
+        if (it == nodes_.end() || it->second.parent_hash != (b ? r.hashes[b - 1] : 0ULL)) {
+            ok = false;
+        } else if (r.pending[b]) {
+            ok = (it->second.loc != BlockLocation::RAM_PARKED);
+        } else {
+            ok = (it->second.loc == BlockLocation::VRAM && it->second.vram_block_id == r.blocks[b]);
+        }
+    }
+    if (ok) {
+        const CachedNode& ck = nodes_.at(r.hashes[n - 1]);
+        ok = ck.has_checkpoint && ck.ckpt.pos == r.ckpt_pos && ck.ckpt.swa_tail_len == r.ckpt_swa_tail_len &&
+             ck.ckpt.swa_tail_bytes == r.ckpt_swa_bytes && ck.ckpt.conv_state_bytes == r.ckpt_conv_bytes &&
+             (ck.ckpt_in_ram || r.need_ckpt_read);
+    }
+    ActiveLocalSlot* slot = ok ? seq.pin_active_slot(pool_) : nullptr;
+    if (!slot) {
+        for (BlockId b : r.blocks) pool_.release_vram_block(b);  // empty after restore_cancel
+        pool_.backend().free_pinned_ram(r.ckpt_swa);
+        pool_.backend().free_pinned_ram(r.ckpt_conv);
+        return res;
+    }
+
+    const uint64_t now_tick = ++clock_;
+    std::vector<BlockId> acquired_vram;
+    acquired_vram.reserve(n);
+    for (size_t b = 0; b < n; ++b) {
+        CachedNode& node = nodes_.at(r.hashes[b]);
+        if (!r.pending[b]) {
+            // the held reference becomes the reference of `seq`
+        } else if (node.loc == BlockLocation::SSD_OFFLOADED) {
+            node.vram_block_id = r.blocks[b];  // the reserved reference becomes the reference of the node
+            node.loc = BlockLocation::VRAM;
+            update_node_index_sets_locked(node);
+            pool_.retain_vram_block(node.vram_block_id);
+            ++total_ssd_to_vram_promotions_;
+            ++res.ssd_promoted_blocks;
+        } else {
+            pool_.retain_vram_block(node.vram_block_id);
+            pool_.release_vram_block(r.blocks[b]);
+        }
+        acquired_vram.push_back(node.vram_block_id);
+        node.last_access_tick = now_tick;
+    }
+    res.ram_promoted_blocks = r.ram_promoted_blocks;
+    res.vram_hit_blocks = n - res.ssd_promoted_blocks - res.ram_promoted_blocks;
+
+    CachedNode& ckpt_node = nodes_.at(r.hashes[n - 1]);
+    if (!ckpt_node.ckpt_in_ram) {
+        restore_checkpoint_to_slot(slot, r.ckpt_swa, r.ckpt_conv, r.ckpt_swa_tail_len, r.ckpt_swa_bytes,
+                                   r.ckpt_conv_bytes);
+        const std::unordered_set<uint64_t> protected_set(r.hashes.begin(), r.hashes.end());
+        const size_t ckpt_total = r.ckpt_swa_bytes + r.ckpt_conv_bytes;
+        if (ckpt_total <= ram_budget_bytes_ && ensure_ram_budget_locked(ckpt_total, &protected_set)) {
+            ckpt_node.ckpt.swa_tail_ram = r.ckpt_swa;
+            ckpt_node.ckpt.conv_state_ram = r.ckpt_conv;
+            ckpt_node.ckpt_in_ram = true;
+            ram_used_bytes_ += ckpt_total;
+            update_node_index_sets_locked(ckpt_node);
+            r.ckpt_swa = nullptr;
+            r.ckpt_conv = nullptr;
+        }
+        res.checkpoint_from_ssd = true;
+    } else {
+        restore_checkpoint_to_slot(slot, ckpt_node.ckpt.swa_tail_ram, ckpt_node.ckpt.conv_state_ram,
+                                   r.ckpt_swa_tail_len, r.ckpt_swa_bytes, r.ckpt_conv_bytes);
+    }
+    pool_.backend().free_pinned_ram(r.ckpt_swa);
+    pool_.backend().free_pinned_ram(r.ckpt_conv);
+
+    if (res.ssd_promoted_blocks > 0 || res.checkpoint_from_ssd) {
+        ++total_ssd_hits_;
+    }
+
+    seq.global_blocks = std::move(acquired_vram);
+    seq.num_tokens = r.ckpt_pos;
+    slot->current_pos = r.ckpt_pos;
+
+    res.reused_tokens = r.ckpt_pos;
     res.restored_checkpoint = true;
     total_reused_tokens_ += static_cast<uint64_t>(res.reused_tokens);
     return res;
