@@ -393,6 +393,11 @@ bool set_prefill_reference_kernels(bool on);
 // NVFP4 / NF3 MoE prefill kernels (W13 and W2 count separately). For tests and A/B evidence.
 uint64_t prefill_staged_attn_launches();
 uint64_t prefill_lut_moe_launches();
+// Local (SWA) prefill attention with cp.async-staged raw KV and relative bias (bit-identical to the previous TC
+// kernel). On by default; off with INK4060_LOCAL_PF_STAGED=0, the prefill reference selection or
+// INK4060_REFERENCE_KERNELS=1. Override: -1 = environment, 0 = off, 1 = on. Counter: launches of the staged kernel.
+void set_local_prefill_staged_override(int mode);
+uint64_t prefill_staged_local_launches();
 // Transposed remainder tile of the table-decode MoE prefill kernels: an item with 1..8 rows after its last full
 // 16-row tile computes these rows with the weights as the mma A operand and the rows as the B operand (same
 // products, same k order, same output bits; half of the mma work for that tile). Mask: bit 0 = NF3, bit 1 = NVFP4.

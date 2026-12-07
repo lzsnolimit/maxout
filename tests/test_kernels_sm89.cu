@@ -1840,6 +1840,127 @@ static int test_multi_stream_fusion_bit_identity(cudaStream_t stream) {
     return 0;
 }
 
+// Local (SWA) prefill attention: the cp.async-staged kernel against the previous TC kernel
+// (set_local_prefill_staged_override(0)), bit for bit. Covers G = 3 / 2 / 1, routing fallbacks (odd kv_heads,
+// unaligned ring, window < 64, rel_extent not a multiple of 8), the master switch and the prefill reference
+// selection, partial CTAs and warps, positions around the 64-key tile and window boundaries, ring wrap (window
+// 128 and 1024), keys from the ring only (no chunk buffer), relative bias off / shorter than the window, several
+// visits in the ring and typical, any-byte and tiny fp16 scales.
+static int test_local_staged_prefill_bit_identity(cudaStream_t stream) {
+    Rng rng;
+    const int CODE = 3;
+    const int shapes[][2] = {{24, 8}, {16, 8}, {8, 8}, {12, 4}, {9, 3}};
+    const int rows_l[] = {9, 43, 128, 171, 512, 1024};
+    const int pos_l[] = {0, 1, 63, 64, 500, 1023, 1024, 1500, 9000};
+    int n = 0, cases = 0, staged_cases = 0;
+    for (const auto& hk : shapes) {
+        for (int rows : rows_l) {
+            for (int pos0 : pos_l) {
+                if (hk[0] != 24 && (n++ % 3) != 0) continue;  // every case for the production shape, a sample for the others
+                const int idx = cases++;
+                const int H = hk[0], KVH = hk[1];
+                const int WIN = (idx % 11) == 7 ? 48 : ((idx % 4) == 2 ? 128 : 1024);
+                const int REXT = (idx % 13) == 4 ? 100 : ((idx % 6) == 3 ? 256 : 1024);
+                const int NV = 1 + (idx % 3), visit = idx % NV;
+                const int scale_mode = idx % 3;
+                const bool use_rel = (idx % 5) != 0, use_chunk = (idx % 9) != 2;
+                const size_t kv_off = ((idx % 7) == 3) ? 8 : 0;
+                const size_t tok = static_cast<size_t>(KVH) * 144;
+                auto rand_kv = [&](size_t tokens) {
+                    std::vector<uint8_t> kv(tokens * tok);
+                    for (auto& b : kv) b = static_cast<uint8_t>(rng.next_u32() >> 9);
+                    for (size_t t = 0; t < tokens; ++t) {
+                        for (size_t off : {static_cast<size_t>(KVH) * 64, static_cast<size_t>(KVH) * 136}) {
+                            uint8_t* sc = &kv[t * tok + off];
+                            for (int i = 1; i < KVH * 8; i += 2) {  // high byte of each fp16 scale
+                                if (scale_mode == 0) sc[i] &= 0x3f;            // finite, up to about 2
+                                else if (scale_mode == 2) sc[i] &= 0x03;       // zero, subnormal and tiny
+                            }
+                        }
+                    }
+                    return kv;
+                };
+                auto ring = rand_kv(static_cast<size_t>(NV) * WIN);
+                auto chunk = rand_kv(static_cast<size_t>(rows));
+                std::vector<uint8_t> ring_buf(kv_off + ring.size() + 16);
+                std::memcpy(ring_buf.data() + kv_off, ring.data(), ring.size());
+                auto rand_bf = [&](size_t count, float lo, float hi) {
+                    std::vector<__nv_bfloat16> v(count);
+                    for (auto& x : v) x = h_f32_to_bf16(rng.next_f32(lo, hi));
+                    return v;
+                };
+                const size_t Qw = static_cast<size_t>(H) * 128, on = static_cast<size_t>(rows) * Qw;
+                auto q = rand_bf(on, -1.5f, 1.5f);
+                auto qs = rand_bf(Qw, -0.6f, 0.6f);
+                auto rel = rand_bf(static_cast<size_t>(rows) * H * REXT, -1.0f, 1.0f);
+                auto sink = rand_bf(static_cast<size_t>(rows) * H, -2.0f, 2.0f);
+                auto gate = rand_bf(on, -2.0f, 2.0f);
+                __nv_bfloat16 *d_q, *d_qs, *d_rel, *d_sink, *d_gate, *d_ref, *d_new;
+                uint8_t *d_ring, *d_chunk;
+                if (upload(&d_q, q) || upload(&d_qs, qs) || upload(&d_rel, rel) || upload(&d_sink, sink) ||
+                    upload(&d_gate, gate) || upload(&d_ring, ring_buf) || upload(&d_chunk, chunk)) return 1;
+                CUDA_CHECK(cudaMalloc(&d_ref, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMalloc(&d_new, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMemset(d_ref, 0x5a, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+                const uint8_t* ring_p = d_ring + kv_off;
+                const uint8_t* chunk_p = use_chunk ? d_chunk : nullptr;
+                auto run = [&](__nv_bfloat16* out) {
+                    launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, ring_p, nullptr, chunk_p, out,
+                                             pos0, rows, 0, visit, 8, WIN, H, KVH, REXT, 22.627417f, 8192.0f, 0.1f, stream,
+                                             nullptr, 0, CODE, nullptr);
+                };
+                if (idx % 4 == 0) {
+                    // master switch and prefill reference selection: no staged launch with the switch on
+                    set_reference_kernels_override(1);
+                    const uint64_t m0 = prefill_staged_local_launches();
+                    run(d_new);
+                    set_reference_kernels_override(-1);
+                    const bool prev = set_prefill_reference_kernels(true);
+                    run(d_new);
+                    set_prefill_reference_kernels(prev);
+                    CHECK(prefill_staged_local_launches() == m0);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+                }
+                set_local_prefill_staged_override(0);
+                const uint64_t n0 = prefill_staged_local_launches();
+                run(d_ref);
+                const uint64_t n1 = prefill_staged_local_launches();
+                set_local_prefill_staged_override(idx % 2 ? 1 : -1);  // -1: environment default (on)
+                run(d_new);
+                const uint64_t n2 = prefill_staged_local_launches();
+                set_local_prefill_staged_override(-1);
+                const uint64_t want_staged =
+                    (KVH % 2 == 0 && kv_off == 0 && WIN >= 64 && (!use_rel || REXT % 8 == 0)) ? 1u : 0u;
+                if (n1 != n0 || n2 - n1 != want_staged) {
+                    std::fprintf(stderr, "local staged prefill routing error: H=%d KVH=%d rows=%d pos0=%d WIN=%d REXT=%d kv_off=%zu: "
+                                         "staged launches %llu (off), %llu (on), expected 0 and %llu\n",
+                                 H, KVH, rows, pos0, WIN, REXT, kv_off, static_cast<unsigned long long>(n1 - n0),
+                                 static_cast<unsigned long long>(n2 - n1), static_cast<unsigned long long>(want_staged));
+                    return 1;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<__nv_bfloat16> a(on), b(on);
+                if (download(a, d_ref) || download(b, d_new)) return 1;
+                if (!bits_equal(a, b, on)) {
+                    std::fprintf(stderr, "local staged prefill mismatch: H=%d KVH=%d rows=%d pos0=%d WIN=%d REXT=%d NV=%d visit=%d "
+                                         "scale=%d rel=%d chunk=%d\n",
+                                 H, KVH, rows, pos0, WIN, REXT, NV, visit, scale_mode, use_rel ? 1 : 0, use_chunk ? 1 : 0);
+                    return 1;
+                }
+                staged_cases += static_cast<int>(want_staged);
+                cudaFree(d_q); cudaFree(d_qs); cudaFree(d_rel); cudaFree(d_sink); cudaFree(d_gate);
+                cudaFree(d_ring); cudaFree(d_chunk); cudaFree(d_ref); cudaFree(d_new);
+            }
+        }
+    }
+    CHECK(staged_cases > 60 && cases - staged_cases > 20);
+    std::printf("[PASS] local staged prefill attention bit-identical to the previous TC kernel (%d staged cases, %d fallback cases)\n",
+                staged_cases, cases - staged_cases);
+    return 0;
+}
+
 // Global k3v3 prefill attention: the cp.async-staged kernel against the pre-staging kernel
 // (set_prefill_reference_kernels(true)), bit for bit. Covers G = 3 / 2 / 1, an odd kv_heads count (no
 // staging: the launcher must fall back), partial CTAs and warps, positions around the 64-key tile and 16-token
@@ -2155,6 +2276,7 @@ int main() {
     if (test_q6_m16_group(stream) != 0) return 1;
     if (test_multi_stream_fusion_bit_identity(stream) != 0) return 1;
     if (test_global_k3v3_staged_prefill_bit_identity(stream) != 0) return 1;
+    if (test_local_staged_prefill_bit_identity(stream) != 0) return 1;
     if (test_moe_prefill_lut_bit_identity(stream) != 0) return 1;
 
     // Projected 48-visit plain decode latency (WITHOUT DSpark!) from real measured sm_89 kernels

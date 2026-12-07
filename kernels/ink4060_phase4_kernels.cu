@@ -3293,6 +3293,358 @@ __global__ void __launch_bounds__(128) attn_k8v4_global_verify_merge_kernel(
 }
 
 // =============================================================================
+// 10a'. Local (SWA) prefill attention with cp.async-staged raw KV and relative bias
+//      (same math as attn_k8v4_prefill_tc_kernel<false, G> for 4-bit keys, kv code bit 0)
+//      One tile ahead, the 144 B of each key (K codes, V codes, K scales, V scales of this KV head) and the
+//      bias values of the tile for each (row, head) pair of the CTA go to shared memory with cp.async. The dequant
+//      reads shared memory; the bias read is a shared-memory read. The CTA / warp to (row, head) mapping, the
+//      64-key tile grid (from blk_lo), the tiles each warp computes, the mma k-step order, the online-softmax
+//      rescale points, the exp2f inputs and the accumulation order are those of attn_k8v4_prefill_tc_kernel:
+//      the outputs are bit-identical. Interior tiles (every key live for the 16 pairs of the warp and every
+//      distance < rel_extent) skip the mask selects; the arithmetic of each live score is unchanged.
+// =============================================================================
+__device__ __forceinline__ void lpf_cp16(uint32_t smem_addr, const void* gmem) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem) : "memory");
+}
+__device__ __forceinline__ void lpf_cp8(uint32_t smem_addr, const void* gmem) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr), "l"(gmem) : "memory");
+}
+__device__ __forceinline__ void lpf_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void lpf_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+
+constexpr int kLpfRaw = 144;     // staged key: [K codes 64][V codes 64][K scales 8][V scales 8]
+constexpr int kLpfBiasLd = 72;   // staged bias values per (row, head) pair and stage (64 + 7 alignment, padded)
+// BF16 K + V tile (also the Q prep buffer), 2 raw KV stages, 2 bias stages
+constexpr size_t kLpfSmemBytes = 32768 + 2 * 64 * kLpfRaw + 2 * 128 * kLpfBiasLd * 2;
+
+template <int G>
+__global__ void __launch_bounds__(256) attn_local_prefill_staged_kernel(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ rel_tab,
+    const __nv_bfloat16* __restrict__ sink,
+    const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ kv_base,
+    const uint8_t* __restrict__ swa_chunk_kv,
+    __nv_bfloat16* __restrict__ out,
+    int pos0, int rows, int visit_sub_idx, int window,
+    int heads, int kv_heads, int rel_extent, float qk_clip) {
+    constexpr int kDim = 128;
+    constexpr int kKeys = 64;
+    constexpr int kWarps = 8;
+    constexpr int kPairs = kWarps * 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+
+    extern __shared__ __align__(16) uint8_t lpf_smem[];
+    uint16_t* sm_kv = reinterpret_cast<uint16_t*>(lpf_smem);
+    uint16_t* sm_k = sm_kv;
+    uint16_t* sm_v = sm_kv + kKeys * kDim;
+    uint8_t* sm_raw = lpf_smem + 32768;
+    uint16_t* sm_bias = reinterpret_cast<uint16_t*>(lpf_smem + 32768 + 2 * kKeys * kLpfRaw);
+
+    const int total = rows * G;
+    const int m0 = static_cast<int>(blockIdx.x) * kPairs;
+    if (m0 >= total) return;
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    // Phase 1: this CTA's <= 128 Q vectors (scale -> L2 clip -> BF16) into sm_kv (as the reference kernel)
+    for (int p = warp; p < kPairs; p += kWarps) {
+        const int mr = m0 + p;
+        uint2 q_u2 = make_uint2(0u, 0u);
+        if (mr < total) {
+            const int lr = mr / G;
+            const int gg = mr - lr * G;
+            const int h = kvh * G + gg;
+            const __nv_bfloat16* qr = q_raw + (static_cast<size_t>(lr) * heads + h) * kDim;
+            float qv[4];
+            float q_ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qv[i] = bf_f(__ldg(qr + lane * 4 + i)) * bf_f(__ldg(q_scale + h * kDim + lane * 4 + i));
+                q_ss = __fmaf_rn(qv[i], qv[i], q_ss);
+            }
+            const float q_fac = fminf(qk_clip / (sqrtf(warp_sum(q_ss)) + 1e-6f), 1.0f);
+            float qf[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) qf[i] = bf_round(qv[i] * q_fac);
+            q_u2 = make_uint2(pack_bf16_pair(qf[0], qf[1]), pack_bf16_pair(qf[2], qf[3]));
+        }
+        *reinterpret_cast<uint2*>(sm_kv + p * kDim + lane * 4) = q_u2;
+    }
+    __syncthreads();
+
+    const int w0 = m0 + warp * 16;
+    const bool busy = (w0 < total);
+    const bool w_full = (w0 + 15 < total);
+    const int w_first = pos0 + w0 / G;
+    const int w_last = pos0 + min(w0 + 15, total - 1) / G;
+    const int w_lo_min = max(0, w_first - window + 1);
+    const int w_lo_max = max(0, w_last - window + 1);
+
+    int pos[2], row_lo[2];
+    bool ok[2];
+    size_t prow[2];
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int mr = w0 + g + i * 8;
+        ok[i] = (mr < total);
+        const int lr = ok[i] ? (mr / G) : 0;
+        const int gg = ok[i] ? (mr - lr * G) : 0;
+        pos[i] = ok[i] ? (pos0 + lr) : -1;
+        row_lo[i] = max(0, pos[i] - window + 1);
+        prow[i] = static_cast<size_t>(lr) * heads + kvh * G + gg;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                sm_kv + (warp * 16 + g + i * 8) * kDim + 16 * k + 2 * t);
+            qa[k][i] = ok[i] ? src[0] : 0u;
+            qa[k][i + 2] = ok[i] ? src[4] : 0u;
+        }
+    }
+    __syncthreads();
+
+    float acc[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+
+    const int blk_lo = max(0, pos0 + (m0 / G) - window + 1);
+    const int blk_hi = pos0 + min(m0 + kPairs - 1, total - 1) / G;
+
+    const float attn_scale = rsqrtf(128.0f);
+    const int g_idx = lane >> 3;
+    const int k_row = lane & 7;
+    const int k_pc = lane >> 3;
+    const int v_row = lane & 15;
+    const int v_pc = lane >> 4;
+
+    const size_t tok_bytes = static_cast<size_t>(kv_heads) * kLpfRaw;
+    const bool bias_on = rel_tab != nullptr;
+
+    // cp.async of tile ktn into stage st: 4 threads per key (K and V code pieces of 16 B; threads 0 / 1 of a key
+    // also the K / V scales of 8 B), then the bias pieces (16 B = 8 values) of each pair's distance range.
+    auto issue = [&](int ktn, int st) {
+        {
+            uint8_t* rs = sm_raw + st * (kKeys * kLpfRaw);
+            const int key = static_cast<int>(threadIdx.x) >> 2;
+            const int sub = static_cast<int>(threadIdx.x) & 3;
+            const int kp = ktn + key;
+            if (kp <= blk_hi) {
+                const uint8_t* tp;
+                if (swa_chunk_kv && kp >= pos0) {
+                    tp = swa_chunk_kv + static_cast<size_t>(kp - pos0) * tok_bytes;
+                } else {
+                    int s = (ktn % window) + key;  // == kp % window (key < 64 <= window)
+                    if (s >= window) s -= window;
+                    tp = kv_base + (static_cast<size_t>(visit_sub_idx) * window + s) * tok_bytes;
+                }
+                const uint32_t d = smem_u32(rs + key * kLpfRaw);
+                lpf_cp16(d + sub * 16, tp + kvh * 64 + sub * 16);
+                lpf_cp16(d + 64 + sub * 16, tp + kv_heads * 72 + kvh * 64 + sub * 16);
+                if (sub < 2) lpf_cp8(d + 128 + sub * 8, tp + (sub ? kv_heads * 136 : kv_heads * 64) + kvh * 8);
+            }
+        }
+        if (bias_on) {
+            uint16_t* bs = sm_bias + st * (kPairs * kLpfBiasLd);
+            for (int p = threadIdx.x; p < kPairs * 9; p += 256) {
+                const int pl = p / 9;
+                const int piece = p - pl * 9;
+                const int mr = m0 + pl;
+                if (mr >= total) continue;
+                const int lr = mr / G;
+                const int gg = mr - lr * G;
+                const int dmax = pos0 + lr - ktn;
+                const int base = min(max(dmax - (kKeys - 1), 0), rel_extent - 1) & ~7;
+                const int e0 = base + piece * 8;
+                if (e0 >= rel_extent || e0 > dmax) continue;
+                const size_t pr = static_cast<size_t>(lr) * heads + kvh * G + gg;
+                lpf_cp16(smem_u32(bs + pl * kLpfBiasLd + piece * 8), rel_tab + pr * rel_extent + e0);
+            }
+        }
+    };
+
+    int st = 0;
+    issue(blk_lo, 0);
+    lpf_commit();
+    for (int kt = blk_lo; kt <= blk_hi; kt += kKeys, st ^= 1) {
+        lpf_wait_all();
+        __syncthreads();  // tile kt staged and visible; every warp is done with the previous tile
+        if (kt + kKeys <= blk_hi) issue(kt + kKeys, st ^ 1);
+        lpf_commit();
+
+        // Dequantize the 64 staged keys into XOR-swizzled BF16 tiles (8 keys / warp), as dequant_kv4_lane
+#pragma unroll
+        for (int ti = warp; ti < kKeys; ti += kWarps) {
+            const int kp = kt + ti;
+            const int dst_off = fa_swizzle_piece(ti, lane >> 1) + (lane & 1) * 4;
+            uint2 ku2 = make_uint2(0u, 0u);
+            uint2 vu2 = make_uint2(0u, 0u);
+            if (kp <= blk_hi) {
+                const uint8_t* rs = sm_raw + st * (kKeys * kLpfRaw) + ti * kLpfRaw;
+                const float k_sc = __half2float(reinterpret_cast<const __half*>(rs + 128)[g_idx]);
+                const uint32_t k_pack = reinterpret_cast<const uint16_t*>(rs)[lane];
+                const float k0 = static_cast<float>(static_cast<int>(k_pack & 0xfu) - 8) * k_sc;
+                const float k1 = static_cast<float>(static_cast<int>((k_pack >> 4) & 0xfu) - 8) * k_sc;
+                const float k2 = static_cast<float>(static_cast<int>((k_pack >> 8) & 0xfu) - 8) * k_sc;
+                const float k3 = static_cast<float>(static_cast<int>((k_pack >> 12) & 0xfu) - 8) * k_sc;
+                const float v_sc = __half2float(reinterpret_cast<const __half*>(rs + 136)[g_idx]);
+                const uint32_t v_pack = reinterpret_cast<const uint16_t*>(rs + 64)[lane];
+                const float v0 = static_cast<float>(static_cast<int>(v_pack & 0xfu) - 8) * v_sc;
+                const float v1 = static_cast<float>(static_cast<int>((v_pack >> 4) & 0xfu) - 8) * v_sc;
+                const float v2 = static_cast<float>(static_cast<int>((v_pack >> 8) & 0xfu) - 8) * v_sc;
+                const float v3 = static_cast<float>(static_cast<int>((v_pack >> 12) & 0xfu) - 8) * v_sc;
+                ku2 = make_uint2(pack_bf16_pair(k0, k1), pack_bf16_pair(k2, k3));
+                vu2 = make_uint2(pack_bf16_pair(v0, v1), pack_bf16_pair(v2, v3));
+            }
+            *reinterpret_cast<uint2*>(sm_k + dst_off) = ku2;
+            *reinterpret_cast<uint2*>(sm_v + dst_off) = vu2;
+        }
+        __syncthreads();
+
+        if (busy && kt <= w_last && (kt + kKeys - 1 >= w_lo_min)) {
+            // 1. Q @ K^T via Tensor Cores (16 x 64 scores)
+            float sc[8][4];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; k += 2) {
+                    uint32_t b[4];
+                    ldmatrix4(b, smem_u32(sm_k + fa_swizzle_piece(8 * j + k_row, 2 * k + k_pc)));
+                    mma_bf16_m16n8k16(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
+                    mma_bf16_m16n8k16(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
+                }
+            }
+
+            // 2. Scale + SWA mask + RelBias + online-softmax max
+            float mx[2] = {-INFINITY, -INFINITY};
+            int bbase[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) bbase[i] = min(max(pos[i] - kt - (kKeys - 1), 0), rel_extent - 1) & ~7;
+            const uint16_t* bs = sm_bias + st * (kPairs * kLpfBiasLd);
+            const bool interior = w_full && kt >= w_lo_max && kt + kKeys - 1 <= w_first && w_last - kt < rel_extent;
+            if (interior) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int i = e >> 1;
+                        const int d = pos[i] - (kt + 8 * j + 2 * t + (e & 1));
+                        const float bias = bias_on ? bf_u16(bs[(warp * 16 + g + i * 8) * kLpfBiasLd + (d - bbase[i])]) : 0.0f;
+                        sc[j][e] = (sc[j][e] * attn_scale + bias) * kLog2e;
+                        mx[i] = fmaxf(mx[i], sc[j][e]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int i = e >> 1;
+                        const int kp = kt + 8 * j + 2 * t + (e & 1);
+                        const bool live = ok[i] && kp >= row_lo[i] && kp <= pos[i];
+                        const int d = pos[i] - kp;
+                        const float bias = (live && bias_on && d < rel_extent)
+                                               ? bf_u16(bs[(warp * 16 + g + i * 8) * kLpfBiasLd + (d - bbase[i])])
+                                               : 0.0f;
+                        sc[j][e] = live ? ((sc[j][e] * attn_scale + bias) * kLog2e) : -INFINITY;
+                        mx[i] = fmaxf(mx[i], sc[j][e]);
+                    }
+                }
+            }
+
+            float alpha[2], mu[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+                const float mn = fmaxf(m[i], mx[i]);
+                mu[i] = (mn == -INFINITY) ? 0.0f : mn;
+                alpha[i] = (m[i] == -INFINITY) ? 0.0f : exp2f(m[i] - mu[i]);
+                m[i] = mn;
+                l[i] *= alpha[i];
+            }
+
+            // 3. Softmax exp2f -> BF16 P fragments + rescale running acc
+            uint32_t pk[8][2];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint16_t p[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    const float ev = exp2f(sc[j][e] - mu[i]);
+                    p[e] = __bfloat16_as_ushort(__float2bfloat16_rn(ev));
+                    l[i] += bf_u16(p[e]);
+                }
+                pk[j][0] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+                pk[j][1] = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16);
+            }
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                acc[n][0] *= alpha[0];
+                acc[n][1] *= alpha[0];
+                acc[n][2] *= alpha[1];
+                acc[n][3] *= alpha[1];
+            }
+
+            // 4. P @ V via Tensor Cores (ldmatrix.trans on sm_v)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t a0 = pk[2 * u][0];
+                const uint32_t a1 = pk[2 * u][1];
+                const uint32_t a2 = pk[2 * u + 1][0];
+                const uint32_t a3 = pk[2 * u + 1][1];
+#pragma unroll
+                for (int n = 0; n < 16; n += 2) {
+                    uint32_t b[4];
+                    ldmatrix4t(b, smem_u32(sm_v + fa_swizzle_piece(16 * u + v_row, n + v_pc)));
+                    mma_bf16_m16n8k16(acc[n], a0, a1, a2, a3, b[0], b[1]);
+                    mma_bf16_m16n8k16(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
+                }
+            }
+        }
+    }
+
+    // Epilogue: fold sink logit + apply sigmoid(gate) + write BF16 pairs
+    if (busy) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+            if (!ok[i]) continue;
+            const float sk2 = bf_f(__ldg(sink + prow[i])) * kLog2e;
+            const float mf = (l[i] > 0.0f) ? fmaxf(m[i], sk2) : sk2;
+            const float a = (l[i] > 0.0f) ? exp2f(m[i] - mf) : 0.0f;
+            const float denom = l[i] * a + exp2f(sk2 - mf);
+            const float inv_d = a / denom;
+            const __nv_bfloat16* gr = gate + prow[i] * kDim;
+            __nv_bfloat16* dst = out + prow[i] * kDim;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                const int d0 = 8 * n + 2 * t;
+                const float y0 = acc[n][2 * i] * inv_d;
+                const float y1 = acc[n][2 * i + 1] * inv_d;
+                const float gv0 = bf_f(__ldg(gr + d0));
+                const float gv1 = bf_f(__ldg(gr + d0 + 1));
+                const float o0 = y0 * (1.0f / (1.0f + expf(-gv0)));
+                const float o1 = y1 * (1.0f / (1.0f + expf(-gv1)));
+                *reinterpret_cast<__nv_bfloat162*>(dst + d0) = __floats2bfloat162_rn(o0, o1);
+            }
+        }
+    }
+}
+
+// =============================================================================
 // 10b. Fast Global k3v3 Split Attention (decode, verify with 1 row, verify with 2..8 rows)
 // =============================================================================
 // Bit-identical replacements of attn_k8v4_decode_meta_kernel<true, 3> and of
@@ -6660,7 +7012,7 @@ void launch_swa_commit_chunk_k8v4(
 static std::atomic<int> g_attn_fast_override{-1};
 static std::atomic<uint64_t> g_attn_fast_launches{0};
 // Master switch: INK4060_REFERENCE_KERNELS=1 forces the reference kernel of every path that has one of the
-// switches INK4060_ATTN_FAST, INK4060_PREFILL_REFERENCE, INK4060_MOE_PF_TR, INK4060_DECFIX (with
+// switches INK4060_ATTN_FAST, INK4060_PREFILL_REFERENCE, INK4060_LOCAL_PF_STAGED, INK4060_MOE_PF_TR, INK4060_DECFIX (with
 // INK4060_MOE_M16_TAB). It wins over the individual switches and over their run-time overrides.
 // set_reference_kernels_override: -1 = environment, 0 = not forced, 1 = forced (tests).
 static std::atomic<int> g_reference_kernels_override{-1};
@@ -7635,6 +7987,45 @@ uint64_t prefill_lut_moe_launches() { return g_prefill_lut_moe_launches.load(); 
 static std::atomic<uint64_t> g_prefill_tr_moe_launches{0};
 uint64_t prefill_tr_moe_launches() { return g_prefill_tr_moe_launches.load(); }
 
+// Local (SWA) prefill attention with cp.async-staged raw KV and relative bias (attn_local_prefill_staged_kernel,
+// bit-identical to attn_k8v4_prefill_tc_kernel<false, G>). On by default; INK4060_LOCAL_PF_STAGED=0 keeps the
+// previous kernel. set_local_prefill_staged_override: -1 = environment, 0 = off, 1 = on. The prefill reference
+// selection (INK4060_PREFILL_REFERENCE=1, set_prefill_reference_kernels) and INK4060_REFERENCE_KERNELS=1 win.
+static std::atomic<int> g_local_pf_staged_override{-1};
+static std::atomic<uint64_t> g_local_pf_staged_launches{0};
+void set_local_prefill_staged_override(int mode) { g_local_pf_staged_override.store(mode); }
+uint64_t prefill_staged_local_launches() { return g_local_pf_staged_launches.load(); }
+static bool local_pf_staged_on() {
+    static const bool env_on = [] { const char* e = std::getenv("INK4060_LOCAL_PF_STAGED"); return !(e && e[0] == '0'); }();
+    if (prefill_reference_kernels()) return false;
+    const int ov = g_local_pf_staged_override.load(std::memory_order_relaxed);
+    return ov < 0 ? env_on : ov != 0;
+}
+// The staged kernel needs more than 48 KiB of dynamic shared memory: opt in once per instantiation.
+template <int G>
+static bool local_pf_smem_ok() {
+    static const bool ok = [] {
+        const bool r = cudaFuncSetAttribute(attn_local_prefill_staged_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(kLpfSmemBytes)) == cudaSuccess;
+        if (!r) (void)cudaGetLastError();
+        return r;
+    }();
+    return ok;
+}
+template <int G>
+static bool launch_local_pf_staged(dim3 grid, cudaStream_t stream, const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale,
+                                   const __nv_bfloat16* rel_tab, const __nv_bfloat16* sink, const __nv_bfloat16* gate,
+                                   const uint8_t* kv_base, const uint8_t* swa_chunk_kv, __nv_bfloat16* out, int pos0,
+                                   int rows, int visit_sub_idx, int window, int heads, int kv_heads, int rel_extent,
+                                   float qk_clip) {
+    if (!local_pf_smem_ok<G>()) return false;
+    g_local_pf_staged_launches.fetch_add(1);
+    attn_local_prefill_staged_kernel<G><<<grid, 256, kLpfSmemBytes, stream>>>(
+        q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv, out, pos0, rows, visit_sub_idx, window, heads,
+        kv_heads, rel_extent, qk_clip);
+    return true;
+}
+
 // Transposed remainder tile in the MoE prefill kernels (template parameter TR): a mask, bit 0 = NF3 launchers,
 // bit 1 = NVFP4 launchers. Same output bits for each mask in the tests. Default: MOE_PREFILL_TR_DEFAULT (off: the
 // bit identity of the transposed tile needs the mma result to be the same when A and B are swapped, which PTX does
@@ -7693,6 +8084,20 @@ void launch_attn_k8v4_prefill(
                     visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
             }
             return;
+        }
+        // Local 4-bit keys: cp.async-staged kernel (bit-identical). 16 B pieces need even kv_heads (144 B per KV
+        // head and token) and 16 B aligned ring, chunk and bias rows; the slot arithmetic needs window >= 64.
+        const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+        if (!is_global && (kv_is_k4v4 & 1) && (kv_heads % 2 == 0) && window >= 64 && a16(kv_base) && a16(swa_chunk_kv) &&
+            (rel_tab == nullptr || (a16(rel_tab) && rel_extent % 8 == 0)) && local_pf_staged_on()) {
+            const bool done =
+                G == 3 ? launch_local_pf_staged<3>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv,
+                                                   out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip)
+                : G == 2 ? launch_local_pf_staged<2>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv,
+                                                     out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip)
+                         : launch_local_pf_staged<1>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv,
+                                                     out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip);
+            if (done) return;
         }
         if (is_global) {
             if (G == 3) {
