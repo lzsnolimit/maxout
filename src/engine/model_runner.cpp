@@ -606,6 +606,7 @@ void ModelRunner::launch_linears(const LinearJob* jobs, int n, int rows, int K, 
                                     jobs[i].out_bf16, jobs[i].out_fp32, jobs[i].N};
         }
         if (all_q6 && launch_gemm_q6_g32_m16_group(d, n, rows, K, stream)) return;
+        if (all_q6 && launch_gemm_q6_g32_prefill_group(d, n, rows, K, stream)) return;
     }
     for (int i = 0; i < n; ++i) launch_linear(jobs[i].x, jobs[i].w, jobs[i].out_bf16, jobs[i].out_fp32, rows, jobs[i].N, K, stream);
 }

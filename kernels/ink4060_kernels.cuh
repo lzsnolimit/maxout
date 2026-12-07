@@ -445,6 +445,15 @@ constexpr int kQ6GroupMax = 6;
 // launch_gemm_q6_g32_prefill calls. Returns false (nothing launched) unless rows is 9..16, K > 0, K % 256 == 0, every
 // N <= 16384 and every weight pointer is 16 B aligned; the caller then launches them one by one.
 bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream);
+// Runs up to kQ6GroupMax Q6 linears with the same rows (> 16) and K in one launch of the wide-tile prefill GEMM,
+// bit-identical to separate launch_gemm_q6_g32_prefill calls. Returns false (nothing launched) unless rows > 16,
+// K % 64 == 0, x / lo4 / hi2 are 16 B aligned, scales 4 B aligned, the GPU is sm_89 and the wide path is on
+// (INK4060_DENSE_PF != 0, no INK4060_REFERENCE_KERNELS=1); the caller then launches them one by one.
+bool launch_gemm_q6_g32_prefill_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream);
+// Wide-tile Q6 prefill GEMM selection (launch_gemm_q6_g32_prefill with rows > 16, and the group launch): -1 = INK4060_DENSE_PF environment (default on), 0 = 64x64-tile kernel,
+// 1 = wide-tile kernel (same bits). Launch counter for tests and A/B evidence.
+void set_dense_pf_wide_override(int mode);
+uint64_t dense_pf_wide_launches();
 
 // Batched Prefill Dense GEMM (Q6_G32, Q8_G32, BF16) — weight-reusing 16-token tiles
 void launch_gemm_q6_g32_prefill(

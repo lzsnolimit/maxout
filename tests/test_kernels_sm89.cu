@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 using namespace ink4060;
@@ -2313,6 +2314,208 @@ static int test_moe_prefill_lut_bit_identity(cudaStream_t stream) {
     return 0;
 }
 
+// Wide-tile Q6 prefill GEMM (P4 / P5) vs the 64x64-tile kernel: same output bits (bf16 and fp32) for production
+// shapes, tails, odd row counts and edge scales (negative, +-0, half subnormal, large: the reference-arithmetic
+// fallback of the decode); grouped launch vs separate launches; the switches and the launch guards.
+struct Q6Mat {
+    int N, K;
+    uint8_t *lo, *hi;
+    __half* sc;
+};
+static int q6_make(Rng& rng, int N, int K, Q6Mat& m) {
+    m = Q6Mat{N, K, nullptr, nullptr, nullptr};
+    const size_t p = static_cast<size_t>(N) * K;
+    std::vector<uint8_t> lo(p / 2), hi(p / 4);
+    std::vector<__half> sc(p / 32);
+    for (auto& b : lo) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    for (auto& b : hi) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    for (auto& v : sc) {
+        const uint32_t r = rng.next_u32() & 63u;
+        float f = rng.next_f32(0.001f, 0.02f);
+        if (r == 0) f = -f;
+        else if (r == 1) f = 0.0f;
+        else if (r == 2) f = -0.0f;
+        else if (r == 3) f = 3.0e-7f;
+        else if (r == 4) f = 6.0e4f;
+        else if (r == 5) f = -3.0e-7f;
+        v = __float2half(f);
+        if (r == 6) v = __ushort_as_half(0x7C00);   // +inf
+        if (r == 7) v = __ushort_as_half(0x7E00);   // NaN
+    }
+    CUDA_CHECK(cudaMalloc(&m.lo, lo.size()));
+    CUDA_CHECK(cudaMalloc(&m.hi, hi.size()));
+    CUDA_CHECK(cudaMalloc(&m.sc, sc.size() * sizeof(__half)));
+    CUDA_CHECK(cudaMemcpy(m.lo, lo.data(), lo.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(m.hi, hi.data(), hi.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(m.sc, sc.data(), sc.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    return 0;
+}
+static int q6_make_x(Rng& rng, int rows, int K, __nv_bfloat16*& d) {
+    std::vector<__nv_bfloat16> x(static_cast<size_t>(rows) * K);
+    for (auto& v : x) {
+        const uint32_t r = rng.next_u32() % 97u;
+        v = h_f32_to_bf16(r == 0 ? 0.0f : (r == 1 ? -0.0f : (r == 2 ? 3.0e38f : rng.next_f32(-2.0f, 2.0f))));
+        if (rng.next_u32() % 20011u == 0) v = h_f32_to_bf16(std::numeric_limits<float>::quiet_NaN());
+    }
+    CUDA_CHECK(cudaMalloc(&d, x.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemcpy(d, x.data(), x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    return 0;
+}
+// Runs fn into (ob, of) after filling both with 0x5a and returns the host copies of the first n elements.
+template <typename Fn>
+static int q6_run(Fn fn, __nv_bfloat16* ob, float* of, size_t n, std::vector<uint16_t>& hb, std::vector<uint32_t>& hf,
+                   cudaStream_t stream) {
+    CUDA_CHECK(cudaMemsetAsync(ob, 0x5a, n * 2, stream));
+    if (of) CUDA_CHECK(cudaMemsetAsync(of, 0x5a, n * 4, stream));
+    fn();
+    hb.resize(n);
+    hf.assign(n, 0u);
+    CUDA_CHECK(cudaMemcpyAsync(hb.data(), ob, n * 2, cudaMemcpyDeviceToHost, stream));
+    if (of) CUDA_CHECK(cudaMemcpyAsync(hf.data(), of, n * 4, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return 0;
+}
+
+static int test_dense_pf_wide_bit_identity(cudaStream_t stream) {
+    Rng rng;
+    const int RMAX = 1024;
+    // ---- single launches (launch_gemm_q6_g32_prefill, 64 x 128 tiles)
+    struct Sh { int N, K; };
+    const Sh shapes[] = {{3072, 2304}, {384, 2304}, {2304, 3072}, {1000, 2304}, {200, 576}, {72, 64}};
+    const int rowsl[] = {17, 31, 100, 129, 200, 513, 1024};
+    for (const Sh& s : shapes) {
+        Q6Mat m;
+        __nv_bfloat16* x;
+        CHECK(q6_make(rng, s.N, s.K, m) == 0);
+        CHECK(q6_make_x(rng, RMAX, s.K, x) == 0);
+        const size_t ne = static_cast<size_t>(RMAX) * s.N;
+        __nv_bfloat16* ob;
+        float* of;
+        CUDA_CHECK(cudaMalloc(&ob, ne * 2));
+        CUDA_CHECK(cudaMalloc(&of, ne * 4));
+        std::vector<uint16_t> rb, nb;
+        std::vector<uint32_t> rf, nf;
+        for (int rows : rowsl) {
+            const size_t n = ne;   // whole buffer: nothing may be written past rows x N
+            set_dense_pf_wide_override(0);
+            const uint64_t c0 = dense_pf_wide_launches();
+            CHECK(q6_run([&] { launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc, ob, of, rows, s.N, s.K, stream); }, ob, of, n, rb, rf, stream) == 0);
+            CHECK(dense_pf_wide_launches() == c0);
+            set_dense_pf_wide_override(1);
+            CHECK(q6_run([&] { launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc, ob, of, rows, s.N, s.K, stream); }, ob, of, n, nb, nf, stream) == 0);
+            CHECK(dense_pf_wide_launches() == c0 + 1);
+            CHECK(rb == nb);
+            CHECK(rf == nf);
+            CHECK(q6_run([&] { launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc, ob, nullptr, rows, s.N, s.K, stream); }, ob, nullptr, n, nb, nf, stream) == 0);
+            CHECK(rb == nb);   // bf16 only
+        }
+        cudaFree(ob); cudaFree(of); cudaFree(x); cudaFree(m.lo); cudaFree(m.hi); cudaFree(m.sc);
+    }
+    // ---- fallbacks to the 64x64-tile kernel: K % 64 != 0, misaligned scales, master switch
+    {
+        const int N = 256, K = 2336, rows = 40;
+        Q6Mat m;
+        __nv_bfloat16* x;
+        CHECK(q6_make(rng, N, K, m) == 0);
+        CHECK(q6_make_x(rng, rows, K, x) == 0);
+        __nv_bfloat16* ob;
+        CUDA_CHECK(cudaMalloc(&ob, static_cast<size_t>(rows) * N * 2));
+        set_dense_pf_wide_override(1);
+        const uint64_t c0 = dense_pf_wide_launches();
+        launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc, ob, nullptr, rows, N, K, stream);   // K % 64 != 0
+        // scales + 2 B; K 2240 = 70 groups so the 64x64-tile kernel reads the scales one by one (no 8 B loads)
+        launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc + 1, ob, nullptr, rows, N, 2240, stream);
+        set_reference_kernels_override(1);
+        launch_gemm_q6_g32_prefill(x, m.lo, m.hi, m.sc, ob, nullptr, rows, N, K - 32, stream);
+        set_reference_kernels_override(-1);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(dense_pf_wide_launches() == c0);
+        cudaFree(ob); cudaFree(x); cudaFree(m.lo); cudaFree(m.hi); cudaFree(m.sc);
+        // rows <= 16 that skip the m16 path (N > 16384) keep the 64x64-tile kernel
+        Q6Mat big;
+        __nv_bfloat16 *xb, *obb;
+        CHECK(q6_make(rng, 16448, 2304, big) == 0);
+        CHECK(q6_make_x(rng, 16, 2304, xb) == 0);
+        CUDA_CHECK(cudaMalloc(&obb, static_cast<size_t>(16) * 16448 * 2));
+        launch_gemm_q6_g32_prefill(xb, big.lo, big.hi, big.sc, obb, nullptr, 16, 16448, 2304, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(dense_pf_wide_launches() == c0);
+        cudaFree(obb); cudaFree(xb); cudaFree(big.lo); cudaFree(big.hi); cudaFree(big.sc);
+    }
+    // ---- grouped launch (q / k / v / rel / gate shapes, separate x for k and v) vs separate reference launches
+    {
+        const int K = 2304, NM = 5;
+        const int Ns[NM] = {3072, 1000, 1024, 200, 3072};   // 1000 / 200: partial 128-column tiles
+        Q6Mat m[NM];
+        __nv_bfloat16* xs[3];
+        for (int i = 0; i < NM; ++i) CHECK(q6_make(rng, Ns[i], K, m[i]) == 0);
+        for (auto& p : xs) CHECK(q6_make_x(rng, RMAX, K, p) == 0);
+        const int xi[NM] = {0, 1, 2, 0, 0};
+        __nv_bfloat16* ob[NM];
+        float* of[NM];
+        for (int i = 0; i < NM; ++i) {
+            CUDA_CHECK(cudaMalloc(&ob[i], static_cast<size_t>(RMAX) * Ns[i] * 2));
+            CUDA_CHECK(cudaMalloc(&of[i], static_cast<size_t>(RMAX) * Ns[i] * 4));
+        }
+        Q6LinearDesc d[NM];
+        for (int i = 0; i < NM; ++i) d[i] = Q6LinearDesc{xs[xi[i]], m[i].lo, m[i].hi, m[i].sc, ob[i], of[i], Ns[i]};
+        for (int rows : {17, 100, 777, 1024}) {
+            std::vector<std::vector<uint16_t>> rb(NM), nb(NM);
+            std::vector<std::vector<uint32_t>> rf(NM), nf(NM);
+            set_dense_pf_wide_override(0);
+            for (int i = 0; i < NM; ++i) {
+                const size_t n = static_cast<size_t>(rows) * Ns[i];
+                CHECK(q6_run([&] { launch_gemm_q6_g32_prefill(d[i].x, d[i].lo4, d[i].hi2, d[i].scales, ob[i], of[i], rows, Ns[i], K, stream); },
+                       ob[i], of[i], n, rb[i], rf[i], stream) == 0);
+            }
+            CHECK(!launch_gemm_q6_g32_prefill_group(d, NM, rows, K, stream));   // switch off
+            set_dense_pf_wide_override(1);
+            for (int i = 0; i < NM; ++i) {
+                CUDA_CHECK(cudaMemsetAsync(ob[i], 0x5a, static_cast<size_t>(rows) * Ns[i] * 2, stream));
+                CUDA_CHECK(cudaMemsetAsync(of[i], 0x5a, static_cast<size_t>(rows) * Ns[i] * 4, stream));
+            }
+            const uint64_t c0 = dense_pf_wide_launches();
+            CHECK(launch_gemm_q6_g32_prefill_group(d, NM, rows, K, stream));
+            CHECK(dense_pf_wide_launches() == c0 + 1);
+            for (int i = 0; i < NM; ++i) {
+                const size_t n = static_cast<size_t>(rows) * Ns[i];
+                nb[i].resize(n);
+                nf[i].resize(n);
+                CUDA_CHECK(cudaMemcpyAsync(nb[i].data(), ob[i], n * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(nf[i].data(), of[i], n * 4, cudaMemcpyDeviceToHost, stream));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (int i = 0; i < NM; ++i) {
+                CHECK(rb[i] == nb[i]);
+                CHECK(rf[i] == nf[i]);
+            }
+        }
+        // guards: rows <= 16, n out of range, K % 64 != 0, misaligned pointer, master switch
+        CHECK(!launch_gemm_q6_g32_prefill_group(d, NM, 16, K, stream));
+        CHECK(!launch_gemm_q6_g32_prefill_group(d, 0, 100, K, stream));
+        CHECK(!launch_gemm_q6_g32_prefill_group(d, kQ6GroupMax + 1, 100, K, stream));
+        CHECK(!launch_gemm_q6_g32_prefill_group(d, NM, 100, K - 32, stream));
+        Q6LinearDesc bad[NM];
+        for (int i = 0; i < NM; ++i) bad[i] = d[i];
+        bad[3].hi2 = d[3].hi2 + 8;
+        CHECK(!launch_gemm_q6_g32_prefill_group(bad, NM, 100, K, stream));
+        bad[3] = d[3];
+        bad[3].N = 0;
+        CHECK(!launch_gemm_q6_g32_prefill_group(bad, NM, 100, K, stream));
+        set_reference_kernels_override(1);
+        CHECK(!launch_gemm_q6_g32_prefill_group(d, NM, 100, K, stream));
+        set_reference_kernels_override(-1);
+        set_dense_pf_wide_override(-1);   // environment (default on)
+        CHECK(launch_gemm_q6_g32_prefill_group(d, NM, 100, K, stream) == (std::getenv("INK4060_DENSE_PF") == nullptr ||
+                                                                          std::getenv("INK4060_DENSE_PF")[0] != '0'));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int i = 0; i < NM; ++i) { cudaFree(ob[i]); cudaFree(of[i]); cudaFree(m[i].lo); cudaFree(m[i].hi); cudaFree(m[i].sc); }
+        for (auto p : xs) cudaFree(p);
+    }
+    std::printf("dense_pf_wide bit identity: PASS\n");
+    return 0;
+}
+
 int main() {
     cudaStream_t stream;
     cudaEvent_t ev0, ev1;
@@ -2336,6 +2539,7 @@ int main() {
     if (test_global_k3v3_staged_prefill_bit_identity(stream) != 0) return 1;
     if (test_local_staged_prefill_bit_identity(stream) != 0) return 1;
     if (test_moe_prefill_lut_bit_identity(stream) != 0) return 1;
+    if (test_dense_pf_wide_bit_identity(stream) != 0) return 1;
 
     // Projected 48-visit plain decode latency (WITHOUT DSpark!) from real measured sm_89 kernels
     const double core_moe_ms = 36.0 * (nv13 + nv2) * 1e-3;
