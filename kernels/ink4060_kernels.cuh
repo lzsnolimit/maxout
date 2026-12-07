@@ -416,9 +416,12 @@ uint64_t attn_global_fast_launches();
 // bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation; an even or negative value is off). The master switch
 // INK4060_REFERENCE_KERNELS=1 and INK4060_ATTN_FAST=0 force it off. set_attn_tc_decode_override: -1 = environment,
 // else the value as above. attn_tc_decode_mode() returns the selection in effect (0 = off).
-// launch_attn_k8v4_global_verify_split uses it for rows <= kAttnTcMaxRows when the selection is not 0.
-constexpr int kAttnTcSplits = 4;    // split entries per (row, head) that the kernel writes to part_o / part_ml
-constexpr int kAttnTcMaxRows = 5;   // 3 q heads per KV head: 15 of the 16 rows of one mma tile
+// When the selection is not 0, launch_attn_k8v4_global_verify_split uses it for rows <= kAttnTcMaxRows and
+// launch_paged_attn_k8v4_decode_meta uses it as a 1-row launch at d_meta->pos (seq_len must be pos + 1). The result
+// of a position has the same bits on these paths for each row count, row index and stream count of the launch.
+constexpr int kAttnTcSplits = 4;     // split entries per (row, head) that the kernel writes to part_o / part_ml
+constexpr int kAttnTcTileRows = 5;   // 3 q heads per KV head: 15 of the 16 rows of one mma row tile
+constexpr int kAttnTcMaxRows = 8;    // above kAttnTcTileRows: the kernel with two mma row tiles
 void set_attn_tc_decode_override(int mode);
 int attn_tc_decode_mode();
 uint64_t attn_tc_decode_launches();
