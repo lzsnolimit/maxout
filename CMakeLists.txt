@@ -117,6 +117,9 @@ target_link_libraries(ink4060_test_attn_fast PRIVATE ink4060_cuda)
 add_executable(ink4060_test_decfix tests/test_decfix_round.cu)
 target_link_libraries(ink4060_test_decfix PRIVATE ink4060_cuda)
 
+add_executable(ink4060_test_dspark tests/test_dspark_kernels.cu)
+target_link_libraries(ink4060_test_dspark PRIVATE ink4060_cuda)
+
 # Step 4a: Native C++20 BPE Tokenizer & Chat Template verification suite
 add_executable(ink4060_test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(ink4060_test_tokenizer PRIVATE ink4060_core)
@@ -152,4 +155,5 @@ add_test(NAME cuda_cache COMMAND ink4060_test_cuda_cache)
 add_test(NAME kernels_sm89 COMMAND ink4060_test_kernels)
 add_test(NAME attn_global_fast COMMAND ink4060_test_attn_fast)
 add_test(NAME decfix_round COMMAND ink4060_test_decfix)
+add_test(NAME dspark_kernels COMMAND ink4060_test_dspark)
 add_test(NAME e2e_mini COMMAND ink4060_test_e2e_mini)
