@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -148,6 +149,22 @@ public:
                              const std::vector<SsdReadBlockReq>& reqs,
                              uint64_t* out_bytes_read = nullptr);
 
+    // The same read as read_blocks_to_pool, but with no pool and no backend call, so that a thread other than
+    // the GPU thread can run it. The blocks are read in runs of at most stage_buffer_bytes(). For each run:
+    //   stage = begin_run()          a buffer of stage_buffer_bytes(); nullptr stops the read (returns false)
+    //   read + checksum of each block of the run in `stage`
+    //   end_run(stage, run_reqs, n)  block j of the run is at stage + j * global_block_bytes(); the callee owns
+    //                                `stage` from this call on
+    // end_run is called only for runs in which each block has the stored checksum. The packs of `reqs` are not
+    // evicted by a write of another thread while this call runs.
+    using StageBeginFn = std::function<uint8_t*()>;
+    using StageEndFn = std::function<void(uint8_t* stage, const SsdReadBlockReq* run_reqs, size_t n)>;
+    bool read_blocks_staged(const std::vector<SsdReadBlockReq>& reqs,
+                            const StageBeginFn& begin_run,
+                            const StageEndFn& end_run,
+                            uint64_t* out_bytes_read = nullptr);
+    size_t stage_buffer_bytes() const;
+
     // Target PrefixCache HybridCheckpoint write & read
     bool write_hybrid_checkpoint(uint64_t node_hash,
                                  int32_t pos,
@@ -288,6 +305,20 @@ private:
 
     std::vector<uint64_t> evicted_packs_queue_;
     std::vector<uint64_t> evicted_ckpts_queue_;
+
+    // Disk entries (entry_id -> readers) that a read uses outside mu_. evict_for_space_locked skips them: a write
+    // on another thread must not remove a file while it is read.
+    std::unordered_map<uint64_t, uint32_t> reading_entries_;
+    void pin_entry_locked(uint64_t entry_id);
+    void unpin_entry_locked(uint64_t entry_id);
+
+    // Common read loop of read_blocks_to_pool and read_blocks_staged (defined in ssd_cache.cpp).
+    //   begin_run() -> stage buffer or nullptr (stop)
+    //   on_block(block_ptr, req) for each block of the run, directly after its checksum was found correct
+    //   end_run(stage, run_reqs, n, run_ok) at the end of each run that was read
+    template <class BeginFn, class BlockFn, class EndFn>
+    bool read_block_runs(const std::vector<SsdReadBlockReq>& reqs, BeginFn&& begin_run, BlockFn&& on_block,
+                         EndFn&& end_run, uint64_t* out_bytes_read);
 
     uint64_t total_evictions_ = 0;
     uint64_t total_bytes_written_ = 0;

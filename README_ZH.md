@@ -87,6 +87,7 @@
 - **服务器计数器**（`/api/status` 的 `sched`、`/metrics`）：`multi_decode_tokens_fused`、`multi_decode_tokens_single`、`single_decode_steps_multi`、`rr_reason_*`、`rr_prefill_no_decoder`、`jobs_no_fused`、`victim_pauses`、`headroom_evict_*`、`fused_evict_*`。融合覆盖率 = 融合轮次的 token 数 / (融合 token 数 + 两路及以上同时解码时单流步进的 token 数)。计数器开销实测：4 x 72K 的 fused-4 轮次，无计数器 `102.12 ms`（2 次：101.92、102.32），有计数器 `102.52 ms`（4 次：101.49..103.96），差值在运行间波动范围内。
 - **性能门禁** `scripts/perf_gate.py`（阈值在 `scripts/perf_gate_baseline.json`；运行时服务器不能有其他流量；约 10 分钟）：`4 x 短`、`1 x 短`、`4 x 72K`、前缀缓存占满显存池时的另一组 `4 x 74.1K`、同一组提示再跑一次（缓存命中）。每次门禁运行使用新的提示（随机首行）。每项检查输出一行 `PASS`/`FAIL`，最后输出 `PERF GATE: PASS|FAIL`。`scripts/perf_gate_postcheck.sh` 在 FAIL 时输出 `POSTCHECK: ROLLBACK NEEDED`；`scripts/perf_gate_hook.py` 把这一步插入部署 postcheck 脚本。
 - **生产监控** `scripts/fused_watch.py`：每次调用只读一次 `/api/status`（cron），在覆盖率低、融合轮次因 KV 块不足被拒、流被暂停或请求失败时写一行日志。不产生负载，不重启任何进程。
+- **调度线程防停顿**（`tests/test_sched_stall.cpp`，仅 CPU）：(1) 需要 SSD 数据的前缀缓存命中改由 I/O 线程读取并校验；调度线程继续执行活动流的轮次、应答 `/api/status`、接收新请求，并在轮次之间把每段已校验的数据拷入预留的 VRAM 块。整个前缀校验并拷贝完成后，这些块才对缓存可见。准入顺序不变，同一时刻只有一个恢复；同一准入批次的请求在批次结束时一起开始。(2) 响应流经每流输出队列由连接线程发送，调度线程不做任何 socket 调用。客户端 socket 有 `30 s` 发送超时（每 `64 KiB`），每流队列上限 `4 MiB`；达到任一上限时只取消该流（释放其 slot 和 KV，前缀保留在缓存中），并计入 `/metrics` 的 `ink4060_stream_slow_client_cancels_total`。
 
 基线（测试端口，`--chunk 1024`，与线上等价的参数，每次门禁运行使用新的服务器进程和空的 SSD 缓存；解码 = 客户端聚合 tok/s，窗口为所有流的首 token 到末 token；轮次 = fused-4 轮次的服务器循环迭代时间）：
 

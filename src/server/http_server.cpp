@@ -1,4 +1,5 @@
 #include "server/http_server.hpp"
+#include "server/stream_socket.hpp"
 #include "server/web_ui.hpp"
 
 #include <cuda_runtime.h>
@@ -27,10 +28,6 @@ constexpr SockType kInvalidSock = INVALID_SOCKET;
 static void close_sock(SockType s) {
     if (s != INVALID_SOCKET) closesocket(s);
 }
-static bool sock_would_block() {
-    int e = WSAGetLastError();
-    return e == WSAEWOULDBLOCK || e == WSAEINTR || e == WSAETIMEDOUT;
-}
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -45,9 +42,6 @@ constexpr SockType kInvalidSock = -1;
 static void close_sock(SockType s) {
     if (s >= 0) ::close(s);
 }
-static bool sock_would_block() {
-    return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR;
-}
 #endif
 
 namespace ink4060 {
@@ -59,40 +53,28 @@ namespace fs = std::filesystem;
 // =============================================================================
 // Socket & HTTP Framing Helpers (HTTP/1.1 Keep-Alive + Chunked SSE)
 // =============================================================================
+// Blocking write on a client socket (bounded by its send timeout, see server/stream_socket.hpp).
 bool send_all(SockType s, const char* data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-#if defined(_WIN32)
-        int n = send(s, data + sent, static_cast<int>(std::min<size_t>(len - sent, 1 << 20)), 0);
-#else
-        ssize_t n = ::send(s, data + sent, len - sent, 0);
-#endif
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
-    }
-    return true;
+    return send_all_status(static_cast<intptr_t>(s), data, len) == SendStatus::Ok;
 }
 
-bool send_sse_chunk(SockType s, bool chunked, const std::string& payload) {
-    if (payload.empty()) return true;
-    if (!chunked) {
-        return send_all(s, payload.data(), payload.size());
-    }
-    // One send() per chunk (size line + payload + CRLF) instead of three small ones.
+// Bytes of one SSE payload on the wire (a chunk of the chunked transfer encoding, or the payload itself).
+std::string sse_frame(bool chunked, const std::string& payload) {
+    if (payload.empty() || !chunked) return payload;
+    // One frame per chunk (size line + payload + CRLF).
     char hdr[32];
     int hlen = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", payload.size());
-    if (hlen <= 0) return false;
     std::string frame;
     frame.reserve(static_cast<size_t>(hlen) + payload.size() + 2);
     frame.append(hdr, static_cast<size_t>(hlen));
     frame.append(payload);
     frame.append("\r\n", 2);
-    return send_all(s, frame.data(), frame.size());
+    return frame;
 }
 
-bool send_sse_end(SockType s, bool chunked) {
-    if (!chunked) return true;
-    return send_all(s, "0\r\n\r\n", 5);
+// Last bytes of a chunked response stream.
+std::string sse_end_frame(bool chunked) {
+    return chunked ? std::string("0\r\n\r\n", 5) : std::string();
 }
 
 bool send_http_raw(SockType s, int code, const char* status, const char* content_type,
@@ -135,42 +117,6 @@ std::string trim_ascii(const std::string& s) {
     while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
     return s.substr(a, b - a);
-}
-
-void set_sock_recv_timeout_ms(SockType s, int ms) {
-#if defined(_WIN32)
-    DWORD tv = static_cast<DWORD>(ms);
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-#else
-    struct timeval tv{};
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
-}
-
-bool is_client_socket_disconnected(SockType s) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(s, &rfds);
-    struct timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
-#if defined(_WIN32)
-    int sel = select(0, &rfds, nullptr, nullptr, &tv);
-#else
-    int sel = select(s + 1, &rfds, nullptr, nullptr, &tv);
-#endif
-    if (sel <= 0) return false;
-    char peek_byte = 0;
-#if defined(_WIN32)
-    int n = recv(s, &peek_byte, 1, MSG_PEEK);
-#else
-    ssize_t n = ::recv(s, &peek_byte, 1, MSG_PEEK);
-#endif
-    if (n == 0) return true;   // Clean TCP FIN from client
-    if (n < 0) return !sock_would_block();  // Hard socket error / RST
-    return false;              // Data available (e.g. pipelined request) -> NOT disconnected
 }
 
 bool read_http_request_keepalive(SockType s,
@@ -648,6 +594,9 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"victim_pauses\":" << p.victim_pauses
       << ",\"headroom_evict_calls\":" << p.headroom_evict_calls
       << ",\"headroom_evict_blocks\":" << p.headroom_evict_blocks
+      << ",\"async_restores\":" << p.async_restores
+      << ",\"restore_sync_fallbacks\":" << p.restore_sync_fallbacks
+      << ",\"restore_preempts\":" << p.restore_preempts
       << ",\"admit_ms_sum\":" << p.admit_ms
       << ",\"finish_ms_sum\":" << p.finish_ms
       << ",\"finishes\":" << p.finishes
@@ -669,7 +618,14 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
                                          VisionEncoder* vision)
     : runner_(runner), drafter_(drafter), vision_(vision), pool_(pool), pcache_(pcache),
       tok_(tok), cfg_(cfg), scfg_(scfg),
-      max_active_requests_(std::max(0, scfg.max_active_requests)) {
+      max_active_requests_(std::max(0, scfg.max_active_requests)),
+      restore_runner_(pcache, [this]() {
+          {
+              std::lock_guard<std::mutex> lk(mu_);
+              restore_wake_ = true;
+          }
+          cv_.notify_all();
+      }) {
     const size_t pool_cap = pool_.stats().max_tokens_capacity();
     max_context_tokens_ = (scfg_.max_total_context_tokens > 0)
                               ? std::min<size_t>(static_cast<size_t>(scfg_.max_total_context_tokens), pool_cap)
@@ -796,13 +752,54 @@ size_t ContinuousScheduler::reserved_blocks_for_request(const InferenceRequest& 
     return std::min(blks, max_pool_blocks_);
 }
 
-void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob>>& active,
-                                           std::deque<std::unique_ptr<ActiveJob>>& paused) {
+void ContinuousScheduler::try_admit(std::vector<std::unique_ptr<ActiveJob>>& active,
+                                    std::deque<std::unique_ptr<ActiveJob>>& paused) {
+    // One admission pass admits all requests that can start now, as one call did when the cache acquire blocked
+    // this thread. A pass with a cache restore in progress continues in the next calls. The jobs of a pass start
+    // together at its end (as before); the streams that are active already keep their rounds in the meantime.
+    if (!admit_pass(active, paused)) return;
+    for (auto& j : admit_batch_) active.push_back(std::move(j));
+    admit_batch_.clear();
+}
+
+bool ContinuousScheduler::admit_pass(std::vector<std::unique_ptr<ActiveJob>>& active,
+                                     std::deque<std::unique_ptr<ActiveJob>>& paused) {
+    // Jobs that hold pool blocks: the active jobs and the jobs admitted in this pass.
+    auto num_admitted = [&]() { return active.size() + admit_batch_.size(); };
     auto active_reserved_blocks = [&]() -> size_t {
         size_t sum = 0;
         for (const auto& j : active) sum += reserved_blocks_for_job(*j);
+        for (const auto& j : admit_batch_) sum += reserved_blocks_for_job(*j);
         return sum;
     };
+
+    // 0. A cache restore in progress: move the data that is ready into VRAM. Until it has ended no other request
+    //    is admitted (as before, when the acquire blocked this thread), so the admission order does not change.
+    if (restoring_job_) {
+        if (restoring_job_->req->cancelled.load()) restore_runner_.cancel();
+        const bool was_cancelled = restore_runner_.cancelled();
+        const uint64_t fallbacks0 = restore_runner_.sync_fallbacks();
+        PrefixAcquireResult acq{};
+        if (!restore_runner_.poll(acq)) return false;
+        auto job = std::move(restoring_job_);
+        const bool client_gone = job->req->cancelled.load();
+        {
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            ++sched_.async_restores;
+            sched_.restore_sync_fallbacks += restore_runner_.sync_fallbacks() - fallbacks0;
+            if (was_cancelled && !client_gone) ++sched_.restore_preempts;
+        }
+        if (!was_cancelled) {
+            complete_admit(std::move(job), acq);
+        } else if (client_gone) {
+            finish_job(*job, "error", "client_disconnected");
+        } else {
+            // ensure_vram_headroom took the reserved blocks for an active stream: admit the job again later.
+            job->seq.release_all(pool_);
+            paused.push_front(std::move(job));
+            return true;
+        }
+    }
 
     const int max_act_cfg = max_active_requests_.load();
     const size_t max_active = (max_act_cfg > 0) ? static_cast<size_t>(max_act_cfg) : SIZE_MAX;
@@ -815,62 +812,45 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
             finish_job(*drop, "error", "client_disconnected");
             continue;
         }
-        if (active.size() >= max_active) return;
+        if (num_admitted() >= max_active) return true;
         const auto& pj = paused.front();
         const size_t need_blks = reserved_blocks_for_job(*pj);
         const size_t cur_blks = active_reserved_blocks();
-        if (!active.empty() && cur_blks + need_blks > max_pool_blocks_) {
-            return;
+        if (num_admitted() > 0 && cur_blks + need_blks > max_pool_blocks_) {
+            return true;
         }
         auto job = std::move(paused.front());
         paused.pop_front();
 
         job->seq.virtual_slot_id = pool_.acquire_virtual_slot();
-        const size_t target_len = job->resuming_prefill
-                                      ? (job->all_tokens.size() > 1 ? job->all_tokens.size() - 1 : 0)
-                                      : job->req->prompt_ids.size();
-        const auto& key_src = job->resuming_prefill ? job->all_cache_keys
-                                                    : (job->req->cache_key_ids.empty() ? job->req->prompt_ids : job->req->cache_key_ids);
-        PrefixAcquireResult acq{};
-        if (target_len > 1 && key_src.size() >= target_len - 1) {
-            std::vector<int32_t> probe(key_src.begin(), key_src.begin() + static_cast<ptrdiff_t>(target_len - 1));
-            acq = pcache_.acquire_prefix(probe, job->seq);
-        }
-        job->prefill_cursor = acq.reused_tokens;
-        if (job->use_dspark && drafter_) {
-            bool restored_dspark = false;
-            if (acq.reused_tokens > 0 && key_src.size() >= static_cast<size_t>(acq.reused_tokens)) {
-                const uint64_t ph = DSparkDrafter::hash_prefix_tokens(key_src.data(), static_cast<size_t>(acq.reused_tokens));
-                restored_dspark = drafter_->restore_prefix_checkpoint(ph, job->dseq, acq.reused_tokens);
-            }
-            if (!restored_dspark) {
-                const size_t dneed = drafter_->seq_blocks_needed(static_cast<size_t>(target_len) + 256);
-                if (drafter_->free_global_blocks() >= dneed) {
-                    drafter_->reset_seq(job->dseq, job->prefill_cursor);
-                } else {
-                    drafter_->release_seq(job->dseq);
-                    job->use_dspark = false;
-                }
-            }
-        }
-        active.push_back(std::move(job));
+        if (start_admit(std::move(job))) return false;
     }
 
-    // 2. Admit newly pending requests
-    while (!pending_.empty()) {
-        auto req = pending_.front();
-        if (req->cancelled.load()) {
+    // 2. Admit newly pending requests. mu_ is held only to read and to pop the queue head (only this thread
+    //    removes entries), so enqueue() and metrics() never wait for an admission.
+    for (;;) {
+        std::shared_ptr<InferenceRequest> req;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pending_.empty()) break;
+            req = pending_.front();
+        }
+        auto pop_pending = [&]() {
+            std::lock_guard<std::mutex> lk(mu_);
             pending_.pop_front();
+        };
+        if (req->cancelled.load()) {
+            pop_pending();
             if (req->on_event) {
                 RequestTimings empty{};
                 req->on_event("", true, "error", empty, "client_disconnected");
             }
             continue;
         }
-        if (active.size() >= max_active) break;
+        if (num_admitted() >= max_active) break;
         const size_t prompt_len = req->prompt_ids.size();
         if (prompt_len == 0 || prompt_len + 16 > max_context_tokens_) {
-            pending_.pop_front();
+            pop_pending();
             if (req->on_event) {
                 RequestTimings empty{};
                 req->on_event("", true, "error", empty,
@@ -883,11 +863,11 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
 
         const size_t cur_blks = active_reserved_blocks();
         const size_t req_blks = reserved_blocks_for_request(*req);
-        if (!active.empty() && cur_blks + req_blks > max_pool_blocks_) {
+        if (num_admitted() > 0 && cur_blks + req_blks > max_pool_blocks_) {
             break;
         }
 
-        pending_.pop_front();
+        pop_pending();
 
         auto job = std::make_unique<ActiveJob>();
         job->req = req;
@@ -912,12 +892,35 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
         }
         job->prefill_t0 = std::chrono::steady_clock::now();
 
-        PrefixAcquireResult acq{};
-        if (prompt_len > 1) {
-            std::vector<int32_t> probe(job->all_cache_keys.begin(), job->all_cache_keys.begin() + static_cast<ptrdiff_t>(prompt_len - 1));
-            acq = pcache_.acquire_prefix(probe, job->seq);
+        if (start_admit(std::move(job))) return false;
+    }
+    return true;
+}
+
+bool ContinuousScheduler::start_admit(std::unique_ptr<ActiveJob> job) {
+    const size_t target_len = job->resuming_prefill
+                                  ? (job->all_tokens.size() > 1 ? job->all_tokens.size() - 1 : 0)
+                                  : job->req->prompt_ids.size();
+    const auto& key_src = job->resuming_prefill ? job->all_cache_keys
+                           : (job->req->cache_key_ids.empty() ? job->req->prompt_ids : job->req->cache_key_ids);
+    PrefixAcquireResult acq{};
+    if (target_len > 1 && key_src.size() >= target_len - 1) {
+        std::vector<int32_t> probe(key_src.begin(), key_src.begin() + static_cast<ptrdiff_t>(target_len - 1));
+        if (restore_runner_.start(std::move(probe), job->seq, acq)) {
+            restoring_job_ = std::move(job);
+            return true;
         }
-        job->prefill_cursor = acq.reused_tokens;
+    }
+    complete_admit(std::move(job), acq);
+    return false;
+}
+
+void ContinuousScheduler::complete_admit(std::unique_ptr<ActiveJob> job, const PrefixAcquireResult& acq) {
+    const bool fresh = job->fresh;
+    job->fresh = false;
+    job->prefill_cursor = acq.reused_tokens;
+    if (fresh) {
+        const size_t prompt_len = job->req->prompt_ids.size();
         job->timings.reused_tokens = acq.reused_tokens;
         if (job->use_dspark) {
             bool restored_dspark = false;
@@ -943,8 +946,30 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
             total_prompt_tokens_ += prompt_len;
             total_reused_tokens_ += static_cast<uint64_t>(acq.reused_tokens);
         }
-        active.push_back(std::move(job));
+    } else {
+        const size_t target_len = job->resuming_prefill
+                                      ? (job->all_tokens.size() > 1 ? job->all_tokens.size() - 1 : 0)
+                                      : job->req->prompt_ids.size();
+        const auto& key_src = job->resuming_prefill ? job->all_cache_keys
+                           : (job->req->cache_key_ids.empty() ? job->req->prompt_ids : job->req->cache_key_ids);
+        if (job->use_dspark && drafter_) {
+            bool restored_dspark = false;
+            if (acq.reused_tokens > 0 && key_src.size() >= static_cast<size_t>(acq.reused_tokens)) {
+                const uint64_t ph = DSparkDrafter::hash_prefix_tokens(key_src.data(), static_cast<size_t>(acq.reused_tokens));
+                restored_dspark = drafter_->restore_prefix_checkpoint(ph, job->dseq, acq.reused_tokens);
+            }
+            if (!restored_dspark) {
+                const size_t dneed = drafter_->seq_blocks_needed(static_cast<size_t>(target_len) + 256);
+                if (drafter_->free_global_blocks() >= dneed) {
+                    drafter_->reset_seq(job->dseq, job->prefill_cursor);
+                } else {
+                    drafter_->release_seq(job->dseq);
+                    job->use_dspark = false;
+                }
+            }
+        }
     }
+    admit_batch_.push_back(std::move(job));
 }
 
 bool ContinuousScheduler::ensure_vram_headroom(std::vector<std::unique_ptr<ActiveJob>>& active,
@@ -962,6 +987,25 @@ bool ContinuousScheduler::ensure_vram_headroom(std::vector<std::unique_ptr<Activ
         sched_.headroom_evict_blocks += got;
     }
     if (free_blks() >= need_blocks) return true;
+
+    // An admission pass in progress: its cache restore holds reserved blocks and is the newest claim on the
+    // pool, so take these blocks first (admit_pass then puts the job in `paused` and admits it again later).
+    // The jobs that the pass has admitted start now, so that the rule below can pause them as before.
+    if (restoring_job_ || !admit_batch_.empty()) {
+        if (restoring_job_ && !restore_runner_.cancelled()) {
+            restore_runner_.cancel();
+            // The cache blocks that the restore held are idle again: move them out too, before a stream stops.
+            if (free_blks() < need_blocks) {
+                const size_t got = pcache_.evict_vram_to_ram(need_blocks - free_blks(), nullptr);
+                std::lock_guard<std::mutex> mlk(metrics_mu_);
+                ++sched_.headroom_evict_calls;
+                sched_.headroom_evict_blocks += got;
+            }
+        }
+        for (auto& j : admit_batch_) active.push_back(std::move(j));
+        admit_batch_.clear();
+        if (free_blks() >= need_blocks) return true;
+    }
 
     while (free_blks() < need_blocks && active.size() > 1) {
         size_t victim_idx = (active.size() - 1 != active_idx) ? (active.size() - 1) : (active.size() - 2);
@@ -1648,15 +1692,12 @@ void ContinuousScheduler::worker_loop() {
         finish_job(*active[idx], reason, err_msg);
         active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
         ++it_finishes;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            try_admit_locked(active, paused);
-        }
+        try_admit(active, paused);
         {
             size_t tot_toks = 0;
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
             std::lock_guard<std::mutex> mlk(metrics_mu_);
-            active_requests_ = active.size();
+            active_requests_ = active.size() + admit_batch_.size() + (restoring_job_ ? 1 : 0);
             active_context_tokens_ = tot_toks;
         }
         it_finish_ms += ms_since(f0);
@@ -1665,12 +1706,18 @@ void ContinuousScheduler::worker_loop() {
     while (running_.load()) {
         {
             std::unique_lock<std::mutex> lk(mu_);
-            if (active.empty() && paused.empty() && pending_.empty()) {
+            if (active.empty() && restoring_job_) {
+                // Only a cache restore runs: sleep until its I/O thread has data for this thread (the 50 ms
+                // limit is for a cancel of the request).
+                cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() { return !running_.load() || restore_wake_; });
+                if (!running_.load()) break;
+            } else if (active.empty() && paused.empty() && pending_.empty()) {
                 cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
                     return !running_.load() || !pending_.empty();
                 });
                 if (!running_.load()) break;
             }
+            restore_wake_ = false;
         }
         const Clk::time_point now_t0 = Clk::now();
         const double prev_iter_ms = have_prev ? std::chrono::duration<double, std::milli>(now_t0 - it_t0).count() : 0.0;
@@ -1684,17 +1731,14 @@ void ContinuousScheduler::worker_loop() {
         }
         it_t0 = now_t0;
 
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            try_admit_locked(active, paused);
-        }
+        try_admit(active, paused);
 
         {
             size_t tot_toks = 0;
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
             it_ctx = tot_toks;
             std::lock_guard<std::mutex> mlk(metrics_mu_);
-            active_requests_ = active.size();
+            active_requests_ = active.size() + admit_batch_.size() + (restoring_job_ ? 1 : 0);
             active_context_tokens_ = tot_toks;
             // Publish the previous iteration.
             if (have_prev) {
@@ -1945,6 +1989,13 @@ void ContinuousScheduler::worker_loop() {
         }
     }
 
+    if (restoring_job_) {
+        restore_runner_.abort_and_wait();
+        finish_job(*restoring_job_, "error", "server_shutting_down");
+        restoring_job_.reset();
+    }
+    for (auto& j : admit_batch_) finish_job(*j, "error", "server_shutting_down");
+    admit_batch_.clear();
     for (auto& j : active) finish_job(*j, "error", "server_shutting_down");
     active.clear();
     for (auto& j : paused) finish_job(*j, "error", "server_shutting_down");
@@ -2119,9 +2170,7 @@ void HttpServer::accept_loop() {
         }
         const uint32_t peer_ipv4 = ntohl(cli.sin_addr.s_addr);
 
-        int nodelay = 1;
-        setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-        set_sock_recv_timeout_ms(cs, 30000);  // 30s idle keep-alive timeout
+        configure_client_socket(static_cast<intptr_t>(cs), kClientRecvTimeoutMs, kClientSendTimeoutMs);
 
         {
             std::lock_guard<std::mutex> lk(clients_mu_);
@@ -2567,6 +2616,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_active_requests " << m.active_requests << "\n"
         << "ink4060_max_active_requests " << scheduler_.max_active_requests() << "\n"
         << "ink4060_queued_requests " << m.queued_requests << "\n"
+        << "ink4060_stream_slow_client_cancels_total " << slow_client_cancels_.load() << "\n"
         << "ink4060_context_pool_active_tokens " << m.active_context_tokens << "\n"
         << "ink4060_context_pool_max_tokens " << m.max_context_tokens << "\n"
         << "ink4060_kv_vram_blocks_used " << m.kv_stats.used_vram_blocks << "\n"
@@ -2586,6 +2636,9 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_fused_evict_blocks_total " << m.sched.fused_evict_blocks << "\n"
         << "ink4060_sched_headroom_evict_blocks_total " << m.sched.headroom_evict_blocks << "\n"
         << "ink4060_sched_victim_pauses_total " << m.sched.victim_pauses << "\n"
+        << "ink4060_sched_async_restores_total " << m.sched.async_restores << "\n"
+        << "ink4060_sched_restore_sync_fallbacks_total " << m.sched.restore_sync_fallbacks << "\n"
+        << "ink4060_sched_restore_preempts_total " << m.sched.restore_preempts << "\n"
         << "ink4060_sched_graph_captures_total " << m.sched.graph_captures << "\n"
         << "ink4060_attn_global_fast_launches_total " << attn_global_fast_launches() << "\n"
         << "ink4060_prefill_staged_attn_launches_total " << prefill_staged_attn_launches() << "\n"
@@ -2933,8 +2986,7 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
 
     struct RequestSyncState {
         std::mutex mu;
-        std::condition_variable cv;
-        bool is_done = false;
+        StreamOutbox out{kStreamOutboxMaxBytes};  // response bytes for the connection thread; closed = request done
         std::atomic<bool> disconnected{false};
         bool sent_role_header = false;
         std::string raw_text;
@@ -2964,13 +3016,13 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
         if (!send_all(s, hstr.data(), hstr.size())) return false;
 
         if (is_chat) {
-            auto send_chat_delta = [sync, s, use_chunked_sse, req_id_str, created_ts, model_id_escaped](const std::string& delta_obj) {
+            auto send_chat_delta = [sync, use_chunked_sse, req_id_str, created_ts, model_id_escaped](const std::string& delta_obj) {
                 if (sync->disconnected.load()) return;
                 std::ostringstream oss;
                 oss << "data: {\"id\":\"" << req_id_str << "\",\"object\":\"chat.completion.chunk\","
                     << "\"created\":" << created_ts << ",\"model\":\"" << model_id_escaped << "\","
                     << "\"choices\":[{\"index\":0,\"delta\":" << delta_obj << ",\"finish_reason\":null}]}\n\n";
-                if (!send_sse_chunk(s, use_chunked_sse, oss.str())) {
+                if (!sync->out.push(sse_frame(use_chunked_sse, oss.str()))) {
                     sync->disconnected.store(true);
                 }
             };
@@ -2998,7 +3050,9 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
         }
     }
 
-    req->on_event = [sync, s, is_stream, is_chat, use_chunked_sse, include_stream_usage,
+    // The callback runs on the scheduler thread. It makes no socket call: stream bytes go to sync->out and the
+    // connection thread (below) sends them.
+    req->on_event = [sync, is_stream, is_chat, use_chunked_sse, include_stream_usage,
                      req_id_str, created_ts, model_id_escaped](
                         const std::string& delta, bool finished,
                         const std::string& finish_reason,
@@ -3015,7 +3069,7 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
                         << "\"created\":" << created_ts << ",\"model\":\"" << model_id_escaped << "\","
                         << "\"choices\":[{\"index\":0,\"text\":\"" << json_escape(delta)
                         << "\",\"finish_reason\":null}]}\n\n";
-                    if (!send_sse_chunk(s, use_chunked_sse, oss.str())) {
+                    if (!sync->out.push(sse_frame(use_chunked_sse, oss.str()))) {
                         sync->disconnected.store(true);
                         return false;
                     }
@@ -3032,7 +3086,7 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
                     if (!error.empty() && error != "client_disconnected") {
                         std::string err_sse = "data: {\"error\":{\"message\":\"" + json_escape(error) +
                                               "\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n";
-                        if (!send_sse_chunk(s, use_chunked_sse, err_sse) || !send_sse_end(s, use_chunked_sse)) {
+                        if (!sync->out.push(sse_frame(use_chunked_sse, err_sse) + sse_end_frame(use_chunked_sse))) {
                             sync->disconnected.store(true);
                         }
                     } else {
@@ -3081,17 +3135,18 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
                                 << ",\"timings\":" << tim_ss.str() << "}\n\n"
                                 << "data: [DONE]\n\n";
                         }
-                        if (!send_sse_chunk(s, use_chunked_sse, oss.str()) || !send_sse_end(s, use_chunked_sse)) {
+                        if (!sync->out.push(sse_frame(use_chunked_sse, oss.str()) + sse_end_frame(use_chunked_sse))) {
                             sync->disconnected.store(true);
                         }
                     }
                 }
-                std::lock_guard<std::mutex> lk(sync->mu);
-                sync->final_reason = eff_reason;
-                sync->final_error = error;
-                sync->final_timings = timings;
-                sync->is_done = true;
-                sync->cv.notify_one();
+                {
+                    std::lock_guard<std::mutex> lk(sync->mu);
+                    sync->final_reason = eff_reason;
+                    sync->final_error = error;
+                    sync->final_timings = timings;
+                }
+                sync->out.close();
             }
             return !sync->disconnected.load();
         } else {
@@ -3105,12 +3160,13 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
                 if (is_chat && !sync->parser.tool_calls().empty() && eff_reason == "stop") {
                     eff_reason = "tool_calls";
                 }
-                std::lock_guard<std::mutex> lk(sync->mu);
-                sync->final_reason = eff_reason;
-                sync->final_error = error;
-                sync->final_timings = timings;
-                sync->is_done = true;
-                sync->cv.notify_one();
+                {
+                    std::lock_guard<std::mutex> lk(sync->mu);
+                    sync->final_reason = eff_reason;
+                    sync->final_error = error;
+                    sync->final_timings = timings;
+                }
+                sync->out.close();
             }
             return true;
         }
@@ -3118,19 +3174,9 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
 
     scheduler_.enqueue(req);
 
-    // Wait while polling client socket every 50ms for immediate GPU cancellation on disconnect!
-    {
-        std::unique_lock<std::mutex> lk(sync->mu);
-        while (!sync->is_done) {
-            if (sync->cv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return sync->is_done; })) {
-                break;
-            }
-            if (is_client_socket_disconnected(s)) {
-                sync->disconnected.store(true);
-                req->cancelled.store(true);
-            }
-        }
-    }
+    // Send the stream bytes and poll the client socket every 50ms (immediate GPU cancellation on disconnect),
+    // until the request is done.
+    if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled)) slow_client_cancels_.fetch_add(1);
 
     int final_http_status = 200;
     bool conn_ok = !sync->disconnected.load();
@@ -3666,8 +3712,7 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
 
     struct AnthSyncState {
         std::mutex mu;
-        std::condition_variable cv;
-        bool is_done = false;
+        StreamOutbox out{kStreamOutboxMaxBytes};  // response bytes for the connection thread; closed = request done
         std::atomic<bool> disconnected{false};
         bool sent_msg_start = false;
         int cur_block_idx = -1;
@@ -3697,10 +3742,10 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
         std::string hstr = hdr.str();
         if (!send_all(s, hstr.data(), hstr.size())) return false;
 
-        auto send_ev = [sync, s, use_chunked_sse](const std::string& ev_name, const std::string& data_json) {
+        auto send_ev = [sync, use_chunked_sse](const std::string& ev_name, const std::string& data_json) {
             if (sync->disconnected.load()) return;
             std::string frame = "event: " + ev_name + "\ndata: " + data_json + "\n\n";
-            if (!send_sse_chunk(s, use_chunked_sse, frame)) sync->disconnected.store(true);
+            if (!sync->out.push(sse_frame(use_chunked_sse, frame))) sync->disconnected.store(true);
         };
 
         auto ensure_msg_start = [sync, send_ev, msg_id_str, model_esc, compute_anth_usage](const RequestTimings& t) {
@@ -3775,7 +3820,8 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
                     "{\"type\":\"content_block_stop\",\"index\":" + std::to_string(idx) + "}");
         };
 
-        req->on_event = [sync, s, use_chunked_sse, ensure_msg_start, close_open_block, send_ev,
+        // The callback runs on the scheduler thread and makes no socket call (see sync->out).
+        req->on_event = [sync, use_chunked_sse, ensure_msg_start, close_open_block, send_ev,
                          map_stop_reason, format_stop_seq_json](
                             const std::string& delta, bool finished,
                             const std::string& finish_reason,
@@ -3794,7 +3840,7 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
                     if (!error.empty() && error != "client_disconnected") {
                         send_ev("error", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"" +
                                              json_escape(error) + "\"}}");
-                        if (!send_sse_end(s, use_chunked_sse)) sync->disconnected.store(true);
+                        if (!sync->out.push(sse_end_frame(use_chunked_sse))) sync->disconnected.store(true);
                         sync->final_reason = "error";
                     } else {
                         sync->parser.finish();
@@ -3807,15 +3853,16 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
                                     "\",\"stop_sequence\":" + stop_seq_json + "},\"usage\":{\"output_tokens\":" +
                                     std::to_string(timings.completion_tokens) + "}}");
                         send_ev("message_stop", "{\"type\":\"message_stop\"}");
-                        if (!send_sse_end(s, use_chunked_sse)) sync->disconnected.store(true);
+                        if (!sync->out.push(sse_end_frame(use_chunked_sse))) sync->disconnected.store(true);
                         sync->final_reason = stop_r;
                     }
                 }
-                std::lock_guard<std::mutex> lk(sync->mu);
-                sync->final_error = error;
-                sync->final_timings = timings;
-                sync->is_done = true;
-                sync->cv.notify_one();
+                {
+                    std::lock_guard<std::mutex> lk(sync->mu);
+                    sync->final_error = error;
+                    sync->final_timings = timings;
+                }
+                sync->out.close();
             }
             return !sync->disconnected.load();
         };
@@ -3828,13 +3875,14 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
             if (!delta.empty()) sync->parser.feed(delta);
             if (finished) {
                 sync->parser.finish();
-                std::lock_guard<std::mutex> lk(sync->mu);
-                sync->final_reason = map_stop_reason(
-                    finish_reason, !sync->parser.tool_calls().empty(), timings.matched_stop_sequence);
-                sync->final_error = error;
-                sync->final_timings = timings;
-                sync->is_done = true;
-                sync->cv.notify_one();
+                {
+                    std::lock_guard<std::mutex> lk(sync->mu);
+                    sync->final_reason = map_stop_reason(
+                        finish_reason, !sync->parser.tool_calls().empty(), timings.matched_stop_sequence);
+                    sync->final_error = error;
+                    sync->final_timings = timings;
+                }
+                sync->out.close();
             }
             return true;
         };
@@ -3842,18 +3890,7 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
 
     scheduler_.enqueue(req);
 
-    {
-        std::unique_lock<std::mutex> lk(sync->mu);
-        while (!sync->is_done) {
-            if (sync->cv.wait_for(lk, std::chrono::milliseconds(50), [&]() { return sync->is_done; })) {
-                break;
-            }
-            if (is_client_socket_disconnected(s)) {
-                sync->disconnected.store(true);
-                req->cancelled.store(true);
-            }
-        }
-    }
+    if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled)) slow_client_cancels_.fetch_add(1);
 
     int final_http_status = 200;
     bool conn_ok = !sync->disconnected.load();

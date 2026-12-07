@@ -6,8 +6,10 @@
 #include "engine/dspark.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/vision.hpp"
+#include "server/prefix_restore_runner.hpp"
 #include "server/protocol_utils.hpp"
 #include "server/request_log.hpp"
+#include "server/stream_outbox.hpp"
 #include "tokenizer/bpe_tokenizer.hpp"
 
 #include <atomic>
@@ -117,6 +119,9 @@ struct SchedProfileStats {
     uint64_t victim_pauses = 0;               // streams paused (KV released, prefill again later) to free KV blocks
     uint64_t headroom_evict_calls = 0;        // prefix-cache moves VRAM -> RAM for a prefill chunk or a single step
     uint64_t headroom_evict_blocks = 0;       //   ... blocks freed by these moves
+    uint64_t async_restores = 0;              // cache-hit admissions that started an SSD read on the I/O thread (all ends)
+    uint64_t restore_sync_fallbacks = 0;      //   ... that then needed the synchronous acquire on the scheduler thread
+    uint64_t restore_preempts = 0;            //   ... cancelled to free KV blocks for an active stream (client still there)
     double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
     double finish_ms = 0.0;            // finish_job + re-admission after finished jobs
     uint64_t finishes = 0;
@@ -222,6 +227,7 @@ private:
         SequenceKvState seq{};
         DSparkSeqState dseq{};
         bool use_dspark = false;
+        bool fresh = true;              // not admitted yet (false from the first complete_admit on)
         bool prefill_done = false;
         bool resuming_prefill = false;
         bool sys_ckpt_saved = false;
@@ -246,8 +252,17 @@ private:
     void worker_loop();
     size_t reserved_blocks_for_job(const ActiveJob& j) const;
     size_t reserved_blocks_for_request(const InferenceRequest& req) const;
-    void try_admit_locked(std::vector<std::unique_ptr<ActiveJob>>& active,
-                          std::deque<std::unique_ptr<ActiveJob>>& paused);
+    // Admission. The caller must not hold mu_ (the I/O thread of a cache restore takes it to wake this thread).
+    void try_admit(std::vector<std::unique_ptr<ActiveJob>>& active,
+                   std::deque<std::unique_ptr<ActiveJob>>& paused);
+    // One step of the admission pass. false: a cache restore is in progress and the pass continues in the next
+    // call; true: the pass has ended (its jobs are in admit_batch_).
+    bool admit_pass(std::vector<std::unique_ptr<ActiveJob>>& active,
+                    std::deque<std::unique_ptr<ActiveJob>>& paused);
+    // Starts the prefix-cache acquire of a job that has its virtual slot. true: the SSD data of the prefix is
+    // read by the I/O thread and the job waits in restoring_job_; false: the job is in admit_batch_.
+    bool start_admit(std::unique_ptr<ActiveJob> job);
+    void complete_admit(std::unique_ptr<ActiveJob> job, const PrefixAcquireResult& acq);
     bool ensure_vram_headroom(std::vector<std::unique_ptr<ActiveJob>>& active,
                               std::deque<std::unique_ptr<ActiveJob>>& paused,
                               size_t& active_idx,
@@ -312,6 +327,14 @@ private:
     std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration
     std::unique_ptr<RoundProfiler> rprof_;  // INK4060_ROUND_PROFILE=1: draft/verify/ingest split, printed every 300 rounds
     uint64_t rprof_rounds_ = 0;
+
+    // Cache-hit admission with SSD data: the I/O thread of restore_runner_ reads and verifies the data, the
+    // scheduler thread keeps its rounds and moves the data into VRAM between them. One restore at a time; the
+    // next admission waits for it (admission order does not change).
+    bool restore_wake_ = false;                  // guarded by mu_: the I/O thread has work for the scheduler thread
+    std::unique_ptr<ActiveJob> restoring_job_;   // scheduler thread only
+    std::vector<std::unique_ptr<ActiveJob>> admit_batch_;  // scheduler thread only: admitted in the pass in progress
+    PrefixRestoreRunner restore_runner_;
 };
 
 // Native C++20 OpenAI + Anthropic HTTP/1.1 Keep-Alive + SSE server with embedded Management Web UI.
@@ -337,6 +360,7 @@ public:
     static std::string json_escape(const std::string& s);
     static std::string extract_valid_utf8_prefix(std::string& pending_buf);
     static bool decode_chunked_body(const std::string& raw_chunks, std::string& out_body, size_t max_bytes = 64 * 1024 * 1024);
+
 
 private:
     struct HttpRequest {
@@ -382,6 +406,7 @@ private:
     mutable std::mutex clients_mu_;
     std::condition_variable clients_cv_;
     int active_clients_ = 0;
+    std::atomic<uint64_t> slow_client_cancels_{0};  // streams cancelled: send timeout or full outbox
 };
 
 // Auto-size total dynamic context pool from usable CUDA VRAM (+ optional Tier-1 mapped Host RAM) when explicit_tokens == 0.
