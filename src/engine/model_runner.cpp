@@ -1803,6 +1803,35 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                fuse_attn = fuse_rel && (fuse_env & 4), fuse_ao = fuse_ok && (fuse_env & 8),
                fuse_mlp = fuse_ok && (fuse_env & 16);
 
+    // perf/node-d10 fused small-kernel launches (INK4060_D10 bit 3). The 3 controller roles of a visit need their
+    // own message / concat / zeta / gate buffers: role r uses rows [16 r, 16 r + 16) of the chunk-sized scratch.
+    // Each launcher returns false when its path is off or the shape is not supported; the reference launches follow.
+    const bool d10_fuse = d10_on(kD10Fuse) && rows >= 1 && rows <= 16 && rcfg_.max_prefill_chunk >= 48;
+    constexpr size_t kD10RoleRows = 16;
+    auto d10_disjoint = [](const void* p, size_t pb, const void* q, size_t qb) {
+        const auto* p0 = static_cast<const uint8_t*>(p);
+        const auto* q0 = static_cast<const uint8_t*>(q);
+        return p0 + pb <= q0 || q0 + qb <= p0;
+    };
+    // The fused tail writes the sink rowdot before the phase-A1 scratch is dead; use it only when the sink buffer
+    // does not share memory with that scratch.
+    const size_t d10_sink_bytes = static_cast<size_t>(rows) * H * sizeof(__nv_bfloat16);
+    const bool d10_sink_ok =
+        d10_disjoint(d_sink_buf_, d10_sink_bytes, d_ar_out_, 3ULL * rows * C * sizeof(float)) &&
+        d10_disjoint(d_sink_buf_, d10_sink_bytes, d_msg_single_, 3 * kD10RoleRows * C * sizeof(float)) &&
+        d10_disjoint(d_sink_buf_, d10_sink_bytes, d_gated_tmp_, 3 * kD10RoleRows * C * sizeof(float)) &&
+        d10_disjoint(d_sink_buf_, d10_sink_bytes, d_zeta_, 3 * kD10RoleRows * RANK * sizeof(__nv_bfloat16)) &&
+        d10_disjoint(d_sink_buf_, d10_sink_bytes, d_ctrl_in_, 3 * kD10RoleRows * 2 * C * sizeof(__nv_bfloat16));
+    auto d10_sink_dot = [&](HeadTailArgs& t, const LayerWeights& lwr) {
+        if (!d10_sink_ok) return;
+        t.n_dot = 1;
+        t.dot_w[0] = reinterpret_cast<const __nv_bfloat16*>(lwr.attn_sink_proj->ptr);
+        t.dot_out_bf16[0] = d_sink_buf_;
+        t.dot_j[0] = H;
+        t.dot_act[0] = 0;
+        t.dot_role[0] = 0;
+    };
+
     auto* global_kv_slab = static_cast<uint8_t*>(kv_pool_->global_kv_slab());
     auto* host_kv_slab = static_cast<uint8_t*>(kv_pool_->host_global_kv_slab());
     const int32_t vram_blocks = static_cast<int32_t>(kv_pool_->vram_block_count());
@@ -1895,15 +1924,39 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                   ? nullptr
                                   : reinterpret_cast<const float*>(t_attn_queries_[vs.physical_layer - 1]->ptr);
         const int nq = vs.is_global ? 3 : 1;
-        launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
-        mark(MultiProf::kArPre, ar_launches);
-
-        // Optional loop controllers (attn, k, v) + pre-attention RMSNorms
         const __nv_bfloat16* uq_ptr = d_uq_;
         const __nv_bfloat16* uk_ptr = d_uk_;
         const __nv_bfloat16* uv_ptr = d_uv_;
         const size_t rc = static_cast<size_t>(rows) * C;
+        // node-d10: AttnRes + RMSNorm(s) + sink rowdot in one launch (visit without controller)
+        bool d10_pre_done = false;
+        bool d10_sink_done = false;
+        if (d10_fuse && !vs.uses_controller) {
+            ArNormArgs an{};
+            an.t.norm_w[0] = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.q_input_norm->ptr : lw.attn_norm->ptr);
+            an.t.u[0] = d_uq_;
+            if (vs.is_global) {
+                an.t.norm_w[1] = reinterpret_cast<const __nv_bfloat16*>(lw.k_input_norm->ptr);
+                an.t.u[1] = d_uk_;
+                an.t.norm_w[2] = reinterpret_cast<const __nv_bfloat16*>(lw.v_input_norm->ptr);
+                an.t.u[2] = d_uv_;
+            }
+            d10_sink_dot(an.t, lw);
+            d10_pre_done = launch_ar_norm(arb, n_blocks, part_ptr, 1, attn_q, an, nq, rows, C, EPS, stream);
+            if (d10_pre_done) {
+                d10_sink_done = an.t.n_dot == 1;
+                mark(MultiProf::kArPre, ar_launches);
+                if (!vs.is_global) {
+                    uk_ptr = d_uq_;
+                    uv_ptr = d_uq_;
+                }
+            }
+        }
+        if (!d10_pre_done) {
+        launch_attn_res_ar(arb, n_blocks, part_ptr, 1, attn_q, d_ar_out_, nq, rows, C, EPS, stream);
+        mark(MultiProf::kArPre, ar_launches);
 
+        // Optional loop controllers (attn, k, v) + pre-attention RMSNorms
         if (vs.uses_controller) {
             const int j = vs.physical_layer - cfg_.loop.core_start;
             const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
@@ -1916,6 +1969,37 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             const auto* nk_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
             const auto* nv_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
 
+            // node-d10: the 3 controllers + RMSNorms + sink rowdot in 4 launches
+            bool d10_ctrl_done = false;
+            if (d10_fuse) {
+                CtrlMultiArgs ca{};
+                const float* h_in[3] = {hq_in, hk_in, hv_in};
+                const float* q_in[3] = {qm + static_cast<size_t>(2 * j) * C, qkv + static_cast<size_t>(2 * j) * C,
+                                        qkv + static_cast<size_t>(2 * j + 1) * C};
+                const ControllerWeights* cw[3] = {&lw.ctrl_attn, &lw.ctrl_k, &lw.ctrl_v};
+                const __nv_bfloat16* n_w[3] = {nq_w, nk_w, nv_w};
+                __nv_bfloat16* u_out[3] = {d_uq_, d_uk_, d_uv_};
+                for (int r = 0; r < 3; ++r) {
+                    ca.h[r] = h_in[r];
+                    ca.query[r] = q_in[r];
+                    ca.msg[r] = d_msg_single_ + r * kD10RoleRows * C;
+                    ca.concat[r] = d_ctrl_in_ + r * kD10RoleRows * 2 * C;
+                    ca.down[r] = reinterpret_cast<const __nv_bfloat16*>(cw[r]->down->ptr);
+                    ca.forget[r] = reinterpret_cast<const __nv_bfloat16*>(cw[r]->forget->ptr);
+                    ca.gain[r] = reinterpret_cast<const __nv_bfloat16*>(cw[r]->gain->ptr);
+                    ca.zeta[r] = d_zeta_ + r * kD10RoleRows * RANK;
+                    ca.gated[r] = d_gated_tmp_ + r * kD10RoleRows * C;
+                    ca.t.norm_w[r] = n_w[r];
+                    ca.t.u[r] = u_out[r];
+                }
+                d10_sink_dot(ca.t, lw);
+                d10_ctrl_done = launch_loop_ctrl_multi(d_msg_bank0_, d_msg_bank1_, ca, 3, rows, C, RANK, EPS, stream);
+                if (d10_ctrl_done) {
+                    d10_sink_done = ca.t.n_dot == 1;
+                    mark(MultiProf::kCtrlPre, 4);
+                }
+            }
+            if (!d10_ctrl_done) {
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
                                       d_msg_single_, rows, C, EPS, stream);
             launch_loop_gate(hq_in, d_msg_single_,
@@ -1948,6 +2032,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             mark(MultiProf::kCtrlPre, 4);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream);
             mark(MultiProf::kNormPre);
+            }
         } else if (vs.is_global) {
             launch_rms_norm_bf16(nullptr, d_ar_out_,
                                  reinterpret_cast<const __nv_bfloat16*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream);
@@ -1963,6 +2048,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         }
 
         if (!vs.uses_controller) mark(MultiProf::kNormPre, vs.is_global ? 3 : 1);
+        }
         // Fused Attention projections across all `rows`
         {
             const LinearJob jobs[5] = {{uq_ptr, lw.wq_du, d_q_raw_, nullptr, Q},
@@ -1974,8 +2060,10 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             mark(MultiProf::kLinQkvrg, 1,
                  wbytes(lw.wq_du) + wbytes(lw.wk_dv) + wbytes(lw.wv_dv) + wbytes(lw.wr_du) + wbytes(lw.gate_attn));
         }
-        launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
-                           d_sink_buf_, nullptr, rows, H, C, 0, stream);
+        if (!d10_sink_done) {
+            launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
+                               d_sink_buf_, nullptr, rows, H, C, 0, stream);
+        }
 
         constexpr size_t kMaxVerifyPerSeq = 8;
         if (vs.is_global) {
@@ -2245,27 +2333,56 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
         AttnResBlocks mlp_arb{};
         const int mlp_n_blocks = blk_idx + 1;
         for (int b = 0; b < mlp_n_blocks; ++b) mlp_arb.ptr[b] = d_blocks_[b];
-        launch_attn_res_ar(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0,
-                           reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
-                           d_ar_out_, 1, rows, C, EPS, stream);
-        mark(MultiProf::kArMlp);
-
-        if (vs.uses_controller) {
-            const int j = vs.physical_layer - cfg_.loop.core_start;
-            const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
-            launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
-                                      d_msg_single_, rows, C, EPS, stream);
-            launch_loop_gate(d_ar_out_, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
-                             d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream, d_ctrl_in_);
-            mark(MultiProf::kCtrlMlp, 4);
+        const float* mlp_q = reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr);
+        const auto* mlp_norm_w = reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr);
+        // node-d10: AttnRes + RMSNorm in one launch (no controller), or controller + RMSNorm in 4 launches
+        bool d10_mlp_done = false;
+        if (d10_fuse && !vs.uses_controller) {
+            ArNormArgs an{};
+            an.t.norm_w[0] = mlp_norm_w;
+            an.t.u[0] = d_uq_;
+            d10_mlp_done = launch_ar_norm(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0, mlp_q, an, 1, rows, C, EPS, stream);
+            if (d10_mlp_done) mark(MultiProf::kArMlp);
         }
-        launch_rms_norm_bf16(nullptr, d_ar_out_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
-                             d_uq_, rows, C, EPS, stream);
-        mark(MultiProf::kNormMlp);
+        if (!d10_mlp_done) {
+            launch_attn_res_ar(mlp_arb, mlp_n_blocks, d_resid_fp32_, 0, mlp_q, d_ar_out_, 1, rows, C, EPS, stream);
+            mark(MultiProf::kArMlp);
+
+            if (vs.uses_controller) {
+                const int j = vs.physical_layer - cfg_.loop.core_start;
+                const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
+                if (d10_fuse) {
+                    CtrlMultiArgs ca{};
+                    ca.h[0] = d_ar_out_;
+                    ca.query[0] = qm + static_cast<size_t>(2 * j + 1) * C;
+                    ca.msg[0] = d_msg_single_;
+                    ca.concat[0] = d_ctrl_in_;
+                    ca.down[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr);
+                    ca.forget[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr);
+                    ca.gain[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr);
+                    ca.zeta[0] = d_zeta_;
+                    ca.gated[0] = d_ar_out_;
+                    ca.t.norm_w[0] = mlp_norm_w;
+                    ca.t.u[0] = d_uq_;
+                    d10_mlp_done = launch_loop_ctrl_multi(d_msg_bank0_, d_msg_bank1_, ca, 1, rows, C, RANK, EPS, stream);
+                    if (d10_mlp_done) mark(MultiProf::kCtrlMlp, 4);
+                }
+                if (!d10_mlp_done) {
+                    launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
+                                              d_msg_single_, rows, C, EPS, stream);
+                    launch_loop_gate(d_ar_out_, d_msg_single_,
+                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
+                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
+                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
+                                     d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                    mark(MultiProf::kCtrlMlp, 4);
+                }
+            }
+            if (!d10_mlp_done) {
+                launch_rms_norm_bf16(nullptr, d_ar_out_, mlp_norm_w, d_uq_, rows, C, EPS, stream);
+                mark(MultiProf::kNormMlp);
+            }
+        }
         // Fused MoE Router + Top-K + Experts across all `rows` (pools expert weights across all active streams!)
         launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
                            nullptr, d_router_scores_, rows, E, C, 1, stream);
@@ -2442,12 +2559,22 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     AttnResBlocks fin_arb{};
     const int fin_n = std::min(8, max_phys_blocks);
     for (int b = 0; b < fin_n; ++b) fin_arb.ptr[b] = d_blocks_[b];
-    launch_attn_res_ar(fin_arb, fin_n, d_partial_bf16_, 1,
-                       reinterpret_cast<const float*>(t_output_query_->ptr),
-                       d_ar_out_, 1, rows, C, EPS, stream);
-    launch_rms_norm_bf16(nullptr, d_ar_out_,
-                         reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr),
-                         d_uq_, rows, C, EPS, stream);
+    bool d10_fin_done = false;
+    if (d10_fuse) {
+        ArNormArgs an{};
+        an.t.norm_w[0] = reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr);
+        an.t.u[0] = d_uq_;
+        d10_fin_done = launch_ar_norm(fin_arb, fin_n, d_partial_bf16_, 1,
+                                      reinterpret_cast<const float*>(t_output_query_->ptr), an, 1, rows, C, EPS, stream);
+    }
+    if (!d10_fin_done) {
+        launch_attn_res_ar(fin_arb, fin_n, d_partial_bf16_, 1,
+                           reinterpret_cast<const float*>(t_output_query_->ptr),
+                           d_ar_out_, 1, rows, C, EPS, stream);
+        launch_rms_norm_bf16(nullptr, d_ar_out_,
+                             reinterpret_cast<const __nv_bfloat16*>(t_final_norm_->ptr),
+                             d_uq_, rows, C, EPS, stream);
+    }
     if (d_tap_buf_) {
         launch_dspark_scatter_tap(d_uq_, d_tap_buf_, rows, 3, 4, C, stream);
         hrows(num_visits, 0, d_tap_buf_, 4ULL * C * 2);

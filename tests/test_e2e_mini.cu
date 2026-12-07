@@ -5,6 +5,7 @@
 #include "engine/model_runner.hpp"
 #include "format/ik4060_format.hpp"
 #include "format/ik4060_loader.hpp"
+#include "ink4060_kernels.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1224,6 +1225,82 @@ int main() {
     CHECK(g_diff == 0.0f);
     CHECK(l2_diff == 0.0f);
 
+    // GATE 3b (perf/node-d10): fused 4-stream verify rounds and their prefill, reference small-kernel paths
+    // (set_d10_override(0)) against the node-d10 fast paths (all bits): same emitted tokens and same tap bytes.
+    // It is before GATE 4 because the reuse assertion of GATE 4a does not hold on the base commit.
+    {
+        RunnerConfig vcfg = rcfg;
+        vcfg.enable_dspark = true;
+        ModelRunner vrunner;
+        CHECK(vrunner.init(weights, pool, cuda_be, vcfg, &err));
+        // Stream sets: 4 x 4 rows (16 rows, the production round) and 3 streams with 3 + 1 + 2 rows.
+        const int kMaxStreams = 4, kCount = 4, kRounds = 6;
+        const int set_streams[2] = {4, 3};
+        const int set_counts[2][kMaxStreams] = {{4, 4, 4, 4}, {3, 1, 2, 0}};
+        const size_t tap_bytes = static_cast<size_t>(kMaxStreams) * kCount * 4 * cfg.hidden_size * sizeof(__nv_bfloat16);
+        std::vector<int32_t> v_toks[2];
+        std::vector<uint8_t> v_taps[2];
+        uint64_t fast_before[kD10NumBits];
+        for (int b = 0; b < kD10NumBits; ++b) fast_before[b] = d10_launches(b);
+        for (int mode = 0; mode < 2; ++mode) {
+            set_d10_override(mode == 0 ? 0 : (1 << kD10NumBits) - 1);
+            for (int set = 0; set < 2; ++set) {
+                const int kStreams = set_streams[set];
+                SequenceKvState vs[kMaxStreams]{};
+                int32_t cur[kMaxStreams];
+                for (int s = 0; s < kStreams; ++s) {
+                    vs[s].seq_id = 200 + s;
+                    vs[s].local_slot_id = pool.acquire_local_slot();
+                    CHECK(vs[s].local_slot_id >= 0);
+                    const int n = static_cast<int>(prompt.size()) - 5 * s;
+                    CHECK(vrunner.prefill(vs[s], prompt.data() + s, n, true, &cur[s], nullptr, &err));
+                    v_toks[mode].push_back(cur[s]);
+                }
+                for (int round = 0; round < kRounds; ++round) {
+                    int32_t toks[kMaxStreams][kCount];
+                    int accepted[kMaxStreams] = {};
+                    std::vector<int32_t> emitted[kMaxStreams];
+                    ModelRunner::VerifyStreamSlice sl[kMaxStreams];
+                    for (int s = 0; s < kStreams; ++s) {
+                        toks[s][0] = cur[s];
+                        for (int k = 1; k < set_counts[set][s]; ++k) toks[s][k] = (cur[s] * 7 + 13 * k + 31 * s + round) % 500;
+                        sl[s].seq = &vs[s];
+                        sl[s].tokens = toks[s];
+                        sl[s].count = set_counts[set][s];
+                        sl[s].out_accepted_kv_count = &accepted[s];
+                        sl[s].out_emitted_tokens = &emitted[s];
+                    }
+                    CHECK(cudaMemset(const_cast<__nv_bfloat16*>(vrunner.d_tap_buf()), 0, tap_bytes) == cudaSuccess);
+                    CHECK(vrunner.verify_block_multi(sl, kStreams, &err));
+                    const size_t at = v_taps[mode].size();
+                    v_taps[mode].resize(at + tap_bytes);
+                    CHECK(cudaMemcpy(v_taps[mode].data() + at, vrunner.d_tap_buf(), tap_bytes, cudaMemcpyDeviceToHost) ==
+                          cudaSuccess);
+                    for (int s = 0; s < kStreams; ++s) {
+                        CHECK(!emitted[s].empty());
+                        v_toks[mode].push_back(accepted[s]);
+                        v_toks[mode].insert(v_toks[mode].end(), emitted[s].begin(), emitted[s].end());
+                        cur[s] = emitted[s].back();
+                    }
+                }
+                for (int s = 0; s < kStreams; ++s) vs[s].release_all(pool);
+            }
+            if (mode == 0) {
+                for (int b = 0; b < kD10NumBits; ++b) CHECK(d10_launches(b) == fast_before[b]);
+            }
+        }
+        set_d10_override(-1);
+        CHECK(v_toks[0] == v_toks[1]);
+        CHECK(v_taps[0] == v_taps[1]);
+        std::printf("[GATE 3b] node-d10 fast paths vs reference: %zu token values and %zu tap bytes identical; launches",
+                    v_toks[0].size(), v_taps[0].size());
+        for (int b = 0; b < kD10NumBits; ++b) {
+            std::printf(" %llu", static_cast<unsigned long long>(d10_launches(b) - fast_before[b]));
+        }
+        std::printf("\n");
+        for (int b = 0; b < kD10NumBits; ++b) CHECK(d10_launches(b) > fast_before[b]);
+    }
+
     // -------------------------------------------------------------------------
     // GATE 4: Priority-B End-to-End Proofs (System Prompt Reuse, RAM Parking, Dynamic Concurrency)
     // -------------------------------------------------------------------------
@@ -1341,6 +1418,7 @@ int main() {
     }
     for (int i = 0; i < 3; ++i) cseq[i].release_all(pool);
     std::printf("[GATE 4c] Dynamic Concurrent Variable-Length Sequences (5/18/44 tok): exact parity with solo decode!\n");
+
 
     std::remove(mini_path.c_str());
     std::printf("[PASS] ALL PHASE 4 MINIATURE 48-VISIT E2E GATES PASSED!\n");

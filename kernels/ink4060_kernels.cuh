@@ -1085,4 +1085,70 @@ void launch_vision_gelu_bf16(
     int64_t count,
     cudaStream_t stream);
 
+// =============================================================================
+// perf/node-d10: small-kernel chain of a verify round and of a prefill chunk
+// =============================================================================
+// Fast paths, each bit-identical to the reference launch (or launch sequence) that it replaces.
+// INK4060_D10=<bit mask> selects them at start (default: all; 0 = reference paths only);
+// set_d10_override(mask) selects them at run time (-1 = back to the environment value); a captured CUDA graph keeps
+// the selection of its capture. INK4060_REFERENCE_KERNELS=1 forces the reference paths. d10_launches(bit index)
+// counts the launches of one fast path (a graph capture counts once, a replay does not count).
+constexpr int kD10Rel = 1;       // bit index 0: rel table, 8 distances per thread (verify round and prefill)
+constexpr int kD10Moe = 2;       // bit index 1: router top-k in one warp, MoE plan with prefix scans, combine with parallel pair rank
+constexpr int kD10Ar = 4;        // bit index 2: AttnRes kernels with a fixed number of sources and queries
+constexpr int kD10Fuse = 8;      // bit index 3: verify round: fused small-kernel launches (launch_ar_norm, launch_loop_ctrl_multi)
+constexpr int kD10PfTc = 16;     // bit index 4: prefill: loop gate GEMMs with more columns staged per step
+constexpr int kD10NumBits = 5;
+void set_d10_override(int mask);
+bool d10_on(int bit);
+uint64_t d10_launches(int bit_index);
+// Tail of a pre-attention or pre-MLP chain, per row: RMSNorm of each role, then up to 3 rowdots of norm outputs,
+// then (pick != nullptr) the router top-k of the fp32 output of rowdot 0. Same arithmetic as launch_rms_norm_bf16
+// (fp32 input), launch_rowdot_bf16 (rows <= 16; with rowdots the launch needs rows <= 16) and launch_moe_topk.
+struct HeadTailArgs {
+    const __nv_bfloat16* norm_w[3];   // RMSNorm weight of role r
+    __nv_bfloat16* u[3];              // [rows, C] RMSNorm output of role r
+    int n_dot;
+    const __nv_bfloat16* dot_w[3];    // [dot_j, C]
+    __nv_bfloat16* dot_out_bf16[3];   // [rows, dot_j] or nullptr
+    float* dot_out_fp32[3];           // [rows, dot_j] or nullptr
+    int dot_j[3];
+    int dot_act[3];
+    int dot_role[3];                  // the rowdot input is u[dot_role]
+    const float* topk_bias;           // [dot_j[0]] or nullptr
+    int32_t* pick;                    // [rows, top_k] or nullptr (no top-k)
+    float* wts;                       // [rows, top_k]
+    int top_k;
+    float route_scale;
+};
+
+// AttnRes + tail in one launch: replaces launch_attn_res_ar + nq x launch_rms_norm_bf16 (+ rowdots, + top-k).
+struct ArNormArgs {
+    float* ar_out;                    // [nq, rows, C] or nullptr (the AttnRes rows are then not stored)
+    HeadTailArgs t;                   // roles = nq
+};
+// Returns false (nothing launched) when the fast path is off or the shape is not supported.
+bool launch_ar_norm(
+    AttnResBlocks blocks, int n_blocks, const void* partial, int partial_bf16, const float* query,
+    const ArNormArgs& a, int nq, int rows, int C, float eps, cudaStream_t stream);
+
+// Loop controllers of 1..3 roles in 4 launches: message + norm/concat, gate down, gate up, tail. Replaces, per
+// role, launch_loop_messages_role + launch_loop_gate (2..16 rows) + launch_rms_norm_bf16 (+ rowdots, + top-k).
+// The buffers of different roles must not overlap; gated[r] may be h[r].
+struct CtrlMultiArgs {
+    const float* h[3];                // [rows, C] gate input
+    const float* query[3];            // [C] message query
+    float* msg[3];                    // [rows, C] scratch
+    __nv_bfloat16* concat[3];         // [rows, 2C] scratch
+    const __nv_bfloat16* down[3];
+    const __nv_bfloat16* forget[3];
+    const __nv_bfloat16* gain[3];
+    __nv_bfloat16* zeta[3];           // [rows, rank] scratch
+    float* gated[3];                  // [rows, C] gate output
+    HeadTailArgs t;                   // t.norm_w[0] == nullptr: no tail launch
+};
+bool launch_loop_ctrl_multi(
+    const __nv_bfloat16* bank0, const __nv_bfloat16* bank1, const CtrlMultiArgs& a, int roles,
+    int rows, int C, int rank, float eps, cudaStream_t stream);
+
 }  // namespace ink4060
