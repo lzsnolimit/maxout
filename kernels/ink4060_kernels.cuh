@@ -355,7 +355,32 @@ void launch_swa_attn_k8v4_decode_meta(
     cudaStream_t stream,
     int kv_is_k4v4 = 0);
 
+// Source of the relative bias for launch_attn_k8v4_prefill when the caller did not make the rel table: the
+// arguments of launch_rel_table_prefill. scratch is the rel table buffer ([rows, heads, rel_extent], written by the
+// launch; its content after the launch is not specified).
+struct RelInlineSrc {
+    const __nv_bfloat16* rel_raw;     // [rows, heads, d_rel]
+    const __nv_bfloat16* rel_scale;   // [heads, d_rel]
+    const __nv_bfloat16* rel_proj;    // [d_rel, rel_extent]
+    __nv_bfloat16* scratch;
+    int d_rel;
+    float rel_clip;
+};
+// Relative bias made in the prefill attention kernels instead of the materialised rel table (same output bits; no
+// 50 MB table written and read per visit of a 1024-row chunk). INK4060_REL_INLINE=<mask>: bit 0 = local visits,
+// bit 1 = global visits; default 1 (local only). False under the prefill reference selection and
+// INK4060_REFERENCE_KERNELS=1. Override: -1 = environment, else the mask.
+// A caller passes rel_src only when prefill_rel_inline_on(is_global) is true; else it calls
+// launch_rel_table_prefill. Counter: launches that made the bias in the attention kernel.
+bool prefill_rel_inline_on(bool is_global);
+void set_prefill_rel_inline_override(int mask);
+uint64_t prefill_rel_inline_launches();
+
 // Batched Prefill Attention (supports both Global Paged and Local SWA-1024, rows >= 1)
+// rel_src != nullptr: rel_tab is ignored and the launch makes the relative bias itself: in the attention kernel when
+// the route can (staged local kernel, interleaved global kernel, d_rel 16), else with launch_rel_table_prefill into
+// rel_src->scratch before the attention kernel. The output bits are those of launch_rel_table_prefill followed by
+// this launch with the table.
 void launch_attn_k8v4_prefill(
     const __nv_bfloat16* q_raw,       // [rows, heads * 128]
     const __nv_bfloat16* q_scale,     // [heads * 128]
@@ -372,7 +397,7 @@ void launch_attn_k8v4_prefill(
     float qk_clip, float floor_pos, float alpha,
     cudaStream_t stream,
     const uint8_t* host_kv_slab = nullptr, int32_t vram_blocks = 0, int kv_is_k4v4 = 0,
-    const DecodeStepMeta* d_meta = nullptr);
+    const DecodeStepMeta* d_meta = nullptr, const RelInlineSrc* rel_src = nullptr);
 
 // Global k3v3 attention (decode, and verify with 1..8 rows): -1 = INK4060_ATTN_FAST environment
 // (default on), 0 = reference kernels, 1 = fast kernels (bit-identical). For tests and A/B runs.

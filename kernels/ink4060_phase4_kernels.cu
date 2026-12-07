@@ -3118,6 +3118,122 @@ __global__ void __launch_bounds__(256) attn_g3_prefill_tc_kernel(
 }
 
 // =============================================================================
+// 10c'. Relative bias made in the prefill attention kernels (no [rows, heads, rel_extent] table in memory)
+//      bias[row, head, d] = BF16(sum_j r[row, head, j] * proj[j, d]) with the fma chain of rel_table_body (j = 0..15
+//      from 0). The table costs 50 MB written and 50 MB read per visit of a 1024-row chunk. Here a small kernel
+//      writes r (the clip and scale part of rel_table_body), and the attention kernel makes the bias values of a
+//      64-key tile in shared memory just before the tile uses them: same chain, same BF16 rounding, same values.
+//      Work unit: 8 adjacent distances for the G heads of one (row, KV head), so each proj value is loaded and
+//      converted one time for G heads.
+// =============================================================================
+constexpr int kRelbLd = 72;     // bias values per (row, head) pair and tile (64 + 7 alignment, padded to 16 B)
+constexpr int kRelbDrel = 16;   // rel dimensions of the compact form
+constexpr int kRelbRStride = 4 * kRelbDrel;   // floats per (row, KV head): [j][g], g < 4
+
+// r of each (row, head): the text of the clip and scale part of rel_table_body, one warp per (row, head), lane = rel
+// dimension. rel_r[(row * kv_heads + kvh) * 64 + j * 4 + g] belongs to head kvh * G + g.
+__global__ void __launch_bounds__(256) rel_r_prefill_kernel(
+    const __nv_bfloat16* __restrict__ rel_raw,
+    const __nv_bfloat16* __restrict__ rel_scale,
+    float* __restrict__ rel_r,
+    int pos0, int rows, int heads, int kv_heads, int d_rel,
+    int is_global, float rel_clip, float floor_pos, float alpha) {
+    const size_t rh = static_cast<size_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (rh >= static_cast<size_t>(rows) * heads) return;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(rh / heads);
+    const int h = static_cast<int>(rh % heads);
+    const int pos = pos0 + row;
+    float r = (lane < d_rel)
+                  ? (bf_f(rel_raw[rh * d_rel + lane]) * bf_f(rel_scale[h * d_rel + lane]))
+                  : 0.0f;
+    const float norm = sqrtf(warp_sum(r * r));
+    r *= fminf(rel_clip / (norm + 1e-6f), 1.0f);
+    if (lane < d_rel) {
+        const float tau = is_global
+                              ? (1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)))
+                              : 1.0f;
+        const float rf = is_global ? bf_round(bf_round(r) * tau) : bf_round(r);
+        const int G = heads / kv_heads;
+        const int kvh = h / G;
+        rel_r[(static_cast<size_t>(row) * kv_heads + kvh) * kRelbRStride + lane * 4 + (h - kvh * G)] = rf;
+    }
+}
+
+// Bias of the distances e0 .. e0 + 7 for the G heads of one (row, KV head). pp = rel_proj + e0, rr = the 64 floats
+// of this (row, KV head). Heads g_lo .. g_hi - 1 are stored (8 values = 16 B) at dst + g * kRelbLd.
+template <int G>
+__device__ __forceinline__ void relb_unit(const float* __restrict__ rr, const __nv_bfloat16* __restrict__ pp,
+                                          int rel_extent, uint16_t* dst, int g_lo, int g_hi) {
+    float acc[G][8];
+#pragma unroll
+    for (int gg = 0; gg < G; ++gg) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[gg][e] = 0.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < kRelbDrel; ++j) {
+        const uint4 pv = __ldg(reinterpret_cast<const uint4*>(pp + static_cast<size_t>(j) * rel_extent));
+        const float4 rv = __ldg(reinterpret_cast<const float4*>(rr + j * 4));
+        const uint32_t ps[4] = {pv.x, pv.y, pv.z, pv.w};
+        const float rj[4] = {rv.x, rv.y, rv.z, rv.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float p0 = bf_u16(static_cast<uint16_t>(ps[k] & 0xffffu));
+            const float p1 = bf_u16(static_cast<uint16_t>(ps[k] >> 16));
+#pragma unroll
+            for (int gg = 0; gg < G; ++gg) {
+                acc[gg][2 * k] = __fmaf_rn(rj[gg], p0, acc[gg][2 * k]);
+                acc[gg][2 * k + 1] = __fmaf_rn(rj[gg], p1, acc[gg][2 * k + 1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int gg = 0; gg < G; ++gg) {
+        if (gg >= g_lo && gg < g_hi) {
+            *reinterpret_cast<uint4*>(dst + gg * kRelbLd) =
+                make_uint4(pack_bf16_pair(acc[gg][0], acc[gg][1]), pack_bf16_pair(acc[gg][2], acc[gg][3]),
+                           pack_bf16_pair(acc[gg][4], acc[gg][5]), pack_bf16_pair(acc[gg][6], acc[gg][7]));
+        }
+    }
+}
+
+// Bias values of the 64-key tile kt for the (row, head) pairs m0 .. m0 + 127 of a CTA (256 threads), into
+// bs[pair * kRelbLd + (d - base)], base = min(max(pos - kt - 63, 0), rel_extent - 1) & ~7 (pos = position of the
+// row). Up to 9 pieces of 8 distances per row; a piece is made when it holds a distance d with d < rel_extent,
+// d <= pos - kt (keys before kt are not in the tile) and d <= d_cap (the attention kernel reads no larger distance).
+template <int G>
+__device__ __forceinline__ void relb_tile(const float* __restrict__ rel_r, const __nv_bfloat16* __restrict__ rel_proj,
+                                          uint16_t* bs, int kt, int m0, int total, int pos0, int kvh, int kv_heads,
+                                          int rel_extent, int d_cap) {
+    const int lr0 = m0 / G;
+    const int nrows = min(m0 + 127, total - 1) / G - lr0 + 1;
+    for (int u = static_cast<int>(threadIdx.x); u < nrows * 9; u += 256) {
+        const int ri = u / 9;
+        const int piece = u - ri * 9;
+        const int lr = lr0 + ri;
+        const int dmax = pos0 + lr - kt;
+        const int lo = max(dmax - 63, 0);   // smallest distance of the row in this tile
+        if (lo >= rel_extent || lo > d_cap) continue;
+        const int base = lo & ~7;           // == min(lo, rel_extent - 1) & ~7 here
+        const int e0 = base + piece * 8;
+        if (e0 >= rel_extent || e0 > dmax || e0 > d_cap) continue;
+        const int pl0 = lr * G - m0;   // pair index of head 0 of the row in the CTA (negative: the row starts in the previous CTA)
+        relb_unit<G>(rel_r + (static_cast<size_t>(lr) * kv_heads + kvh) * kRelbRStride, rel_proj + e0, rel_extent,
+                     bs + pl0 * kRelbLd + piece * 8, max(0, -pl0), min(G, min(128 - pl0, total - m0 - pl0)));
+    }
+}
+// The same as a call: the registers of the bias arithmetic stay out of the tile loop of the caller (measured: the
+// staged local kernel is 2% faster with the call; inlined in the interleaved global kernel, the tiles without bias
+// were 12% slower at 36K).
+template <int G>
+__device__ __noinline__ void relb_tile_call(const float* __restrict__ rel_r, const __nv_bfloat16* __restrict__ rel_proj,
+                                            uint16_t* bs, int kt, int m0, int total, int pos0, int kvh, int kv_heads,
+                                            int rel_extent, int d_cap) {
+    relb_tile<G>(rel_r, rel_proj, bs, kt, m0, total, pos0, kvh, kv_heads, rel_extent, d_cap);
+}
+
+// =============================================================================
 // 10d. Global k3v3 prefill attention, interleaved (same math as attn_g3_prefill_tc_kernel: bit-identical outputs)
 //      Measured on sm_89: integer and shared-memory instructions of a warp overlap with its HMMA, and a phase in
 //      which all warps of a CTA run only ALU instructions leaves the tensor cores idle. So:
@@ -3137,12 +3253,19 @@ __device__ __forceinline__ uint32_t g3_hi_sel(uint32_t h) {
 }
 
 constexpr int kG3IlSmemBytes = 2 * 32768 + 2 * 64 * kG3StageStride + 1024 + 64;
+constexpr int kG3IlRbSmemBytes = kG3IlSmemBytes + 128 * kRelbLd * 2;   // + the bias values of one tile (RB = 1)
+static_assert(kG3IlSmemBytes % 16 == 0, "the bias rows start on a 16 B boundary");
 
-template <int G>
+// RB = 0: the bias comes from rel_tab (the materialised table). RB = 1: rel_tab is not used; the bias values of
+// each tile that has a distance < rel_extent are made in shared memory from rel_r and rel_proj (relb_tile), after
+// one more barrier in these tiles (less than 4% of the tiles at 36K). The score arithmetic is the same text.
+template <int G, int RB>
 __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ q_scale,
     const __nv_bfloat16* __restrict__ rel_tab,
+    const float* __restrict__ rel_r,
+    const __nv_bfloat16* __restrict__ rel_proj,
     const __nv_bfloat16* __restrict__ sink,
     const __nv_bfloat16* __restrict__ gate,
     const uint8_t* __restrict__ kv_base,
@@ -3167,6 +3290,8 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
     uint8_t* sm_raw = sm_dyn + 2 * 32768;                                   // 2 x 64 staged keys
     uint32_t* sm_lut = reinterpret_cast<uint32_t*>(sm_raw + 2 * kKeys * kG3StageStride);
     int32_t* sm_bt = reinterpret_cast<int32_t*>(sm_lut + 256);              // [4][4] physical blocks of 4 tiles
+    uint16_t* sm_bias = reinterpret_cast<uint16_t*>(sm_dyn + kG3IlSmemBytes);  // RB: [128][kRelbLd] bias of this tile
+    const bool rel_on = RB ? (rel_r != nullptr) : (rel_tab != nullptr);
 
     const int total = rows * G;
     const int m0 = static_cast<int>(blockIdx.x) * kPairs;
@@ -3358,7 +3483,9 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
     const int v_pc = lane >> 4;
 
     // Tile n = keys 64n..64n+63 (the global path starts at key 0, so every tile starts on a block boundary).
-    for (int kt = 0; kt <= blk_hi; kt += kKeys) {
+    // bm (a constant at each call): 0 = bias from rel_tab (RB = 0); 1 = RB, a tile in which no pair of the CTA has a
+    // distance < rel_extent (the bias is 0); 2 = RB, the bias values of the tile are made in shared memory first.
+    auto tile_step = [&](const int kt, const int bm) {
         const int tile = kt / kKeys;
         // Here: K/V of this tile are dequantized (buffer tile & 1), the raw bytes of tile + 1 and the block ids of
         // tile + 2 are staged. The raw buffer tile & 1 and the block id slot (tile + 3) & 3 are free.
@@ -3370,6 +3497,10 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
         const bool act = busy && kt <= w_last;
         // Fast path (>98% of tiles at 16K..100K): all keys live & all dist >= rel_extent (bias == 0)
         const bool fast = act && full && (kt + kKeys - 1 + rel_extent <= w_first);
+        if (bm == 2) {
+            relb_tile_call<G>(rel_r, rel_proj, sm_bias, kt, m0, total, pos0, kvh, kv_heads, rel_extent, 0x7fffffff);
+            __syncthreads();
+        }
         if (dq) dq_begin(tile + 1);
 
         float sc[8][4];
@@ -3417,6 +3548,9 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
 #pragma unroll
                     for (int j = 0; j < 8; ++j) fast_scale(j);
                 } else {
+                    int bbase[2];
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) bbase[i] = min(max(pos[i] - kt - (kKeys - 1), 0), rel_extent - 1) & ~7;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
 #pragma unroll
@@ -3425,8 +3559,9 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
                             const int kp = kt + 8 * j + 2 * t + (e & 1);
                             const bool live = ok[i] && kp <= pos[i];
                             const int d = pos[i] - kp;
-                            const float bias = (live && rel_tab && d < rel_extent)
-                                                   ? bf_f(__ldg(rel_tab + prow[i] * rel_extent + d))
+                            const float bias = (bm != 1 && live && rel_on && d < rel_extent)
+                                                   ? (bm == 2 ? bf_u16(sm_bias[(warp * 16 + g + i * 8) * kRelbLd + (d - bbase[i])])
+                                                              : bf_f(__ldg(rel_tab + prow[i] * rel_extent + d)))
                                                    : 0.0f;
                             sc[j][e] = live ? ((sc[j][e] * attn_scale + bias) * kLog2e) : -INFINITY;
                             mx[i] = fmaxf(mx[i], sc[j][e]);
@@ -3494,6 +3629,16 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
         // The raw buffer tile & 1 is consumed (barrier above): stage tile + 2 into it, and the block ids of tile + 3.
         stage_tile(tile + 2);
         stage_bt(tile + 3);
+    };
+    if (RB && rel_on) {
+        // Tiles before kb0: every distance of every pair of the CTA is >= rel_extent (pos0 + m0 / G is the first row).
+        const int x = pos0 + m0 / G - rel_extent - (kKeys - 1);
+        const int kb0 = x < 0 ? 0 : (x / kKeys + 1) * kKeys;
+        int kt = 0;
+        for (; kt <= blk_hi && kt < kb0; kt += kKeys) tile_step(kt, 1);
+        for (; kt <= blk_hi; kt += kKeys) tile_step(kt, 2);
+    } else {
+        for (int kt = 0; kt <= blk_hi; kt += kKeys) tile_step(kt, RB ? 1 : 0);
     }
 
     // Epilogue: fold sink logit + apply sigmoid(gate) + write BF16 pairs
@@ -3726,12 +3871,19 @@ constexpr int kLpfRaw = 144;     // staged key: [K codes 64][V codes 64][K scale
 constexpr int kLpfBiasLd = 72;   // staged bias values per (row, head) pair and stage (64 + 7 alignment, padded)
 // BF16 K + V tile (also the Q prep buffer), 2 raw KV stages, 2 bias stages
 constexpr size_t kLpfSmemBytes = 32768 + 2 * 64 * kLpfRaw + 2 * 128 * kLpfBiasLd * 2;
+constexpr size_t kLpfRbSmemBytes = 32768 + 2 * 64 * kLpfRaw + 128 * kLpfBiasLd * 2;   // RB = 1: one bias stage
+static_assert(kRelbLd == kLpfBiasLd, "relb_tile writes the bias rows that the staged kernel reads");
 
-template <int G>
+// RB = 0: the bias pieces come from rel_tab with cp.async, one tile ahead. RB = 1: rel_tab is not used; the bias
+// pieces of a tile are made from rel_r and rel_proj (relb_tile) in the dequant phase of the tile, at the places
+// and with the values that the copy from the table has. The score arithmetic is the same text.
+template <int G, int RB>
 __global__ void __launch_bounds__(256) attn_local_prefill_staged_kernel(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ q_scale,
     const __nv_bfloat16* __restrict__ rel_tab,
+    const float* __restrict__ rel_r,
+    const __nv_bfloat16* __restrict__ rel_proj,
     const __nv_bfloat16* __restrict__ sink,
     const __nv_bfloat16* __restrict__ gate,
     const uint8_t* __restrict__ kv_base,
@@ -3838,7 +3990,7 @@ __global__ void __launch_bounds__(256) attn_local_prefill_staged_kernel(
     const int v_pc = lane >> 4;
 
     const size_t tok_bytes = static_cast<size_t>(kv_heads) * kLpfRaw;
-    const bool bias_on = rel_tab != nullptr;
+    const bool bias_on = RB ? (rel_r != nullptr) : (rel_tab != nullptr);
 
     // cp.async of tile ktn into stage st: 4 threads per key (K and V code pieces of 16 B; threads 0 / 1 of a key
     // also the K / V scales of 8 B), then the bias pieces (16 B = 8 values) of each pair's distance range.
@@ -3863,7 +4015,7 @@ __global__ void __launch_bounds__(256) attn_local_prefill_staged_kernel(
                 if (sub < 2) lpf_cp8(d + 128 + sub * 8, tp + (sub ? kv_heads * 136 : kv_heads * 64) + kvh * 8);
             }
         }
-        if (bias_on) {
+        if (!RB && bias_on) {
             uint16_t* bs = sm_bias + st * (kPairs * kLpfBiasLd);
             for (int p = threadIdx.x; p < kPairs * 9; p += 256) {
                 const int pl = p / 9;
@@ -3918,6 +4070,9 @@ __global__ void __launch_bounds__(256) attn_local_prefill_staged_kernel(
             *reinterpret_cast<uint2*>(sm_k + dst_off) = ku2;
             *reinterpret_cast<uint2*>(sm_v + dst_off) = vu2;
         }
+        if (RB && bias_on) {
+            relb_tile_call<G>(rel_r, rel_proj, sm_bias, kt, m0, total, pos0, kvh, kv_heads, rel_extent, window - 1);
+        }
         __syncthreads();
 
         if (busy && kt <= w_last && (kt + kKeys - 1 >= w_lo_min)) {
@@ -3940,7 +4095,7 @@ __global__ void __launch_bounds__(256) attn_local_prefill_staged_kernel(
             int bbase[2];
 #pragma unroll
             for (int i = 0; i < 2; ++i) bbase[i] = min(max(pos[i] - kt - (kKeys - 1), 0), rel_extent - 1) & ~7;
-            const uint16_t* bs = sm_bias + st * (kPairs * kLpfBiasLd);
+            const uint16_t* bs = sm_bias + (RB ? 0 : st) * (kPairs * kLpfBiasLd);
             const bool interior = w_full && kt >= w_lo_max && kt + kKeys - 1 <= w_first && w_last - kt < rel_extent;
             if (interior) {
 #pragma unroll
@@ -7809,7 +7964,12 @@ void launch_rel_table_prefill(
     cudaStream_t stream,
     const DecodeStepMeta* d_meta) {
     if (rows <= 0 || heads <= 0) return;
-    {
+    // A launch with more than 16 rows and no meta that starts in the first rel_extent positions (a prefill chunk
+    // with short rows) keeps the reference kernel: in the full model the 8-distance kernel was slower there (19.6
+    // against 14.4 ms per chunk at position 0). The kernel choice of launches with d_meta or with <= 16 rows (the
+    // verify rounds) is not changed. Same output bits for each choice.
+    const bool short_rows = !d_meta && rows > 16 && pos0 + 1 < rel_extent;
+    if (!short_rows) {
         RelMultiArgs one{};
         one.meta[0] = d_meta;
         one.pos0[0] = pos0;
@@ -8942,8 +9102,19 @@ bool set_prefill_attn_interleaved(bool on) {
 // The result is cached for the process: the engine uses one device and one CUDA context.
 template <int G>
 static bool g3_il_smem_ready() {
-    static const bool ok = cudaFuncSetAttribute(attn_g3_prefill_il_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    static const bool ok = cudaFuncSetAttribute(attn_g3_prefill_il_kernel<G, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                 kG3IlSmemBytes) == cudaSuccess;
+    return ok;
+}
+// The same for the instantiation that makes the relative bias in the kernel (99,392 B).
+template <int G>
+static bool g3_il_rb_smem_ready() {
+    static const bool ok = [] {
+        const bool r = cudaFuncSetAttribute(attn_g3_prefill_il_kernel<G, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            kG3IlRbSmemBytes) == cudaSuccess;
+        if (!r) (void)cudaGetLastError();
+        return r;
+    }();
     return ok;
 }
 uint64_t prefill_lut_moe_launches() { return g_prefill_lut_moe_launches.load(); }
@@ -8968,25 +9139,66 @@ static bool local_pf_staged_on() {
 template <int G>
 static bool local_pf_smem_ok() {
     static const bool ok = [] {
-        const bool r = cudaFuncSetAttribute(attn_local_prefill_staged_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        const bool r = cudaFuncSetAttribute(attn_local_prefill_staged_kernel<G, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(kLpfSmemBytes)) == cudaSuccess;
         if (!r) (void)cudaGetLastError();
         return r;
     }();
     return ok;
 }
+// The same for the instantiation that makes the relative bias in the kernel.
+template <int G>
+static bool local_pf_rb_smem_ok() {
+    static const bool ok = [] {
+        const bool r = cudaFuncSetAttribute(attn_local_prefill_staged_kernel<G, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(kLpfRbSmemBytes)) == cudaSuccess;
+        if (!r) (void)cudaGetLastError();
+        return r;
+    }();
+    return ok;
+}
+// rel_r != nullptr: the kernel makes the bias from rel_r and rel_proj (the caller checked local_pf_rb_smem_ok<G>()).
 template <int G>
 static bool launch_local_pf_staged(dim3 grid, cudaStream_t stream, const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale,
                                    const __nv_bfloat16* rel_tab, const __nv_bfloat16* sink, const __nv_bfloat16* gate,
                                    const uint8_t* kv_base, const uint8_t* swa_chunk_kv, __nv_bfloat16* out, int pos0,
                                    int rows, int visit_sub_idx, int window, int heads, int kv_heads, int rel_extent,
-                                   float qk_clip) {
+                                   float qk_clip, const float* rel_r = nullptr, const __nv_bfloat16* rel_proj = nullptr) {
+    if (rel_r) {
+        g_local_pf_staged_launches.fetch_add(1);
+        attn_local_prefill_staged_kernel<G, 1><<<grid, 256, kLpfRbSmemBytes, stream>>>(
+            q_raw, q_scale, nullptr, rel_r, rel_proj, sink, gate, kv_base, swa_chunk_kv, out, pos0, rows, visit_sub_idx,
+            window, heads, kv_heads, rel_extent, qk_clip);
+        return true;
+    }
     if (!local_pf_smem_ok<G>()) return false;
     g_local_pf_staged_launches.fetch_add(1);
-    attn_local_prefill_staged_kernel<G><<<grid, 256, kLpfSmemBytes, stream>>>(
-        q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv, out, pos0, rows, visit_sub_idx, window, heads,
-        kv_heads, rel_extent, qk_clip);
+    attn_local_prefill_staged_kernel<G, 0><<<grid, 256, kLpfSmemBytes, stream>>>(
+        q_raw, q_scale, rel_tab, nullptr, nullptr, sink, gate, kv_base, swa_chunk_kv, out, pos0, rows, visit_sub_idx,
+        window, heads, kv_heads, rel_extent, qk_clip);
     return true;
+}
+
+// Relative bias made in the prefill attention kernels (rel_r_prefill_kernel + the RB = 1 instantiations of
+// attn_local_prefill_staged_kernel and attn_g3_prefill_il_kernel) instead of the materialised rel table.
+// INK4060_REL_INLINE=<mask>: bit 0 = local visits, bit 1 = global visits; default 1; 0 keeps the table.
+// The global part is off by default: measured alone (1024 rows) it gains 0.36 ms per visit at position 0 and costs
+// 0.05 ms at 36K and 0.79 ms at 72K (the tiles without bias run slower in that instantiation).
+// set_prefill_rel_inline_override: -1 = environment, else the mask. The prefill reference selection and
+// INK4060_REFERENCE_KERNELS=1 win. Same output bits for each mask.
+static constexpr int REL_INLINE_DEFAULT = 1;
+static std::atomic<int> g_rel_inline_override{-1};
+static std::atomic<uint64_t> g_rel_inline_launches{0};
+void set_prefill_rel_inline_override(int mask) { g_rel_inline_override.store(mask < 0 ? -1 : (mask & 3)); }
+uint64_t prefill_rel_inline_launches() { return g_rel_inline_launches.load(); }
+bool prefill_rel_inline_on(bool is_global) {
+    static const int env_mask = [] {
+        const char* e = std::getenv("INK4060_REL_INLINE");
+        return e ? (std::atoi(e) & 3) : REL_INLINE_DEFAULT;
+    }();
+    if (prefill_reference_kernels()) return false;
+    const int ov = g_rel_inline_override.load(std::memory_order_relaxed);
+    return (((ov < 0) ? env_mask : ov) & (is_global ? 2 : 1)) != 0;
 }
 
 // Transposed remainder tile in the MoE prefill kernels (template parameter TR): a mask, bit 0 = NF3 launchers,
@@ -9047,33 +9259,83 @@ void launch_attn_k8v4_prefill(
     int heads, int kv_heads, int rel_extent, float qk_clip, float floor_pos, float alpha,
     cudaStream_t stream,
     const uint8_t* host_kv_slab, int32_t vram_blocks, int kv_is_k4v4,
-    const DecodeStepMeta* d_meta) {
+    const DecodeStepMeta* d_meta, const RelInlineSrc* rel_src) {
     if (rows <= 0) return;
     const int G = heads / kv_heads;
-    if (!d_meta && rows > 8 && (G == 1 || G == 2 || G == 3)) {
+    const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+    const bool tc = !d_meta && rows > 8 && (G == 1 || G == 2 || G == 3);
+    // Global k3v3: cp.async-staged kernel (bit-identical). It copies 16 B pieces, so each token must start
+    // on a 16 B boundary: 104 * kv_heads B per token and 16 B aligned slabs.
+    const bool staged = tc && !prefill_reference_kernels() && is_global && (kv_is_k4v4 & 2) && (kv_heads % 2 == 0) &&
+                        a16(kv_base) && a16(host_kv_slab);
+    // Local 4-bit keys: cp.async-staged kernel (bit-identical). 16 B pieces need even kv_heads (144 B per KV
+    // head and token) and 16 B aligned ring and chunk; the slot arithmetic needs window >= 64.
+    const bool local_staged = tc && !is_global && (kv_is_k4v4 & 1) && (kv_heads % 2 == 0) && window >= 64 && a16(kv_base) &&
+                              a16(swa_chunk_kv) && local_pf_staged_on();
+    // rel_src: the rel table is not made yet. The staged local kernel and the interleaved global kernel make the
+    // bias from the compact form (r of each (row, head) in the scratch buffer + rel_proj); every other route gets
+    // the table here, so the output does not depend on the route.
+    const float* rel_r = nullptr;
+    if (rel_src) {
+        rel_tab = rel_src->scratch;
+        const bool shape_ok = prefill_rel_inline_on(is_global != 0) && heads == kv_heads * G && rel_src->d_rel == kRelbDrel &&
+                              rel_extent >= 8 && rel_extent % 8 == 0 && a16(rel_src->rel_proj) && a16(rel_src->scratch) &&
+                              static_cast<size_t>(kv_heads) * kRelbRStride * sizeof(float) <=
+                                  static_cast<size_t>(heads) * rel_extent * sizeof(__nv_bfloat16);
+        const bool route_ok =
+            staged ? (prefill_attn_interleaved() &&
+                      (G == 3 ? g3_il_rb_smem_ready<3>() : G == 2 ? g3_il_rb_smem_ready<2>() : g3_il_rb_smem_ready<1>()))
+                   : (local_staged &&
+                      (G == 3 ? local_pf_rb_smem_ok<3>() : G == 2 ? local_pf_rb_smem_ok<2>() : local_pf_rb_smem_ok<1>()));
+        if (shape_ok && route_ok) {
+            rel_r = reinterpret_cast<const float*>(rel_src->scratch);
+            g_rel_inline_launches.fetch_add(1);
+            rel_r_prefill_kernel<<<(rows * heads + 7) / 8, 256, 0, stream>>>(
+                rel_src->rel_raw, rel_src->rel_scale, reinterpret_cast<float*>(rel_src->scratch), pos0, rows, heads, kv_heads,
+                rel_src->d_rel, is_global, rel_src->rel_clip, floor_pos, alpha);
+        } else {
+            launch_rel_table_prefill(rel_src->rel_raw, rel_src->rel_scale, rel_src->rel_proj, pos0, rel_src->scratch, rows,
+                                     heads, rel_src->d_rel, rel_extent, is_global, rel_src->rel_clip, floor_pos, alpha,
+                                     stream, d_meta);
+        }
+    }
+    if (tc) {
         dim3 tc_grid((rows * G + 127) / 128, kv_heads);
-        // Global k3v3: cp.async-staged kernel (bit-identical). It copies 16 B pieces, so each token must start
-        // on a 16 B boundary: 104 * kv_heads B per token and 16 B aligned slabs.
-        const bool staged = !prefill_reference_kernels() && is_global && (kv_is_k4v4 & 2) && (kv_heads % 2 == 0) &&
-                            (reinterpret_cast<uintptr_t>(kv_base) % 16 == 0) &&
-                            (reinterpret_cast<uintptr_t>(host_kv_slab) % 16 == 0);
         if (staged) {
             g_prefill_staged_attn_launches.fetch_add(1);
+            if (rel_r) {
+                const __nv_bfloat16* rp = rel_src->rel_proj;
+                g_prefill_il_attn_launches.fetch_add(1);
+                if (G == 3) {
+                    attn_g3_prefill_il_kernel<3, 1><<<tc_grid, 256, kG3IlRbSmemBytes, stream>>>(
+                        q_raw, q_scale, nullptr, rel_r, rp, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0,
+                        rows, visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                } else if (G == 2) {
+                    attn_g3_prefill_il_kernel<2, 1><<<tc_grid, 256, kG3IlRbSmemBytes, stream>>>(
+                        q_raw, q_scale, nullptr, rel_r, rp, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0,
+                        rows, visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                } else {
+                    attn_g3_prefill_il_kernel<1, 1><<<tc_grid, 256, kG3IlRbSmemBytes, stream>>>(
+                        q_raw, q_scale, nullptr, rel_r, rp, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0,
+                        rows, visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                }
+                return;
+            }
             if (prefill_attn_interleaved() &&
                 (G == 3 ? g3_il_smem_ready<3>() : G == 2 ? g3_il_smem_ready<2>() : g3_il_smem_ready<1>())) {
                 g_prefill_il_attn_launches.fetch_add(1);
                 if (G == 3) {
-                    attn_g3_prefill_il_kernel<3><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
-                        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
-                        visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                    attn_g3_prefill_il_kernel<3, 0><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
+                        q_raw, q_scale, rel_tab, nullptr, nullptr, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out,
+                        pos0, rows, visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
                 } else if (G == 2) {
-                    attn_g3_prefill_il_kernel<2><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
-                        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
-                        visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                    attn_g3_prefill_il_kernel<2, 0><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
+                        q_raw, q_scale, rel_tab, nullptr, nullptr, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out,
+                        pos0, rows, visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
                 } else {
-                    attn_g3_prefill_il_kernel<1><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
-                        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
-                        visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                    attn_g3_prefill_il_kernel<1, 0><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
+                        q_raw, q_scale, rel_tab, nullptr, nullptr, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out,
+                        pos0, rows, visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
                 }
                 return;
             }
@@ -9092,19 +9354,21 @@ void launch_attn_k8v4_prefill(
             }
             return;
         }
-        // Local 4-bit keys: cp.async-staged kernel (bit-identical). 16 B pieces need even kv_heads (144 B per KV
-        // head and token) and 16 B aligned ring, chunk and bias rows (rel_extent >= 8, a multiple of 8); the slot
-        // arithmetic needs window >= 64.
-        const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
-        if (!is_global && (kv_is_k4v4 & 1) && (kv_heads % 2 == 0) && window >= 64 && a16(kv_base) && a16(swa_chunk_kv) &&
-            (rel_tab == nullptr || (a16(rel_tab) && rel_extent >= 8 && rel_extent % 8 == 0)) && local_pf_staged_on()) {
+        // The staged local kernel with the bias from the table copies 16 B bias pieces: 16 B aligned bias rows
+        // (rel_extent >= 8, a multiple of 8).
+        if (local_staged &&
+            (rel_r || rel_tab == nullptr || (a16(rel_tab) && rel_extent >= 8 && rel_extent % 8 == 0))) {
+            const __nv_bfloat16* rp = rel_r ? rel_src->rel_proj : nullptr;
             const bool done =
                 G == 3 ? launch_local_pf_staged<3>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv,
-                                                   out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip)
+                                                   out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip,
+                                                   rel_r, rp)
                 : G == 2 ? launch_local_pf_staged<2>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv,
-                                                     out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip)
+                                                     out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip,
+                                                     rel_r, rp)
                          : launch_local_pf_staged<1>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, swa_chunk_kv,
-                                                     out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip);
+                                                     out, pos0, rows, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip,
+                                                     rel_r, rp);
             if (done) return;
         }
         if (is_global) {

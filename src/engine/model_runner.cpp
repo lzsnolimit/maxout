@@ -876,10 +876,15 @@ void ModelRunner::enqueue_48_visits(int rows,
             }
         } else {
             const DecodeStepMeta* v_meta = use_verify_meta ? d_step_meta_ : nullptr;
-            launch_rel_table_prefill(d_rel_raw_, rel_scale, rel_proj, pos0, d_rel_tab_,
-                                     rows, H, DREL, REXT, vs.is_global ? 1 : 0,
-                                     cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha,
-                                     stream, v_meta);
+            // Prefill chunk: when the path is on for this visit kind, the attention launch makes the relative bias.
+            const RelInlineSrc rel_src{d_rel_raw_, rel_scale, rel_proj, d_rel_tab_, DREL, cfg_.rel_l2_clip_threshold};
+            const RelInlineSrc* rel_inl = (!use_verify_meta && rows > 8 && prefill_rel_inline_on(vs.is_global)) ? &rel_src : nullptr;
+            if (!rel_inl) {
+                launch_rel_table_prefill(d_rel_raw_, rel_scale, rel_proj, pos0, d_rel_tab_,
+                                         rows, H, DREL, REXT, vs.is_global ? 1 : 0,
+                                         cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha,
+                                         stream, v_meta);
+            }
             if (vs.is_global) {
                 launch_kv_write_paged_k8v4_prefill(d_k_conv_, d_v_conv_, global_kv_slab, d_block_table_,
                                                    pos0, rows, vs.global_visit_idx, cfg_.num_global_visits,
@@ -899,7 +904,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                                              pos0, rows, 1, vs.global_visit_idx, cfg_.num_global_visits, WIN,
                                              H, KVH, REXT, cfg_.qk_l2_clip_threshold,
                                              cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
-                                             host_kv_slab, vram_blocks, kv_is_k4v4, nullptr);
+                                             host_kv_slab, vram_blocks, kv_is_k4v4, nullptr, rel_inl);
                 }
             } else {
                 // Stage new chunk linearly so live past ring slots aren't overwritten before prefill attention reads them!
@@ -910,7 +915,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                                          pos0, rows, 0, vs.local_visit_idx, cfg_.num_global_visits, WIN,
                                          H, KVH, REXT, cfg_.qk_l2_clip_threshold,
                                          cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
-                                         nullptr, 0, kv_is_k4v4, v_meta);
+                                         nullptr, 0, kv_is_k4v4, v_meta, rel_inl);
                 launch_swa_commit_chunk_k8v4(d_swa_chunk_kv_, swa_rings, pos0, rows,
                                              vs.local_visit_idx, WIN, KVH, stream, kv_is_k4v4, v_meta);
             }
@@ -3218,11 +3223,16 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                 }
             });
         } else {
-            measure(t_rel, [&] {
-                launch_rel_table_prefill(d_rel_raw_, rel_scale, rel_proj, pos0, d_rel_tab_,
-                                         rows, H, DREL, REXT, vs.is_global ? 1 : 0,
-                                         cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream_);
-            });
+            // As the prefill path: the attention launch makes the relative bias (then its time is in the attention line).
+            const RelInlineSrc rel_src{d_rel_raw_, rel_scale, rel_proj, d_rel_tab_, DREL, cfg_.rel_l2_clip_threshold};
+            const RelInlineSrc* rel_inl = (rows > 8 && prefill_rel_inline_on(vs.is_global)) ? &rel_src : nullptr;
+            if (!rel_inl) {
+                measure(t_rel, [&] {
+                    launch_rel_table_prefill(d_rel_raw_, rel_scale, rel_proj, pos0, d_rel_tab_,
+                                             rows, H, DREL, REXT, vs.is_global ? 1 : 0,
+                                             cfg_.rel_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream_);
+                });
+            }
             measure(vs.is_global ? t_kv_attn_g : t_kv_attn, [&] {
                 if (vs.is_global) {
                     launch_kv_write_paged_k8v4_prefill(d_k_conv_, d_v_conv_, global_kv_slab, d_block_table_,
@@ -3233,7 +3243,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                                              global_kv_slab, d_block_table_, nullptr, d_attn_out_,
                                              pos0, rows, 1, vs.global_visit_idx, cfg_.num_global_visits, WIN,
                                              H, KVH, REXT, cfg_.qk_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream_,
-                                             host_kv_slab, vram_blocks, kv_is_k4v4);
+                                             host_kv_slab, vram_blocks, kv_is_k4v4, nullptr, rel_inl);
                 } else {
                     launch_kv_write_linear_k8v4_prefill(d_k_conv_, d_v_conv_, d_swa_chunk_kv_, rows, KVH,
                                                         cfg_.qk_l2_clip_threshold, EPS, stream_, kv_is_k4v4);
@@ -3241,7 +3251,7 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                                              swa_rings, nullptr, d_swa_chunk_kv_, d_attn_out_,
                                              pos0, rows, 0, vs.local_visit_idx, cfg_.num_global_visits, WIN,
                                              H, KVH, REXT, cfg_.qk_l2_clip_threshold, cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream_,
-                                             nullptr, 0, kv_is_k4v4);
+                                             nullptr, 0, kv_is_k4v4, nullptr, rel_inl);
                     launch_swa_commit_chunk_k8v4(d_swa_chunk_kv_, swa_rings, pos0, rows, vs.local_visit_idx, WIN, KVH, stream_, kv_is_k4v4);
                 }
             });

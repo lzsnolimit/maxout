@@ -39,6 +39,7 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"dspark_markov_fast", "launches", dspark_markov_fast_launches()},
         {"dspark_linear_m32", "launches", dspark_linear_m32_launches()},
         {"dspark_ingest_batch", "rounds", dspark_ingest_batch_rounds()},
+        {"prefill_rel_inline", "launches", prefill_rel_inline_launches()},
     };
 }
 
