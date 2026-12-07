@@ -991,7 +991,17 @@ bool DSparkDrafter::ingest_taps_multi(DSparkSeqState* const* dseqs, const __nv_b
             if (w->meta.qtype != QuantType::Q6_G32 && w->meta.qtype != QuantType::Q8_G32) return true;
         }
     }
-    if (total > kDsparkIngestMaxRows) return true;
+    // gathered rows live in d_ctx_norm_ / d_k_ctx_ / d_v_ctx_ (max_prefill_chunk_ rows each)
+    if (total > kDsparkIngestMaxRows || total > max_prefill_chunk_) return true;
+    // Every stream must get its blocks without the blocks the window slides of earlier streams free: then
+    // ensure_global_blocks below cannot fail after state changed (else the per-stream loop handles it).
+    size_t need_blocks = 0;
+    for (int s = 0; s < n; ++s) {
+        const size_t need = static_cast<size_t>((pos0s[s] - dseqs[s]->ctx_start + counts[s] + kDsparkBlockTokens - 1) /
+                                                kDsparkBlockTokens);
+        if (need > dseqs[s]->global_blocks.size()) need_blocks += need - dseqs[s]->global_blocks.size();
+    }
+    if (need_blocks > free_global_blocks_.size()) return true;
     // Pin all rings first; the batch needs every stream resident in its own slot at launch time.
     __nv_bfloat16* rings[4] = {};
     for (int s = 0; s < n; ++s) rings[s] = pin_local_ring(*dseqs[s]);
@@ -1013,8 +1023,8 @@ bool DSparkDrafter::ingest_taps_multi(DSparkSeqState* const* dseqs, const __nv_b
             cudaMemcpyAsync(last_f_rnn_owner_->f_rnn_bf16.data(), d_f_rnn_,
                             static_cast<size_t>(C) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
         }
-        last_f_rnn_owner_ = nullptr;
     }
+    last_f_rnn_owner_ = nullptr;  // d_f_rnn_ (= d_f_rnn_multi_[0]) is overwritten below; all host copies are fresh after
 
     // Host bookkeeping in the order of the per-stream loop: blocks, block table upload (before the window slide),
     // context length and window slide. Gathered rows: streams with 2..4 rows first, then 1-row streams.

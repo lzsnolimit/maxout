@@ -1978,7 +1978,7 @@ void launch_dspark_kv_write_global_q8_rows(const __nv_bfloat16* k_bf16, const __
 }
 
 // INK4060_DSPARK_ATTN_FAST=0 keeps the reference drafter block attention (dspark_block_attn_split_kernel); the fast
-// kernel writes the same part_o / part_ml bits (tests/test_kernels_sm89.cu compares the two). Override: -1 =
+// kernel writes the same part_o / part_ml bits (tests/test_dspark_kernels.cu compares the two). Override: -1 =
 // environment, 0 = reference, 1 = fast. INK4060_REFERENCE_KERNELS=1 forces the reference. Verified on 8.9 only.
 static std::atomic<int> g_dspark_attn_fast_override{-1};
 static std::atomic<uint64_t> g_dspark_attn_fast_launches{0};
@@ -2020,7 +2020,7 @@ void launch_dspark_block_attn(
     }
     const int G = heads / kv_heads;
     dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(num_splits));
-    if (G == 3 && heads == 3 * kv_heads && block_size >= 1 && block_size <= 8 && dspark_attn_fast_on()) {
+    if (G == 3 && heads == 3 * kv_heads && (kv_heads & 1) == 0 && block_size >= 1 && block_size <= 8 && dspark_attn_fast_on()) {
         g_dspark_attn_fast_launches.fetch_add(1, std::memory_order_relaxed);
         if (is_local) {
             dspark_block_attn_fast_kernel<true><<<grid, 256, kBaSmemBytes, stream>>>(
