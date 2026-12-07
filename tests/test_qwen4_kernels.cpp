@@ -809,7 +809,106 @@ void test_kv_pool_and_prefix_cache(bool test_500k) {
             return;
         }
     }
-    std::printf("[PASS] kv_pool_cow_and_prefix_trie: 0 leaks (dedup + sparse ckpt + LRU branch eviction)\n");
+
+    // 4. Multi-turn 2-agent no-thrashing regression test:
+    //    Two concurrent 20-turn agents sharing a 32-token system prefix under a tight checkpoint budget (max_entries=6).
+    //    Verifies that interior linear-chain checkpoints are evicted first, BOTH agents keep 100% tip hit rate
+    //    every turn (zero ping-pong cache misses!), and the shared system branch point stays protected.
+    {
+        Qwen4HybridPrefixCache mt;
+        mt.init(&pool, 6);
+
+        // Shared 32-token (2-page) system prefix
+        std::vector<int32_t> sys_toks(32);
+        for (int i = 0; i < 32; ++i) sys_toks[i] = 10000 + i;
+        HybridPrefixEntry esys;
+        esys.tokens = sys_toks;
+        pool.alloc_pages(2, esys.pages);
+        esys.ple_token_history[0] = 777;
+        mt.insert(esys);
+        pool.release_pages(esys.pages);
+
+        std::vector<int32_t> conv_a = sys_toks;
+        std::vector<int32_t> conv_b = sys_toks;
+        for (int turn = 1; turn <= 20; ++turn) {
+            // Advance agent A by 1 page (16 tokens)
+            for (int i = 0; i < 16; ++i) conv_a.push_back(20000 + turn * 100 + i);
+            std::vector<int32_t> qa = conv_a;
+            qa.push_back(99999);
+            HybridPrefixEntry ha;
+            const int ma = mt.lookup_longest(qa.data(), static_cast<int>(qa.size()), ha);
+            const int expected_a = (turn == 1) ? 32 : static_cast<int>(conv_a.size()) - 16;
+            if (ma != expected_a) {
+                if (ma > 0) pool.release_pages(ha.pages);
+                std::fprintf(stderr, "[FAIL] prefix_trie mt turn=%d agent A matched=%d expected=%d\n",
+                             turn, ma, expected_a);
+                ++g_failures;
+                return;
+            }
+            HybridPrefixEntry ea_new;
+            ea_new.tokens = conv_a;
+            ea_new.pages = ha.pages;
+            std::vector<int32_t> extra_a;
+            pool.alloc_pages(1, extra_a);
+            ea_new.pages.push_back(extra_a[0]);
+            ea_new.ple_token_history[0] = 100 + turn;
+            mt.insert(ea_new);
+            pool.release_pages(ea_new.pages);
+
+            // Advance agent B by 1 page (16 tokens)
+            for (int i = 0; i < 16; ++i) conv_b.push_back(50000 + turn * 100 + i);
+            std::vector<int32_t> qb = conv_b;
+            qb.push_back(88888);
+            HybridPrefixEntry hb;
+            const int mb = mt.lookup_longest(qb.data(), static_cast<int>(qb.size()), hb);
+            const int expected_b = (turn == 1) ? 32 : static_cast<int>(conv_b.size()) - 16;
+            if (mb != expected_b) {
+                if (mb > 0) pool.release_pages(hb.pages);
+                std::fprintf(stderr, "[FAIL] prefix_trie mt turn=%d agent B matched=%d expected=%d\n",
+                             turn, mb, expected_b);
+                ++g_failures;
+                return;
+            }
+            HybridPrefixEntry eb_new;
+            eb_new.tokens = conv_b;
+            eb_new.pages = hb.pages;
+            std::vector<int32_t> extra_b;
+            pool.alloc_pages(1, extra_b);
+            eb_new.pages.push_back(extra_b[0]);
+            eb_new.ple_token_history[0] = 200 + turn;
+            mt.insert(eb_new);
+            pool.release_pages(eb_new.pages);
+
+            if (mt.size() > 6) {
+                std::fprintf(stderr, "[FAIL] prefix_trie mt ckpt_count=%zu exceeded max_entries=6\n", mt.size());
+                ++g_failures;
+                return;
+            }
+        }
+
+        // Verify shared system branching checkpoint (tier 2) was NEVER evicted!
+        std::vector<int32_t> q_new_agent = sys_toks;
+        q_new_agent.push_back(777777);
+        HybridPrefixEntry h_sys;
+        const int m_sys = mt.lookup_longest(q_new_agent.data(), static_cast<int>(q_new_agent.size()), h_sys);
+        if (m_sys != 32 || h_sys.ple_token_history[0] != 777) {
+            if (m_sys > 0) pool.release_pages(h_sys.pages);
+            std::fprintf(stderr, "[FAIL] prefix_trie mt shared system branch evicted: matched=%d hist=%d\n",
+                         m_sys, h_sys.ple_token_history[0]);
+            ++g_failures;
+            return;
+        }
+        pool.release_pages(h_sys.pages);
+
+        mt.clear();
+        if (mt.node_count() != 0 || mt.size() != 0 || pool.used_page_count() != 0) {
+            std::fprintf(stderr, "[FAIL] prefix_trie mt clear leak: nodes=%zu ckpts=%zu used=%d\n",
+                         mt.node_count(), mt.size(), pool.used_page_count());
+            ++g_failures;
+            return;
+        }
+    }
+    std::printf("[PASS] kv_pool_cow_and_prefix_trie: 0 leaks (dedup + sparse ckpt + LRU branch + multi-turn no-thrash)\n");
 }
 
 void test_paged_qsa_vs_contiguous() {

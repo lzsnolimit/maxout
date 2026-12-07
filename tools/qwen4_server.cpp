@@ -766,8 +766,8 @@ struct ServerConfig {
     int chunk = 512;
     int prefill_interleave_chunk = 256;
     int decode_steps_per_chunk = 4;
-    int prefix_cache_entries = 32;
-    int prefix_ckpt_stride = 4096;
+    int prefix_cache_entries = 64;
+    int prefix_ckpt_stride = 8192;
     std::string default_reasoning_effort = "off";
     PleMode ple_mode = PleMode::kMmap;
 };
@@ -1302,16 +1302,12 @@ private:
             }
         };
 
-        // 1. Semantic message boundaries (keep first system/tools boundary + boundaries spaced >= 256 tok).
-        int last_sem = matched;
-        for (size_t i = 0; i < req.turn_boundaries.size(); ++i) {
-            const int b = req.turn_boundaries[i];
-            if (i <= 1 || i + 1 == req.turn_boundaries.size() || (b - last_sem) >= 256) {
-                add_aligned(b);
-                last_sem = b;
-            }
+        // 1. Shared system/tools boundary only (first <|im_end|>). Avoid inserting a checkpoint for every
+        //    historical turn boundary, which otherwise floods the checkpoint budget in 40+ turn agent loops.
+        if (!req.turn_boundaries.empty()) {
+            add_aligned(req.turn_boundaries[0]);
         }
-        // 2. Periodic fixed-stride checkpoints for long single-turn documents (e.g., every 4096 tokens).
+        // 2. Periodic fixed-stride checkpoints for long single-turn documents (e.g., every 8192 tokens).
         if (scfg_.prefix_ckpt_stride >= 256) {
             const int stride = scfg_.prefix_ckpt_stride;
             for (int pos = ((matched / stride) + 1) * stride; pos <= max_ckpt; pos += stride) {
@@ -1972,8 +1968,8 @@ void print_usage(const char* prog) {
         "  --chunk <N>                      Prefill chunk size when idle (default: 512)\n"
         "  --prefill-interleave-chunk <N>   Prefill chunk size when interleaving with active decode (default: 256)\n"
         "  --decode-steps-per-chunk <N>     Decode steps run between interleaved prefill chunks (default: 4)\n"
-        "  --prefix-cache-entries <N>       Max recurrent checkpoints in Hybrid Prefix Trie (default: 32)\n"
-        "  --prefix-ckpt-stride <N>         Periodic checkpoint stride for long prompts, 0=off (default: 4096)\n"
+        "  --prefix-cache-entries <N>       Max recurrent checkpoints in Hybrid Prefix Trie (default: 64)\n"
+        "  --prefix-ckpt-stride <N>         Periodic checkpoint stride for long prompts, 0=off (default: 8192)\n"
         "  --default-reasoning-effort <L>   Default reasoning effort: off|low|high|xhigh (default: off)\n"
         "  --ple-mode <mmap|resident>       PLE embedding table mode (default: mmap)\n"
         "  --model-name <id>                Model ID advertised on /v1/models (default: Qwen4-35B-A3B)\n",

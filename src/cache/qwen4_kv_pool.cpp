@@ -235,19 +235,25 @@ void Qwen4HybridPrefixCache::prune_upward_locked(int node_idx) {
 }
 
 bool Qwen4HybridPrefixCache::evict_lru_checkpoint_locked(int skip_node) {
+    // 3-tier eviction policy to prevent multi-turn linear-chain cache thrashing:
+    //   tier 0: superseded linear-chain interior checkpoints (children.size() == 1) -- evict first (0 KV pages lost!)
+    //   tier 1: leaf tip checkpoints (children.empty())                           -- evict second
+    //   tier 2: shared branching checkpoints (children.size() > 1)                -- evict last
+    // Within the same tier, evict the checkpoint with the oldest ckpt->last_used_tick.
     int victim = -1;
+    int best_tier = 3;
     uint64_t best_tick = UINT64_MAX;
-    bool victim_is_leaf = false;
     for (int i = 1; i < static_cast<int>(nodes_.size()); ++i) {
         if (i == skip_node) continue;
         const TrieNode& n = nodes_[i];
         if (!n.alive || !n.ckpt) continue;
-        const bool is_leaf = n.children.empty();
-        if (victim < 0 || n.last_used_tick < best_tick ||
-            (n.last_used_tick == best_tick && is_leaf && !victim_is_leaf)) {
+        const size_t deg = n.children.size();
+        const int tier = (deg == 1) ? 0 : (deg == 0 ? 1 : 2);
+        const uint64_t tick = n.ckpt->last_used_tick;
+        if (victim < 0 || tier < best_tier || (tier == best_tier && tick < best_tick)) {
             victim = i;
-            best_tick = n.last_used_tick;
-            victim_is_leaf = is_leaf;
+            best_tier = tier;
+            best_tick = tick;
         }
     }
     if (victim < 0) return false;
@@ -318,7 +324,8 @@ int Qwen4HybridPrefixCache::lookup_longest(const int32_t* tokens, int len, Hybri
         walk = n.parent;
     }
 
-    const RecurrentCheckpoint& ck = *nodes_[best].ckpt;
+    RecurrentCheckpoint& ck = *nodes_[best].ckpt;
+    ck.last_used_tick = now_tick;
     out_entry.gdn_conv = ck.gdn_conv;
     out_entry.gdn_ssm = ck.gdn_ssm;
     out_entry.ple_token_history[0] = ck.ple_token_history[0];
@@ -380,6 +387,7 @@ void Qwen4HybridPrefixCache::insert(const HybridPrefixEntry& entry) {
     ck.ple_token_history[0] = entry.ple_token_history[0];
     ck.ple_token_history[1] = entry.ple_token_history[1];
     ck.ple_conv = entry.ple_conv;
+    ck.last_used_tick = now_tick;
     nodes_[cur].last_used_tick = now_tick;
 
     // Enforce checkpoint RAM budget after path insertion (never evicting `cur` itself).
