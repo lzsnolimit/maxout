@@ -14,7 +14,7 @@
 //   ink4060_test_attn_fast --bench [visits] [--rows R] [--ctx P]   timing table reference vs fast
 //                                             (visits = slab stride, default 8)
 // Tensor-core verify kernel (INK4060_ATTN_TC_DECODE, off by default, other output bits):
-//   the default run and --tc                  accuracy against a double-precision CPU reference within a stated
+//   the default run and --tc [--full]         accuracy against a double-precision CPU reference within a stated
 //                                             tolerance, invariants bit for bit (causal mask, row and stream
 //                                             independence, determinism), routing and the default-off path
 //   ink4060_test_attn_fast --tc-dev [--ps P,P,..]    deviation tables: tensor-core selections and the noise
@@ -1048,10 +1048,10 @@ void add_dev(Dev& dv, const A& a, const B& b, const std::vector<double>& vn, con
 // max(1, |max logit|). Selection 1 rounds Q and P to BF16 (relative step 2^-8 per element); a BF16 pair keeps 16
 // bits. The BF16 output of the merge kernel is checked with 2 * kTcTolY + 0.012 (its own rounding step).
 // Largest values of the suite on sm_89: y 6.7e-3, 9.2e-4, 6.6e-3, 1.4e-5; logit / log-sum 1.0e-2, 1.4e-3, 1.0e-2, 1.6e-5;
-// fp32 reference kernel 4.6e-6. The tolerances are about 4 times these values.
+// fp32 reference kernel 4.6e-6 (1.2e-5 with the 75K context of --full). The tolerances are about 4 times these values.
 constexpr double kTcTolY[4] = {3e-2, 4e-3, 3e-2, 6e-5};
 constexpr double kTcTolS[4] = {4e-2, 6e-3, 4e-2, 6e-5};
-constexpr double kTcTolRef = 2e-5;   // the fp32 reference kernel against the double reference
+constexpr double kTcTolRef = 5e-5;   // the fp32 reference kernel against the double reference
 
 bool same_bits(const Snap& a, const Snap& b, int rows_a0, int rows_b0, int rows) {
     const size_t wpo = static_cast<size_t>(H) * kAttnMaxSplits * 128, wml = static_cast<size_t>(H) * kAttnMaxSplits * 2,
@@ -1064,7 +1064,7 @@ bool same_bits(const Snap& a, const Snap& b, int rows_a0, int rows_b0, int rows)
 bool load_dump(const std::string& path, Ctx& c, HostIn& hi, AttnDumpData& d);
 size_t dump_out_diff(Ctx& c, const AttnDumpData& d);
 
-int run_tc_suite() {
+int run_tc_suite(bool full) {
     if (!device_is_sm89()) {
         std::printf("tc: this device is not compute capability 8.9, the tensor-core verify kernel is not used\nPASS\n");
         return 0;
@@ -1074,7 +1074,7 @@ int run_tc_suite() {
         if (++errors <= 30) std::printf("TC ERROR %s (%d, %d, %d)\n", what, a, b, cc);
     };
     Ctx c;
-    const int kMaxP = 20000;
+    const int kMaxP = full ? 75000 : 20000;   // --full: one long context (140 tiles per chain, about 125 MB of VRAM)
     c.init(kMaxP + BUFR + 16, 2, 4062);
     HostIn hi;
     Snap a, b, r0;
@@ -1089,7 +1089,9 @@ int run_tc_suite() {
         const char* e = std::getenv("INK4060_ATTN_TC_DECODE");
         const int env = e ? std::atoi(e) : 0;
         set_attn_tc_decode_override(-1);
-        if (attn_tc_decode_mode() != ((env & 1) ? (env & 7) : 0)) fail("environment default of the selection", attn_tc_decode_mode());
+        if (attn_tc_decode_mode() != ((env > 0 && (env & 1)) ? (env & 7) : 0)) fail("environment default of the selection", attn_tc_decode_mode());
+        set_attn_tc_decode_override(-3);   // a negative value other than -1 is "environment" too
+        if (attn_tc_decode_mode() != ((env > 0 && (env & 1)) ? (env & 7) : 0)) fail("negative override", attn_tc_decode_mode());
         set_attn_tc_decode_override(0);
         run_tc_snap(c, 0, 0, 1, P, 4, true, 0, r0);
         const uint64_t n0 = attn_tc_decode_launches();
@@ -1146,7 +1148,8 @@ int run_tc_suite() {
     // ---- 2. Accuracy against the double reference ----
     Dev worst[4], ref_worst;
     size_t acc_cases = 0;
-    const std::vector<int> Ps = {0, 1, 2, 14, 15, 16, 17, 31, 32, 33, 127, 300, 1023, 1024, 1040, 2047, 4097, 12345, 19999};
+    std::vector<int> Ps = {0, 1, 2, 14, 15, 16, 17, 31, 32, 33, 127, 300, 1023, 1024, 1040, 2047, 4097, 12345, 19999};
+    if (full) Ps.push_back(74999);
     for (int mode : {1, 3}) {
         for (int seed = 1; seed <= 2; ++seed) {
             c.fill_kv(mode, 9100 + mode * 10 + seed);
@@ -1270,6 +1273,20 @@ int run_tc_suite() {
             CK(cudaMemcpy(tok_ptr(kp), save.data(), TOK, cudaMemcpyHostToDevice));
             run_tc_snap(c, 1, v, 2, P, rows, true, 0, b);
             if (!same_bits(a, b, 0, 0, rows)) fail("restore of the KV content", P, v);
+            // bit 7 of a scale byte has no meaning (the reference decode ignores it): same bits with it set
+            const int nk = std::min(P + 1, 33);
+            for (int k = 0; k < nk; ++k) {
+                CK(cudaMemcpy(save.data(), tok_ptr(k), TOK, cudaMemcpyDeviceToHost));
+                for (size_t i = static_cast<size_t>(KVH) * 96; i < TOK; ++i) save[i] |= 0x80;
+                CK(cudaMemcpy(tok_ptr(k), save.data(), TOK, cudaMemcpyHostToDevice));
+            }
+            run_tc_snap(c, 1, v, 2, P, rows, true, 0, b);
+            if (!same_bits(a, b, 0, 0, rows)) fail("bit 7 of the scale bytes changes the result", P, v);
+            for (int k = 0; k < nk; ++k) {
+                CK(cudaMemcpy(save.data(), tok_ptr(k), TOK, cudaMemcpyDeviceToHost));
+                for (size_t i = static_cast<size_t>(KVH) * 96; i < TOK; ++i) save[i] &= 0x7f;
+                CK(cudaMemcpy(tok_ptr(k), save.data(), TOK, cudaMemcpyHostToDevice));
+            }
             ++inv_cases;
         }
         // stream independence: 1..4 streams in one fused launch against the per-stream launches
@@ -1913,13 +1930,13 @@ int main(int argc, char** argv) {
         std::printf("--tc-var needs the standalone build with -DINK4060_TC_VARIANT_BENCH\n");
         return 2;
     }
-    if (tc) return run_tc_suite();
+    if (tc) return run_tc_suite(full);
     int rc = 0;
     for (int r = 0; r < repeat && rc == 0; ++r) {
         if (repeat > 1) std::printf("== repeat %d of %d\n", r + 1, repeat);
         rc = big ? run_big() : run_suite(full, only_mode);
     }
     // the default run (CTest) also runs the tensor-core suite
-    if (rc == 0 && !big && !full && only_mode < 0) rc = run_tc_suite();
+    if (rc == 0 && !big && !full && only_mode < 0) rc = run_tc_suite(false);
     return rc;
 }

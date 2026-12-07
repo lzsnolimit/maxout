@@ -7222,15 +7222,19 @@ int attn_tc_decode_mode() {
     if (reference_kernels_forced()) return 0;
     const int ov = g_attn_tc_override.load(std::memory_order_relaxed);
     const int v = ov < 0 ? env : ov;
-    return (v & 1) ? (v & 7) : 0;
+    return (v > 0 && (v & 1)) ? (v & 7) : 0;
 }
 // The kernel needs more than 48 KiB of dynamic shared memory: one cudaFuncSetAttribute per kernel and process
 // (the engine has one device and one context).
 template <int MODE>
 static bool attn_tc_smem_ready() {
-    static const bool ok = cudaFuncSetAttribute(attn_k3v3_global_verify_tc_kernel<kTcvW, kTcvLead, MODE, 0>,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                tcv_smem_bytes(kTcvW, kTcvLead)) == cudaSuccess;
+    static const bool ok = [] {
+        const bool r = cudaFuncSetAttribute(attn_k3v3_global_verify_tc_kernel<kTcvW, kTcvLead, MODE, 0>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            tcv_smem_bytes(kTcvW, kTcvLead)) == cudaSuccess;
+        if (!r) std::fprintf(stderr, "ink4060: INK4060_ATTN_TC_DECODE: no shared memory for the tensor-core verify kernel, the fp32 kernels stay in use\n");
+        return r;
+    }();
     return ok;
 }
 // Launches the kernel for num_streams streams (grid z). mode = attn_tc_decode_mode() != 0. False: no launch.

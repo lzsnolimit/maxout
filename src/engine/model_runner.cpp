@@ -2167,8 +2167,10 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                                          cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
                                                          host_kv_slab, vram_blocks, kv_is_k4v4, v_meta_s);
                     // Diagnostic --dump-attn (eager profile rounds only, never in a graph capture)
+                    cudaStreamCaptureStatus dump_cap = cudaStreamCaptureStatusActive;
                     if (!attn_dump_prefix_.empty() && mp && (kv_is_k4v4 & 2) && !host_kv_slab &&
-                        (vs.global_visit_idx == 0 || vs.global_visit_idx == cfg_.num_global_visits - 1)) {
+                        (vs.global_visit_idx == 0 || vs.global_visit_idx == cfg_.num_global_visits - 1) &&
+                        cudaStreamIsCapturing(stream, &dump_cap) == cudaSuccess && dump_cap == cudaStreamCaptureStatusNone) {
                         cudaStreamSynchronize(stream);
                         AttnDumpHeader dh;
                         dh.heads = H;

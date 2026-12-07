@@ -388,7 +388,7 @@ uint64_t attn_global_fast_launches();
 // Tensor-core global k3v3 verify attention for decode rounds (1..kAttnTcMaxRows rows per stream). Off by default:
 // its output bits differ from the reference kernels (BF16 tensor-core arithmetic, the class of the prefill
 // attention kernel). INK4060_ATTN_TC_DECODE=<v> selects it at start: bit 0 = on, bit 1 = Q as a BF16 pair,
-// bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation; an even value is off). The master switch
+// bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation; an even or negative value is off). The master switch
 // INK4060_REFERENCE_KERNELS=1 and INK4060_ATTN_FAST=0 force it off. set_attn_tc_decode_override: -1 = environment,
 // else the value as above. attn_tc_decode_mode() returns the selection in effect (0 = off).
 // launch_attn_k8v4_global_verify_split uses it for rows <= kAttnTcMaxRows when the selection is not 0.
