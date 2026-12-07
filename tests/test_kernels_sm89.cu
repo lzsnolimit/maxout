@@ -2105,6 +2105,196 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
     return 0;
 }
 
+// Relative bias made in the prefill attention kernels (launch_attn_k8v4_prefill with rel_src: rel_r_prefill_kernel
+// + the RB = 1 instantiations of the staged local kernel and of the interleaved global kernel) against the
+// materialised table (launch_rel_table_prefill, then the same attention launch with the table), bit for bit, and
+// for a part of the cases against the reference kernels. Covers local and global, G = 3 / 2 / 1, partial CTAs and
+// warps, rows that start in the previous CTA, positions around the tile, window and rel_extent boundaries and
+// above the log-scaling floor (global tau != 1), rel_extent shorter than the window, three clip ranges, and the
+// fallbacks to the table: 8 rows, odd kv_heads, window < 64, rel_extent not a multiple of 8, d_rel != 16,
+// rel_proj or the scratch buffer not on a 16 B boundary, the switch mask (override and INK4060_REL_INLINE=0), the master
+// switch, the prefill reference selection, the staged local kernel off and the interleaved global kernel off.
+static int test_prefill_rel_inline_bit_identity(cudaStream_t stream) {
+#ifdef _WIN32
+    _putenv_s("INK4060_REL_INLINE", "0");
+#else
+    setenv("INK4060_REL_INLINE", "0", 1);
+#endif
+    CHECK(!prefill_rel_inline_on(false) && !prefill_rel_inline_on(true));   // the environment value (first read here): off
+    set_prefill_rel_inline_override(1);                                     // bit 0 = local visits, bit 1 = global visits
+    CHECK(prefill_rel_inline_on(false) && !prefill_rel_inline_on(true));
+    set_prefill_rel_inline_override(2);
+    CHECK(!prefill_rel_inline_on(false) && prefill_rel_inline_on(true));
+    set_prefill_rel_inline_override(3);
+    CHECK(prefill_rel_inline_on(false) && prefill_rel_inline_on(true));
+    set_reference_kernels_override(1);
+    CHECK(!prefill_rel_inline_on(false) && !prefill_rel_inline_on(true));   // the master switch wins over the override
+    set_reference_kernels_override(-1);
+    Rng rng;
+    const int CODE = 3;
+    const int shapes[][2] = {{24, 8}, {16, 8}, {8, 8}, {12, 4}, {9, 3}};
+    const int rows_l[] = {8, 9, 43, 128, 171, 512, 1024};
+    const int pos_l[] = {0, 1, 63, 64, 500, 1023, 1024, 1500, 9000};
+    int n = 0, cases = 0, inline_cases = 0, ref_cases = 0;
+    for (int is_global = 0; is_global < 2; ++is_global) {
+        for (const auto& hk : shapes) {
+            for (int rows : rows_l) {
+                for (int pos0 : pos_l) {
+                    if (hk[0] != 24 && (n++ % 3) != 0) continue;  // every case for the production shape, a sample for the others
+                    const int idx = cases++;
+                    const int H = hk[0], KVH = hk[1];
+                    const int WIN = (idx % 11) == 7 ? 48 : ((idx % 4) == 2 ? 128 : 1024);
+                    const int REXT = (idx % 13) == 4 ? 100 : ((idx % 6) == 3 ? 256 : 1024);
+                    const int DREL = (idx % 10) == 9 ? 12 : 16;
+                    const int NV = 1 + (idx % 3), visit = idx % NV;
+                    const float rel_clip = (idx % 3) == 0 ? 8.0f : ((idx % 3) == 1 ? 1.0f : 0.3f);
+                    const size_t proj_off = ((idx % 17) == 5) ? 1 : 0;       // 2 B: rel_proj not on a 16 B boundary
+                    const size_t scratch_off = ((idx % 19) == 6) ? 4 : 0;    // 8 B: scratch not on a 16 B boundary
+                    // 1 override off, 2 master, 3 prefill reference, 4 kernel off, 5 only the bit of the other visit kind
+                    const int sw = (idx % 7) == 2 ? 1 + (idx / 7) % 5 : 0;
+                    if (sw == 0) set_prefill_rel_inline_override((idx % 5) == 1 ? (is_global ? 2 : 1) : 3);   // own bit alone, or both
+                    const bool host_split = is_global && (idx % 4) == 1;
+                    const size_t tok = static_cast<size_t>(KVH) * (is_global ? 104 : 144);
+                    // KV bytes: the slab (global, shuffled block table, two tiers) or the ring + the chunk (local)
+                    const size_t blocks = (static_cast<size_t>(pos0) + rows + 15) / 16;
+                    const size_t kv_tokens = is_global ? blocks * NV * 16 : static_cast<size_t>(NV) * WIN;
+                    std::vector<uint8_t> kv(kv_tokens * tok), chunk(static_cast<size_t>(rows) * tok + 16);
+                    for (auto& b : kv) b = static_cast<uint8_t>(rng.next_u32() >> 9);
+                    for (auto& b : chunk) b = static_cast<uint8_t>(rng.next_u32() >> 9);
+                    auto fix_scales = [&](std::vector<uint8_t>& v, size_t tokens) {
+                        for (size_t t = 0; t < tokens; ++t) {
+                            if (is_global) {
+                                uint8_t* sc = &v[t * tok + static_cast<size_t>(KVH) * 96];
+                                for (int i = 0; i < KVH * 8; ++i) sc[i] = static_cast<uint8_t>(((3 + (sc[i] >> 6)) << 3) | (sc[i] & 7));
+                            } else {
+                                for (size_t off : {static_cast<size_t>(KVH) * 64, static_cast<size_t>(KVH) * 136}) {
+                                    uint8_t* sc = &v[t * tok + off];
+                                    for (int i = 1; i < KVH * 8; i += 2) sc[i] &= 0x3f;   // finite fp16 scales, up to about 2
+                                }
+                            }
+                        }
+                    };
+                    fix_scales(kv, kv_tokens);
+                    if (!is_global) fix_scales(chunk, static_cast<size_t>(rows));
+                    std::vector<int32_t> bt(blocks + 1);
+                    for (size_t i = 0; i < blocks; ++i) bt[i] = static_cast<int32_t>(i);
+                    for (size_t i = blocks; i > 1; --i) std::swap(bt[i - 1], bt[rng.next_u32() % i]);
+                    const size_t blk_bytes = static_cast<size_t>(NV) * 16 * tok;
+                    const size_t vram_blocks = host_split ? blocks / 2 : blocks;
+                    const size_t vram_bytes = is_global ? vram_blocks * blk_bytes : kv.size();
+                    std::vector<uint8_t> kv_vram(vram_bytes + 16), kv_host(kv.size() - vram_bytes + 16);
+                    std::memcpy(kv_vram.data(), kv.data(), vram_bytes);
+                    std::memcpy(kv_host.data(), kv.data() + vram_bytes, kv.size() - vram_bytes);
+                    auto rand_bf = [&](size_t count, float lo, float hi) {
+                        std::vector<__nv_bfloat16> v(count);
+                        for (auto& x : v) x = h_f32_to_bf16(rng.next_f32(lo, hi));
+                        return v;
+                    };
+                    const size_t Qw = static_cast<size_t>(H) * 128, on = static_cast<size_t>(rows) * Qw;
+                    const size_t tab_n = static_cast<size_t>(rows) * H * REXT;
+                    auto q = rand_bf(on, -1.5f, 1.5f);
+                    auto qs = rand_bf(Qw, -0.6f, 0.6f);
+                    auto rr = rand_bf(static_cast<size_t>(rows) * H * DREL, -1.0f, 1.0f);
+                    auto rs = rand_bf(static_cast<size_t>(H) * DREL, -0.6f, 0.6f);
+                    auto rp = rand_bf(proj_off + static_cast<size_t>(DREL) * REXT, -1.0f, 1.0f);
+                    auto sink = rand_bf(static_cast<size_t>(rows) * H, -2.0f, 2.0f);
+                    auto gate = rand_bf(on, -2.0f, 2.0f);
+                    __nv_bfloat16 *d_q, *d_qs, *d_rr, *d_rs, *d_rp, *d_sink, *d_gate, *d_tab, *d_scr, *d_ref, *d_new, *d_ref2;
+                    uint8_t *d_kv, *d_chunk, *d_host = nullptr;
+                    int32_t* d_bt;
+                    if (upload(&d_q, q) || upload(&d_qs, qs) || upload(&d_rr, rr) || upload(&d_rs, rs) || upload(&d_rp, rp) ||
+                        upload(&d_sink, sink) || upload(&d_gate, gate) || upload(&d_kv, kv_vram) || upload(&d_chunk, chunk) ||
+                        upload(&d_bt, bt)) return 1;
+                    if (host_split && upload(&d_host, kv_host)) return 1;
+                    CUDA_CHECK(cudaMalloc(&d_tab, (tab_n + 16) * sizeof(__nv_bfloat16)));
+                    CUDA_CHECK(cudaMalloc(&d_scr, (tab_n + 16) * sizeof(__nv_bfloat16)));
+                    CUDA_CHECK(cudaMemset(d_scr, 0x7f, (tab_n + 16) * sizeof(__nv_bfloat16)));   // stale bytes must not matter
+                    CUDA_CHECK(cudaMalloc(&d_ref, on * sizeof(__nv_bfloat16)));
+                    CUDA_CHECK(cudaMalloc(&d_new, on * sizeof(__nv_bfloat16)));
+                    CUDA_CHECK(cudaMalloc(&d_ref2, on * sizeof(__nv_bfloat16)));
+                    CUDA_CHECK(cudaMemset(d_ref, 0x5a, on * sizeof(__nv_bfloat16)));
+                    CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+                    CUDA_CHECK(cudaMemset(d_ref2, 0x3c, on * sizeof(__nv_bfloat16)));
+                    const __nv_bfloat16* proj = d_rp + proj_off;
+                    auto attn = [&](const __nv_bfloat16* tab, __nv_bfloat16* out, const RelInlineSrc* src) {
+                        if (is_global) {
+                            launch_attn_k8v4_prefill(d_q, d_qs, tab, d_sink, d_gate, d_kv, d_bt, nullptr, out, pos0, rows, 1, visit, NV,
+                                                     WIN, H, KVH, REXT, 22.627417f, 8192.0f, 0.1f, stream, d_host,
+                                                     static_cast<int32_t>(vram_blocks), CODE, nullptr, src);
+                        } else {
+                            launch_attn_k8v4_prefill(d_q, d_qs, tab, d_sink, d_gate, d_kv, nullptr, d_chunk, out, pos0, rows, 0, visit, 8,
+                                                     WIN, H, KVH, REXT, 22.627417f, 8192.0f, 0.1f, stream, nullptr, 0, CODE, nullptr, src);
+                        }
+                    };
+                    auto table_path = [&](__nv_bfloat16* out) {
+                        launch_rel_table_prefill(d_rr, d_rs, proj, pos0, d_tab, rows, H, DREL, REXT, is_global, rel_clip, 8192.0f,
+                                                 0.1f, stream, nullptr);
+                        attn(d_tab, out, nullptr);
+                    };
+                    // the table path with the default kernels, and for a part of the cases with the reference kernels
+                    const uint64_t c0 = prefill_rel_inline_launches();
+                    table_path(d_ref);
+                    const bool with_ref = (idx % 4) == 0;
+                    if (with_ref) {
+                        set_reference_kernels_override(1);
+                        table_path(d_ref2);
+                        set_reference_kernels_override(-1);
+                        ++ref_cases;
+                    }
+                    CHECK(prefill_rel_inline_launches() == c0);
+                    // the new path
+                    if (sw == 1) set_prefill_rel_inline_override((idx / 35) % 2 ? 0 : -1);   // off by override, or by the environment value
+                    if (sw == 5) set_prefill_rel_inline_override(is_global ? 1 : 2);
+                    if (sw == 2) set_reference_kernels_override(1);
+                    const bool prev_ref = (sw == 3) ? set_prefill_reference_kernels(true) : false;
+                    const bool prev_il = (sw == 4 && is_global) ? set_prefill_attn_interleaved(false) : true;
+                    if (sw == 4 && !is_global) set_local_prefill_staged_override(0);
+                    const RelInlineSrc src{d_rr, d_rs, proj, d_scr + scratch_off, DREL, rel_clip};
+                    const uint64_t k0 = is_global ? prefill_il_attn_launches() : prefill_staged_local_launches();
+                    attn(nullptr, d_new, &src);
+                    const uint64_t c1 = prefill_rel_inline_launches();
+                    const uint64_t k1 = is_global ? prefill_il_attn_launches() : prefill_staged_local_launches();
+                    if (sw == 1 || sw == 5) set_prefill_rel_inline_override(3);
+                    if (sw == 2) set_reference_kernels_override(-1);
+                    if (sw == 3) set_prefill_reference_kernels(prev_ref);
+                    if (sw == 4 && is_global) set_prefill_attn_interleaved(prev_il);
+                    if (sw == 4 && !is_global) set_local_prefill_staged_override(-1);
+                    const bool want_inline =
+                        sw == 0 && rows > 8 && KVH % 2 == 0 && DREL == 16 && REXT % 8 == 0 && proj_off == 0 && scratch_off == 0 &&
+                        static_cast<size_t>(KVH) * 256 <= static_cast<size_t>(H) * REXT * 2 && (is_global || WIN >= 64);
+                    if ((c1 - c0) != (want_inline ? 1u : 0u) || (want_inline && k1 - k0 != 1u)) {
+                        std::fprintf(stderr, "rel inline routing error: global=%d H=%d KVH=%d rows=%d pos0=%d WIN=%d REXT=%d DREL=%d "
+                                             "proj_off=%zu scratch_off=%zu sw=%d: inline launches %llu, expected %d\n",
+                                     is_global, H, KVH, rows, pos0, WIN, REXT, DREL, proj_off, scratch_off, sw,
+                                     static_cast<unsigned long long>(c1 - c0), want_inline ? 1 : 0);
+                        return 1;
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::vector<__nv_bfloat16> a(on), b(on), c(on);
+                    if (download(a, d_ref) || download(b, d_new)) return 1;
+                    if (with_ref && download(c, d_ref2)) return 1;
+                    if (!bits_equal(a, b, on) || (with_ref && !bits_equal(c, b, on))) {
+                        std::fprintf(stderr, "rel inline mismatch: global=%d H=%d KVH=%d rows=%d pos0=%d WIN=%d REXT=%d DREL=%d NV=%d "
+                                             "visit=%d clip=%.1f sw=%d inline=%d\n",
+                                     is_global, H, KVH, rows, pos0, WIN, REXT, DREL, NV, visit, rel_clip, sw, want_inline ? 1 : 0);
+                        return 1;
+                    }
+                    inline_cases += want_inline ? 1 : 0;
+                    cudaFree(d_q); cudaFree(d_qs); cudaFree(d_rr); cudaFree(d_rs); cudaFree(d_rp); cudaFree(d_sink); cudaFree(d_gate);
+                    cudaFree(d_tab); cudaFree(d_scr); cudaFree(d_ref); cudaFree(d_new); cudaFree(d_ref2);
+                    cudaFree(d_kv); cudaFree(d_chunk); cudaFree(d_bt);
+                    if (d_host) cudaFree(d_host);
+                }
+            }
+        }
+    }
+    set_prefill_rel_inline_override(-1);
+    CHECK(inline_cases > 80 && cases - inline_cases > 60 && ref_cases > 40);
+    std::printf("[PASS] relative bias in the prefill attention kernels bit-identical to the rel table path (%d in-kernel cases, %d table cases, %d also against the reference kernels)\n",
+                inline_cases, cases - inline_cases, ref_cases);
+    return 0;
+}
+
 // MoE prefill (sm_89 NVFP4 and NF3): the table-decode kernels against the reference decode
 // (set_prefill_reference_kernels(true)), bit for bit, for W13 + SwiGLU and W2. N is not a multiple of 64 and K is
 // not a multiple of 128, so partial CTAs and the short last k-stage are covered; the row counts give items with
@@ -2598,6 +2788,7 @@ int main() {
     if (test_multi_stream_fusion_bit_identity(stream) != 0) return 1;
     if (test_global_k3v3_staged_prefill_bit_identity(stream) != 0) return 1;
     if (test_local_staged_prefill_bit_identity(stream) != 0) return 1;
+    if (test_prefill_rel_inline_bit_identity(stream) != 0) return 1;
     if (test_moe_prefill_lut_bit_identity(stream) != 0) return 1;
     if (test_dense_pf_wide_bit_identity(stream) != 0) return 1;
 

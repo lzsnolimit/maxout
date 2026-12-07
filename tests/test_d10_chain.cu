@@ -176,14 +176,16 @@ void test_rel_table() {
             }
         }
     }
-    for (int rows : {1, 7, 40}) {
-        for (int pos0 : {0, 1000, 36000}) {
+    for (int rows : {1, 7, 16, 17, 40}) {
+        for (int pos0 : {0, 1000, REXT - 2, REXT - 1, 36000}) {
             for (int glob = 0; glob < 2; ++glob) {
+                const DecodeStepMeta* m = pos0 == 1000 ? meta : nullptr;
                 const Fn f = [&] {
-                    launch_rel_table_prefill(rr, rs, rp, pos0, rt, rows, H, DREL, REXT, glob, 8.0f, 8192.0f, 0.1f, g_stream,
-                                             pos0 == 1000 ? meta : nullptr);
+                    launch_rel_table_prefill(rr, rs, rp, pos0, rt, rows, H, DREL, REXT, glob, 8.0f, 8192.0f, 0.1f, g_stream, m);
                 };
-                compare("rel table prefill", f, f, {{rt, static_cast<size_t>(rows) * H * REXT * 2}}, kD10Rel);
+                // a chunk (more than 16 rows, no meta) that starts before position rel_extent - 1 keeps the reference kernel
+                const bool fast = !(m == nullptr && rows > 16 && pos0 + 1 < REXT);
+                compare("rel table prefill", f, f, {{rt, static_cast<size_t>(rows) * H * REXT * 2}}, kD10Rel, fast);
             }
         }
     }

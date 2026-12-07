@@ -23,6 +23,7 @@ that stays 0 while its path is selected shows a fallback (shape, alignment or de
 | Interleaved global prefill attention | prefill | `INK4060_PREFILL_ATTN_IL` (on) | `0`: cp.async-staged kernel | `prefill_il_attn` (also counted in `prefill_staged_attn`) | yes |
 | Staged local (SWA) prefill attention | prefill | `INK4060_LOCAL_PF_STAGED` (on) | `0`: previous tensor-core kernel | `prefill_staged_local` | yes |
 | Wide MoE prefill kernel: bit 0 NF3, bit 1 NVFP4, bit 2 two-pair fragment decode | prefill | `INK4060_MOE_PF_WIDE=<mask>` (7) | `0`: 128-thread table-decode kernels; `3`: wide kernel with the one-pair decode | `prefill_wide_moe`, `prefill_dec4_moe` (bit 2) | yes |
+| Relative bias made in the prefill attention kernels (no rel table launch): bit 0 local visits (staged local kernel), bit 1 global visits (interleaved global kernel) | prefill | `INK4060_REL_INLINE=<mask>` (1: local only) | `0`: rel table launch (`INK4060_D10` bit 0 selects its kernel) | `prefill_rel_inline` | yes |
 | Transposed remainder tile in MoE prefill: bit 0 NF3, bit 1 NVFP4 | prefill | `INK4060_MOE_PF_TR=<mask>` (0) | `0`: no transposed tile (default) | `prefill_tr_moe` | yes |
 | Wide-tile dense Q6 GEMM (single and grouped launch), rows > 16 | prefill, drafter, decode rounds with 17..32 rows | `INK4060_DENSE_PF` (on) | `0`: 64x64-tile kernel | `dense_pf_wide` | yes |
 | Dense m16 tiles / shared-memory staging, rows 2..16 | decode | `INK4060_DENSE_M16`, `INK4060_DENSE_SMEM` (on) | `0`: 64x64-tile kernel / direct loads | none | no (older paths, not changed) |
