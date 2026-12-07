@@ -5022,7 +5022,7 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
 }
 
 // =============================================================================
-// 10c. Tensor-core global k3v3 verify attention for decode rounds (1..5 rows per stream). NOT bit-identical.
+// 10c. Tensor-core global k3v3 verify attention for decode rounds (1..8 rows per stream). NOT bit-identical.
 // =============================================================================
 // Off by default (INK4060_ATTN_TC_DECODE, see attn_tc_decode_mode). The output bits differ from the reference
 // kernels: Q K^T and P V run on BF16 tensor cores with fp32 accumulation (the arithmetic class of the prefill
@@ -5051,12 +5051,25 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
 // row index in the launch, on the number of rows or on the other streams of a fused launch. Reasons: fixed chain
 // assignment; masked keys have P = 0 exactly and leave max, sum and accumulators unchanged; the score formula is
 // the same for plain and masked tiles; each mma output element depends only on its own row and column.
+// MT = mma row tiles of 16 q vectors (3 q heads per KV head: 5 rows fill 15 of the 16 rows of a tile). MT = 1 is
+// the kernel for 1..5 rows. MT = 2 is the kernel for 6..8 rows: the second tile holds the q vectors 16..23. Fetch,
+// K / V decode and the chain assignment are common to the two tiles, so the keys are read once. Each tile has its
+// own scores, softmax state and accumulators, and each of its rows runs the float operations of a row of the MT = 1
+// kernel in the same order. So a row has the same bits in both kernels (the invariants above include the kernel
+// choice; the test compares each row of a 6..8-row launch with its 1-row launch). With MT = 2 the 128 accumulators
+// of a thread take the registers, so all Q fragments are read from shared memory, once per 2 mma k steps for both
+// key halves of the tile.
+// The equality of the two kernels needs the same compiler decision in both instances at three places that are not
+// written with explicit rounding intrinsics (a multiply that an add follows: tau, l *= alpha with l += P, and
+// acc *= ws with the chain merge add). They stay as they are, so that the machine code of the MT = 1 kernel does
+// not change; the bit comparison of the test is the guard and must run after each compiler change.
 // ABL (micro-benchmark only, 0 in production): 1 = no fetch, 2 = no K/V decode, 4 = no Q K^T mma, 8 = no softmax,
 // 16 = no P V mma. The output is not valid with ABL != 0.
 constexpr int kTcvRawTok = 112;   // staged key: K lo2 32, K hi1 16, V lo2 32, V hi1 16, K sc 4, V sc 4, pad 8
-constexpr int kTcvFixedBytes = 2 * 16 * 128 * 2 + 16 * 128 * 4 + 256 * 4 + 128 * 8;   // Q high / low, merge sum, selector table, scale table
-constexpr int tcv_smem_bytes(int w, int lead) {
-    return kTcvFixedBytes + w * 16 * 8 + w * (lead + 1) * 16 * kTcvRawTok;
+// Q high / low and merge sum of mt row tiles, selector table, scale table
+__host__ __device__ constexpr int tcv_fixed_bytes(int mt) { return mt * (2 * 16 * 128 * 2 + 16 * 128 * 4) + 256 * 4 + 128 * 8; }
+constexpr int tcv_smem_bytes(int w, int lead, int mt = 1) {
+    return tcv_fixed_bytes(mt) + w * mt * 16 * 8 + w * (lead + 1) * 16 * kTcvRawTok;
 }
 
 // Selector bits of the high code bits of two lanes (hi byte h): bit j of each nibble goes to bit 2 of the selector
@@ -5102,7 +5115,7 @@ __device__ __forceinline__ void tcv_wait_group() {
     else asm volatile("cp.async.wait_group 4;\n" ::: "memory");
 }
 
-template <int W, int LEAD, int MODE, int ABL>
+template <int W, int LEAD, int MODE, int ABL, int MT = 1>
 __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
     const AttnTcVerifyArgs a,
     const __nv_bfloat16* __restrict__ q_scale,
@@ -5114,14 +5127,19 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
     constexpr int R = LEAD + 1;                     // ring slots (raw tiles)
     constexpr bool Q2 = (MODE & 1) != 0;
     constexpr bool P2 = (MODE & 2) != 0;
+    constexpr int MR = 16 * MT;                     // q vectors (mma rows) of the CTA
+    constexpr int NI = 2 * MT;                      // q vectors of a thread: g + 8 i, i = 0..NI - 1 (row tile i >> 1)
     static_assert(W >= 4 && W <= 16, "128..512 threads");
+    static_assert(MT == 1 || MT == 2, "1 or 2 mma row tiles");
+    static_assert(MT == 1 || ABL == 0, "the phase switches are for the 1-tile kernel");
     extern __shared__ __align__(16) uint8_t tcv_sm[];
-    uint16_t* const sm_q = reinterpret_cast<uint16_t*>(tcv_sm);                    // [high, low][16][128] BF16
-    float* const sm_sum = reinterpret_cast<float*>(tcv_sm + 8192);                 // [16][128]
-    uint32_t* const sm_hs = reinterpret_cast<uint32_t*>(tcv_sm + 16384);           // [256]
-    uint2* const sm_sc = reinterpret_cast<uint2*>(tcv_sm + 17408);                 // [128]
-    float2* const sm_ml = reinterpret_cast<float2*>(tcv_sm + kTcvFixedBytes);      // [W][16]
-    uint8_t* const sm_raw = tcv_sm + kTcvFixedBytes + W * 128;                     // [W][R][16][kTcvRawTok]
+    uint16_t* const sm_q = reinterpret_cast<uint16_t*>(tcv_sm);                           // [high, low][MR][128] BF16
+    float* const sm_sum = reinterpret_cast<float*>(tcv_sm + MR * 512);                    // [MR][128]
+    uint32_t* const sm_hs = reinterpret_cast<uint32_t*>(tcv_sm + MR * 1024);              // [256]
+    uint2* const sm_sc = reinterpret_cast<uint2*>(tcv_sm + MR * 1024 + 1024);             // [128]
+    constexpr int kFixed = tcv_fixed_bytes(MT);
+    float2* const sm_ml = reinterpret_cast<float2*>(tcv_sm + kFixed);                     // [W][MR]
+    uint8_t* const sm_raw = tcv_sm + kFixed + W * MR * 8;                                 // [W][R][16][kTcvRawTok]
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -5154,7 +5172,7 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
     }
     // Q vectors mr = row * G + q head of this KV head: scale, L2 clip, tau (the steps of the reference), rotation,
     // then BF16 high part and BF16 low part (the rounding error of the high part). Lanes = dims here.
-    for (int mr = warp; mr < 16; mr += W) {
+    for (int mr = warp; mr < MR; mr += W) {
         uint2 q_hi = make_uint2(0u, 0u), q_lo = make_uint2(0u, 0u);
         if (mr < NQ) {
             const int lr = mr / G;
@@ -5187,40 +5205,50 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
             q_lo = make_uint2(pack_bf16_pair(ql[0], ql[1]), pack_bf16_pair(ql[2], ql[3]));
         }
         *reinterpret_cast<uint2*>(sm_q + mr * 128 + lane * 4) = q_hi;
-        *reinterpret_cast<uint2*>(sm_q + (16 + mr) * 128 + lane * 4) = q_lo;
+        *reinterpret_cast<uint2*>(sm_q + (MR + mr) * 128 + lane * 4) = q_lo;
     }
     __syncthreads();
 
-    // m16n8k16 fragments of this thread: rows g and g + 8, lane quad index t.
-    int pos[2];
-    bool ok[2];
-    size_t prow[2];
-    uint32_t qa[8][4];
+    // m16n8k16 fragments of this thread: rows g and g + 8 of each row tile, lane quad index t.
+    int pos[NI];
+    bool ok[NI];
+    size_t prow[NI];
+    uint32_t qa[8][4];   // MT == 1: the Q high fragments stay in registers
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < NI; ++i) {
         const int mr = g + 8 * i;
         ok[i] = mr < NQ;
         const int lr = ok[i] ? mr / G : 0;
         pos[i] = ok[i] ? eff_pos0 + lr : -1;
         prow[i] = static_cast<size_t>(lr) * heads + kvh * G + (ok[i] ? mr - lr * G : 0);
+        if constexpr (MT == 1) {
 #pragma unroll
-        for (int kk = 0; kk < 8; ++kk) {
-            const uint2 v = *reinterpret_cast<const uint2*>(sm_q + mr * 128 + 32 * t + 4 * kk);
-            qa[kk][i] = v.x;
-            qa[kk][i + 2] = v.y;
+            for (int kk = 0; kk < 8; ++kk) {
+                const uint2 v = *reinterpret_cast<const uint2*>(sm_q + mr * 128 + 32 * t + 4 * kk);
+                qa[kk][i] = v.x;
+                qa[kk][i + 2] = v.y;
+            }
         }
     }
-    // Q low parts (Q2): the fragments of one lane side by side, so that a warp load of 16 B per lane has no bank
-    // conflict beyond its 4 passes. sm_qlo[2 q + i][lane] = dims 32 t + 8 q .. + 7 of row g + 8 i (steps 2 q, 2 q + 1).
-    // It uses the merge sum buffer, which is free until the epilogue. All warps hold the same fragments: warp 0 writes.
-    uint4* const sm_qlo = reinterpret_cast<uint4*>(sm_sum);
-    if constexpr (Q2) {
+    // Q fragments in shared memory (the low parts with Q2; with MT == 2 the high parts too): the fragments of one
+    // lane side by side, so that a warp load of 16 B per lane has no bank conflict beyond its 4 passes.
+    // sm_qf[((part * MT + mt) * 8 + 2 q + i) * 32 + lane] = dims 32 t + 8 q .. + 7 of row g + 8 i of row tile mt
+    // (steps 2 q, 2 q + 1); part 0 = low parts, part 1 = high parts. It uses the merge sum buffer, which is free
+    // until the epilogue. All warps hold the same fragments: warp 0 writes.
+    uint4* const sm_qf = reinterpret_cast<uint4*>(sm_sum);
+    if constexpr (Q2 || MT == 2) {
         if (warp == 0) {
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    sm_qlo[(2 * q + i) * 32 + lane] = *reinterpret_cast<const uint4*>(sm_q + (16 + g + 8 * i) * 128 + 32 * t + 8 * q);
+                for (int i = 0; i < NI; ++i) {
+                    const int fi = ((i >> 1) * 8 + 2 * q + (i & 1)) * 32 + lane;
+                    if constexpr (Q2) {
+                        sm_qf[fi] = *reinterpret_cast<const uint4*>(sm_q + (MR + g + 8 * i) * 128 + 32 * t + 8 * q);
+                    }
+                    if constexpr (MT == 2) {
+                        sm_qf[MT * 8 * 32 + fi] = *reinterpret_cast<const uint4*>(sm_q + (g + 8 * i) * 128 + 32 * t + 8 * q);
+                    }
                 }
             }
         }
@@ -5259,11 +5287,18 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
 
-    float acc[16][4];
+    float acc[MT][16][4];
+    float m[NI], l[NI];
 #pragma unroll
-    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-    float m[2] = {-INFINITY, -INFINITY};
-    float l[2] = {0.0f, 0.0f};
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int n = 0; n < 16; ++n) acc[mt][n][0] = acc[mt][n][1] = acc[mt][n][2] = acc[mt][n][3] = 0.0f;
+    }
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        m[i] = -INFINITY;
+        l[i] = 0.0f;
+    }
     uint32_t sink_bits = 0u;   // ABL only: keeps the decode alive when its mma is switched off
     const float attn_scale = rsqrtf(128.0f);
 
@@ -5276,75 +5311,132 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
         const int kt = (chain + n * NC) * 16;
         const uint8_t* const raw = raw_w + rs * (16 * kTcvRawTok);
 
-        // 1. Q K^T: 16 rows x 16 keys, K decoded in registers between the HMMA
-        float sc[2][4];
+        // 1. Q K^T: 16 rows x 16 keys per row tile, K decoded in registers between the HMMA
+        float sc[MT][2][4];
+        if constexpr (MT == 1) {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
-            const uint8_t* rk = raw + (8 * j + g) * kTcvRawTok;
-            const uint2 klo = *reinterpret_cast<const uint2*>(rk + 8 * t);
-            const uint32_t khi = *reinterpret_cast<const uint32_t*>(rk + 32 + 4 * t);
-            const TcvTab kt_tab = tcv_tab(sm_sc[rk[96 + t] & 0x7fu]);
+            for (int j = 0; j < 2; ++j) {
+                sc[0][j][0] = sc[0][j][1] = sc[0][j][2] = sc[0][j][3] = 0.0f;
+                const uint8_t* rk = raw + (8 * j + g) * kTcvRawTok;
+                const uint2 klo = *reinterpret_cast<const uint2*>(rk + 8 * t);
+                const uint32_t khi = *reinterpret_cast<const uint32_t*>(rk + 32 + 4 * t);
+                const TcvTab kt_tab = tcv_tab(sm_sc[rk[96 + t] & 0x7fu]);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    uint32_t b[4];
+                    if constexpr ((ABL & 2) == 0) {
+                        const uint32_t e = __byte_perm((q & 2) ? klo.y : klo.x, 0u, (q & 1) ? 0x4342 : 0x4140);
+                        tcv_piece(b, e, sm_hs[(khi >> (8 * q)) & 0xffu], kt_tab);
+                    } else {
+                        b[0] = klo.x; b[1] = klo.y; b[2] = khi; b[3] = kt_tab.lp;
+                    }
+                    if constexpr ((ABL & 4) == 0) {
+                        mma_bf16_m16n8k16(sc[0][j], qa[2 * q][0], qa[2 * q][1], qa[2 * q][2], qa[2 * q][3], b[0], b[1]);
+                        mma_bf16_m16n8k16(sc[0][j], qa[2 * q + 1][0], qa[2 * q + 1][1], qa[2 * q + 1][2], qa[2 * q + 1][3], b[2], b[3]);
+                        if constexpr (Q2) {
+                            const uint4 v0 = sm_qf[(2 * q) * 32 + lane];       // row g: steps 2 q (x, y) and 2 q + 1 (z, w)
+                            const uint4 v1 = sm_qf[(2 * q + 1) * 32 + lane];   // row g + 8
+                            mma_bf16_m16n8k16(sc[0][j], v0.x, v1.x, v0.y, v1.y, b[0], b[1]);
+                            mma_bf16_m16n8k16(sc[0][j], v0.z, v1.z, v0.w, v1.w, b[2], b[3]);
+                        }
+                    } else {
+                        sink_bits ^= b[0] ^ b[1] ^ b[2] ^ b[3];
+                    }
+                }
+            }
+        } else {
+            // Two row tiles: one read of the Q fragments of 2 k steps serves both key halves j. Each accumulator
+            // sc[mt][j] takes its mma in the order of the 1-tile kernel: q ascending; high step 2 q, high step
+            // 2 q + 1, then (Q2) low step 2 q, low step 2 q + 1.
+            uint2 klo[2];
+            uint32_t khi[2];
+            TcvTab kt_tab[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint8_t* rk = raw + (8 * j + g) * kTcvRawTok;
+                klo[j] = *reinterpret_cast<const uint2*>(rk + 8 * t);
+                khi[j] = *reinterpret_cast<const uint32_t*>(rk + 32 + 4 * t);
+                kt_tab[j] = tcv_tab(sm_sc[rk[96 + t] & 0x7fu]);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) sc[mt][j][0] = sc[mt][j][1] = sc[mt][j][2] = sc[mt][j][3] = 0.0f;
+            }
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                uint32_t b[4];
-                if constexpr ((ABL & 2) == 0) {
-                    const uint32_t e = __byte_perm((q & 2) ? klo.y : klo.x, 0u, (q & 1) ? 0x4342 : 0x4140);
-                    tcv_piece(b, e, sm_hs[(khi >> (8 * q)) & 0xffu], kt_tab);
-                } else {
-                    b[0] = klo.x; b[1] = klo.y; b[2] = khi; b[3] = kt_tab.lp;
+                uint32_t b[2][4];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t e = __byte_perm((q & 2) ? klo[j].y : klo[j].x, 0u, (q & 1) ? 0x4342 : 0x4140);
+                    tcv_piece(b[j], e, sm_hs[(khi[j] >> (8 * q)) & 0xffu], kt_tab[j]);
                 }
-                if constexpr ((ABL & 4) == 0) {
-                    mma_bf16_m16n8k16(sc[j], qa[2 * q][0], qa[2 * q][1], qa[2 * q][2], qa[2 * q][3], b[0], b[1]);
-                    mma_bf16_m16n8k16(sc[j], qa[2 * q + 1][0], qa[2 * q + 1][1], qa[2 * q + 1][2], qa[2 * q + 1][3], b[2], b[3]);
-                    if constexpr (Q2) {
-                        const uint4 v0 = sm_qlo[(2 * q) * 32 + lane];       // row g: steps 2 q (x, y) and 2 q + 1 (z, w)
-                        const uint4 v1 = sm_qlo[(2 * q + 1) * 32 + lane];   // row g + 8
-                        mma_bf16_m16n8k16(sc[j], v0.x, v1.x, v0.y, v1.y, b[0], b[1]);
-                        mma_bf16_m16n8k16(sc[j], v0.z, v1.z, v0.w, v1.w, b[2], b[3]);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const uint4 h0 = sm_qf[((MT + mt) * 8 + 2 * q) * 32 + lane];       // row g of the tile
+                    const uint4 h1 = sm_qf[((MT + mt) * 8 + 2 * q + 1) * 32 + lane];   // row g + 8 of the tile
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        mma_bf16_m16n8k16(sc[mt][j], h0.x, h1.x, h0.y, h1.y, b[j][0], b[j][1]);
+                        mma_bf16_m16n8k16(sc[mt][j], h0.z, h1.z, h0.w, h1.w, b[j][2], b[j][3]);
                     }
-                } else {
-                    sink_bits ^= b[0] ^ b[1] ^ b[2] ^ b[3];
+                    if constexpr (Q2) {
+                        const uint4 v0 = sm_qf[(mt * 8 + 2 * q) * 32 + lane];
+                        const uint4 v1 = sm_qf[(mt * 8 + 2 * q + 1) * 32 + lane];
+#pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            mma_bf16_m16n8k16(sc[mt][j], v0.x, v1.x, v0.y, v1.y, b[j][0], b[j][1]);
+                            mma_bf16_m16n8k16(sc[mt][j], v0.z, v1.z, v0.w, v1.w, b[j][2], b[j][3]);
+                        }
+                    }
                 }
             }
         }
 
         // 2. Scale, causal mask, rel table, tile max. The score formula is the same on both paths:
         //    score = fl(fl(dot * attn_scale) + bias), bias = +0 outside the rel table.
-        uint32_t pa[4], pl[4];
-        float alpha[2] = {1.0f, 1.0f};
+        //    Row index of sc[mt][j][e]: i = 2 mt + (e >> 1).
+        uint32_t pa[MT][4], pl[MT][4];
+        float alpha[NI];
+#pragma unroll
+        for (int i = 0; i < NI; ++i) alpha[i] = 1.0f;
         if constexpr ((ABL & 8) == 0) {
-            float mx[2] = {-INFINITY, -INFINITY};
+            float mx[NI];
+#pragma unroll
+            for (int i = 0; i < NI; ++i) mx[i] = -INFINITY;
             const bool plain = kt + 15 + (rel_tab ? rel_extent : 0) <= eff_pos0;   // all keys visible to all rows, no rel term
             if (plain) {
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
+                for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        sc[j][e] = __fadd_rn(__fmul_rn(sc[j][e], attn_scale), 0.0f);
-                        mx[e >> 1] = fmaxf(mx[e >> 1], sc[j][e]);
+                    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            sc[mt][j][e] = __fadd_rn(__fmul_rn(sc[mt][j][e], attn_scale), 0.0f);
+                            mx[2 * mt + (e >> 1)] = fmaxf(mx[2 * mt + (e >> 1)], sc[mt][j][e]);
+                        }
                     }
                 }
             } else {
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
+                for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const int i = e >> 1;
-                        const int kp = kt + 8 * j + 2 * t + (e & 1);
-                        const bool live = ok[i] && kp <= pos[i];
-                        const int d = pos[i] - kp;
-                        const float bias = (live && rel_tab && d < rel_extent)
-                                               ? bf_f(__ldg(rel_tab + prow[i] * rel_extent + d))
-                                               : 0.0f;
-                        sc[j][e] = live ? __fadd_rn(__fmul_rn(sc[j][e], attn_scale), bias) : -INFINITY;
-                        mx[i] = fmaxf(mx[i], sc[j][e]);
+                    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int i = 2 * mt + (e >> 1);
+                            const int kp = kt + 8 * j + 2 * t + (e & 1);
+                            const bool live = ok[i] && kp <= pos[i];
+                            const int d = pos[i] - kp;
+                            const float bias = (live && rel_tab && d < rel_extent)
+                                                   ? bf_f(__ldg(rel_tab + prow[i] * rel_extent + d))
+                                                   : 0.0f;
+                            sc[mt][j][e] = live ? __fadd_rn(__fmul_rn(sc[mt][j][e], attn_scale), bias) : -INFINITY;
+                            mx[i] = fmaxf(mx[i], sc[mt][j][e]);
+                        }
                     }
                 }
             }
-            float mu[2];
+            float mu[NI];
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < NI; ++i) {
                 mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
                 mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
                 const float mn = fmaxf(m[i], mx[i]);
@@ -5355,22 +5447,26 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
             }
             // 3. P = expf(score - max) as BF16 A fragments (a masked key has P = 0 exactly)
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
+            for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    const float p0 = expf(sc[j][2 * i] - mu[i]);
-                    const float p1 = expf(sc[j][2 * i + 1] - mu[i]);
-                    const float h0 = bf_round(p0);
-                    const float h1 = bf_round(p1);
-                    pa[2 * j + i] = pack_bf16_pair(h0, h1);
-                    if constexpr (P2) {
-                        const float l0 = bf_round(p0 - h0);
-                        const float l1 = bf_round(p1 - h1);
-                        pl[2 * j + i] = pack_bf16_pair(l0, l1);
-                        l[i] += (h0 + l0) + (h1 + l1);
-                    } else {
-                        pl[2 * j + i] = 0u;
-                        l[i] += h0 + h1;
+                for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                    for (int ii = 0; ii < 2; ++ii) {
+                        const int i = 2 * mt + ii;
+                        const float p0 = expf(sc[mt][j][2 * ii] - mu[i]);
+                        const float p1 = expf(sc[mt][j][2 * ii + 1] - mu[i]);
+                        const float h0 = bf_round(p0);
+                        const float h1 = bf_round(p1);
+                        pa[mt][2 * j + ii] = pack_bf16_pair(h0, h1);
+                        if constexpr (P2) {
+                            const float l0 = bf_round(p0 - h0);
+                            const float l1 = bf_round(p1 - h1);
+                            pl[mt][2 * j + ii] = pack_bf16_pair(l0, l1);
+                            l[i] += (h0 + l0) + (h1 + l1);
+                        } else {
+                            pl[mt][2 * j + ii] = 0u;
+                            l[i] += h0 + h1;
+                        }
                     }
                 }
             }
@@ -5379,19 +5475,22 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
             for (int j = 0; j < 2; ++j) {
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-                    pa[2 * j + i] = static_cast<uint32_t>(__float_as_int(sc[j][2 * i])) ^ (static_cast<uint32_t>(__float_as_int(sc[j][2 * i + 1])) >> 16);
-                    pl[2 * j + i] = pa[2 * j + i];
+                    pa[0][2 * j + i] = static_cast<uint32_t>(__float_as_int(sc[0][j][2 * i])) ^ (static_cast<uint32_t>(__float_as_int(sc[0][j][2 * i + 1])) >> 16);
+                    pl[0][2 * j + i] = pa[0][2 * j + i];
                 }
             }
         }
-        // x * 1.0f == x: no rescale when the max of both rows did not move
-        if (alpha[0] != 1.0f || alpha[1] != 1.0f) {
+        // x * 1.0f == x: no rescale when the max of both rows of the tile did not move
 #pragma unroll
-            for (int nn = 0; nn < 16; ++nn) {
-                acc[nn][0] *= alpha[0];
-                acc[nn][1] *= alpha[0];
-                acc[nn][2] *= alpha[1];
-                acc[nn][3] *= alpha[1];
+        for (int mt = 0; mt < MT; ++mt) {
+            if (alpha[2 * mt] != 1.0f || alpha[2 * mt + 1] != 1.0f) {
+#pragma unroll
+                for (int nn = 0; nn < 16; ++nn) {
+                    acc[mt][nn][0] *= alpha[2 * mt];
+                    acc[mt][nn][1] *= alpha[2 * mt];
+                    acc[mt][nn][2] *= alpha[2 * mt + 1];
+                    acc[mt][nn][3] *= alpha[2 * mt + 1];
+                }
             }
         }
 
@@ -5424,68 +5523,73 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
                 const uint32_t b0 = __byte_perm(x[0][idx], x[1][idx], psel);
                 const uint32_t b1 = __byte_perm(x[2][idx], x[3][idx], psel);
                 if constexpr ((ABL & 16) == 0) {
-                    mma_bf16_m16n8k16(acc[8 * ap + nl], pa[0], pa[1], pa[2], pa[3], b0, b1);
-                    if constexpr (P2) mma_bf16_m16n8k16(acc[8 * ap + nl], pl[0], pl[1], pl[2], pl[3], b0, b1);
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+                        mma_bf16_m16n8k16(acc[mt][8 * ap + nl], pa[mt][0], pa[mt][1], pa[mt][2], pa[mt][3], b0, b1);
+                        if constexpr (P2) mma_bf16_m16n8k16(acc[mt][8 * ap + nl], pl[mt][0], pl[mt][1], pl[mt][2], pl[mt][3], b0, b1);
+                    }
                 } else {
-                    sink_bits ^= b0 ^ b1 ^ pa[nl & 3] ^ pl[nl & 3];
+                    sink_bits ^= b0 ^ b1 ^ pa[0][nl & 3] ^ pl[0][nl & 3];
                 }
             }
         }
         rs = (rs == R - 1) ? 0 : rs + 1;
         rs_f = (rs_f == R - 1) ? 0 : rs_f + 1;
     }
-    if constexpr (ABL != 0) acc[0][0] += static_cast<float>(sink_bits & 1u);
+    if constexpr (ABL != 0) acc[0][0][0] += static_cast<float>(sink_bits & 1u);
 
     // ---- merge of the W chains of the CTA, in warp order ----
+    // Row g + 8 i of the CTA: accumulators acc[i >> 1][nn][2 (i & 1) + e].
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < NI; ++i) {
         l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
         l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
-        if (t == 0) sm_ml[warp * 16 + g + 8 * i] = make_float2(m[i], l[i]);
+        if (t == 0) sm_ml[warp * MR + g + 8 * i] = make_float2(m[i], l[i]);
     }
     __syncthreads();
-    float mf[2], lf[2];
+    float mf[NI], lf[NI];
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < NI; ++i) {
         mf[i] = -INFINITY;
         lf[i] = 0.0f;
 #pragma unroll 1
         for (int w = 0; w < W; ++w) {
-            const float2 e = sm_ml[w * 16 + g + 8 * i];
+            const float2 e = sm_ml[w * MR + g + 8 * i];
             if (e.y > 0.0f) mf[i] = fmaxf(mf[i], e.x);
         }
 #pragma unroll 1
         for (int w = 0; w < W; ++w) {
-            const float2 e = sm_ml[w * 16 + g + 8 * i];
+            const float2 e = sm_ml[w * MR + g + 8 * i];
             if (e.y > 0.0f) lf[i] = __fmaf_rn(e.y, expf(e.x - mf[i]), lf[i]);
         }
         const float ws = (l[i] > 0.0f) ? expf(m[i] - mf[i]) : 0.0f;
 #pragma unroll
         for (int nn = 0; nn < 16; ++nn) {
-            acc[nn][2 * i] *= ws;
-            acc[nn][2 * i + 1] *= ws;
+            acc[i >> 1][nn][2 * (i & 1)] *= ws;
+            acc[i >> 1][nn][2 * (i & 1) + 1] *= ws;
         }
     }
 #pragma unroll 1
     for (int r = 0; r < W; ++r) {
         if (warp == r) {
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < NI; ++i) {
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
+                    const int c = 2 * (i & 1) + e;
 #pragma unroll
                     for (int n4 = 0; n4 < 4; ++n4) {
                         float4* p = reinterpret_cast<float4*>(sm_sum + (g + 8 * i) * 128 + 32 * t + 16 * e + 4 * n4);
                         if (r > 0) {
                             const float4 s = *p;
-                            acc[4 * n4 + 0][2 * i + e] = s.x + acc[4 * n4 + 0][2 * i + e];
-                            acc[4 * n4 + 1][2 * i + e] = s.y + acc[4 * n4 + 1][2 * i + e];
-                            acc[4 * n4 + 2][2 * i + e] = s.z + acc[4 * n4 + 2][2 * i + e];
-                            acc[4 * n4 + 3][2 * i + e] = s.w + acc[4 * n4 + 3][2 * i + e];
+                            acc[i >> 1][4 * n4 + 0][c] = s.x + acc[i >> 1][4 * n4 + 0][c];
+                            acc[i >> 1][4 * n4 + 1][c] = s.y + acc[i >> 1][4 * n4 + 1][c];
+                            acc[i >> 1][4 * n4 + 2][c] = s.z + acc[i >> 1][4 * n4 + 2][c];
+                            acc[i >> 1][4 * n4 + 3][c] = s.w + acc[i >> 1][4 * n4 + 3][c];
                         }
                         if (r < W - 1) {
-                            *p = make_float4(acc[4 * n4 + 0][2 * i + e], acc[4 * n4 + 1][2 * i + e],
-                                             acc[4 * n4 + 2][2 * i + e], acc[4 * n4 + 3][2 * i + e]);
+                            *p = make_float4(acc[i >> 1][4 * n4 + 0][c], acc[i >> 1][4 * n4 + 1][c],
+                                             acc[i >> 1][4 * n4 + 2][c], acc[i >> 1][4 * n4 + 3][c]);
                         }
                     }
                 }
@@ -5496,14 +5600,14 @@ __global__ void __launch_bounds__(W * 32, 1) attn_k3v3_global_verify_tc_kernel(
     if (warp != W - 1) return;
 
     // ---- epilogue (last warp): back from the rotated domain, one split entry per (row, q head) ----
-    // acc[nn][2 i + e] = dim 32 t + 16 e + nn of row g + 8 i: bits 0..4 of the dim are local, bits 5, 6 = t.
+    // acc[i >> 1][nn][2 (i & 1) + e] = dim 32 t + 16 e + nn of row g + 8 i: bits 0..4 of the dim are local, bits 5, 6 = t.
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < NI; ++i) {
         float v[32];
 #pragma unroll
         for (int nn = 0; nn < 16; ++nn) {
-            v[nn] = acc[nn][2 * i];
-            v[16 + nn] = acc[nn][2 * i + 1];
+            v[nn] = acc[i >> 1][nn][2 * (i & 1)];
+            v[16 + nn] = acc[i >> 1][nn][2 * (i & 1) + 1];
         }
 #pragma unroll
         for (int h = 1; h < 32; h <<= 1) {
@@ -8407,10 +8511,10 @@ void launch_swa_commit_chunk_k8v4(
         linear_kv_buf, swa_rings_vram, pos0, start_r, count_r, local_visit_idx, window, kv_heads, kv_is_k4v4, d_meta);
 }
 
-// INK4060_ATTN_FAST=0 keeps the reference kernels for global decode and for global verify with 1 row (the fast
+// INK4060_ATTN_FAST=0 keeps the reference kernels for global decode and for global verify with 1..8 rows (the fast
 // kernels are bit-identical; tests/test_attn_global_fast.cu compares the two). set_attn_global_fast_override:
-// -1 = environment, 0 = reference, 1 = fast. Verify with 2..8 rows always uses the reference kernel, and so does
-// every launch outside the verified configuration (see attn_fast_ok).
+// -1 = environment, 0 = reference, 1 = fast. Every launch outside the verified configuration uses the reference
+// kernel (see attn_fast_ok).
 static std::atomic<int> g_attn_fast_override{-1};
 static std::atomic<uint64_t> g_attn_fast_launches{0};
 // Master switch: INK4060_REFERENCE_KERNELS=1 forces the reference kernel of every path that has one of the
@@ -8449,6 +8553,10 @@ static bool attn_fast_ok(int heads, int kv_heads, int kv_code, const uint8_t* sl
 // Tensor-core verify attention for decode rounds (attn_k3v3_global_verify_tc_kernel): off by default, because its
 // output bits differ from the reference kernels. INK4060_ATTN_TC_DECODE=<v> selects it at start: bit 0 = on,
 // bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation); an even value is off.
+// When it is on, it runs every global verify launch of 1..kAttnTcMaxRows rows and the single-token decode step
+// (launch_paged_attn_k8v4_decode_meta, a 1-row launch): the result of a position has the same bits on each of
+// these paths, for each row count. Launches of 1..kAttnTcTileRows rows per stream use the kernel with one mma row
+// tile, the others the kernel with two.
 // The master switch INK4060_REFERENCE_KERNELS=1 forces it off, and so does every condition of attn_fast_ok
 // (INK4060_ATTN_FAST=0, another KV layout, compute capability other than 8.9).
 // set_attn_tc_decode_override: -1 = environment, else the value as above. A captured CUDA graph keeps the
@@ -8468,31 +8576,41 @@ int attn_tc_decode_mode() {
 }
 // The kernel needs more than 48 KiB of dynamic shared memory: one cudaFuncSetAttribute per kernel and process
 // (the engine has one device and one context).
-template <int MODE>
+template <int MODE, int MT>
 static bool attn_tc_smem_ready() {
     static const bool ok = [] {
-        const bool r = cudaFuncSetAttribute(attn_k3v3_global_verify_tc_kernel<kTcvW, kTcvLead, MODE, 0>,
+        const bool r = cudaFuncSetAttribute(attn_k3v3_global_verify_tc_kernel<kTcvW, kTcvLead, MODE, 0, MT>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            tcv_smem_bytes(kTcvW, kTcvLead)) == cudaSuccess;
+                                            tcv_smem_bytes(kTcvW, kTcvLead, MT)) == cudaSuccess;
         if (!r) std::fprintf(stderr, "ink4060: INK4060_ATTN_TC_DECODE: no shared memory for the tensor-core verify kernel, the fp32 kernels stay in use\n");
         return r;
     }();
     return ok;
 }
-// Launches the kernel for num_streams streams (grid z). mode = attn_tc_decode_mode() != 0. False: no launch.
+// Launches the kernel for num_streams streams (grid z), 1..kAttnTcMaxRows rows each. mode = attn_tc_decode_mode()
+// != 0. The kernel with two mma row tiles runs when a stream has more than kAttnTcTileRows rows; each row has the
+// same bits in both kernels. False: no launch (when the device refuses the shared memory of one of the two
+// kernels, both are off, so that the arithmetic never depends on the row count).
 static bool attn_tc_launch(const AttnTcVerifyArgs& a, int num_streams, int mode, const __nv_bfloat16* q_scale,
                            const uint8_t* slab, int visit_idx, int num_global_visits, int heads, int kv_heads,
                            int rel_extent, float qk_clip, float floor_pos, float alpha, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(kAttnTcSplits), static_cast<unsigned>(num_streams));
-#define INK_TCV_LAUNCH(MODE)                                                                                         \
-    if (!attn_tc_smem_ready<MODE>()) return false;                                                                   \
-    attn_k3v3_global_verify_tc_kernel<kTcvW, kTcvLead, MODE, 0><<<grid, kTcvW * 32, tcv_smem_bytes(kTcvW, kTcvLead), stream>>>( \
+    int max_rows = 0;
+    for (int s = 0; s < num_streams; ++s) max_rows = a.s[s].rows > max_rows ? a.s[s].rows : max_rows;
+    const int two_tiles = max_rows > kAttnTcTileRows ? 1 : 0;
+#define INK_TCV_LAUNCH(MODE, MT)                                                                                     \
+    if (!attn_tc_smem_ready<MODE, 1>() || !attn_tc_smem_ready<MODE, 2>()) return false;                              \
+    attn_k3v3_global_verify_tc_kernel<kTcvW, kTcvLead, MODE, 0, MT><<<grid, kTcvW * 32, tcv_smem_bytes(kTcvW, kTcvLead, MT), stream>>>( \
         a, q_scale, slab, kAttnTcSplits, visit_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha)
-    switch (mode >> 1) {
-        case 0: INK_TCV_LAUNCH(0); break;
-        case 1: INK_TCV_LAUNCH(1); break;
-        case 2: INK_TCV_LAUNCH(2); break;
-        default: INK_TCV_LAUNCH(3); break;
+    switch ((mode >> 1) + 4 * two_tiles) {
+        case 0: INK_TCV_LAUNCH(0, 1); break;
+        case 1: INK_TCV_LAUNCH(1, 1); break;
+        case 2: INK_TCV_LAUNCH(2, 1); break;
+        case 3: INK_TCV_LAUNCH(3, 1); break;
+        case 4: INK_TCV_LAUNCH(0, 2); break;
+        case 5: INK_TCV_LAUNCH(1, 2); break;
+        case 6: INK_TCV_LAUNCH(2, 2); break;
+        default: INK_TCV_LAUNCH(3, 2); break;
     }
 #undef INK_TCV_LAUNCH
     g_attn_tc_launches.fetch_add(1);
@@ -8510,6 +8628,21 @@ void launch_paged_attn_k8v4_decode_meta(
     const int num_splits = kAttnMaxSplits;
     const int G = heads / kv_heads;
     dim3 grid(kv_heads, num_splits);
+    // Tensor-core path (off by default, other output bits): the decode step as a 1-row verify launch at the
+    // position d_meta->pos (the caller keeps seq_len == pos + 1). Same kernel instance, same arguments and same
+    // merge kernel as launch_attn_k8v4_global_verify_split with rows == 1 and d_meta: same output bits.
+    if (const int tc_mode = attn_tc_decode_mode();
+        tc_mode != 0 && attn_fast_ok(heads, kv_heads, kv_is_k4v4, global_kv_slab, host_kv_slab)) {
+        AttnTcVerifyArgs ta{};
+        ta.s[0] = AttnTcVerifyStream{q_raw, rel_tab, block_table, part_o, part_ml, d_meta, 0, 1};
+        if (attn_tc_launch(ta, 1, tc_mode, q_scale, global_kv_slab, global_visit_idx, num_global_visits, heads, kv_heads,
+                           rel_extent, qk_clip, floor_pos, alpha, stream)) {
+            dim3 tc_mgrid(static_cast<unsigned>(heads), 1u);
+            attn_k8v4_global_verify_merge_kernel<<<tc_mgrid, 128, 0, stream>>>(part_o, part_ml, sink, gate, out, heads,
+                                                                           kAttnTcSplits);
+            return;
+        }
+    }
     if (attn_fast_ok(heads, kv_heads, kv_is_k4v4, global_kv_slab, host_kv_slab)) {
         g_attn_fast_launches.fetch_add(1);
         attn_k3v3_global_decode_fast_kernel<<<grid, 64, 0, stream>>>(

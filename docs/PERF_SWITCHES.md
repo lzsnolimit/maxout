@@ -41,13 +41,19 @@ The wide MoE prefill kernel is not used by a launcher whose transposed-tile bit 
 
 | Path | Phase | Switch (default) | Values | Counter | Off under master switch |
 |---|---|---|---|---|---|
-| Tensor-core global verify attention (`attn_k3v3_global_verify_tc_kernel`): Q K^T and P V on BF16 tensor cores | decode: verify launches with 1..5 rows (fused rounds, single-stream verify blocks of 1..5 rows) and prefill launches of 1..5 rows that end at position 256 or later (`pos0 + rows >= 256`) | `INK4060_ATTN_TC_DECODE` (**off**) | bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair: `1` fastest, `7` smallest deviation; an even value, `0` or a negative value = off | `attn_tc_decode` | yes |
+| Tensor-core global verify attention (`attn_k3v3_global_verify_tc_kernel`): Q K^T and P V on BF16 tensor cores | decode: all global verify launches (1..8 rows: fused rounds, single-stream verify blocks) and the single-token decode step; prefill launches of 1..8 rows that end at position 256 or later (`pos0 + rows >= 256`) | `INK4060_ATTN_TC_DECODE` (**off**) | bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair: `1` fastest, `7` smallest deviation; an even value, `0` or a negative value = off | `attn_tc_decode` | yes |
 
-With the switch off (default) the output bits are those of the tables above. With the switch on, launches with
-6..8 rows and the single-token decode step stay on the FP32 kernels, so the arithmetic of global attention then
-depends on the row count of the launch. The switch also needs every condition of the fast global attention path (`attn_fast_ok`
-in `kernels/ink4060_phase4_kernels.cu`; among them `INK4060_ATTN_FAST` not 0, k3v3 global KV, 3 query heads for each
-KV head, compute capability 8.9, VRAM-only slab); if one is not met, the FP32 kernels run and the counter stays 0.
+With the switch off (default) the output bits are those of the tables above. With the switch on, the result of a
+position has the same bits for each row count of the launch (1..8), each row index, each stream count and for the
+single-token decode step (a 1-row launch): launches of 1..5 rows use the kernel with one mma row tile, launches of
+6..8 rows the kernel with two (a fused launch of several streams takes the kernel for its largest row count), and
+each row runs the same float operations in both
+(`tests/test_attn_global_fast.cu` compares the bits). Global attention then still runs on other kernels in these
+cases: prefill chunks of 9 rows or more (the BF16 tensor-core prefill kernels, on in both arms), prefill launches of
+1..8 rows that end before position 256 (FP32 `attn_k8v4_prefill_kernel`), and every launch when a condition of the
+fast global attention path is not met (`attn_fast_ok` in `kernels/ink4060_phase4_kernels.cu`; among them
+`INK4060_ATTN_FAST` not 0, k3v3 global KV, 3 query heads for each KV head, compute capability 8.9, VRAM-only slab):
+then the FP32 kernels run and the counter stays 0.
 
 ## Scheduler paths (not kernel paths; the master switch does not change them)
 

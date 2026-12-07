@@ -13,14 +13,19 @@
 //   ink4060_test_attn_fast --repeat N         runs the selected suite N times (for runs beside another GPU load)
 //   ink4060_test_attn_fast --bench [visits] [--rows R] [--ctx P]   timing table reference vs fast
 //                                             (visits = slab stride, default 8)
-// Tensor-core verify kernel (INK4060_ATTN_TC_DECODE, off by default, other output bits):
+// Tensor-core verify kernel (INK4060_ATTN_TC_DECODE, off by default, other output bits; verify launches of 1..8
+// rows and the single-token decode step):
 //   the default run and --tc [--full]         accuracy against a double-precision CPU reference within a stated
-//                                             tolerance, invariants bit for bit (causal mask, row and stream
-//                                             independence, determinism), routing and the default-off path
+//                                             tolerance, invariants bit for bit (causal mask, row, row-count and
+//                                             stream independence, decode step = 1-row verify launch,
+//                                             determinism), routing and the default-off path
 //   ink4060_test_attn_fast --tc-dev [--ps P,P,..]    deviation tables: tensor-core selections and the noise
 //                                             baselines (other fp32 orders, prefill tensor-core kernel) against the
 //                                             fp32 reference kernel and against the double reference
-//   ink4060_test_attn_fast --tc-bench [--ps P,..] [--rounds N]   speed per launch and per round (8 visits x streams)
+//   ink4060_test_attn_fast --tc-bench [--ps P,..] [--rounds N] [--tc-rows R,..]   speed per launch and per round
+//                                             (8 visits x streams). --tc-rows: one stream with R rows per launch
+//                                             (0 = the single-token decode step); for R > 5 also two launches of
+//                                             5 and R - 5 rows
 //   ink4060_test_attn_fast --tc-replay F1,F2,..      the deviation tables for dumps of real launches (CLI --dump-attn,
 //                                             engine/attn_dump.hpp); --tc-dump-synth F writes such a file from the
 //                                             synthetic generator (format check). The standalone variant build
@@ -938,15 +943,16 @@ void host_merge(const Snap& s, const HostIn& hi, int rows, int in_row, int dst_r
     }
 }
 
-// One verify launch with zeroed partial buffers. fast: 0 = reference kernels, 1 = fast kernels; tc = tensor-core
-// selection (0 = off). kind 1 = position from d_meta, 2 = host pos0. Rows in_row.. of the inputs, outputs at row 0.
+// One launch with zeroed partial buffers. fast: 0 = reference kernels, 1 = fast kernels; tc = tensor-core
+// selection (0 = off). kind 0 = single-token decode step (rows must be 1, position from d_meta), 1 = verify with
+// the position from d_meta, 2 = verify with host pos0. Rows in_row.. of the inputs, outputs at row 0.
 void run_tc_snap(Ctx& c, int fast, int tc, int kind, int P, int rows, bool use_rel, int in_row, Snap& s) {
     CK(cudaMemset(c.po, 0, c.n_po * 4));
     CK(cudaMemset(c.pml, 0, c.n_pml * 8));
     CK(cudaMemset(c.out, 0, c.n_out * 2));
     set_attn_global_fast_override(fast);
     set_attn_tc_decode_override(tc);
-    if (kind == 1) c.set_meta(P);
+    if (kind != 2) c.set_meta(P);
     c.launch(kind, P, rows, use_rel, in_row);
     CK(cudaDeviceSynchronize());
     set_attn_tc_decode_override(0);
@@ -1064,12 +1070,15 @@ bool same_bits(const Snap& a, const Snap& b, int rows_a0, int rows_b0, int rows)
 bool load_dump(const std::string& path, Ctx& c, HostIn& hi, AttnDumpData& d);
 size_t dump_out_diff(Ctx& c, const AttnDumpData& d);
 
-// CUDA graph capture of the tensor-core verify launch, as the fused verify rounds of the engine do it. For each
-// selection the FIRST launch of its kernel instance in this process is inside the capture, so the shared-memory
-// attribute is set during a capture. Checks: the capture takes the tensor-core path (the counter moves by one, a
-// replay does not count), a replay gives the bits of an eager launch of the same selection, a replay reads the
-// position from d_meta (the argument struct is captured by value), and the bits are not those of the fp32 path.
-// Must run before any other tensor-core launch of the process.
+// CUDA graph capture of the tensor-core launches, as the verify rounds and the decode step of the engine do it.
+// Shapes: verify with 4 rows (fused rounds), with 6 and 8 rows (single-stream rounds, the kernel with two mma row
+// tiles) and the single-token decode step. For each selection the FIRST launch of each of its two kernel
+// instances in this process is inside a capture, so the shared-memory attribute is set during a capture; the first
+// launch of the 1-tile instance is a decode step for the selections 3 and 5 and a 4-row verify launch for 7 and 1.
+// Checks per shape: the capture takes the tensor-core path (the tensor-core counter moves by one, the fp32 fast
+// counter does not move, a replay does not count), a replay gives the bits of an eager launch of the same
+// selection, a replay reads the position from d_meta (the argument struct is captured by value), and the bits are
+// not those of the fp32 path. Must run before any other tensor-core launch of the process.
 int run_tc_graph() {
     if (!device_is_sm89()) {
         std::printf("tc-graph: this device is not compute capability 8.9, the tensor-core verify kernel is not used\nPASS\n");
@@ -1077,7 +1086,7 @@ int run_tc_graph() {
     }
     size_t errors = 0;
     auto fail = [&](const char* what, int a = 0) {
-        if (++errors <= 30) std::printf("TC GRAPH ERROR %s (selection %d)\n", what, a);
+        if (++errors <= 30) std::printf("TC GRAPH ERROR %s (selection * 100 + kind * 10 + rows = %d)\n", what, a);
     };
     Ctx c;
     c.init(6000 + BUFR + 16, 2, 4063);
@@ -1103,41 +1112,49 @@ int run_tc_graph() {
         CK(cudaStreamSynchronize(st));
         grab(s);
     };
-    const int P1 = 3000, P2 = 5003, rows = 4;
-    const size_t out_words = static_cast<size_t>(rows) * H * 128;
+    const int P1 = 3000, P2 = 5003;
+    struct Shape { int kind, rows; };
     size_t cases = 0;
     for (int tc : {7, 1, 3, 5}) {
-        set_attn_global_fast_override(1);
-        set_attn_tc_decode_override(tc);
-        c.set_meta(P1);
-        const uint64_t n0 = attn_tc_decode_launches();
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t exec = nullptr;
-        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        c.launch(1, P1, rows, true, 0, st);
-        CK(cudaStreamEndCapture(st, &graph));
-        if (attn_tc_decode_launches() != n0 + 1) fail("the capture did not take the tensor-core path", tc);
-        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-        set_attn_tc_decode_override(0);   // a captured graph keeps the selection of its capture
-        replay(exec, P1, g1);
-        replay(exec, P2, g2);
-        if (attn_tc_decode_launches() != n0 + 1) fail("a graph replay moved the launch counter", tc);
-        run_tc_snap(c, 1, tc, 1, P1, rows, true, 0, e1);
-        run_tc_snap(c, 1, tc, 1, P2, rows, true, 0, e2);
-        run_tc_snap(c, 1, 0, 1, P1, rows, true, 0, f1);
-        if (!same_bits(g1, e1, 0, 0, MAXR)) fail("graph replay differs from the eager launch", tc);
-        if (!same_bits(g2, e2, 0, 0, MAXR)) fail("graph replay at the second position differs from the eager launch", tc);
-        if (std::memcmp(g1.out.data(), g2.out.data(), out_words * 2) == 0) fail("the replay did not read the position from d_meta", tc);
-        if (std::memcmp(g1.out.data(), f1.out.data(), out_words * 2) == 0) fail("the graph holds the fp32 bits", tc);
-        CK(cudaGraphExecDestroy(exec));
-        CK(cudaGraphDestroy(graph));
-        cases += 4;
+        const bool decode_first = tc == 3 || tc == 5;
+        const Shape shapes[4] = {decode_first ? Shape{0, 1} : Shape{1, 4}, {1, 8}, decode_first ? Shape{1, 4} : Shape{0, 1}, {1, 6}};
+        for (const Shape& sh : shapes) {
+            const int kind = sh.kind, rows = sh.rows, id = tc * 100 + kind * 10 + rows;
+            const size_t out_words = static_cast<size_t>(rows) * H * 128;
+            set_attn_global_fast_override(1);
+            set_attn_tc_decode_override(tc);
+            c.set_meta(P1);
+            const uint64_t n0 = attn_tc_decode_launches(), f0 = attn_global_fast_launches();
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            c.launch(kind, P1, rows, true, 0, st);
+            CK(cudaStreamEndCapture(st, &graph));
+            if (attn_tc_decode_launches() != n0 + 1) fail("the capture did not take the tensor-core path", id);
+            if (attn_global_fast_launches() != f0) fail("the capture counted an fp32 fast launch", id);
+            CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            set_attn_tc_decode_override(0);   // a captured graph keeps the selection of its capture
+            replay(exec, P1, g1);
+            replay(exec, P2, g2);
+            if (attn_tc_decode_launches() != n0 + 1) fail("a graph replay moved the launch counter", id);
+            run_tc_snap(c, 1, tc, kind, P1, rows, true, 0, e1);
+            run_tc_snap(c, 1, tc, kind, P2, rows, true, 0, e2);
+            run_tc_snap(c, 1, 0, kind, P1, rows, true, 0, f1);
+            if (!same_bits(g1, e1, 0, 0, MAXR)) fail("graph replay differs from the eager launch", id);
+            if (!same_bits(g2, e2, 0, 0, MAXR)) fail("graph replay at the second position differs from the eager launch", id);
+            if (std::memcmp(g1.out.data(), g2.out.data(), out_words * 2) == 0) fail("the replay did not read the position from d_meta", id);
+            if (std::memcmp(g1.out.data(), f1.out.data(), out_words * 2) == 0) fail("the graph holds the fp32 bits", id);
+            CK(cudaGraphExecDestroy(exec));
+            CK(cudaGraphDestroy(graph));
+            cases += 4;
+        }
     }
     set_attn_tc_decode_override(0);
     set_attn_global_fast_override(-1);
     CK(cudaStreamDestroy(st));
     c.release();
-    std::printf("tc-graph: %zu checks, %zu errors (first tensor-core launch of each selection inside a graph capture)\n", cases, errors);
+    std::printf("tc-graph: %zu checks, %zu errors (verify with 4, 6, 8 rows and the decode step; first launch of each kernel "
+                "instance inside a graph capture)\n", cases, errors);
     std::printf(errors ? "FAIL\n" : "PASS\n");
     return errors ? 1 : 0;
 }
@@ -1159,7 +1176,7 @@ int run_tc_suite(bool full) {
     Ref ref;
     Res res;
 
-    // ---- 1. Routing: default off, master switch, rows above the limit, fast switch off ----
+    // ---- 1. Routing: default off, master switch, fast switch off, every row count and the decode step ----
     c.fill_kv(1, 9001);
     c.fill_inputs(9001);
     {
@@ -1183,15 +1200,31 @@ int run_tc_suite(bool full) {
         if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("master switch does not force the reference");
         run_tc_snap(c, 0, 7, 1, P, 4, true, 0, a);      // INK4060_ATTN_FAST=0 wins
         if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("fast switch off does not force the reference");
-        for (int rows = kAttnTcMaxRows + 1; rows <= MAXR; ++rows) {   // above the row limit: fast fp32 kernel
-            run_tc_snap(c, 0, 0, 1, P, rows, true, 0, r0);
-            run_tc_snap(c, 1, 1, 1, P, rows, true, 0, a);
-            if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("rows above the limit", rows);
-        }
-        for (int v : {1, 3, 5, 7, 9}) {
-            const uint64_t n1 = attn_tc_decode_launches();
-            run_tc_snap(c, 1, v, 1, P, 4, true, 0, a);
-            if (attn_tc_decode_launches() != n1 + 1) fail("launch counter", v);
+        static_assert(kAttnTcMaxRows == MAXR && kAttnTcTileRows == 5, "the suite covers 1..8 rows, two kernels");
+        // Every shape (rows 0 = the single-token decode step): off, even value, master switch and fast switch off
+        // give the reference bits and no tensor-core launch. On: one tensor-core launch, no fp32 fast launch, and
+        // other output bits.
+        for (int rows = 0; rows <= MAXR; ++rows) {
+            const int kind = rows == 0 ? 0 : 1 + (rows & 1), nr = std::max(rows, 1);
+            run_tc_snap(c, 0, 0, kind, P, nr, true, 0, r0);
+            const uint64_t n3 = attn_tc_decode_launches();
+            run_tc_snap(c, 1, 0, kind, P, nr, true, 0, a);
+            if (attn_tc_decode_launches() != n3 || !same_bits(a, r0, 0, 0, MAXR)) fail("selection 0 is not the bit-identical path", rows);
+            run_tc_snap(c, 1, 6, kind, P, nr, true, 0, a);
+            if (attn_tc_decode_launches() != n3 || !same_bits(a, r0, 0, 0, MAXR)) fail("even selection value is not off", rows);
+            set_reference_kernels_override(1);
+            run_tc_snap(c, 1, 7, kind, P, nr, true, 0, a);
+            set_reference_kernels_override(-1);
+            if (attn_tc_decode_launches() != n3 || !same_bits(a, r0, 0, 0, MAXR)) fail("master switch does not force the reference", rows);
+            run_tc_snap(c, 0, 7, kind, P, nr, true, 0, a);
+            if (attn_tc_decode_launches() != n3 || !same_bits(a, r0, 0, 0, MAXR)) fail("fast switch off does not force the reference", rows);
+            for (int v : {1, 3, 5, 7, 9}) {
+                const uint64_t n1 = attn_tc_decode_launches(), f1 = attn_global_fast_launches();
+                run_tc_snap(c, 1, v, kind, P, nr, true, 0, a);
+                if (attn_tc_decode_launches() != n1 + 1) fail("launch counter", v, rows);
+                if (attn_global_fast_launches() != f1) fail("an fp32 fast launch was counted with the selection on", v, rows);
+                if (std::memcmp(a.out.data(), r0.out.data(), static_cast<size_t>(nr) * H * 128 * 2) == 0) fail("the selection gives the fp32 bits", v, rows);
+            }
         }
         // fused launcher: refuses when off, with a bad stream count and with a row count above the limit
         AttnTcVerifyArgs ta{};
@@ -1225,7 +1258,7 @@ int run_tc_suite(bool full) {
 
     // ---- 2. Accuracy against the double reference ----
     Dev worst[4], ref_worst;
-    size_t acc_cases = 0;
+    size_t acc_cases = 0, dec_cases = 0, wide_cases = 0;   // decode-step shapes and 6..8-row shapes (each with 4 selections)
     std::vector<int> Ps = {0, 1, 2, 14, 15, 16, 17, 31, 32, 33, 127, 300, 1023, 1024, 1040, 2047, 4097, 12345, 19999};
     if (full) Ps.push_back(74999);
     for (int mode : {1, 3}) {
@@ -1235,9 +1268,12 @@ int run_tc_suite(bool full) {
             host_inputs(c, hi, true);
             for (int P : Ps) {
                 for (int rows = 1; rows <= kAttnTcMaxRows; ++rows) {
-                    if (P > 2047 && rows != 1 && rows != 4 && rows != kAttnTcMaxRows) continue;
+                    if (P > 2047 && rows != 1 && rows != 4 && rows < 6) continue;
                     const bool use_rel = !(seed == 2 && (P & 1));
-                    const int kind = 1 + ((P + rows + seed) & 1);
+                    // 1 row: the single-token decode step (kind 0) in half of the cases
+                    const int kind = (rows == 1 && ((P + seed) & 2)) ? 0 : 1 + ((P + rows + seed) & 1);
+                    if (kind == 0) ++dec_cases;
+                    if (rows > kAttnTcTileRows) ++wide_cases;
                     const int in_row = (P + seed) % (BUFR - kAttnTcMaxRows + 1);
                     const std::vector<float> tau = probe_tau(c, P, rows);
                     cpu_ref(c, hi, P, rows, in_row, use_rel, tau, ref);
@@ -1291,41 +1327,65 @@ int run_tc_suite(bool full) {
     }
     std::printf("fp32 reference kernel against the double reference: worst y/vn %.3g, max logit %.3g, log-sum %.3g (tol %.3g)\n",
                 ref_worst.y_vn.mx, ref_worst.dMn.mx, ref_worst.dlsen.mx, kTcTolRef);
+    std::printf("tc accuracy shapes: %zu with 6..8 rows, %zu single-token decode steps (4 selections each)\n", wide_cases, dec_cases);
+    if (wide_cases == 0 || dec_cases == 0) fail("the accuracy suite has no 6..8-row case or no decode-step case");
 
     // ---- 3. Invariants, bit for bit ----
-    size_t inv_cases = 0;
+    size_t inv_cases = 0, row_proofs = 0, dec_proofs = 0;
     c.fill_kv(1, 9201);
     c.fill_inputs(9201);
-    for (int v : {1, 7}) {
-        for (int P : {0, 3, 13, 14, 15, 16, 29, 500, 1022, 1023, 1024, 1025, 4094, 12345, 19990}) {
+    std::vector<int> inv_ps = {0, 3, 13, 14, 15, 16, 29, 500, 1022, 1023, 1024, 1025, 4094, 12345, 19990};
+    if (full) inv_ps.push_back(74990);
+    Snap one[MAXR], one_meta[MAXR];
+    for (int v : {1, 3, 5, 7}) {
+        for (int P : inv_ps) {
             for (int kind = 1; kind <= 2; ++kind) {
                 const bool use_rel = (P & 2) == 0;
-                // determinism: the same launch twice
-                run_tc_snap(c, 1, v, kind, P, 4, use_rel, 0, a);
-                run_tc_snap(c, 1, v, kind, P, 4, use_rel, 0, b);
-                if (!same_bits(a, b, 0, 0, MAXR)) fail("two equal launches differ", P, v, kind);
-                // row independence: each position alone, and as another row index of another launch
-                for (int r = 0; r < 4; ++r) {
-                    run_tc_snap(c, 1, v, kind, P + r, 1, use_rel, r, b);
-                    if (!same_bits(a, b, r, 0, 1)) fail("a row depends on the other rows (1-row launch)", P, r, v);
+                // The 1-row launch of each position P + r is the reference of the position (the 1-tile kernel).
+                // The position comes from d_meta (kind 1) or from the host (kind 2): same bits.
+                for (int r = 0; r < MAXR; ++r) {
+                    run_tc_snap(c, 1, v, kind, P + r, 1, use_rel, r, one[r]);
+                    if (kind == 1) one_meta[r] = one[r];
+                    else if (!same_bits(one[r], one_meta[r], 0, 0, MAXR)) fail("the position source changes the result", P, r, v);
                 }
-                // launch at P + off with `rows` rows: the positions that both launches hold have the same bits,
-                // whatever their row index and the number of rows of the launch
+                // determinism: the same launch twice (4 rows: 1-tile kernel, 8 rows: 2-tile kernel)
+                for (int rows : {4, MAXR}) {
+                    run_tc_snap(c, 1, v, kind, P, rows, use_rel, 0, a);
+                    run_tc_snap(c, 1, v, kind, P, rows, use_rel, 0, b);
+                    if (!same_bits(a, b, 0, 0, MAXR)) fail("two equal launches differ", P, v, rows);
+                }
+                // Launch at P + off with `rows` rows, for every row count 1..8 and the offsets 0..3: each row has
+                // the bits of the 1-row launch of its position, whatever its row index, the number of rows of the
+                // launch and the kernel (1..5 rows: one mma row tile, 6..8 rows: two).
                 for (int off = 0; off <= 3; ++off) {
-                    for (int rows = 2; rows <= kAttnTcMaxRows; ++rows) {
-                        if (off == 0 && rows == 4) continue;
-                        const int n_same = std::min(3, off + rows - 1) - off + 1;
+                    for (int rows = 1; rows <= kAttnTcMaxRows; ++rows) {
+                        if (off + rows > MAXR) continue;
                         run_tc_snap(c, 1, v, kind, P + off, rows, use_rel, off, b);
-                        if (!same_bits(a, b, off, 0, n_same)) fail("a row depends on the launch shape", P, rows, off);
+                        for (int r = 0; r < rows; ++r) {
+                            if (!same_bits(b, one[off + r], r, 0, 1)) fail("a row depends on the launch shape", P, rows * 10 + off, v * 10 + r);
+                            if (rows > kAttnTcTileRows) ++row_proofs;
+                        }
                         ++inv_cases;
                     }
+                }
+                // The single-token decode step at P + r is the 1-row verify launch of the position (same bits in
+                // the split entries and in the merged output).
+                if (kind == 1) {
+                    for (int r : {0, 3, 7}) {
+                        const uint64_t n1 = attn_tc_decode_launches(), f1 = attn_global_fast_launches();
+                        run_tc_snap(c, 1, v, 0, P + r, 1, use_rel, r, b);
+                        if (attn_tc_decode_launches() != n1 + 1 || attn_global_fast_launches() != f1) fail("decode step did not use the tensor-core kernel", P, r, v);
+                        if (!same_bits(b, one[r], 0, 0, MAXR)) fail("the decode step differs from the 1-row verify launch", P, r, v);
+                        ++dec_proofs;
+                    }
+                    ++inv_cases;
                 }
                 ++inv_cases;
             }
         }
         // causal mask: the keys after a row do not change it; the key of the row itself does
-        for (int P : {7, 15, 16, 40, 1500, 12345}) {
-            const int rows = 4;
+        for (int P : {7, 15, 16, 40, 1500, 12345, 8, 41, 1501, 12346}) {
+            const int rows = (P & 1) ? 4 : MAXR;   // the 1-tile kernel and the 2-tile kernel
             run_tc_snap(c, 1, v, 2, P, rows, true, 0, a);
             std::vector<uint8_t> save(static_cast<size_t>(TOK) * 40);
             auto tok_ptr = [&](int kp) {
@@ -1367,9 +1427,12 @@ int run_tc_suite(bool full) {
             }
             ++inv_cases;
         }
-        // stream independence: 1..4 streams in one fused launch against the per-stream launches
-        {
-            const int sp[4] = {19000, 37, 4096, 12001}, sr[4] = {4, 1, 5, 4}, so[4] = {0, 4, 5, 10};
+        // stream independence: 1..4 streams in one fused launch against the per-stream launches. Row set 0: 1..5
+        // rows per stream (1-tile kernel). Row set 1: streams of 7 and 6 rows with streams of 1 and 2 rows (the
+        // 2-tile kernel runs every stream of the launch); with 1 stream the launch has 7 rows.
+        for (int rs = 0; rs < 2; ++rs) {
+            const int sp[4] = {19000, 37, 4096, 12001};
+            const int sr[4] = {rs ? 7 : 4, 1, rs ? 6 : 5, rs ? 2 : 4}, so[4] = {0, rs ? 7 : 4, rs ? 8 : 5, rs ? 14 : 10};
             const size_t wpo = static_cast<size_t>(H) * kAttnMaxSplits * 128, wml = static_cast<size_t>(H) * kAttnMaxSplits;
             DecodeStepMeta* dms = dalloc<DecodeStepMeta>(4);
             for (int ns = 1; ns <= 4; ++ns) {
@@ -1460,6 +1523,9 @@ int run_tc_suite(bool full) {
     }
     set_attn_global_fast_override(-1);
     set_attn_tc_decode_override(-1);
+    std::printf("tc bit proofs: %zu rows of 6..8-row launches equal to the 1-row launch of their position, %zu decode steps equal "
+                "to the 1-row verify launch\n", row_proofs, dec_proofs);
+    if (row_proofs == 0 || dec_proofs == 0) fail("no bit proof ran");
     std::printf("attn tc decode: %zu accuracy cases against the double reference, %zu invariant cases, %zu errors\n", acc_cases,
                 inv_cases, errors);
     std::printf(errors ? "FAIL\n" : "PASS\n");
@@ -1712,13 +1778,22 @@ int run_tc_dump_synth(const std::string& path, int P) {
 // ---- Speed (--tc-bench): the fast fp32 kernel against the tensor-core selections through the launcher ----
 // One round = 8 global visits x streams launches (each with its merge launch). The launches of a round read
 // different slab regions (visit index and block range change), so the L2 cache is cold as in a decode round.
-int run_tc_bench(const std::vector<int>& Ps_in, int rounds) {
+// tc_rows (--tc-rows): one stream with the given rows per launch; 0 = the single-token decode step. For more than
+// kAttnTcTileRows rows the table also has the same rows as two launches of kAttnTcTileRows and the rest ("2 launches":
+// same output bits, the keys are read twice). "cal" lines: the 4-row selection 1 launch before and after the
+// shapes of a context (the SM clock moves the numbers by about 10 %: compare inside one batch only).
+int run_tc_bench(const std::vector<int>& Ps_in, int rounds, const std::vector<int>& tc_rows) {
     const std::vector<int> Ps = Ps_in.empty() ? std::vector<int>{1200, 18000, 72000} : Ps_in;
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
-    std::printf("tc-bench: eager launches (kernel + merge), best of 3 x %d rounds; round = 8 visits x streams launches\n", rounds);
+    struct Shape { int rows, streams; };
+    std::vector<Shape> shapes;
+    for (int r : tc_rows) shapes.push_back(Shape{r, 1});
+    if (shapes.empty()) shapes = {{4, 4}, {4, 1}, {1, 4}, {1, 1}};
+    std::printf("tc-bench: eager launches (kernel + merge), best of 3 x %d rounds; round = 8 visits x streams launches; rows 0 = decode step\n", rounds);
     std::printf("%7s %4s %7s %6s | %-22s | %10s %10s | %8s\n", "P", "rows", "streams", "MB/rnd", "kernel", "ms/launch", "ms/round", "vs fp32");
+    bool warm = false;
     for (int P : Ps) {
         // regions: visits x block ranges, at least about 100 MB in total (more than the L2 cache)
         const int visits = (P >= 150000) ? 1 : (P >= 40000) ? 2 : 8;
@@ -1731,44 +1806,73 @@ int run_tc_bench(const std::vector<int>& Ps_in, int rounds) {
             c.fill_kv(1, 9500 + v);
         }
         c.fill_inputs(9500);
-        for (int rows : {4, 1}) {
-            for (int streams : {4, 1}) {
-                const int per_round = 8 * streams;
-                double base = 0.0;
-                for (int v : {0, 1, 3, 5, 7}) {
-                    set_attn_global_fast_override(1);
-                    set_attn_tc_decode_override(v);
-                    auto round = [&](int rnd) {
-                        for (int i = 0; i < per_round; ++i) {
-                            const int k = rnd * per_round + i;
-                            c.visit = k % visits;
-                            const int32_t* bt = c.bt + static_cast<size_t>((k / visits) % nreg) * (span / 16);
-                            launch_attn_k8v4_global_verify_split(c.q, c.qs, c.rel, c.sink, c.gate, c.slab, bt, c.po, c.pml, c.out, P,
-                                                                 rows, c.visit, c.visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA,
-                                                                 nullptr, nullptr, 0, CODE, nullptr);
-                        }
-                    };
-                    round(0);
-                    CK(cudaDeviceSynchronize());
-                    double best = 1e30;
-                    for (int rep = 0; rep < 3; ++rep) {
-                        CK(cudaEventRecord(e0));
-                        for (int rnd = 0; rnd < rounds; ++rnd) round(rnd + 1);
-                        CK(cudaEventRecord(e1));
-                        CK(cudaEventSynchronize(e1));
-                        float tm = 0.0f;
-                        CK(cudaEventElapsedTime(&tm, e0, e1));
-                        best = std::min(best, static_cast<double>(tm) / rounds);
+        c.set_meta(P);
+        // One timed configuration: per_round launches of `rows` rows (0 = decode step) with selection v;
+        // split = two launches (kAttnTcTileRows rows and the rest) for one set of rows.
+        auto time_cfg = [&](int rows, int per_round, int v, bool split, int n_rounds) {
+            set_attn_global_fast_override(1);
+            set_attn_tc_decode_override(v);
+            auto round = [&](int rnd) {
+                for (int i = 0; i < per_round; ++i) {
+                    const int k = rnd * per_round + i;
+                    c.visit = k % visits;
+                    const int32_t* bt = c.bt + static_cast<size_t>((k / visits) % nreg) * (span / 16);
+                    if (rows == 0) {
+                        launch_paged_attn_k8v4_decode_meta(c.q, c.qs, c.rel, c.sink, c.gate, c.slab, bt, c.dm, c.po, c.pml, c.out,
+                                                           c.visit, c.visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, nullptr,
+                                                           nullptr, 0, CODE);
+                        continue;
                     }
-                    if (v == 0) base = best;
-                    static const char* nm[8] = {"fp32 fast (production)", "tc sel 1", "", "tc sel 3", "", "tc sel 5", "", "tc sel 7"};
-                    std::printf("%7d %4d %7d %6.0f | %-22s | %10.4f %10.3f | %7.1f%%\n", P, rows, streams,
-                                static_cast<double>(P) * TOK * per_round / 1e6, nm[v], best / per_round, best,
-                                100.0 * (best - base) / base);
-                    std::fflush(stdout);
+                    const int r0 = split ? kAttnTcTileRows : rows;
+                    launch_attn_k8v4_global_verify_split(c.q, c.qs, c.rel, c.sink, c.gate, c.slab, bt, c.po, c.pml, c.out, P,
+                                                         r0, c.visit, c.visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA,
+                                                         nullptr, nullptr, 0, CODE, nullptr);
+                    if (split) {
+                        const size_t o = static_cast<size_t>(r0);
+                        launch_attn_k8v4_global_verify_split(c.q + o * H * 128, c.qs, c.rel + o * H * REXT, c.sink + o * H,
+                                                             c.gate + o * H * 128, c.slab, bt, c.po, c.pml, c.out + o * H * 128,
+                                                             P + r0, rows - r0, c.visit, c.visits, H, KVH, REXT, QK_CLIP,
+                                                             FLOOR_POS, ALPHA, nullptr, nullptr, 0, CODE, nullptr);
+                    }
                 }
+            };
+            round(0);
+            CK(cudaDeviceSynchronize());
+            double best = 1e30;
+            for (int rep = 0; rep < 3; ++rep) {
+                CK(cudaEventRecord(e0));
+                for (int rnd = 0; rnd < n_rounds; ++rnd) round(rnd + 1);
+                CK(cudaEventRecord(e1));
+                CK(cudaEventSynchronize(e1));
+                float tm = 0.0f;
+                CK(cudaEventElapsedTime(&tm, e0, e1));
+                best = std::min(best, static_cast<double>(tm) / n_rounds);
+            }
+            return best;
+        };
+        if (!warm) {   // the first measurements after idle read low: about 2 s of launches before the first number
+            for (int i = 0; i < 6; ++i) time_cfg(4, 8, 1, false, std::max(4, 120000 / std::max(P, 1200)));
+            warm = true;
+        }
+        std::printf("%7d %4d %7d %6s | %-22s | %10.4f %10s | %8s\n", P, 4, 1, "", "cal: tc sel 1 (before)", time_cfg(4, 8, 1, false, rounds) / 8, "", "");
+        for (const Shape& sh : shapes) {
+            const int rows = sh.rows, per_round = 8 * sh.streams;
+            double base = 0.0;
+            for (int cfg = 0; cfg < 7; ++cfg) {   // 0: fp32; 1..4: selections 1, 3, 5, 7; 5, 6: selections 1, 7 as two launches
+                const bool split = cfg >= 5;
+                if (split && rows <= kAttnTcTileRows) continue;
+                const int v = cfg == 0 ? 0 : cfg <= 4 ? 2 * cfg - 1 : (cfg == 5 ? 1 : 7);
+                const double best = time_cfg(rows, per_round, v, split, rounds);
+                if (cfg == 0) base = best;
+                static const char* nm[7] = {"fp32 fast (production)", "tc sel 1", "tc sel 3", "tc sel 5", "tc sel 7",
+                                            "tc sel 1, 2 launches", "tc sel 7, 2 launches"};
+                std::printf("%7d %4d %7d %6.0f | %-22s | %10.4f %10.3f | %7.1f%%\n", P, rows, sh.streams,
+                            static_cast<double>(P) * TOK * per_round / 1e6, nm[cfg], best / per_round, best,
+                            100.0 * (best - base) / base);
+                std::fflush(stdout);
             }
         }
+        std::printf("%7d %4d %7d %6s | %-22s | %10.4f %10s | %8s\n", P, 4, 1, "", "cal: tc sel 1 (after)", time_cfg(4, 8, 1, false, rounds) / 8, "", "");
         set_attn_tc_decode_override(-1);
         set_attn_global_fast_override(-1);
         c.release();
@@ -1960,7 +2064,7 @@ int main(int argc, char** argv) {
     bool full = false, bench = false, big = false, tc = false, tc_dev = false, tc_bench = false, tc_var = false;
     bool tc_graph = false;
     int visits = 8, only_mode = -1, only_rows = 0, only_ctx = 0, repeat = 1, rounds = 4;
-    std::vector<int> ps;
+    std::vector<int> ps, tc_rows;
     std::vector<std::string> replay;
     std::string dump_synth;
     for (int i = 1; i < argc; ++i) {
@@ -1986,9 +2090,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--rounds" && i + 1 < argc) rounds = std::max(1, std::atoi(argv[++i]));
-        else if (a == "--ps" && i + 1 < argc) {
+        else if ((a == "--ps" || a == "--tc-rows") && i + 1 < argc) {
+            std::vector<int>& dst = a == "--ps" ? ps : tc_rows;
             for (const char* p = argv[++i]; *p;) {
-                ps.push_back(std::atoi(p));
+                dst.push_back(std::clamp(std::atoi(p), 0, a == "--ps" ? 1 << 30 : MAXR));
                 while (*p && *p != ',') ++p;
                 if (*p == ',') ++p;
             }
@@ -2002,7 +2107,7 @@ int main(int argc, char** argv) {
     if (!dump_synth.empty()) return run_tc_dump_synth(dump_synth, ps.empty() ? 5000 : ps[0]);
     if (!replay.empty()) return run_tc_replay(replay);
     if (tc_dev) return run_tc_dev(ps);
-    if (tc_bench) return run_tc_bench(ps, rounds);
+    if (tc_bench) return run_tc_bench(ps, rounds, tc_rows);
 #ifdef INK4060_TC_VARIANT_BENCH
     if (tc_var) return run_tc_var(ps, rounds);
 #endif
