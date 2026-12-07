@@ -19,8 +19,13 @@
   "Decode tok/s = sum(completion_tokens - 1) / (last token of any stream - first token of any stream), client side.",
   "It includes the stagger of the streams and is noisy, more so over a tunnel, where the uploads of the prompts end at",
   "different times; the fused4 round ms (server, full loop iteration) is the stable value.",
-  "Margins: fused4 round about 8 % above the worst measured value. Prefill: worst loopback value + the largest tunnel",
-  "difference seen (4.8 s for long72; 0.5 s for the short scenarios, from the 2026-12-06 tunnel values) + about 8 %.",
+  "Production gate of the deploy of 2026-12-07 (tunnel client, 2 gate runs, the second with the RAM tier full):",
+  "short4 prefill 3.39 and 3.24 s, decode 192.3 and 215.9 tok/s, fused4 round 57.4 and 56.8 ms; short1 prefill 1.57 and",
+  "1.53 s, decode 54.2 and 49.1 tok/s; long72 prefill 129.0 and 132.8 s, decode 113.0 and 110.6 tok/s, fused4 round 97.1",
+  "and 96.9 ms; long74_full prefill 138.2 s, decode 110.0 tok/s, round 96.1 ms; long74_hit prefill 2.2 s, decode 130.1 tok/s.",
+  "Margins: fused4 round about 8 % above the worst measured value. Prefill of long72: worst loopback value + the largest",
+  "tunnel difference seen (4.8 s) + about 8 %. Prefill of short4 and short1: the tunnel adds 0.6..0.9 s to the loopback",
+  "value (upload and round trips), so the limit is the worst tunnel value + about 1.5 s.",
   "Decode tok/s: about 15 % below the worst value (long72: below the tunnel run).",
   "long72 has one prefill limit for all cache states (RAM tier empty or full).",
   "Record new values when the hardware, the flags or the weights change."
@@ -37,9 +42,9 @@
   "max_cached_tokens": 2048
  },
  "scenarios": {
-  "short4": {"min_decode_tps": 165, "max_prefill_s": 4, "max_fused4_round_ms": 63, "min_fused4_rounds": 50,
+  "short4": {"min_decode_tps": 165, "max_prefill_s": 5, "max_fused4_round_ms": 63, "min_fused4_rounds": 50,
              "min_fused_coverage": 0.95, "max_single_decode_steps_multi": 16, "max_single_decode_steps": 60},
-  "short1": {"min_decode_tps": 40, "max_prefill_s": 2},
+  "short1": {"min_decode_tps": 40, "max_prefill_s": 3},
   "long72": {"min_decode_tps": 92, "max_prefill_s": 147, "max_fused4_round_ms": 107, "min_fused4_rounds": 200,
              "min_fused_coverage": 0.95, "max_single_decode_steps_multi": 16, "max_single_decode_steps": 60},
   "long74_full": {"min_decode_tps": 86, "max_prefill_s": 210, "max_fused4_round_ms": 113, "min_fused4_rounds": 200,

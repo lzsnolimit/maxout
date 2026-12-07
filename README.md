@@ -152,7 +152,7 @@ This batch merges the single-node kernel work (MoE prefill wide kernel and two-p
 
 Isolated kernel numbers of the single nodes (micro-benchmarks, each against its own baseline in the same batch) are in the node reports and in `docs/PERF_SWITCHES.md`; they are not end-to-end numbers.
 
-**Gate limits (`scripts/perf_gate_baseline.json`), re-recorded for this server:** `short4` decode `150 -> 165 tok/s`, prefill `6 -> 4 s`, round `72 -> 63 ms`; `short1` decode `39 -> 40 tok/s`, prefill `3 -> 2 s`; `long72` decode `86 -> 92 tok/s`, prefill `196 -> 147 s`, round `112 -> 107 ms`. The `4 x 74.1K` limits are those of 2026-12-06 (not measured in this A/B).
+**Gate limits (`scripts/perf_gate_baseline.json`), re-recorded for this server:** `short4` decode `150 -> 165 tok/s`, prefill `6 -> 5 s`, round `72 -> 63 ms`; `short1` decode `39 -> 40 tok/s`, prefill `3 s` (not changed); `long72` decode `86 -> 92 tok/s`, prefill `196 -> 147 s`, round `112 -> 107 ms`. The `4 x 74.1K` limits are those of 2026-12-06 (not measured in this A/B). The gate client runs over the tunnel. Production gate after the deploy of this batch (start command with `INK4060_ADMIT_WARMUP=0`; new server process, then again with the RAM tier full): `long72` (cold `4 x 72K`) prefill `129.05 s` and `132.75 s`, round `97.15` and `96.94 ms`, decode `113.0` and `110.6 tok/s`; `short4` prefill `3.39` and `3.24 s`, round `57.44` and `56.79 ms`; `long74_full` (cold `4 x 74.1K`, RAM tier full) prefill `138.21 s`, round `96.08 ms`, decode `110.0 tok/s` (limits of 2026-12-06 for the server before: `193.2..194.1 s`, `104.5..104.6 ms`).
 
 ---
 

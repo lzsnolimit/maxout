@@ -152,7 +152,7 @@
 
 各节点的隔离内核数字（微基准，各自与同批次的基线比较）见节点报告与 `docs/PERF_SWITCHES.md`；它们不是端到端数字。
 
-**门禁限值（`scripts/perf_gate_baseline.json`），已按本服务器重新记录：** `short4` decode `150 -> 165 tok/s`、prefill `6 -> 4 s`、轮 `72 -> 63 ms`；`short1` decode `39 -> 40 tok/s`、prefill `3 -> 2 s`；`long72` decode `86 -> 92 tok/s`、prefill `196 -> 147 s`、轮 `112 -> 107 ms`。`4 x 74.1K` 的限值仍是 2026-12-06 的（本次 A/B 没有测）。
+**门禁限值（`scripts/perf_gate_baseline.json`），已按本服务器重新记录：** `short4` decode `150 -> 165 tok/s`、prefill `6 -> 5 s`、轮 `72 -> 63 ms`；`short1` decode `39 -> 40 tok/s`、prefill `3 s`（不变）；`long72` decode `86 -> 92 tok/s`、prefill `196 -> 147 s`、轮 `112 -> 107 ms`。`4 x 74.1K` 的限值仍是 2026-12-06 的（本次 A/B 没有测）。门禁客户端经隧道运行。本批部署后的生产门禁（启动命令带 `INK4060_ADMIT_WARMUP=0`；新服务进程一次，RAM 层满后再一次）：`long72`（冷 `4 x 72K`）prefill `129.05 s` 与 `132.75 s`，轮 `97.15` 与 `96.94 ms`，decode `113.0` 与 `110.6 tok/s`；`short4` prefill `3.39` 与 `3.24 s`，轮 `57.44` 与 `56.79 ms`；`long74_full`（冷 `4 x 74.1K`，RAM 层满）prefill `138.21 s`，轮 `96.08 ms`，decode `110.0 tok/s`（2026-12-06 旧服务的实测：`193.2..194.1 s`、`104.5..104.6 ms`）。
 
 ---
 
