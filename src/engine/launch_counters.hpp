@@ -41,6 +41,7 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"dspark_linear_m32", "launches", dspark_linear_m32_launches()},
         {"dspark_ingest_batch", "rounds", dspark_ingest_batch_rounds()},
         {"moe_pf_batch", "pairs", ModelRunner::moe_prefill_batch_pairs()},
+        {"attn_tc_decode", "launches", attn_tc_decode_launches()},
     };
 }
 

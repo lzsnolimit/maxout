@@ -13,18 +13,46 @@
 //   ink4060_test_attn_fast --repeat N         runs the selected suite N times (for runs beside another GPU load)
 //   ink4060_test_attn_fast --bench [visits] [--rows R] [--ctx P]   timing table reference vs fast
 //                                             (visits = slab stride, default 8)
+// Tensor-core verify kernel (INK4060_ATTN_TC_DECODE, off by default, other output bits):
+//   the default run and --tc [--full]         accuracy against a double-precision CPU reference within a stated
+//                                             tolerance, invariants bit for bit (causal mask, row and stream
+//                                             independence, determinism), routing and the default-off path
+//   ink4060_test_attn_fast --tc-dev [--ps P,P,..]    deviation tables: tensor-core selections and the noise
+//                                             baselines (other fp32 orders, prefill tensor-core kernel) against the
+//                                             fp32 reference kernel and against the double reference
+//   ink4060_test_attn_fast --tc-bench [--ps P,..] [--rounds N]   speed per launch and per round (8 visits x streams)
+//   ink4060_test_attn_fast --tc-replay F1,F2,..      the deviation tables for dumps of real launches (CLI --dump-attn,
+//                                             engine/attn_dump.hpp); --tc-dump-synth F writes such a file from the
+//                                             synthetic generator (format check). The standalone variant build
+//                                             adds the prefill tensor-core kernel and the 8 / 15 split orders.
+#ifdef INK4060_TC_VARIANT_BENCH
+#include "ink4060_phase4_kernels.cu"   // standalone variant benchmark: kernel templates in this translation unit
+#include <cuda_fp16.h>
+namespace ink4060 {   // launchers of other kernel files that the included file refers to (not used here)
+void launch_gemv_q6_g32(const __nv_bfloat16*, const uint8_t*, const uint8_t*, const __half*, __nv_bfloat16*, float*, int, int, cudaStream_t) { std::abort(); }
+void launch_gemv_q8_g32(const __nv_bfloat16*, const int8_t*, const __half*, __nv_bfloat16*, float*, int, int, cudaStream_t) { std::abort(); }
+}
+// two unnamed namespaces with device code in one translation unit are ambiguous in the generated host stub
+#define INK_TEST_NAMESPACE namespace attn_fast_test
+#else
+#define INK_TEST_NAMESPACE namespace
+#endif
 #include "ink4060_kernels.cuh"
+#include "engine/attn_dump.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ink4060;
@@ -38,9 +66,10 @@ using namespace ink4060;
         }                                                                                                  \
     } while (0)
 
-namespace {
+INK_TEST_NAMESPACE {
 
 constexpr int H = 24, KVH = 8, REXT = 1024, CODE = 3, MAXR = 8;
+constexpr int BUFR = 16;   // rows of the input and output buffers (the snapshots of the bit suites hold MAXR rows)
 constexpr size_t TOK = KVH * 104;
 constexpr float QK_CLIP = 22.627417f, FLOOR_POS = 8192.0f, ALPHA = 0.1f;
 
@@ -59,7 +88,8 @@ __device__ __forceinline__ float hash_normal(uint64_t h) {
 }
 
 // Raw slab bytes. mode 0: random & 0x77 (the attn_bench pattern); 2: all 256 values in every byte (all scale
-// codes, zero scales, largest scales); 3: random codes, E4M3 scales near 1.0 with a few zero scales.
+// codes, zero scales, largest scales); 3: random codes, E4M3 scales near 1.0 with a few zero scales; 4: as 3 for
+// K, V scales 256..448 (large V values).
 __global__ void fill_slab_kernel(uint8_t* p, size_t n, uint64_t seed, int mode) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -67,11 +97,12 @@ __global__ void fill_slab_kernel(uint8_t* p, size_t n, uint64_t seed, int mode) 
     uint8_t b = static_cast<uint8_t>(h);
     if (mode == 0) {
         b &= 0x77;
-    } else if (mode == 3) {
+    } else if (mode == 3 || mode == 4) {
         const size_t in_tok = i % TOK;
         if (in_tok >= KVH * 96) {
             const uint32_t r = static_cast<uint32_t>(h >> 8);
             b = ((r & 63u) == 0) ? 0 : static_cast<uint8_t>(40 + (r >> 6) % 27);
+            if (mode == 4 && in_tok >= KVH * 100) b = static_cast<uint8_t>(0x78 + (r >> 6) % 7);
         }
     }
     p[i] = b;
@@ -125,9 +156,11 @@ struct Ctx {
     float* po = nullptr;
     float2* pml = nullptr;
     DecodeStepMeta* dm = nullptr;
+    float qk_clip = QK_CLIP, floor_pos = FLOOR_POS, alpha = ALPHA;   // a replay of a dump sets the values of the model
     size_t n_po = static_cast<size_t>(MAXR) * H * kAttnMaxSplits * 128;
     size_t n_pml = static_cast<size_t>(MAXR) * H * kAttnMaxSplits;
     size_t n_out = static_cast<size_t>(MAXR) * H * 128;
+    size_t n_q = static_cast<size_t>(BUFR) * H * 128;   // rows of q, gate, out (and BUFR rows of rel, sink, po, pml)
 
     void init(int max_keys_, int visits_, uint64_t seed) {
         max_keys = max_keys_;
@@ -142,15 +175,24 @@ struct Ctx {
         std::shuffle(h_bt.begin(), h_bt.end(), g);   // paged: physical blocks in random order
         bt = dalloc<int32_t>(blocks);
         CK(cudaMemcpy(bt, h_bt.data(), blocks * sizeof(int32_t), cudaMemcpyHostToDevice));
-        q = dalloc<__nv_bfloat16>(n_out);
+        q = dalloc<__nv_bfloat16>(n_q);
         qs = dalloc<__nv_bfloat16>(static_cast<size_t>(H) * 128);
-        rel = dalloc<__nv_bfloat16>(static_cast<size_t>(MAXR) * H * REXT);
-        sink = dalloc<__nv_bfloat16>(static_cast<size_t>(MAXR) * H);
-        gate = dalloc<__nv_bfloat16>(n_out);
-        out = dalloc<__nv_bfloat16>(n_out);
-        po = dalloc<float>(n_po);
-        pml = dalloc<float2>(n_pml);
+        rel = dalloc<__nv_bfloat16>(static_cast<size_t>(BUFR) * H * REXT);
+        sink = dalloc<__nv_bfloat16>(static_cast<size_t>(BUFR) * H);
+        gate = dalloc<__nv_bfloat16>(n_q);
+        out = dalloc<__nv_bfloat16>(n_q);
+        po = dalloc<float>(n_po * (BUFR / MAXR));
+        pml = dalloc<float2>(n_pml * (BUFR / MAXR));
         dm = dalloc<DecodeStepMeta>(1);
+    }
+
+    void release() {
+        for (void* p : {static_cast<void*>(slab), static_cast<void*>(bt), static_cast<void*>(q), static_cast<void*>(qs),
+                        static_cast<void*>(rel), static_cast<void*>(sink), static_cast<void*>(gate), static_cast<void*>(out),
+                        static_cast<void*>(po), static_cast<void*>(pml), static_cast<void*>(dm)}) {
+            CK(cudaFree(p));
+        }
+        slab = nullptr;
     }
 
     // KV content. mode 1 runs the real k3v3 write kernel on synthetic K / V rows (real code and scale statistics).
@@ -205,26 +247,33 @@ struct Ctx {
                     ksc[ksc.size() / 2], ksc.back(), vsc.front(), vsc[vsc.size() / 2], vsc.back());
     }
 
-    void fill_inputs(uint64_t seed) {
-        fill_bf16(q, n_out, seed * 7 + 1, 0.0f, 1.0f);
-        // odd seeds: scale near 1 (as a trained clip scale), even seeds: the attn_bench scale (signed, small)
-        fill_bf16(qs, static_cast<size_t>(H) * 128, seed * 7 + 2, (seed & 1) ? 1.0f : 0.0f, (seed & 1) ? 0.15f : 0.3f);
-        fill_bf16(rel, static_cast<size_t>(MAXR) * H * REXT, seed * 7 + 3, 0.0f, 0.5f);
-        fill_bf16(sink, static_cast<size_t>(MAXR) * H, seed * 7 + 4, 0.0f, 1.0f);
-        fill_bf16(gate, n_out, seed * 7 + 5, 0.0f, 1.0f);
+    void fill_inputs_ex(uint64_t seed, float qs_mean, float qs_sigma, float rel_sigma) {
+        fill_bf16(q, n_q, seed * 7 + 1, 0.0f, 1.0f);
+        fill_bf16(qs, static_cast<size_t>(H) * 128, seed * 7 + 2, qs_mean, qs_sigma);
+        fill_bf16(rel, static_cast<size_t>(BUFR) * H * REXT, seed * 7 + 3, 0.0f, rel_sigma);
+        fill_bf16(sink, static_cast<size_t>(BUFR) * H, seed * 7 + 4, 0.0f, 1.0f);
+        fill_bf16(gate, n_q, seed * 7 + 5, 0.0f, 1.0f);
         CK(cudaDeviceSynchronize());
     }
 
+    void fill_inputs(uint64_t seed) {
+        // odd seeds: scale near 1 (as a trained clip scale), even seeds: the attn_bench scale (signed, small)
+        fill_inputs_ex(seed, (seed & 1) ? 1.0f : 0.0f, (seed & 1) ? 0.15f : 0.3f, 0.5f);
+    }
+
     // kind 0: decode (seq_len = P + 1), 1: verify with d_meta (16 splits), 2: verify with host pos0.
-    void launch(int kind, int P, int rows, bool use_rel) {
-        const __nv_bfloat16* r = use_rel ? rel : nullptr;
+    // in_row: first row of the input buffers (q, rel, sink, gate) that the launch uses; the outputs start at row 0.
+    void launch(int kind, int P, int rows, bool use_rel, int in_row = 0) {
+        const size_t ir = static_cast<size_t>(in_row);
+        const __nv_bfloat16* r = use_rel ? rel + ir * H * REXT : nullptr;
         if (kind == 0) {
-            launch_paged_attn_k8v4_decode_meta(q, qs, r, sink, gate, slab, bt, dm, po, pml, out, visit, visits, H, KVH,
-                                               REXT, QK_CLIP, FLOOR_POS, ALPHA, nullptr, nullptr, 0, CODE);
+            launch_paged_attn_k8v4_decode_meta(q + ir * H * 128, qs, r, sink + ir * H, gate + ir * H * 128, slab, bt, dm, po, pml,
+                                               out, visit, visits, H, KVH, REXT, qk_clip, floor_pos, alpha, nullptr, nullptr, 0,
+                                               CODE);
         } else {
-            launch_attn_k8v4_global_verify_split(q, qs, r, sink, gate, slab, bt, po, pml, out, kind == 1 ? -12345 : P,
-                                                 rows, visit, visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, nullptr,
-                                                 nullptr, 0, CODE, kind == 1 ? dm : nullptr);
+            launch_attn_k8v4_global_verify_split(q + ir * H * 128, qs, r, sink + ir * H, gate + ir * H * 128, slab, bt, po, pml,
+                                                 out, kind == 1 ? -12345 : P, rows, visit, visits, H, KVH, REXT, qk_clip,
+                                                 floor_pos, alpha, nullptr, nullptr, 0, CODE, kind == 1 ? dm : nullptr);
         }
     }
 
@@ -245,6 +294,7 @@ void run_snap(Ctx& c, int fast, int kind, int P, int rows, bool use_rel, Snap& s
     CK(cudaMemset(c.pml, 0xA5, c.n_pml * 8));
     CK(cudaMemset(c.out, 0xA5, c.n_out * 2));
     set_attn_global_fast_override(fast);
+    set_attn_tc_decode_override(0);   // the bit suites compare the bit-identical kernels only
     c.launch(kind, P, rows, use_rel);
     CK(cudaDeviceSynchronize());
     s.po.resize(c.n_po);
@@ -316,6 +366,7 @@ size_t run_routing(Ctx& c) {
                 }
             };
             auto snap = [&](int fast, Snap& s) {
+                set_attn_tc_decode_override(0);
                 CK(cudaMemset(c.po, 0xA5, c.n_po * 4));
                 CK(cudaMemset(c.pml, 0xA5, c.n_pml * 8));
                 CK(cudaMemset(c.out, 0xA5, c.n_out * 2));
@@ -622,11 +673,1217 @@ int run_bench(int visits, int only_rows, int only_ctx) {
     return 0;
 }
 
+
+// =============================================================================
+// Tensor-core verify kernel (INK4060_ATTN_TC_DECODE, off by default): its bits differ from the reference kernels,
+// so it is compared with a double-precision CPU reference within a stated tolerance, and its invariants (causal
+// mask, row and stream independence, determinism, routing) are checked bit for bit.
+// =============================================================================
+const double kInfD = std::numeric_limits<double>::infinity();
+
+float h_bf(uint16_t u) {
+    const uint32_t b = static_cast<uint32_t>(u) << 16;
+    float f;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+
+// float -> BF16 round to nearest even -> float (finite values)
+float h_bf_round(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    b = (b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+
+float h_e4m3(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    return e ? std::ldexp(1.0f + static_cast<float>(m) / 8.0f, static_cast<int>(e) - 7) : static_cast<float>(m) * 0.001953125f;
+}
+
+double h_rot_sign(int d) { return ((static_cast<uint32_t>(d) * 0x9E3779B1u) & 0x80000000u) ? -1.0 : 1.0; }
+
+// y = r * H x with the float constant r of the kernels (H = Sylvester Hadamard matrix of order 128)
+void h_wht128(double* x) {
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int j = 0; j < 128; ++j) {
+            if ((j & h) == 0) {
+                const double a = x[j], b = x[j + h];
+                x[j] = a + b;
+                x[j + h] = a - b;
+            }
+        }
+    }
+    for (int j = 0; j < 128; ++j) x[j] *= static_cast<double>(0.08838834764831845f);
+}
+
+__global__ void tau_probe_kernel(float* out, int pos0, int rows, float floor_pos, float alpha) {
+    const int r = static_cast<int>(threadIdx.x);
+    if (r < rows) out[r] = 1.0f + alpha * logf(fmaxf(static_cast<float>(pos0 + r + 1) / floor_pos, 1.0f));
+}
+
+__global__ void copy_q_from_k_kernel(__nv_bfloat16* q, const __nv_bfloat16* k, int rows) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(rows) * H * 128) return;
+    const int d = static_cast<int>(i % 128), h = static_cast<int>((i / 128) % H), r = static_cast<int>(i / (128 * H));
+    q[i] = k[(static_cast<size_t>(r) * KVH + h / 3) * 128 + d];
+}
+
+struct HostIn {
+    std::vector<uint16_t> q, qs, rel, sink, gate;
+    std::vector<uint8_t> slab;
+};
+
+void host_inputs(const Ctx& c, HostIn& h, bool with_slab) {
+    h.q.resize(c.n_q);
+    h.qs.resize(static_cast<size_t>(H) * 128);
+    h.rel.resize(static_cast<size_t>(BUFR) * H * REXT);
+    h.sink.resize(static_cast<size_t>(BUFR) * H);
+    h.gate.resize(c.n_q);
+    CK(cudaMemcpy(h.q.data(), c.q, h.q.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h.qs.data(), c.qs, h.qs.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h.rel.data(), c.rel, h.rel.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h.sink.data(), c.sink, h.sink.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h.gate.data(), c.gate, h.gate.size() * 2, cudaMemcpyDeviceToHost));
+    if (with_slab) {
+        h.slab.resize(c.slab_bytes);
+        CK(cudaMemcpy(h.slab.data(), c.slab, c.slab_bytes, cudaMemcpyDeviceToHost));
+    }
+}
+
+// Per (row, head): y = attention output before the gate (128 dims), out = y * sigmoid(gate), M = max key score,
+// lse = log of the sum of exp(score) over the keys, vn = sqrt of the attention-weighted mean of |v|^2 (the scale
+// of the attended values: |y| <= vn).
+struct Ref {
+    std::vector<double> y, out, M, lse, vn, top, neff;
+    double top_med = 0.0, top_max = 0.0, neff_med = 0.0, neff_min = 0.0;
+    void resize(int rows) {
+        top.assign(static_cast<size_t>(rows) * H, 0.0);
+        neff.assign(static_cast<size_t>(rows) * H, 0.0);
+        y.assign(static_cast<size_t>(rows) * H * 128, 0.0);
+        out.assign(static_cast<size_t>(rows) * H * 128, 0.0);
+        M.assign(static_cast<size_t>(rows) * H, 0.0);
+        lse.assign(static_cast<size_t>(rows) * H, 0.0);
+        vn.assign(static_cast<size_t>(rows) * H, 0.0);
+    }
+};
+
+// Double-precision reference of launch_attn_k8v4_global_verify_split (k3v3 code) for the rows row_off ..
+// row_off + rows - 1 of the input buffers at the positions P .. P + rows - 1. The Q vector is prepared with the
+// float operations of the kernels (same bits); tau[r] comes from the device (tau_probe_kernel). The rest is
+// double: scores in the rotated domain, softmax over the keys 0..pos and the sink, V sum, inverse rotation.
+void cpu_ref(const Ctx& c, const HostIn& hi, int P, int rows, int row_off, bool use_rel, const std::vector<float>& tau, Ref& ref) {
+    ref.resize(rows);
+    const int nkeys = P + rows;
+    const double attn_scale = static_cast<double>(static_cast<float>(1.0 / std::sqrt(128.0)));
+    auto work = [&](int kvh) {
+        std::vector<float> K(static_cast<size_t>(nkeys) * 128), V(static_cast<size_t>(nkeys) * 128);
+        std::vector<double> v2(nkeys), s(nkeys);
+        for (int kp = 0; kp < nkeys; ++kp) {
+            const uint8_t* tok = hi.slab.data() + (static_cast<size_t>(c.h_bt[kp >> 4]) * c.visits + c.visit) * 16 * TOK +
+                                 static_cast<size_t>(kp & 15) * TOK;
+            double vv = 0.0;
+            for (int l = 0; l < 32; ++l) {
+                const float ksc = h_e4m3(tok[KVH * 96 + kvh * 4 + (l >> 3)]);
+                const float vsc = h_e4m3(tok[KVH * 100 + kvh * 4 + (l >> 3)]);
+                const uint32_t klo = tok[kvh * 32 + l], khi = (tok[KVH * 32 + kvh * 16 + (l >> 1)] >> ((l & 1) * 4)) & 15u;
+                const uint32_t vlo = tok[KVH * 48 + kvh * 32 + l], vhi = (tok[KVH * 80 + kvh * 16 + (l >> 1)] >> ((l & 1) * 4)) & 15u;
+                for (int i = 0; i < 4; ++i) {
+                    const float kc = static_cast<float>(((klo >> (2 * i)) & 3u) | (((khi >> i) & 1u) << 2));
+                    const float vc = static_cast<float>(((vlo >> (2 * i)) & 3u) | (((vhi >> i) & 1u) << 2));
+                    K[static_cast<size_t>(kp) * 128 + l * 4 + i] = (kc - 3.5f) * ksc;
+                    const float vf = (vc - 3.5f) * vsc;
+                    V[static_cast<size_t>(kp) * 128 + l * 4 + i] = vf;
+                    vv += static_cast<double>(vf) * vf;
+                }
+            }
+            v2[kp] = vv;
+        }
+        for (int r = 0; r < rows; ++r) {
+            const int pos = P + r;
+            for (int g3 = 0; g3 < 3; ++g3) {
+                const int h = kvh * 3 + g3;
+                const size_t qoff = (static_cast<size_t>(row_off + r) * H + h) * 128;
+                float qv[128], ss[32];
+                for (int l = 0; l < 32; ++l) {
+                    float a = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        qv[l * 4 + i] = h_bf(hi.q[qoff + l * 4 + i]) * h_bf(hi.qs[static_cast<size_t>(h) * 128 + l * 4 + i]);
+                        a = std::fmaf(qv[l * 4 + i], qv[l * 4 + i], a);
+                    }
+                    ss[l] = a;
+                }
+                for (int o = 16; o > 0; o >>= 1) {   // warp_sum
+                    float nx[32];
+                    for (int l = 0; l < 32; ++l) nx[l] = ss[l] + ss[l ^ o];
+                    std::memcpy(ss, nx, sizeof(ss));
+                }
+                const float q_fac = std::fmin(c.qk_clip / (std::sqrt(ss[0]) + 1e-6f), 1.0f);
+                double qr[128];
+                for (int d = 0; d < 128; ++d) {
+                    const float qc = h_bf_round(qv[d] * q_fac);
+                    qr[d] = static_cast<double>(h_bf_round(qc * tau[r])) * h_rot_sign(d);
+                }
+                h_wht128(qr);
+                const size_t rh = static_cast<size_t>(row_off + r) * H + h;
+                double mx = -kInfD;
+                for (int kp = 0; kp <= pos; ++kp) {
+                    const float* kr = &K[static_cast<size_t>(kp) * 128];
+                    double dot = 0.0;
+                    for (int d = 0; d < 128; ++d) dot += qr[d] * kr[d];
+                    double sc = dot * attn_scale;
+                    const int dist = pos - kp;
+                    if (use_rel && dist < REXT) sc += h_bf(hi.rel[rh * REXT + dist]);
+                    s[kp] = sc;
+                    mx = std::max(mx, sc);
+                }
+                double L = 0.0, L2 = 0.0, vnw = 0.0, o[128];
+                for (int d = 0; d < 128; ++d) o[d] = 0.0;
+                for (int kp = 0; kp <= pos; ++kp) {
+                    const double w = std::exp(s[kp] - mx);
+                    const float* vr = &V[static_cast<size_t>(kp) * 128];
+                    L += w;
+                    L2 += w * w;
+                    vnw += w * v2[kp];
+                    for (int d = 0; d < 128; ++d) o[d] += w * vr[d];
+                }
+                const double sk = h_bf(hi.sink[rh]);
+                const double denom = L + std::exp(sk - mx);
+                h_wht128(o);
+                const size_t oo = (static_cast<size_t>(r) * H + h) * 128;
+                for (int d = 0; d < 128; ++d) {
+                    const double y = o[d] * h_rot_sign(d) / denom;
+                    const double gv = h_bf(hi.gate[qoff + d]);
+                    ref.y[oo + d] = y;
+                    ref.out[oo + d] = y * (1.0 / (1.0 + std::exp(-gv)));
+                }
+                ref.M[static_cast<size_t>(r) * H + h] = mx;
+                ref.lse[static_cast<size_t>(r) * H + h] = mx + std::log(L);
+                ref.vn[static_cast<size_t>(r) * H + h] = std::sqrt(vnw / denom);
+                ref.top[static_cast<size_t>(r) * H + h] = 1.0 / L;          // weight of the strongest key among the keys
+                ref.neff[static_cast<size_t>(r) * H + h] = L * L / L2;
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int kvh = 0; kvh < KVH; ++kvh) th.emplace_back(work, kvh);
+    for (auto& t : th) t.join();
+    std::vector<double> a = ref.top, b = ref.neff;
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    ref.top_med = a[a.size() / 2];
+    ref.top_max = a.back();
+    ref.neff_med = b[b.size() / 2];
+    ref.neff_min = b.front();
+}
+
+std::vector<float> probe_tau(const Ctx& c, int P, int rows) {
+    std::vector<float> tau(rows);
+    float* d = dalloc<float>(rows);
+    tau_probe_kernel<<<1, 32>>>(d, P, rows, c.floor_pos, c.alpha);
+    CK(cudaMemcpy(tau.data(), d, rows * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaFree(d));
+    return tau;
+}
+
+// Result of one or more launches for consecutive rows, in double: y, M, lse from part_o / part_ml (merged on the
+// host in double, with the sink), and the BF16 output of the merge kernel. has_y is false for the prefill kernels.
+struct Res {
+    std::vector<double> y, out, M, lse;
+    bool has_y = true;
+    void resize(int rows) {
+        y.assign(static_cast<size_t>(rows) * H * 128, 0.0);
+        out.assign(static_cast<size_t>(rows) * H * 128, 0.0);
+        M.assign(static_cast<size_t>(rows) * H, 0.0);
+        lse.assign(static_cast<size_t>(rows) * H, 0.0);
+    }
+};
+
+// Host merge of the split entries of rows 0..rows-1 of a snapshot (unused entries must be zero) into res rows
+// dst_row.. ; in_row = row of the sink in the input buffers.
+void host_merge(const Snap& s, const HostIn& hi, int rows, int in_row, int dst_row, Res& res) {
+    for (int r = 0; r < rows; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const size_t base = (static_cast<size_t>(r) * H + h) * kAttnMaxSplits;
+            const double sk = h_bf(hi.sink[static_cast<size_t>(in_row + r) * H + h]);
+            double mk = -kInfD;
+            float mlv[kAttnMaxSplits][2];
+            for (int sp = 0; sp < kAttnMaxSplits; ++sp) {
+                std::memcpy(mlv[sp], &s.pml[(base + sp) * 2], 8);
+                if (mlv[sp][1] > 0.0f) mk = std::max(mk, static_cast<double>(mlv[sp][0]));
+            }
+            const double mf = std::max(mk, sk);
+            double L = 0.0, o[128];
+            for (int d = 0; d < 128; ++d) o[d] = 0.0;
+            for (int sp = 0; sp < kAttnMaxSplits; ++sp) {
+                if (!(mlv[sp][1] > 0.0f)) continue;
+                const double w = std::exp(static_cast<double>(mlv[sp][0]) - mf);
+                L += static_cast<double>(mlv[sp][1]) * w;
+                for (int d = 0; d < 128; ++d) {
+                    float f;
+                    std::memcpy(&f, &s.po[(base + sp) * 128 + d], 4);
+                    o[d] += static_cast<double>(f) * w;
+                }
+            }
+            const double denom = L + std::exp(sk - mf);
+            const size_t oo = (static_cast<size_t>(dst_row + r) * H + h) * 128;
+            for (int d = 0; d < 128; ++d) {
+                res.y[oo + d] = o[d] / denom;
+                res.out[oo + d] = h_bf(s.out[(static_cast<size_t>(r) * H + h) * 128 + d]);
+            }
+            res.M[static_cast<size_t>(dst_row + r) * H + h] = mk;
+            res.lse[static_cast<size_t>(dst_row + r) * H + h] = (L > 0.0) ? mf + std::log(L) : -kInfD;
+        }
+    }
+}
+
+// One verify launch with zeroed partial buffers. fast: 0 = reference kernels, 1 = fast kernels; tc = tensor-core
+// selection (0 = off). kind 1 = position from d_meta, 2 = host pos0. Rows in_row.. of the inputs, outputs at row 0.
+void run_tc_snap(Ctx& c, int fast, int tc, int kind, int P, int rows, bool use_rel, int in_row, Snap& s) {
+    CK(cudaMemset(c.po, 0, c.n_po * 4));
+    CK(cudaMemset(c.pml, 0, c.n_pml * 8));
+    CK(cudaMemset(c.out, 0, c.n_out * 2));
+    set_attn_global_fast_override(fast);
+    set_attn_tc_decode_override(tc);
+    if (kind == 1) c.set_meta(P);
+    c.launch(kind, P, rows, use_rel, in_row);
+    CK(cudaDeviceSynchronize());
+    set_attn_tc_decode_override(0);
+    s.po.resize(c.n_po);
+    s.pml.resize(c.n_pml * 2);
+    s.out.resize(c.n_out);
+    CK(cudaMemcpy(s.po.data(), c.po, c.n_po * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(s.pml.data(), c.pml, c.n_pml * 8, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(s.out.data(), c.out, c.n_out * 2, cudaMemcpyDeviceToHost));
+}
+
+// Rows 0..n-1 (positions P..P+n-1) by verify launches of `per` rows each.
+void collect_verify(Ctx& c, const HostIn& hi, int fast, int tc, int P, int n, int per, bool use_rel, Res& res) {
+    res.resize(n);
+    res.has_y = true;
+    Snap s;
+    for (int off = 0; off < n; off += per) {
+        const int rows = std::min(per, n - off);
+        run_tc_snap(c, fast, tc, 2, P + off, rows, use_rel, off, s);
+        host_merge(s, hi, rows, off, off, res);
+    }
+}
+
+// Rows 0..n-1 by launch_attn_k8v4_prefill with `per` rows per launch (per <= 8: fp32 kernel with one chain per
+// row and un-rotated keys; per >= 9: the BF16 tensor-core prefill kernel). Only the BF16 output exists.
+void collect_prefill(Ctx& c, int P, int n, int per, bool use_rel, Res& res) {
+    res.resize(n);
+    res.has_y = false;
+    std::vector<uint16_t> out(c.n_q);
+    for (int off = 0; off < n; off += per) {
+        const int rows = std::min(per, n - off);
+        CK(cudaMemset(c.out, 0, c.n_q * 2));
+        launch_attn_k8v4_prefill(c.q + static_cast<size_t>(off) * H * 128, c.qs,
+                                 use_rel ? c.rel + static_cast<size_t>(off) * H * REXT : nullptr,
+                                 c.sink + static_cast<size_t>(off) * H, c.gate + static_cast<size_t>(off) * H * 128, c.slab,
+                                 c.bt, nullptr, c.out, P + off, rows, 1, c.visit, c.visits, 0, H, KVH, REXT, c.qk_clip,
+                                 c.floor_pos, c.alpha, nullptr, nullptr, 0, CODE, nullptr);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(out.data(), c.out, c.n_q * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < static_cast<size_t>(rows) * H * 128; ++i) res.out[static_cast<size_t>(off) * H * 128 + i] = h_bf(out[i]);
+    }
+}
+
+struct Stat {
+    double mx = 0.0, sq = 0.0;
+    size_t n = 0;
+    void add(double x) {
+        if (!(x == x)) x = kInfD;   // NaN counts as an infinite error
+        mx = std::max(mx, x);
+        sq += x * x;
+        ++n;
+    }
+    double rms() const { return n ? std::sqrt(sq / n) : 0.0; }
+};
+
+// Deviation of a against b over n rows: per (row, head) |a - b|_2 / |b|_2 and |a - b|_2 / vn for y and for the
+// BF16 output, and the absolute difference of the max logit and of the log-sum.
+struct Dev {
+    Stat y_rel, y_vn, out_rel, out_vn, dM, dlse;
+    Stat dMn, dlsen;   // the same differences divided by max(1, |max logit of b|)
+};
+template <typename A, typename B>
+void add_dev(Dev& dv, const A& a, const B& b, const std::vector<double>& vn, const std::vector<uint16_t>& gate, int gate_row0,
+             int n, bool with_y) {
+    for (int r = 0; r < n; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const size_t rh = static_cast<size_t>(r) * H + h, oo = rh * 128;
+            double dy = 0.0, ny = 0.0, dout = 0.0, nout = 0.0, gs = 0.0;
+            for (int d = 0; d < 128; ++d) {
+                if (with_y) {
+                    dy += (a.y[oo + d] - b.y[oo + d]) * (a.y[oo + d] - b.y[oo + d]);
+                    ny += b.y[oo + d] * b.y[oo + d];
+                }
+                dout += (a.out[oo + d] - b.out[oo + d]) * (a.out[oo + d] - b.out[oo + d]);
+                nout += b.out[oo + d] * b.out[oo + d];
+                const double sg = 1.0 / (1.0 + std::exp(-static_cast<double>(h_bf(gate[(static_cast<size_t>(gate_row0 + r) * H + h) * 128 + d]))));
+                gs += sg * sg;
+            }
+            const double v = vn[rh];
+            if (with_y) {
+                dv.y_rel.add(ny > 0.0 ? std::sqrt(dy / ny) : (dy > 0.0 ? kInfD : 0.0));
+                dv.y_vn.add(v > 0.0 ? std::sqrt(dy) / v : (dy > 0.0 ? kInfD : 0.0));
+                dv.dM.add(std::fabs(a.M[rh] - b.M[rh]));
+                dv.dlse.add(std::fabs(a.lse[rh] - b.lse[rh]));
+                const double sn = std::max(1.0, std::fabs(b.M[rh]));
+                dv.dMn.add(std::fabs(a.M[rh] - b.M[rh]) / sn);
+                dv.dlsen.add(std::fabs(a.lse[rh] - b.lse[rh]) / sn);
+            }
+            dv.out_rel.add(nout > 0.0 ? std::sqrt(dout / nout) : (dout > 0.0 ? kInfD : 0.0));
+            // the output is y * sigmoid(gate): scale vn by the rms of the gate factor
+            const double vg = v * std::sqrt(gs / 128.0);
+            dv.out_vn.add(vg > 0.0 ? std::sqrt(dout) / vg : (dout > 0.0 ? kInfD : 0.0));
+        }
+    }
+}
+
+// Tolerances of the tensor-core kernel against the double reference, per selection value (index v >> 1):
+// kTcTolY: |y - y_ref|_2 / vn per (row, head); kTcTolS: error of the max logit and of the log-sum, divided by
+// max(1, |max logit|). Selection 1 rounds Q and P to BF16 (relative step 2^-8 per element); a BF16 pair keeps 16
+// bits. The BF16 output of the merge kernel is checked with 2 * kTcTolY + 0.012 (its own rounding step).
+// Largest values of the suite on sm_89: y 6.7e-3, 9.2e-4, 6.6e-3, 1.4e-5; logit / log-sum 1.0e-2, 1.4e-3, 1.0e-2, 1.6e-5;
+// fp32 reference kernel 4.6e-6 (1.2e-5 with the 75K context of --full). The tolerances are about 4 times these values.
+constexpr double kTcTolY[4] = {3e-2, 4e-3, 3e-2, 6e-5};
+constexpr double kTcTolS[4] = {4e-2, 6e-3, 4e-2, 6e-5};
+constexpr double kTcTolRef = 5e-5;   // the fp32 reference kernel against the double reference
+
+bool same_bits(const Snap& a, const Snap& b, int rows_a0, int rows_b0, int rows) {
+    const size_t wpo = static_cast<size_t>(H) * kAttnMaxSplits * 128, wml = static_cast<size_t>(H) * kAttnMaxSplits * 2,
+                 wout = static_cast<size_t>(H) * 128;
+    return std::memcmp(&a.po[rows_a0 * wpo], &b.po[rows_b0 * wpo], rows * wpo * 4) == 0 &&
+           std::memcmp(&a.pml[rows_a0 * wml], &b.pml[rows_b0 * wml], rows * wml * 4) == 0 &&
+           std::memcmp(&a.out[rows_a0 * wout], &b.out[rows_b0 * wout], rows * wout * 2) == 0;
+}
+
+bool load_dump(const std::string& path, Ctx& c, HostIn& hi, AttnDumpData& d);
+size_t dump_out_diff(Ctx& c, const AttnDumpData& d);
+
+int run_tc_suite(bool full) {
+    if (!device_is_sm89()) {
+        std::printf("tc: this device is not compute capability 8.9, the tensor-core verify kernel is not used\nPASS\n");
+        return 0;
+    }
+    size_t errors = 0;
+    auto fail = [&](const char* what, int a = 0, int b = 0, int cc = 0) {
+        if (++errors <= 30) std::printf("TC ERROR %s (%d, %d, %d)\n", what, a, b, cc);
+    };
+    Ctx c;
+    const int kMaxP = full ? 75000 : 20000;   // --full: one long context (140 tiles per chain, about 125 MB of VRAM)
+    c.init(kMaxP + BUFR + 16, 2, 4062);
+    HostIn hi;
+    Snap a, b, r0;
+    Ref ref;
+    Res res;
+
+    // ---- 1. Routing: default off, master switch, rows above the limit, fast switch off ----
+    c.fill_kv(1, 9001);
+    c.fill_inputs(9001);
+    {
+        const int P = 5000;
+        const char* e = std::getenv("INK4060_ATTN_TC_DECODE");
+        const int env = e ? std::atoi(e) : 0;
+        set_attn_tc_decode_override(-1);
+        if (attn_tc_decode_mode() != ((env > 0 && (env & 1)) ? (env & 7) : 0)) fail("environment default of the selection", attn_tc_decode_mode());
+        set_attn_tc_decode_override(-3);   // a negative value other than -1 is "environment" too
+        if (attn_tc_decode_mode() != ((env > 0 && (env & 1)) ? (env & 7) : 0)) fail("negative override", attn_tc_decode_mode());
+        set_attn_tc_decode_override(0);
+        run_tc_snap(c, 0, 0, 1, P, 4, true, 0, r0);
+        const uint64_t n0 = attn_tc_decode_launches();
+        run_tc_snap(c, 1, 0, 1, P, 4, true, 0, a);      // selection 0: the fast fp32 kernel, reference bits
+        if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("selection 0 is not the bit-identical path");
+        run_tc_snap(c, 1, 2, 1, P, 4, true, 0, a);      // even value: off
+        if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("even selection value is not off");
+        set_reference_kernels_override(1);
+        run_tc_snap(c, 1, 7, 1, P, 4, true, 0, a);      // master switch wins
+        set_reference_kernels_override(-1);
+        if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("master switch does not force the reference");
+        run_tc_snap(c, 0, 7, 1, P, 4, true, 0, a);      // INK4060_ATTN_FAST=0 wins
+        if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("fast switch off does not force the reference");
+        for (int rows = kAttnTcMaxRows + 1; rows <= MAXR; ++rows) {   // above the row limit: fast fp32 kernel
+            run_tc_snap(c, 0, 0, 1, P, rows, true, 0, r0);
+            run_tc_snap(c, 1, 1, 1, P, rows, true, 0, a);
+            if (attn_tc_decode_launches() != n0 || !same_bits(a, r0, 0, 0, MAXR)) fail("rows above the limit", rows);
+        }
+        for (int v : {1, 3, 5, 7, 9}) {
+            const uint64_t n1 = attn_tc_decode_launches();
+            run_tc_snap(c, 1, v, 1, P, 4, true, 0, a);
+            if (attn_tc_decode_launches() != n1 + 1) fail("launch counter", v);
+        }
+        // fused launcher: refuses when off, with a bad stream count and with a row count above the limit
+        AttnTcVerifyArgs ta{};
+        AttnTcVerifyOut to[4];
+        for (int s = 0; s < 4; ++s) {
+            ta.s[s] = AttnTcVerifyStream{c.q, c.rel, c.bt, c.po, c.pml, nullptr, P, 4};
+            to[s] = AttnTcVerifyOut{c.sink, c.gate, c.out};
+        }
+        auto fused = [&](int ns) {
+            return launch_attn_k3v3_global_verify_tc_multi(ta, to, ns, c.qs, c.slab, c.visit, c.visits, H, KVH, REXT, QK_CLIP,
+                                                           FLOOR_POS, ALPHA, nullptr, nullptr, CODE);
+        };
+        const uint64_t n2 = attn_tc_decode_launches();
+        set_attn_global_fast_override(1);
+        set_attn_tc_decode_override(0);
+        if (fused(1)) fail("fused launcher ran with the selection off");
+        set_attn_tc_decode_override(1);
+        if (fused(0) || fused(5)) fail("fused launcher ran with a bad stream count");
+        ta.s[0].rows = kAttnTcMaxRows + 1;
+        if (fused(1)) fail("fused launcher ran with a row count above the limit");
+        ta.s[0].rows = 0;
+        if (fused(1)) fail("fused launcher ran with no rows");
+        if (launch_attn_k3v3_global_verify_tc_multi(ta, to, 1, c.qs, c.slab, c.visit, c.visits, H, KVH, REXT, QK_CLIP,
+                                                    FLOOR_POS, ALPHA, nullptr, c.slab, CODE)) {
+            fail("fused launcher ran with a host slab");
+        }
+        CK(cudaDeviceSynchronize());
+        set_attn_tc_decode_override(0);
+        if (attn_tc_decode_launches() != n2) fail("refused fused launches were counted");
+    }
+
+    // ---- 2. Accuracy against the double reference ----
+    Dev worst[4], ref_worst;
+    size_t acc_cases = 0;
+    std::vector<int> Ps = {0, 1, 2, 14, 15, 16, 17, 31, 32, 33, 127, 300, 1023, 1024, 1040, 2047, 4097, 12345, 19999};
+    if (full) Ps.push_back(74999);
+    for (int mode : {1, 3}) {
+        for (int seed = 1; seed <= 2; ++seed) {
+            c.fill_kv(mode, 9100 + mode * 10 + seed);
+            c.fill_inputs(9100 + mode * 10 + seed);
+            host_inputs(c, hi, true);
+            for (int P : Ps) {
+                for (int rows = 1; rows <= kAttnTcMaxRows; ++rows) {
+                    if (P > 2047 && rows != 1 && rows != 4 && rows != kAttnTcMaxRows) continue;
+                    const bool use_rel = !(seed == 2 && (P & 1));
+                    const int kind = 1 + ((P + rows + seed) & 1);
+                    const int in_row = (P + seed) % (BUFR - kAttnTcMaxRows + 1);
+                    const std::vector<float> tau = probe_tau(c, P, rows);
+                    cpu_ref(c, hi, P, rows, in_row, use_rel, tau, ref);
+                    for (int v : {1, 3, 5, 7}) {
+                        const uint64_t n1 = attn_tc_decode_launches();
+                        run_tc_snap(c, 1, v, kind, P, rows, use_rel, in_row, a);
+                        if (attn_tc_decode_launches() != n1 + 1) fail("accuracy case did not use the tensor-core kernel", P, rows, v);
+                        res.resize(rows);
+                        host_merge(a, hi, rows, in_row, 0, res);
+                        Dev dv;
+                        add_dev(dv, res, ref, ref.vn, hi.gate, in_row, rows, true);
+                        const double ty = kTcTolY[v >> 1], ts = kTcTolS[v >> 1];
+                        if (!(dv.y_vn.mx <= ty) || !(dv.dMn.mx <= ts) || !(dv.dlsen.mx <= ts) || !(dv.out_vn.mx <= 2.0 * ty + 0.012)) {
+                            fail("accuracy", P, rows, v);
+                            if (errors <= 30) {
+                                std::printf("  mode=%d seed=%d P=%d rows=%d sel=%d rel=%d kind=%d: y/vn %.3g (tol %.3g) dM %.3g dlse %.3g (tol %.3g) out/vn %.3g\n",
+                                            mode, seed, P, rows, v, use_rel ? 1 : 0, kind, dv.y_vn.mx, ty, dv.dMn.mx, dv.dlsen.mx, ts, dv.out_vn.mx);
+                            }
+                        }
+                        Dev& w = worst[v >> 1];
+                        w.y_vn.mx = std::max(w.y_vn.mx, dv.y_vn.mx);
+                        w.dMn.mx = std::max(w.dMn.mx, dv.dMn.mx);
+                        w.dlsen.mx = std::max(w.dlsen.mx, dv.dlsen.mx);
+                        w.out_vn.mx = std::max(w.out_vn.mx, dv.out_vn.mx);
+                        ++acc_cases;
+                    }
+                    // the reference kernel against the same double reference: checks the CPU reference itself
+                    if (rows == 4 || P < 64) {
+                        run_tc_snap(c, 0, 0, kind, P, rows, use_rel, in_row, a);
+                        res.resize(rows);
+                        host_merge(a, hi, rows, in_row, 0, res);
+                        Dev dv;
+                        add_dev(dv, res, ref, ref.vn, hi.gate, in_row, rows, true);
+                        if (!(dv.y_vn.mx <= kTcTolRef) || !(dv.dMn.mx <= kTcTolRef) || !(dv.dlsen.mx <= kTcTolRef)) {
+                            fail("the reference kernel does not agree with the CPU reference", P, rows, mode);
+                            if (errors <= 30) std::printf("  y/vn %.3g dM %.3g dlse %.3g\n", dv.y_vn.mx, dv.dMn.mx, dv.dlsen.mx);
+                        }
+                        ref_worst.y_vn.mx = std::max(ref_worst.y_vn.mx, dv.y_vn.mx);
+                        ref_worst.dMn.mx = std::max(ref_worst.dMn.mx, dv.dMn.mx);
+                        ref_worst.dlsen.mx = std::max(ref_worst.dlsen.mx, dv.dlsen.mx);
+                    }
+                }
+            }
+            std::printf("tc accuracy mode=%d seed=%d done: %zu cases, %zu errors\n", mode, seed, acc_cases, errors);
+            std::fflush(stdout);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        std::printf("tc accuracy selection %d: worst y/vn %.3g (tol %.3g), max logit %.3g, log-sum %.3g (tol %.3g), out/vn %.3g\n",
+                    2 * i + 1, worst[i].y_vn.mx, kTcTolY[i], worst[i].dMn.mx, worst[i].dlsen.mx, kTcTolS[i], worst[i].out_vn.mx);
+    }
+    std::printf("fp32 reference kernel against the double reference: worst y/vn %.3g, max logit %.3g, log-sum %.3g (tol %.3g)\n",
+                ref_worst.y_vn.mx, ref_worst.dMn.mx, ref_worst.dlsen.mx, kTcTolRef);
+
+    // ---- 3. Invariants, bit for bit ----
+    size_t inv_cases = 0;
+    c.fill_kv(1, 9201);
+    c.fill_inputs(9201);
+    for (int v : {1, 7}) {
+        for (int P : {0, 3, 13, 14, 15, 16, 29, 500, 1022, 1023, 1024, 1025, 4094, 12345, 19990}) {
+            for (int kind = 1; kind <= 2; ++kind) {
+                const bool use_rel = (P & 2) == 0;
+                // determinism: the same launch twice
+                run_tc_snap(c, 1, v, kind, P, 4, use_rel, 0, a);
+                run_tc_snap(c, 1, v, kind, P, 4, use_rel, 0, b);
+                if (!same_bits(a, b, 0, 0, MAXR)) fail("two equal launches differ", P, v, kind);
+                // row independence: each position alone, and as another row index of another launch
+                for (int r = 0; r < 4; ++r) {
+                    run_tc_snap(c, 1, v, kind, P + r, 1, use_rel, r, b);
+                    if (!same_bits(a, b, r, 0, 1)) fail("a row depends on the other rows (1-row launch)", P, r, v);
+                }
+                // launch at P + off with `rows` rows: the positions that both launches hold have the same bits,
+                // whatever their row index and the number of rows of the launch
+                for (int off = 0; off <= 3; ++off) {
+                    for (int rows = 2; rows <= kAttnTcMaxRows; ++rows) {
+                        if (off == 0 && rows == 4) continue;
+                        const int n_same = std::min(3, off + rows - 1) - off + 1;
+                        run_tc_snap(c, 1, v, kind, P + off, rows, use_rel, off, b);
+                        if (!same_bits(a, b, off, 0, n_same)) fail("a row depends on the launch shape", P, rows, off);
+                        ++inv_cases;
+                    }
+                }
+                ++inv_cases;
+            }
+        }
+        // causal mask: the keys after a row do not change it; the key of the row itself does
+        for (int P : {7, 15, 16, 40, 1500, 12345}) {
+            const int rows = 4;
+            run_tc_snap(c, 1, v, 2, P, rows, true, 0, a);
+            std::vector<uint8_t> save(static_cast<size_t>(TOK) * 40);
+            auto tok_ptr = [&](int kp) {
+                return c.slab + (static_cast<size_t>(c.h_bt[kp >> 4]) * c.visits + c.visit) * 16 * TOK + static_cast<size_t>(kp & 15) * TOK;
+            };
+            for (int k = 0; k < 40; ++k) {   // keys P + rows .. : after all rows (the rest of the block and the next blocks)
+                const int kp = P + rows + k;
+                CK(cudaMemcpy(save.data() + static_cast<size_t>(k) * TOK, tok_ptr(kp), TOK, cudaMemcpyDeviceToHost));
+                CK(cudaMemset(tok_ptr(kp), 0x6B + k, TOK));
+            }
+            run_tc_snap(c, 1, v, 2, P, rows, true, 0, b);
+            if (!same_bits(a, b, 0, 0, rows)) fail("keys after the last row change the result", P, v);
+            for (int k = 0; k < 40; ++k) CK(cudaMemcpy(tok_ptr(P + rows + k), save.data() + static_cast<size_t>(k) * TOK, TOK, cudaMemcpyHostToDevice));
+            // the key of the last row: rows 0..rows-2 keep their bits, the last row changes
+            const int kp = P + rows - 1;
+            CK(cudaMemcpy(save.data(), tok_ptr(kp), TOK, cudaMemcpyDeviceToHost));
+            std::vector<uint8_t> flip(save.begin(), save.begin() + TOK);
+            for (size_t i = 0; i < static_cast<size_t>(KVH) * 96; ++i) flip[i] ^= 0x55;
+            CK(cudaMemcpy(tok_ptr(kp), flip.data(), TOK, cudaMemcpyHostToDevice));
+            run_tc_snap(c, 1, v, 2, P, rows, true, 0, b);
+            if (!same_bits(a, b, 0, 0, rows - 1)) fail("a later key changes an earlier row", P, v);
+            if (same_bits(a, b, rows - 1, rows - 1, 1)) fail("the key of a row does not change the row", P, v);
+            CK(cudaMemcpy(tok_ptr(kp), save.data(), TOK, cudaMemcpyHostToDevice));
+            run_tc_snap(c, 1, v, 2, P, rows, true, 0, b);
+            if (!same_bits(a, b, 0, 0, rows)) fail("restore of the KV content", P, v);
+            // bit 7 of a scale byte has no meaning (the reference decode ignores it): same bits with it set
+            const int nk = std::min(P + 1, 33);
+            for (int k = 0; k < nk; ++k) {
+                CK(cudaMemcpy(save.data(), tok_ptr(k), TOK, cudaMemcpyDeviceToHost));
+                for (size_t i = static_cast<size_t>(KVH) * 96; i < TOK; ++i) save[i] |= 0x80;
+                CK(cudaMemcpy(tok_ptr(k), save.data(), TOK, cudaMemcpyHostToDevice));
+            }
+            run_tc_snap(c, 1, v, 2, P, rows, true, 0, b);
+            if (!same_bits(a, b, 0, 0, rows)) fail("bit 7 of the scale bytes changes the result", P, v);
+            for (int k = 0; k < nk; ++k) {
+                CK(cudaMemcpy(save.data(), tok_ptr(k), TOK, cudaMemcpyDeviceToHost));
+                for (size_t i = static_cast<size_t>(KVH) * 96; i < TOK; ++i) save[i] &= 0x7f;
+                CK(cudaMemcpy(tok_ptr(k), save.data(), TOK, cudaMemcpyHostToDevice));
+            }
+            ++inv_cases;
+        }
+        // stream independence: 1..4 streams in one fused launch against the per-stream launches
+        {
+            const int sp[4] = {19000, 37, 4096, 12001}, sr[4] = {4, 1, 5, 4}, so[4] = {0, 4, 5, 10};
+            const size_t wpo = static_cast<size_t>(H) * kAttnMaxSplits * 128, wml = static_cast<size_t>(H) * kAttnMaxSplits;
+            DecodeStepMeta* dms = dalloc<DecodeStepMeta>(4);
+            for (int ns = 1; ns <= 4; ++ns) {
+                AttnTcVerifyArgs ta{};
+                AttnTcVerifyOut to[4];
+                DecodeStepMeta hm[4];
+                for (int s = 0; s < ns; ++s) {
+                    hm[s] = DecodeStepMeta{sp[s], sp[s] + 1};
+                    const bool meta = (s & 1) != 0;
+                    ta.s[s] = AttnTcVerifyStream{c.q + static_cast<size_t>(so[s]) * H * 128, c.rel + static_cast<size_t>(so[s]) * H * REXT, c.bt,
+                                                 c.po + so[s] * wpo, c.pml + so[s] * wml, meta ? dms + s : nullptr,
+                                                 meta ? -777 : sp[s], sr[s]};
+                    to[s] = AttnTcVerifyOut{c.sink + static_cast<size_t>(so[s]) * H, c.gate + static_cast<size_t>(so[s]) * H * 128,
+                                            c.out + static_cast<size_t>(so[s]) * H * 128};
+                }
+                CK(cudaMemcpy(dms, hm, sizeof(hm), cudaMemcpyHostToDevice));
+                const size_t k2 = BUFR / MAXR;   // the fused launch uses all BUFR rows of the buffers
+                CK(cudaMemset(c.po, 0, c.n_po * k2 * 4));
+                CK(cudaMemset(c.pml, 0, c.n_pml * k2 * 8));
+                CK(cudaMemset(c.out, 0, c.n_q * 2));
+                set_attn_global_fast_override(1);
+                set_attn_tc_decode_override(v);
+                const uint64_t n1 = attn_tc_decode_launches();
+                const bool ran = launch_attn_k3v3_global_verify_tc_multi(ta, to, ns, c.qs, c.slab, c.visit, c.visits, H, KVH, REXT,
+                                                                         QK_CLIP, FLOOR_POS, ALPHA, nullptr, nullptr, CODE);
+                CK(cudaDeviceSynchronize());
+                set_attn_tc_decode_override(0);
+                if (!ran || attn_tc_decode_launches() != n1 + 1) fail("fused launch did not run", ns, v);
+                a.po.resize(c.n_po * k2);
+                a.pml.resize(c.n_pml * 2 * k2);
+                a.out.resize(c.n_q);
+                CK(cudaMemcpy(a.po.data(), c.po, c.n_po * k2 * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(a.pml.data(), c.pml, c.n_pml * k2 * 8, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(a.out.data(), c.out, c.n_q * 2, cudaMemcpyDeviceToHost));
+                for (int s = 0; s < ns; ++s) {
+                    run_tc_snap(c, 1, v, 2, sp[s], sr[s], true, so[s], b);
+                    if (!same_bits(a, b, so[s], 0, sr[s])) fail("a stream of a fused launch differs from its own launch", ns, s, v);
+                }
+                ++inv_cases;
+            }
+            CK(cudaFree(dms));
+        }
+    }
+    // ---- 4. Dump of a launch (engine/attn_dump.hpp) and its replay: same bits from another block layout ----
+    {
+        const char* path = "attn_dump_selftest.bin";
+        for (int P : {37, 5003}) {
+            c.visit = 0;                       // 2 visits in the slab: the dump takes one of them
+            c.fill_kv(1, 9250 + P);
+            c.visit = 1;
+            c.fill_kv(1, 9260 + P);
+            c.fill_inputs(9270 + P);
+            const bool use_rel = P > 100;
+            run_tc_snap(c, 0, 0, 2, P, 4, use_rel, 0, r0);
+            AttnDumpHeader h;
+            h.heads = H; h.kv_heads = KVH; h.rel_extent = REXT; h.kv_code = CODE; h.pos0 = P; h.rows = 4;
+            h.global_visit_idx = c.visit; h.num_global_visits = c.visits; h.stream = 2;
+            h.qk_clip = c.qk_clip; h.floor_pos = c.floor_pos; h.alpha = c.alpha; h.tok_bytes = static_cast<uint32_t>(TOK);
+            AttnDumpData d, d2;
+            if (!attn_dump_gather(d, h, c.q, c.qs, use_rel ? c.rel : nullptr, c.sink, c.gate, c.out, c.slab, c.bt) ||
+                !attn_dump_save(path, d)) {
+                fail("dump write", P);
+                continue;
+            }
+            run_tc_snap(c, 1, 7, 2, P, 4, use_rel, 0, a);
+            Ctx c2;
+            HostIn hi2;
+            if (!load_dump(path, c2, hi2, d2)) {
+                fail("dump read", P);
+                continue;
+            }
+            if (d2.h.stream != 2 || d2.h.pos0 != P || d2.kv != d.kv || d2.q != d.q || d2.rel != d.rel) fail("dump content", P);
+            if (dump_out_diff(c2, d2) != 0) fail("the replay of a dump differs from the dumped output", P);
+            run_tc_snap(c2, 1, 7, 2, P, 4, use_rel, 0, b);
+            if (!same_bits(a, b, 0, 0, 4)) fail("the tensor-core result depends on the physical block layout", P);
+            c2.release();
+            // a cut file and a missing file are refused
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(&d.h, sizeof(d.h), 1, f);
+                std::fclose(f);
+            }
+            if (attn_dump_load(path, d2)) fail("a cut dump file was accepted", P);
+            std::remove(path);
+            if (attn_dump_load(path, d2)) fail("a missing dump file was accepted", P);
+            ++inv_cases;
+        }
+        c.visit = 1;
+    }
+    set_attn_global_fast_override(-1);
+    set_attn_tc_decode_override(-1);
+    std::printf("attn tc decode: %zu accuracy cases against the double reference, %zu invariant cases, %zu errors\n", acc_cases,
+                inv_cases, errors);
+    std::printf(errors ? "FAIL\n" : "PASS\n");
+    return errors ? 1 : 0;
+}
+
+#ifdef INK4060_TC_VARIANT_BENCH
+void collect_ref_splits(Ctx& c, const HostIn& hi, int P, int n, int per, bool use_rel, int splits, Res& res);
+void collect_prefill_tc_direct(Ctx& c, int P, int n, bool use_rel, Res& res);
+#endif
+
+// ---- Deviation tables (--tc-dev, --tc-replay): tensor-core selections and the noise baselines against the fp32 reference ----
+struct Scen {
+    const char* name;
+    int kv_mode;       // 1 = write kernel on synthetic rows, 4 = raw bytes with large V scales
+    float qs_mean, qs_sigma, rel_sigma;
+    bool use_rel;
+    int special;       // 1 = Q rows are copies of K rows (peaked attention)
+};
+
+struct DevAgg {
+    Dev d[16];
+    const char* name[16] = {};
+};
+
+void print_dev_legend(int n) {
+    if (n > 0) std::printf("%d rows per case, ", n);
+    std::printf("24 heads; y = merged output before the gate (from the fp32 split entries, merged on the host\n"
+                "in double), out = BF16 output; rel = |a-b|/|b| per (row, head), vn = |a-b| / (weighted rms norm of the attended\n"
+                "V rows); values are max / rms over the (row, head) vectors. top-p = attention weight of the strongest key,\n"
+                "n-eff = 1 / sum of squared weights (double reference).\n");
+}
+
+// One case: rows 0..N-1 of the input buffers at the positions P..P+N-1, verify launches of `per` rows.
+// agg (optional) collects the rows of the table over several cases.
+void dev_case(Ctx& c, const HostIn& hi, int P, int N, int per, bool use_rel, const char* label, DevAgg* agg) {
+    Ref ref;
+    Res r_ref, r_x;
+    struct Row {
+        const char* name;
+        Dev vs_ref, vs_true;
+    };
+    const std::vector<float> tau = probe_tau(c, P, N);
+    cpu_ref(c, hi, P, N, 0, use_rel, tau, ref);
+    collect_verify(c, hi, 0, 0, P, N, per, use_rel, r_ref);
+    std::vector<Row> rows;
+    auto add = [&](const char* name, const Res& x, bool cmp_ref) {
+        Row rw{name, {}, {}};
+        if (cmp_ref) add_dev(rw.vs_ref, x, r_ref, ref.vn, hi.gate, 0, N, x.has_y);
+        add_dev(rw.vs_true, x, ref, ref.vn, hi.gate, 0, N, x.has_y);
+        rows.push_back(rw);
+    };
+    add("fp32 reference", r_ref, false);
+    collect_verify(c, hi, 1, 0, P, N, per, use_rel, r_x);
+    add("fp32 fast kernel (same bits expected)", r_x, true);
+    collect_verify(c, hi, 0, 0, P, N, 1, use_rel, r_x);
+    add("fp32 order A: reference, 1-row launches", r_x, true);
+#ifdef INK4060_TC_VARIANT_BENCH
+    collect_ref_splits(c, hi, P, N, per, use_rel, 8, r_x);
+    add("fp32 order S8: reference kernel, 8 splits", r_x, true);
+    collect_ref_splits(c, hi, P, N, per, use_rel, 15, r_x);
+    add("fp32 order S15: reference kernel, 15 splits", r_x, true);
+#endif
+    collect_prefill(c, P, N, 8, use_rel, r_x);
+    add("fp32 order B: 1-chain kernel, un-rotated K", r_x, true);
+    if (N >= 9) {
+        const uint64_t n0 = prefill_staged_attn_launches();
+        collect_prefill(c, P, N, 16, use_rel, r_x);
+        if (prefill_staged_attn_launches() != n0 + 1) std::printf("WARNING: the prefill tensor-core kernel was not used\n");
+        add("prefill tensor-core kernel (production)", r_x, true);
+    } else {
+#ifdef INK4060_TC_VARIANT_BENCH
+        collect_prefill_tc_direct(c, P, N, use_rel, r_x);
+        add("prefill tensor-core kernel (production)", r_x, true);
+#endif
+    }
+    for (int v : {1, 3, 5, 7}) {
+        static const char* nm[4] = {"tc decode sel 1 (Q bf16, P bf16)", "tc decode sel 3 (Q pair, P bf16)",
+                                    "tc decode sel 5 (Q bf16, P pair)", "tc decode sel 7 (Q pair, P pair)"};
+        const uint64_t n0 = attn_tc_decode_launches();
+        collect_verify(c, hi, 1, v, P, N, per, use_rel, r_x);
+        if (attn_tc_decode_launches() != n0 + static_cast<uint64_t>((N + per - 1) / per)) {
+            std::printf("WARNING: the tensor-core decode kernel was not used\n");
+        }
+        add(nm[v >> 1], r_x, true);
+    }
+    // how peaked the attention is (double reference): weight of the strongest key, effective number of keys
+    std::printf("\n== %s, P=%d rows=%d rel=%d; top-p median %.3g max %.3g, n-eff median %.3g min %.3g\n", label, P, N, use_rel ? 1 : 0,
+                ref.top_med, ref.top_max, ref.neff_med, ref.neff_min);
+    std::printf("%-44s | %-19s | %-19s | %-19s | %-19s | %-19s | %-19s || %-19s | %-19s\n", "kernel (against the fp32 reference)",
+                "y rel", "y vn", "max logit abs", "log-sum abs", "out rel", "out vn", "y vn vs double", "out vn vs double");
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const Row& rw = rows[i];
+        auto pr = [](const Stat& st) { std::printf(" %9.3g/%9.3g |", st.mx, st.rms()); };
+        std::printf("%-44s |", rw.name);
+        pr(rw.vs_ref.y_rel); pr(rw.vs_ref.y_vn); pr(rw.vs_ref.dM); pr(rw.vs_ref.dlse); pr(rw.vs_ref.out_rel); pr(rw.vs_ref.out_vn);
+        std::printf("|");
+        pr(rw.vs_true.y_vn); pr(rw.vs_true.out_vn);
+        std::printf("\n");
+        if (agg && i < 16) {
+            agg->name[i] = rw.name;
+            auto mrg = [](Stat& d, const Stat& st) { d.mx = std::max(d.mx, st.mx); d.sq += st.sq; d.n += st.n; };
+            mrg(agg->d[i].y_rel, rw.vs_ref.y_rel); mrg(agg->d[i].y_vn, rw.vs_ref.y_vn); mrg(agg->d[i].dM, rw.vs_ref.dM);
+            mrg(agg->d[i].dlse, rw.vs_ref.dlse); mrg(agg->d[i].out_rel, rw.vs_ref.out_rel); mrg(agg->d[i].out_vn, rw.vs_ref.out_vn);
+        }
+    }
+    std::fflush(stdout);
+}
+
+void print_agg(const DevAgg& agg, const char* title) {
+    std::printf("\n== %s (against the fp32 reference): rms values\n", title);
+    std::printf("%-44s | %10s | %10s | %10s | %10s | %10s | %10s\n", "kernel", "y rel", "y vn", "max logit", "log-sum", "out rel", "out vn");
+    for (int i = 0; i < 16; ++i) {
+        if (!agg.name[i]) continue;
+        std::printf("%-44s | %10.3g | %10.3g | %10.3g | %10.3g | %10.3g | %10.3g\n", agg.name[i], agg.d[i].y_rel.rms(),
+                    agg.d[i].y_vn.rms(), agg.d[i].dM.rms(), agg.d[i].dlse.rms(), agg.d[i].out_rel.rms(), agg.d[i].out_vn.rms());
+    }
+}
+
+int run_tc_dev(const std::vector<int>& Ps_in) {
+    const std::vector<int> Ps = Ps_in.empty() ? std::vector<int>{1197, 18013, 72013} : Ps_in;
+    const int maxP = *std::max_element(Ps.begin(), Ps.end());
+    const Scen scens[] = {
+        {"base", 1, 1.0f, 0.15f, 0.5f, true, 0},
+        {"peaked", 1, 4.0f, 0.0f, 0.5f, true, 1},
+        {"near-uniform", 1, 0.01f, 0.0f, 0.5f, false, 0},
+        {"large-V", 4, 1.0f, 0.15f, 0.5f, true, 0},
+        {"rel-dominated", 1, 1.0f, 0.15f, 3.0f, true, 0},
+    };
+    constexpr int N = 16;
+    Ctx c;
+    c.init(maxP + N + 32, maxP >= 150000 ? 1 : 2, 4063);   // one visit for the largest contexts (VRAM beside a live server)
+    HostIn hi;
+    std::printf("tc-dev (synthetic inputs): ");
+    print_dev_legend(N);
+    DevAgg agg;
+    for (const Scen& sc : scens) {
+        c.fill_kv(sc.kv_mode, 9300 + sc.kv_mode);
+        if (sc.kv_mode == 1) c.describe_kv(1, 9300 + sc.kv_mode);
+        host_inputs(c, hi, true);
+        for (int P : Ps) {
+            c.fill_inputs_ex(9400 + P, sc.qs_mean, sc.qs_sigma, sc.rel_sigma);
+            if (sc.special == 1) {
+                // Q row r = the K row (before clip and quantization) of key P / 2 + r, for all q heads of a KV head
+                const size_t n = static_cast<size_t>(N) * KVH * 128;
+                auto* k = dalloc<__nv_bfloat16>(n);
+                fill_rows_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(k, N, P / 2, static_cast<uint64_t>(9300 + sc.kv_mode) * 2 + 1);
+                copy_q_from_k_kernel<<<static_cast<unsigned>((static_cast<size_t>(N) * H * 128 + 255) / 256), 256>>>(c.q, k, N);
+                CK(cudaDeviceSynchronize());
+                CK(cudaFree(k));
+            }
+            host_inputs(c, hi, false);
+            char label[96];
+            std::snprintf(label, sizeof(label), "scenario %s (kv mode %d)", sc.name, sc.kv_mode);
+            dev_case(c, hi, P, N, 4, sc.use_rel, label, std::strcmp(sc.name, "base") == 0 ? &agg : nullptr);
+        }
+    }
+    print_agg(agg, "base scenario, all P together");
+    set_attn_global_fast_override(-1);
+    set_attn_tc_decode_override(-1);
+    return 0;
+}
+
+// Loads a dump of a real launch into c (one visit, identity block table) and hi. False: not usable here.
+bool load_dump(const std::string& path, Ctx& c, HostIn& hi, AttnDumpData& d) {
+    if (!attn_dump_load(path, d)) {
+        std::printf("cannot read dump %s\n", path.c_str());
+        return false;
+    }
+    const AttnDumpHeader& h = d.h;
+    if (h.heads != H || h.kv_heads != KVH || h.rel_extent != REXT || !(h.kv_code & 2) || h.tok_bytes != TOK || h.rows > MAXR) {
+        std::printf("dump %s has another shape (heads %d, kv heads %d, rel extent %d, kv code %d, rows %d)\n", path.c_str(), h.heads,
+                    h.kv_heads, h.rel_extent, h.kv_code, h.rows);
+        return false;
+    }
+    c.init(static_cast<int>(h.blocks) * 16, 1, 1);
+    for (size_t i = 0; i < c.h_bt.size(); ++i) c.h_bt[i] = static_cast<int32_t>(i);
+    CK(cudaMemcpy(c.bt, c.h_bt.data(), c.h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(c.slab, d.kv.data(), d.kv.size(), cudaMemcpyHostToDevice));
+    c.qk_clip = h.qk_clip;
+    c.floor_pos = h.floor_pos;
+    c.alpha = h.alpha;
+    c.fill_inputs(1);   // rows above the dump keep generator values (not used)
+    CK(cudaMemcpy(c.q, d.q.data(), d.q.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(c.qs, d.q_scale.data(), d.q_scale.size() * 2, cudaMemcpyHostToDevice));
+    if (h.has_rel) CK(cudaMemcpy(c.rel, d.rel.data(), d.rel.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(c.sink, d.sink.data(), d.sink.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(c.gate, d.gate.data(), d.gate.size() * 2, cudaMemcpyHostToDevice));
+    host_inputs(c, hi, true);
+    return true;
+}
+
+// The fp32 reference launch of a loaded dump must give the BF16 output that the dump holds (when the dump came
+// from a build with the bit-identical kernels). Returns the number of different words.
+size_t dump_out_diff(Ctx& c, const AttnDumpData& d) {
+    Snap s;
+    run_tc_snap(c, 0, 0, 2, d.h.pos0, d.h.rows, d.h.has_rel != 0, 0, s);
+    size_t n = 0;
+    for (size_t i = 0; i < d.out.size(); ++i) n += s.out[i] != d.out[i];
+    return n;
+}
+
+int run_tc_replay(const std::vector<std::string>& files) {
+    std::printf("tc-replay (dumps of real launches): ");
+    print_dev_legend(0);
+    DevAgg agg;
+    int bad = 0;
+    for (const std::string& f : files) {
+        Ctx c;
+        HostIn hi;
+        AttnDumpData d;
+        if (!load_dump(f, c, hi, d)) {
+            ++bad;
+            continue;
+        }
+        const size_t nd = dump_out_diff(c, d);
+        std::printf("\ndump %s: stream %d, global visit %d of %d, pos0=%d rows=%d, clip %.6g floor %.6g alpha %.6g; fp32 reference "
+                    "against the dumped output: %zu different words of %zu%s\n", f.c_str(), d.h.stream, d.h.global_visit_idx,
+                    d.h.num_global_visits, d.h.pos0, d.h.rows, d.h.qk_clip, d.h.floor_pos, d.h.alpha, nd, d.out.size(),
+                    nd ? " (expected 0 for a dump from the bit-identical kernels: check the dump)" : "");
+        dev_case(c, hi, d.h.pos0, d.h.rows, d.h.rows, d.h.has_rel != 0, f.c_str(), &agg);
+        c.release();
+    }
+    print_agg(agg, "all dumps together");
+    set_attn_global_fast_override(-1);
+    set_attn_tc_decode_override(-1);
+    return bad ? 1 : 0;
+}
+
+// Writes a dump file from the synthetic generator with the functions that the engine uses (format check, and an
+// input for --tc-replay without a full-model run).
+int run_tc_dump_synth(const std::string& path, int P) {
+    Ctx c;
+    c.init(P + BUFR + 16, 3, 4066);
+    c.visit = 1;
+    c.fill_kv(1, 9700);
+    c.fill_inputs(9701);
+    Snap s;
+    run_tc_snap(c, 0, 0, 2, P, 4, true, 0, s);
+    AttnDumpHeader h;
+    h.heads = H; h.kv_heads = KVH; h.rel_extent = REXT; h.kv_code = CODE; h.pos0 = P; h.rows = 4;
+    h.global_visit_idx = c.visit; h.num_global_visits = c.visits; h.stream = 0;
+    h.qk_clip = c.qk_clip; h.floor_pos = c.floor_pos; h.alpha = c.alpha; h.tok_bytes = static_cast<uint32_t>(TOK);
+    AttnDumpData d;
+    const bool ok = attn_dump_gather(d, h, c.q, c.qs, c.rel, c.sink, c.gate, c.out, c.slab, c.bt) && attn_dump_save(path, d);
+    std::printf("synthetic dump %s: %s, %zu KV bytes\n", path.c_str(), ok ? "ok" : "FAILED", d.kv.size());
+    return ok ? 0 : 1;
+}
+
+// ---- Speed (--tc-bench): the fast fp32 kernel against the tensor-core selections through the launcher ----
+// One round = 8 global visits x streams launches (each with its merge launch). The launches of a round read
+// different slab regions (visit index and block range change), so the L2 cache is cold as in a decode round.
+int run_tc_bench(const std::vector<int>& Ps_in, int rounds) {
+    const std::vector<int> Ps = Ps_in.empty() ? std::vector<int>{1200, 18000, 72000} : Ps_in;
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    std::printf("tc-bench: eager launches (kernel + merge), best of 3 x %d rounds; round = 8 visits x streams launches\n", rounds);
+    std::printf("%7s %4s %7s %6s | %-22s | %10s %10s | %8s\n", "P", "rows", "streams", "MB/rnd", "kernel", "ms/launch", "ms/round", "vs fp32");
+    for (int P : Ps) {
+        // regions: visits x block ranges, at least about 100 MB in total (more than the L2 cache)
+        const int visits = (P >= 150000) ? 1 : (P >= 40000) ? 2 : 8;
+        const int nreg = std::max(1, static_cast<int>(100e6 / (static_cast<double>(P) * TOK * visits)));
+        Ctx c;
+        const int span = ((P + BUFR + 16 + 15) / 16) * 16;
+        c.init(span * nreg, visits, 4064);
+        for (int v = 0; v < visits; ++v) {
+            c.visit = v;
+            c.fill_kv(1, 9500 + v);
+        }
+        c.fill_inputs(9500);
+        for (int rows : {4, 1}) {
+            for (int streams : {4, 1}) {
+                const int per_round = 8 * streams;
+                double base = 0.0;
+                for (int v : {0, 1, 3, 5, 7}) {
+                    set_attn_global_fast_override(1);
+                    set_attn_tc_decode_override(v);
+                    auto round = [&](int rnd) {
+                        for (int i = 0; i < per_round; ++i) {
+                            const int k = rnd * per_round + i;
+                            c.visit = k % visits;
+                            const int32_t* bt = c.bt + static_cast<size_t>((k / visits) % nreg) * (span / 16);
+                            launch_attn_k8v4_global_verify_split(c.q, c.qs, c.rel, c.sink, c.gate, c.slab, bt, c.po, c.pml, c.out, P,
+                                                                 rows, c.visit, c.visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA,
+                                                                 nullptr, nullptr, 0, CODE, nullptr);
+                        }
+                    };
+                    round(0);
+                    CK(cudaDeviceSynchronize());
+                    double best = 1e30;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        CK(cudaEventRecord(e0));
+                        for (int rnd = 0; rnd < rounds; ++rnd) round(rnd + 1);
+                        CK(cudaEventRecord(e1));
+                        CK(cudaEventSynchronize(e1));
+                        float tm = 0.0f;
+                        CK(cudaEventElapsedTime(&tm, e0, e1));
+                        best = std::min(best, static_cast<double>(tm) / rounds);
+                    }
+                    if (v == 0) base = best;
+                    static const char* nm[8] = {"fp32 fast (production)", "tc sel 1", "", "tc sel 3", "", "tc sel 5", "", "tc sel 7"};
+                    std::printf("%7d %4d %7d %6.0f | %-22s | %10.4f %10.3f | %7.1f%%\n", P, rows, streams,
+                                static_cast<double>(P) * TOK * per_round / 1e6, nm[v], best / per_round, best,
+                                100.0 * (best - base) / base);
+                    std::fflush(stdout);
+                }
+            }
+        }
+        set_attn_tc_decode_override(-1);
+        set_attn_global_fast_override(-1);
+        c.release();
+    }
+    return 0;
+}
+
+#ifdef INK4060_TC_VARIANT_BENCH
+// ---- Variant micro-benchmark (--tc-var), standalone build only: this file includes the kernel source, so the
+// kernel templates are visible. Build: nvcc -O3 -std=c++20 -arch=sm_89 -DINK4060_TC_VARIANT_BENCH -I kernels -I src
+// tests/test_attn_global_fast.cu. Chain count, fetch lead, CTA shape, phase switches (ABL) and fused streams.
+struct Var {
+    const char* name;
+    int W, S;
+    void (*launch)(const AttnTcVerifyArgs&, int, int, const Ctx&, int);
+};
+template <int W, int L, int M, int A>
+void var_launch(const AttnTcVerifyArgs& a, int ns, int S, const Ctx& c, int visit) {
+    static const bool ok = cudaFuncSetAttribute(attn_k3v3_global_verify_tc_kernel<W, L, M, A>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, tcv_smem_bytes(W, L)) == cudaSuccess;
+    if (!ok) {
+        std::printf("cudaFuncSetAttribute failed (W=%d lead=%d, %d B)\n", W, L, tcv_smem_bytes(W, L));
+        std::exit(2);
+    }
+    attn_k3v3_global_verify_tc_kernel<W, L, M, A><<<dim3(KVH, S, ns), W * 32, tcv_smem_bytes(W, L)>>>(
+        a, c.qs, c.slab, S, visit, c.visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA);
+}
+
+// Rows 0..n-1 by the reference kernel with `splits` split chains (another valid fp32 order).
+void collect_ref_splits(Ctx& c, const HostIn& hi, int P, int n, int per, bool use_rel, int splits, Res& res) {
+    res.resize(n);
+    res.has_y = true;
+    Snap s;
+    for (int off = 0; off < n; off += per) {
+        const int rows = std::min(per, n - off);
+        CK(cudaMemset(c.po, 0, c.n_po * 4));
+        CK(cudaMemset(c.pml, 0, c.n_pml * 8));
+        CK(cudaMemset(c.out, 0, c.n_out * 2));
+        attn_k8v4_global_verify_split_kernel<3><<<dim3(KVH, splits), 256>>>(
+            c.q + static_cast<size_t>(off) * H * 128, c.qs, use_rel ? c.rel + static_cast<size_t>(off) * H * REXT : nullptr, c.slab,
+            nullptr, 0, c.bt, c.po, c.pml, P + off, rows, splits, c.visit, c.visits, H, KVH, REXT, c.qk_clip, c.floor_pos, c.alpha,
+            CODE, nullptr);
+        attn_k8v4_global_verify_merge_kernel<<<dim3(H, rows), 128>>>(c.po, c.pml, c.sink + static_cast<size_t>(off) * H,
+                                                                     c.gate + static_cast<size_t>(off) * H * 128, c.out, H, splits);
+        CK(cudaDeviceSynchronize());
+        s.po.resize(c.n_po);
+        s.pml.resize(c.n_pml * 2);
+        s.out.resize(c.n_out);
+        CK(cudaMemcpy(s.po.data(), c.po, c.n_po * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s.pml.data(), c.pml, c.n_pml * 8, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s.out.data(), c.out, c.n_out * 2, cudaMemcpyDeviceToHost));
+        host_merge(s, hi, rows, off, off, res);
+    }
+}
+
+// Rows 0..n-1 (n <= 8) in one launch of the production prefill tensor-core kernel (the public launcher uses it
+// for 9 rows or more only).
+void collect_prefill_tc_direct(Ctx& c, int P, int n, bool use_rel, Res& res) {
+    res.resize(n);
+    res.has_y = false;
+    std::vector<uint16_t> out(c.n_q);
+    CK(cudaMemset(c.out, 0, c.n_q * 2));
+    attn_g3_prefill_tc_kernel<3><<<dim3((n * 3 + 127) / 128, KVH), 256>>>(c.q, c.qs, use_rel ? c.rel : nullptr, c.sink, c.gate, c.slab,
+                                                                          nullptr, 0, c.bt, c.out, P, n, c.visit, c.visits, H, KVH,
+                                                                          REXT, c.qk_clip, c.floor_pos, c.alpha, CODE);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(out.data(), c.out, c.n_q * 2, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < static_cast<size_t>(n) * H * 128; ++i) res.out[i] = h_bf(out[i]);
+}
+
+int run_tc_var(const std::vector<int>& Ps_in, int rounds) {
+    const std::vector<int> Ps = Ps_in.empty() ? std::vector<int>{72000} : Ps_in;
+#define V(W, L, M, A, S, NAME) Var{NAME, W, S, &var_launch<W, L, M, A>}
+    const Var vars[] = {
+        V(8, 2, 0, 0, 4, "W8 S4 lead2 (production shape)"),
+        V(8, 1, 0, 0, 4, "W8 S4 lead1"),
+        V(8, 3, 0, 0, 4, "W8 S4 lead3"),
+        V(12, 2, 0, 0, 4, "W12 S4 lead2"),
+        V(12, 1, 0, 0, 4, "W12 S4 lead1"),
+        V(16, 1, 0, 0, 4, "W16 S4 lead1"),
+        V(4, 2, 0, 0, 8, "W4 S8 lead2 (2 CTA per SM)"),
+        V(6, 1, 0, 0, 8, "W6 S8 lead1 (2 CTA per SM)"),
+        V(4, 2, 0, 0, 4, "W4 S4 lead2 (4 warps per SM)"),
+        V(8, 2, 1, 0, 4, "W8 S4 lead2, Q pair"),
+        V(8, 2, 2, 0, 4, "W8 S4 lead2, P pair"),
+        V(8, 2, 3, 0, 4, "W8 S4 lead2, Q pair + P pair"),
+        V(12, 2, 3, 0, 4, "W12 S4 lead2, Q pair + P pair"),
+        V(4, 1, 0, 0, 8, "W4 S8 lead1 (2 CTA per SM)"),
+        V(4, 2, 3, 0, 8, "W4 S8 lead2, Q pair + P pair"),
+        V(12, 1, 3, 0, 4, "W12 S4 lead1, Q pair + P pair"),
+        V(8, 2, 0, 1, 4, "phase: no fetch (compute on stale bytes)"),
+        V(8, 2, 0, 30, 4, "phase: fetch only"),
+        V(8, 2, 0, 31, 4, "phase: loop only (no fetch, no work)"),
+        V(8, 2, 0, 2, 4, "phase: no K/V decode"),
+        V(8, 2, 0, 8, 4, "phase: no softmax"),
+        V(8, 2, 0, 20, 4, "phase: no mma (decode + softmax + fetch)"),
+        V(8, 2, 0, 21, 4, "phase: decode + softmax only"),
+        V(8, 2, 0, 11, 4, "phase: mma only"),
+    };
+#undef V
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    std::printf("tc-var: direct kernel launches (kernel + merge), best of 3 x %d rounds of 32 launches (8 visits x 4 streams);\n"
+                "fused = 8 launches of 4 streams each\n", rounds);
+    for (int P : Ps) {
+        // at least 4 block ranges (the 4 streams of a fused launch must not read the same bytes); slab 100..250 MB
+        const int visits = (P >= 40000) ? 1 : (P >= 8000) ? 2 : 8;
+        const int nreg = std::max(4, static_cast<int>(100e6 / (static_cast<double>(P) * TOK * visits)));
+        Ctx c;
+        const int span = ((P + BUFR + 16 + 15) / 16) * 16;
+        c.init(span * nreg, visits, 4065);
+        for (int v = 0; v < visits; ++v) {
+            c.visit = v;
+            c.fill_kv(1, 9600 + v);
+        }
+        c.fill_inputs(9600);
+        const size_t wpo = static_cast<size_t>(H) * kAttnMaxSplits * 128, wml = static_cast<size_t>(H) * kAttnMaxSplits;
+        for (int rows : {4, 1}) {
+            std::printf("%7s %4s | %-42s | %10s %10s | %10s %10s\n", "P", "rows", "variant", "ms/launch", "ms/round", "fused ms/l", "fused ms/r");
+            // baseline: the fast fp32 kernel through the launcher
+            for (int vi = -1; vi < static_cast<int>(sizeof(vars) / sizeof(vars[0])); ++vi) {
+                double res[2] = {0.0, 0.0};
+                for (int fused = 0; fused < 2; ++fused) {
+                    if (vi < 0 && fused) continue;
+                    auto round = [&](int rnd) {
+                        for (int i = 0; i < 32; i += (fused ? 4 : 1)) {
+                            const int k = rnd * 32 + i;
+                            const int visit = (k / 4) % visits;
+                            AttnTcVerifyArgs ta{};
+                            const int ns = fused ? 4 : 1;
+                            for (int s = 0; s < ns; ++s) {
+                                const int32_t* bt = c.bt + static_cast<size_t>((k + s) % nreg) * (span / 16);
+                                ta.s[s] = AttnTcVerifyStream{c.q + static_cast<size_t>(4 * s) * H * 128, c.rel + static_cast<size_t>(4 * s) * H * REXT, bt,
+                                                             c.po + 4 * s * wpo, c.pml + 4 * s * wml, nullptr, P, rows};
+                            }
+                            if (vi < 0) {
+                                launch_attn_k8v4_global_verify_split(c.q, c.qs, c.rel, c.sink, c.gate, c.slab, ta.s[0].block_table, c.po,
+                                                                     c.pml, c.out, P, rows, visit, c.visits, H, KVH, REXT, QK_CLIP,
+                                                                     FLOOR_POS, ALPHA, nullptr, nullptr, 0, CODE, nullptr);
+                            } else {
+                                vars[vi].launch(ta, ns, vars[vi].S, c, visit);
+                                for (int s = 0; s < ns; ++s) {
+                                    attn_k8v4_global_verify_merge_kernel<<<dim3(H, rows), 128>>>(
+                                        c.po + 4 * s * wpo, c.pml + 4 * s * wml, c.sink + static_cast<size_t>(4 * s) * H,
+                                        c.gate + static_cast<size_t>(4 * s) * H * 128, c.out + static_cast<size_t>(4 * s) * H * 128, H, vars[vi].S);
+                                }
+                            }
+                        }
+                    };
+                    set_attn_global_fast_override(1);
+                    set_attn_tc_decode_override(0);
+                    round(0);
+                    CK(cudaDeviceSynchronize());
+                    double best = 1e30;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        CK(cudaEventRecord(e0));
+                        for (int rnd = 0; rnd < rounds; ++rnd) round(rnd + 1);
+                        CK(cudaEventRecord(e1));
+                        CK(cudaEventSynchronize(e1));
+                        float tm = 0.0f;
+                        CK(cudaEventElapsedTime(&tm, e0, e1));
+                        best = std::min(best, static_cast<double>(tm) / rounds);
+                    }
+                    res[fused] = best;
+                }
+                if (vi < 0) {
+                    std::printf("%7d %4d | %-42s | %10.4f %10.3f | %10s %10s\n", P, rows, "fp32 fast kernel (production)", res[0] / 32, res[0], "-", "-");
+                } else {
+                    std::printf("%7d %4d | %-42s | %10.4f %10.3f | %10.4f %10.3f\n", P, rows, vars[vi].name, res[0] / 32, res[0], res[1] / 32, res[1]);
+                }
+                std::fflush(stdout);
+            }
+        }
+        set_attn_global_fast_override(-1);
+        set_attn_tc_decode_override(-1);
+        c.release();
+    }
+    return 0;
+}
+#endif   // INK4060_TC_VARIANT_BENCH
+
 }  // namespace
+#ifdef INK4060_TC_VARIANT_BENCH
+using namespace attn_fast_test;
+#endif
 
 int main(int argc, char** argv) {
-    bool full = false, bench = false, big = false;
-    int visits = 8, only_mode = -1, only_rows = 0, only_ctx = 0, repeat = 1;
+    bool full = false, bench = false, big = false, tc = false, tc_dev = false, tc_bench = false, tc_var = false;
+    int visits = 8, only_mode = -1, only_rows = 0, only_ctx = 0, repeat = 1, rounds = 4;
+    std::vector<int> ps;
+    std::vector<std::string> replay;
+    std::string dump_synth;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--full") full = true;
@@ -635,16 +1892,51 @@ int main(int argc, char** argv) {
         else if (a == "--mode" && i + 1 < argc) only_mode = std::atoi(argv[++i]);
         else if (a == "--rows" && i + 1 < argc) only_rows = std::atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) only_ctx = std::atoi(argv[++i]);
+        else if (a == "--tc") tc = true;
+        else if (a == "--tc-dev") tc_dev = true;
+        else if (a == "--tc-bench") tc_bench = true;
+        else if (a == "--tc-var") tc_var = true;
+        else if (a == "--tc-dump-synth" && i + 1 < argc) dump_synth = argv[++i];
+        else if (a == "--tc-replay" && i + 1 < argc) {
+            std::string v = argv[++i];
+            for (size_t p0 = 0; p0 <= v.size();) {
+                const size_t p1 = std::min(v.find(',', p0), v.size());
+                if (p1 > p0) replay.push_back(v.substr(p0, p1 - p0));
+                p0 = p1 + 1;
+            }
+        }
+        else if (a == "--rounds" && i + 1 < argc) rounds = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--ps" && i + 1 < argc) {
+            for (const char* p = argv[++i]; *p;) {
+                ps.push_back(std::atoi(p));
+                while (*p && *p != ',') ++p;
+                if (*p == ',') ++p;
+            }
+        }
         else if (a == "--bench") {
             bench = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') visits = std::max(1, std::atoi(argv[++i]));
         }
     }
     if (bench) return run_bench(visits, only_rows, only_ctx);
+    if (!dump_synth.empty()) return run_tc_dump_synth(dump_synth, ps.empty() ? 5000 : ps[0]);
+    if (!replay.empty()) return run_tc_replay(replay);
+    if (tc_dev) return run_tc_dev(ps);
+    if (tc_bench) return run_tc_bench(ps, rounds);
+#ifdef INK4060_TC_VARIANT_BENCH
+    if (tc_var) return run_tc_var(ps, rounds);
+#endif
+    if (tc_var) {
+        std::printf("--tc-var needs the standalone build with -DINK4060_TC_VARIANT_BENCH\n");
+        return 2;
+    }
+    if (tc) return run_tc_suite(full);
     int rc = 0;
     for (int r = 0; r < repeat && rc == 0; ++r) {
         if (repeat > 1) std::printf("== repeat %d of %d\n", r + 1, repeat);
         rc = big ? run_big() : run_suite(full, only_mode);
     }
+    // the default run (CTest) also runs the tensor-core suite
+    if (rc == 0 && !big && !full && only_mode < 0) rc = run_tc_suite(false);
     return rc;
 }

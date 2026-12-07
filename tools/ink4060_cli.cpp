@@ -1310,6 +1310,7 @@ int main(int argc, char** argv) {
     std::string kld_ref_path;
     KldOptions kld_opt;
     bool round_profile = false;
+    std::string dump_attn_prefix;  // --dump-attn PREFIX (with --multi-ctx and --round-profile): see engine/attn_dump.hpp
     std::vector<std::string> count_token_files;
     std::vector<int> ctx_lengths = {2048, 16384, 32768, 65536, 102400, 128000};
 
@@ -1368,6 +1369,7 @@ int main(int argc, char** argv) {
         else if (a == "--kld-tokens") kld_opt.score_tokens = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--kld-chunk-rows") kld_opt.chunk_rows = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--round-profile") round_profile = true;
+        else if (a == "--dump-attn") dump_attn_prefix = next_val();
         else if (a == "--dspark-kv-window") {
             dspark_kv_window = std::max(0, std::atoi(next_val().c_str()));
             if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 2048);
@@ -1420,7 +1422,7 @@ int main(int argc, char** argv) {
                      "[--no-graph] [--no-l2-pin] [--bench-phase4] [--ctx-only N1,N2] "
                      "[--eval-kld-dump <file>] [--eval-kld-ref <file>] [--kld-corpus <file>] "
                      "[--kld-prefix N --kld-prefix-file <file>] [--kld-tokens M] "
-                     "[--round-profile (with --test-dspark)] [--count-tokens <file> ...]\n",
+                     "[--round-profile (with --test-dspark)] [--dump-attn <prefix> (with --multi-ctx --round-profile)] [--count-tokens <file> ...]\n",
                      argv[0]);
         return 1;
     }
@@ -1770,6 +1772,9 @@ int main(int argc, char** argv) {
             drafter->set_multi_prof(mp);
             mp->reset_stats();
             mp->print_every_ = 0;
+            // --dump-attn: the first eager round writes its global verify attention inputs (first and last global
+            // visit, each stream). The copies add time to that round only; ignore its profile numbers.
+            if (!dump_attn_prefix.empty()) runner.set_attn_dump(dump_attn_prefix);
             int prof_rounds = 0;
             for (; prof_rounds < 32; ++prof_rounds) {
                 bool all_active = true;
@@ -1798,6 +1803,10 @@ int main(int argc, char** argv) {
                 }
             }
             mp->print();
+            if (!dump_attn_prefix.empty()) {
+                runner.set_attn_dump("");
+                std::printf("    [DUMP-ATTN] %d files written\n", runner.attn_dump_files());
+            }
             drafter->set_multi_prof(nullptr);
             runner.set_multi_prof(false);
             print_mc_hashes("MULTI-CTX-HASH-AFTER-PROF");

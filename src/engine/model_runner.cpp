@@ -1,4 +1,5 @@
 #include "engine/model_runner.hpp"
+#include "engine/attn_dump.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2562,6 +2563,43 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                                          H, KVH, REXT, cfg_.qk_l2_clip_threshold,
                                                          cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
                                                          host_kv_slab, vram_blocks, kv_is_k4v4, v_meta_s);
+                    // Diagnostic --dump-attn (eager profile rounds only, never in a graph capture)
+                    cudaStreamCaptureStatus dump_cap = cudaStreamCaptureStatusActive;
+                    if (!attn_dump_prefix_.empty() && mp && (kv_is_k4v4 & 2) && !host_kv_slab &&
+                        (vs.global_visit_idx == 0 || vs.global_visit_idx == cfg_.num_global_visits - 1) &&
+                        cudaStreamIsCapturing(stream, &dump_cap) == cudaSuccess && dump_cap == cudaStreamCaptureStatusNone) {
+                        cudaStreamSynchronize(stream);
+                        AttnDumpHeader dh;
+                        dh.heads = H;
+                        dh.kv_heads = KVH;
+                        dh.rel_extent = REXT;
+                        dh.kv_code = kv_is_k4v4;
+                        dh.pos0 = pos0_s;
+                        if (v_meta_s) {
+                            DecodeStepMeta hm{};
+                            cudaMemcpy(&hm, v_meta_s, sizeof(hm), cudaMemcpyDeviceToHost);
+                            dh.pos0 = hm.pos;
+                        }
+                        dh.rows = ns;
+                        dh.global_visit_idx = vs.global_visit_idx;
+                        dh.num_global_visits = cfg_.num_global_visits;
+                        dh.stream = s;
+                        dh.qk_clip = cfg_.qk_l2_clip_threshold;
+                        dh.floor_pos = cfg_.log_scaling_n_floor;
+                        dh.alpha = cfg_.log_scaling_alpha;
+                        dh.tok_bytes = static_cast<uint32_t>(KVH) * 104u;
+                        AttnDumpData dd;
+                        const std::string path = attn_dump_prefix_ + "-v" + std::to_string(vs.global_visit_idx) + "-s" +
+                                                 std::to_string(s) + ".bin";
+                        const bool ok = attn_dump_gather(dd, dh, d_q_raw_ + roff * Q, q_scale, d_rel_tab_ + roff * H * REXT,
+                                                         d_sink_buf_ + roff * H, d_gate_buf_ + roff * Q, d_attn_out_ + roff * Q,
+                                                         global_kv_slab, d_block_table_multi_[s]) &&
+                                        attn_dump_save(path, dd);
+                        std::printf("    [DUMP-ATTN] %s: %s, pos0=%d rows=%d, %.1f MB\n", path.c_str(), ok ? "ok" : "FAILED",
+                                    dh.pos0, ns, static_cast<double>(dd.kv.size()) / 1e6);
+                        if (ok) ++attn_dump_files_;
+                        if (vs.global_visit_idx == cfg_.num_global_visits - 1 && s == num_streams - 1) attn_dump_prefix_.clear();
+                    }
                 } else {
                     launch_attn_k8v4_prefill(d_q_raw_ + roff * Q, q_scale,
                                              d_rel_tab_ + roff * H * REXT,
