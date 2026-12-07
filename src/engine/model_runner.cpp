@@ -1,6 +1,7 @@
 #include "engine/model_runner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -111,6 +112,7 @@ void ModelRunner::free_scratch() {
     if (cuda_backend_) {
         cuda_backend_->free_vram(scratch_slab_);
         cuda_backend_->free_pinned_ram(h_embed_stage_);
+        if (h_pair_embed_stage_) cuda_backend_->free_pinned_ram(h_pair_embed_stage_);
         cuda_backend_->free_pinned_ram(h_meta_stage_);
         cuda_backend_->free_pinned_ram(h_top1_id_stage_);
         cuda_backend_->free_pinned_ram(h_verify_top1_ids_);
@@ -119,6 +121,9 @@ void ModelRunner::free_scratch() {
     scratch_slab_ = nullptr;
     scratch_bytes_ = 0;
     h_embed_stage_ = nullptr;
+    h_pair_embed_stage_ = nullptr;
+    h_pair_block_table_stage_ = nullptr;
+    d_pair_x_ = nullptr;
     h_meta_stage_ = nullptr;
     h_top1_id_stage_ = nullptr;
     h_verify_top1_ids_ = nullptr;
@@ -247,6 +252,105 @@ bool ModelRunner::bind_weights(std::string* err) {
     return true;
 }
 
+namespace {
+std::atomic<uint64_t> g_moe_pf_batch_pairs{0};
+
+// Sizes of the pair prefill scratch (INK4060_MOE_PF_BATCH). One definition for alloc_scratch and for the VRAM
+// reserve of the KV pool sizing.
+struct PairScratchPlan {
+    size_t items2 = 0;     // item capacity of the 2B-row plan
+    size_t work = 0;       // 2B-row MoE work area (items, members, count, act, w2); it starts at d_uq_
+    size_t stream2 = 0;    // second set of the buffers that live across the visits of a chunk
+    size_t keep = 0;       // x (also the MoE output), pick, wts of both streams: live across the other stream's attention part
+    size_t taps2 = 0;      // second tap buffer (DSpark); 0 when it fits in the verify rewind buffers
+    size_t rewind = 0;     // bytes of the verify rewind buffers (SWA backups + ShortConv inputs of the 4 streams)
+    bool usable = false;
+};
+// The verify rewind buffers are written and read by the launches of one verify_block / verify_block_multi call.
+// All launches of the engine are on one CUDA stream and come from one thread, so a pair prefill never runs between
+// them: the second tap buffer of the pair prefill uses the same memory when it fits.
+size_t verify_rewind_bytes(const InklingConfig& cfg) {
+    const size_t C = static_cast<size_t>(cfg.hidden_size);
+    const size_t KV = static_cast<size_t>(cfg.kv_width());
+    const size_t KVH = static_cast<size_t>(cfg.num_key_value_heads);
+    size_t n = 0;
+    for (int s = 0; s < 4; ++s) {
+        const size_t swa_rows = (s == 0) ? 8 : static_cast<size_t>(kMaxMultiRowsPerStream);
+        n += align_up_256(static_cast<size_t>(cfg.num_local_visits) * swa_rows * KVH * 208ULL);
+        n += align_up_256(static_cast<size_t>(cfg.num_visits()) * 8 * (2ULL * C + 2ULL * KV) * sizeof(__nv_bfloat16));
+    }
+    return n;
+}
+PairScratchPlan pair_scratch_plan(const InklingConfig& cfg, size_t B, bool enable_dspark, int n_phys_blocks) {
+    PairScratchPlan p{};
+    const size_t C = static_cast<size_t>(cfg.hidden_size);
+    const size_t E = static_cast<size_t>(cfg.n_routed_experts);
+    const size_t KTOP = static_cast<size_t>(cfg.num_experts_per_tok);
+    const size_t M = static_cast<size_t>(cfg.intermediate_size);
+    const size_t B2 = 2 * B;
+    p.usable = B > 12;
+    p.items2 = std::min(B2 * KTOP, (B2 * KTOP + 31) / 32 + E);
+    p.work = align_up_256(3 * p.items2 * sizeof(int32_t)) + align_up_256(B2 * KTOP * sizeof(int32_t)) +
+             align_up_256(sizeof(int32_t)) + align_up_256(B2 * KTOP * M * sizeof(__nv_bfloat16)) +
+             align_up_256(B2 * KTOP * C * sizeof(__nv_bfloat16));
+    p.stream2 = static_cast<size_t>(n_phys_blocks + 3) * align_up_256(B * C * sizeof(__nv_bfloat16)) +
+                align_up_256(B * C * sizeof(float));
+    p.keep = align_up_256(B2 * C * sizeof(__nv_bfloat16)) + align_up_256(B2 * KTOP * sizeof(int32_t)) +
+             align_up_256(B2 * KTOP * sizeof(float));
+    p.rewind = enable_dspark ? verify_rewind_bytes(cfg) : 0;
+    p.taps2 = enable_dspark ? align_up_256(B * 4ULL * C * sizeof(__nv_bfloat16)) : 0;
+    if (p.taps2 <= p.rewind) p.taps2 = 0;
+    return p;
+}
+int scratch_phys_blocks(const InklingConfig& cfg) {
+    return std::max(4, std::min(8, cfg.num_hidden_layers / std::max(1, cfg.n_layers_per_attn_res_block)));
+}
+}  // namespace
+
+bool ModelRunner::moe_prefill_batch_env() {
+    const char* e = std::getenv("INK4060_MOE_PF_BATCH");
+    // Not with the transposed remainder tile (INK4060_MOE_PF_TR, off by default): a pair moves rows between the
+    // 16-row tiles of an item, and that kernel treats the last tile of an item in another way.
+    const char* tr = std::getenv("INK4060_MOE_PF_TR");
+    if (tr && std::atoi(tr) != 0) return false;
+    return e && std::string(e) == "1" && !reference_kernels_forced();
+}
+
+uint64_t ModelRunner::moe_prefill_batch_pairs() { return g_moe_pf_batch_pairs.load(); }
+
+// Mirrors the phase union of alloc_scratch: the 2B-row MoE work area starts at d_uq_ and grows the union only by
+// what does not fit in (uq, uk, uv) + max(A1, A2, B, C).
+size_t ModelRunner::moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark) {
+    const size_t B = static_cast<size_t>(std::max(1, max_prefill_chunk));
+    const PairScratchPlan p = pair_scratch_plan(cfg, B, enable_dspark, scratch_phys_blocks(cfg));
+    if (!p.usable) return 0;
+    const size_t C = static_cast<size_t>(cfg.hidden_size);
+    const size_t Q = static_cast<size_t>(cfg.q_width());
+    const size_t KV = static_cast<size_t>(cfg.kv_width());
+    const size_t H = static_cast<size_t>(cfg.num_attention_heads);
+    const size_t KVH = static_cast<size_t>(cfg.num_key_value_heads);
+    const size_t E = static_cast<size_t>(cfg.n_routed_experts);
+    const size_t KTOP = static_cast<size_t>(cfg.num_experts_per_tok);
+    const size_t M = static_cast<size_t>(cfg.intermediate_size);
+    const size_t VOCAB = static_cast<size_t>(cfg.unpadded_vocab_size);
+    const size_t MAX_ITEMS = std::min(B * KTOP, (B * KTOP + 31) / 32 + E);
+    auto a = [](size_t b) { return align_up_256(b); };
+    const size_t ukv = 3 * a(B * C * sizeof(__nv_bfloat16));
+    const size_t a1 = a(3 * B * C * sizeof(float)) + 2 * a(B * C * sizeof(float)) +
+                      a(B * static_cast<size_t>(cfg.loop.gate_rank) * sizeof(__nv_bfloat16)) + a(B * 2 * C * sizeof(__nv_bfloat16));
+    const size_t a2 = 3 * a(B * Q * sizeof(__nv_bfloat16)) + 4 * a(B * KV * sizeof(__nv_bfloat16)) +
+                      2 * a(B * KVH * 4 * sizeof(float)) + a(B * H * static_cast<size_t>(cfg.d_rel) * sizeof(__nv_bfloat16)) +
+                      a(B * H * static_cast<size_t>(cfg.rel_extent) * sizeof(__nv_bfloat16)) + a(B * H * sizeof(__nv_bfloat16)) +
+                      a(B * C * sizeof(__nv_bfloat16)) + a(B * KVH * 208ULL);
+    const size_t b = a(B * E * sizeof(float)) + a(B * KTOP * sizeof(int32_t)) + a(B * KTOP * sizeof(float)) +
+                     a(3 * MAX_ITEMS * sizeof(int32_t)) + a(B * KTOP * sizeof(int32_t)) + a(sizeof(int32_t)) +
+                     a(B * KTOP * M * sizeof(__nv_bfloat16)) + a(B * KTOP * C * sizeof(__nv_bfloat16)) + a(B * C * sizeof(__nv_bfloat16));
+    const size_t c = a(VOCAB * sizeof(float)) +
+                     (enable_dspark ? a(static_cast<size_t>(std::max(16, kMaxMultiVerifyRows)) * VOCAB * sizeof(float)) : 0);
+    const size_t uni = ukv + std::max(std::max(a1, a2), std::max(b, c));
+    return p.stream2 + p.keep + p.taps2 + (p.work > uni ? p.work - uni : 0);
+}
+
 bool ModelRunner::alloc_scratch(std::string* err) {
     const size_t B = static_cast<size_t>(std::max(1, rcfg_.max_prefill_chunk));
     const size_t C = static_cast<size_t>(cfg_.hidden_size);
@@ -345,6 +449,34 @@ bool ModelRunner::alloc_scratch(std::string* err) {
 
     off = std::max(std::max(cur_a1, cur_a2), std::max(cur_b, cur_c));
 
+    // Pair prefill (INK4060_MOE_PF_BATCH): the 2B-row MoE work area starts at d_uq_ (uq / uk / uv and the phase
+    // union are free during the MoE launches); the per-stream and keep buffers are outside the union.
+    const PairScratchPlan pp = pair_scratch_plan(cfg_, B, rcfg_.enable_dspark, n_phys_blocks);
+    const bool pair_on = rcfg_.moe_prefill_batch && pp.usable;
+    const size_t off_before_pair = off;
+    size_t o_p_items = 0, o_p_members = 0, o_p_cnt = 0, o_p_act = 0, o_p_w2 = 0;
+    size_t o_p_blocks[8] = {}, o_p_partial = 0, o_p_resid = 0, o_p_b0 = 0, o_p_b1 = 0, o_p_x = 0, o_p_pick = 0, o_p_wts = 0;
+    size_t pair_extra = 0;
+    if (pair_on) {
+        const size_t B2 = 2 * B;
+        size_t cur_p = o_uq;
+        o_p_items = plan_at(cur_p, 3 * pp.items2 * sizeof(int32_t));
+        o_p_members = plan_at(cur_p, B2 * KTOP * sizeof(int32_t));
+        o_p_cnt = plan_at(cur_p, sizeof(int32_t));
+        o_p_act = plan_at(cur_p, B2 * KTOP * M * sizeof(__nv_bfloat16));
+        o_p_w2 = plan_at(cur_p, B2 * KTOP * C * sizeof(__nv_bfloat16));
+        off = std::max(off, cur_p);
+        for (int i = 0; i < n_phys_blocks; ++i) o_p_blocks[i] = plan(B * C * sizeof(__nv_bfloat16));
+        o_p_partial = plan(B * C * sizeof(__nv_bfloat16));
+        o_p_resid = plan(B * C * sizeof(float));
+        o_p_b0 = plan(B * C * sizeof(__nv_bfloat16));
+        o_p_b1 = plan(B * C * sizeof(__nv_bfloat16));
+        o_p_x = plan(B2 * C * sizeof(__nv_bfloat16));
+        o_p_pick = plan(B2 * KTOP * sizeof(int32_t));
+        o_p_wts = plan(B2 * KTOP * sizeof(float));
+        pair_extra = off - off_before_pair;
+    }
+
     size_t o_taps = 0, o_swa_bak[4] = {}, o_vsconv[4] = {}, o_vval = 0, o_vid = 0;
     if (rcfg_.enable_dspark) {
         o_taps = plan(B * 4ULL * C * sizeof(__nv_bfloat16));
@@ -355,6 +487,21 @@ bool ModelRunner::alloc_scratch(std::string* err) {
         }
         o_vval = plan(kMaxVerifyTotal * sizeof(float));
         o_vid = plan(kMaxVerifyTotal * sizeof(int32_t));
+    }
+    size_t o_p_taps = 0;
+    if (pair_on && rcfg_.enable_dspark) {
+        // In the verify rewind buffers when it fits there (they are planned one after the other, from o_swa_bak[0]).
+        if (pp.taps2 == 0 && o_vval - o_swa_bak[0] == pp.rewind) {
+            o_p_taps = o_swa_bak[0];
+        } else {
+            o_p_taps = plan(B * 4ULL * C * sizeof(__nv_bfloat16));
+            pair_extra += align_up_256(B * 4ULL * C * sizeof(__nv_bfloat16));
+        }
+    }
+    if (pair_on && pair_extra != moe_prefill_batch_extra_bytes(cfg_, rcfg_.max_prefill_chunk, rcfg_.enable_dspark)) {
+        // The KV pool was sized with moe_prefill_batch_extra_bytes: the two must agree.
+        if (err) *err = "pair prefill scratch plan differs from moe_prefill_batch_extra_bytes";
+        return false;
     }
 
     scratch_bytes_ = off;
@@ -427,6 +574,32 @@ bool ModelRunner::alloc_scratch(std::string* err) {
         d_verify_top1_id_ = static_cast<int32_t*>(ptr_at(o_vid));
     }
 
+    if (pair_on) {
+        for (int i = 0; i < 8; ++i) d_pair_blocks_[i] = (i < n_phys_blocks) ? static_cast<__nv_bfloat16*>(ptr_at(o_p_blocks[i])) : nullptr;
+        d_pair_partial_ = static_cast<__nv_bfloat16*>(ptr_at(o_p_partial));
+        d_pair_resid_ = static_cast<float*>(ptr_at(o_p_resid));
+        d_pair_bank0_ = static_cast<__nv_bfloat16*>(ptr_at(o_p_b0));
+        d_pair_bank1_ = static_cast<__nv_bfloat16*>(ptr_at(o_p_b1));
+        d_pair_taps_ = rcfg_.enable_dspark ? static_cast<__nv_bfloat16*>(ptr_at(o_p_taps)) : nullptr;
+        d_pair_block_table_ = d_block_table_multi_[1];
+        d_pair_pick_ = static_cast<int32_t*>(ptr_at(o_p_pick));
+        d_pair_wts_ = static_cast<float*>(ptr_at(o_p_wts));
+        d_pair_items_ = static_cast<int32_t*>(ptr_at(o_p_items));
+        d_pair_members_ = static_cast<int32_t*>(ptr_at(o_p_members));
+        d_pair_item_count_ = static_cast<int32_t*>(ptr_at(o_p_cnt));
+        d_pair_act_ = static_cast<__nv_bfloat16*>(ptr_at(o_p_act));
+        d_pair_w2_ = static_cast<__nv_bfloat16*>(ptr_at(o_p_w2));
+        // The combine writes the MoE output over the MoE input: W13 is the only reader of x and runs before it.
+        d_pair_out_ = static_cast<__nv_bfloat16*>(ptr_at(o_p_x));
+        h_pair_embed_stage_ = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_pinned_ram(B * C * sizeof(__nv_bfloat16)));
+        if (!h_pair_embed_stage_) {
+            free_scratch();
+            if (err) *err = "Failed allocating the pair prefill embed stage";
+            return false;
+        }
+        d_pair_x_ = static_cast<__nv_bfloat16*>(ptr_at(o_p_x));  // last: moe_prefill_batch_ready()
+    }
+
     h_embed_stage_ = static_cast<__nv_bfloat16*>(cuda_backend_->alloc_pinned_ram(B * C * sizeof(__nv_bfloat16)));
     h_meta_stage_ = static_cast<DecodeStepMeta*>(cuda_backend_->alloc_pinned_ram(4ULL * sizeof(DecodeStepMeta)));
     h_top1_id_stage_ = static_cast<int32_t*>(cuda_backend_->alloc_pinned_ram(sizeof(int32_t)));
@@ -437,6 +610,7 @@ bool ModelRunner::alloc_scratch(std::string* err) {
         if (err) *err = "Failed allocating host-pinned staging buffers";
         return false;
     }
+    h_pair_block_table_stage_ = h_block_table_stage_ + static_cast<size_t>(max_blocks_);
     return true;
 }
 
@@ -644,7 +818,8 @@ void ModelRunner::enqueue_48_visits(int rows,
                                     ActiveLocalSlot* slot,
                                     cudaStream_t stream,
                                     bool use_verify_meta,
-                                    bool skip_embed_norm) {
+                                    bool skip_embed_norm,
+                                    const PrefillPairCtx* pair) {
     const int C = cfg_.hidden_size;
     const int Q = cfg_.q_width();
     const int KV = cfg_.kv_width();
@@ -687,7 +862,11 @@ void ModelRunner::enqueue_48_visits(int rows,
 
     // 1. All 48 visits
     const int num_visits = cfg_.num_visits();
-    for (int v = 0; v < num_visits; ++v) {
+    // Pair prefill: only visit pair->visit, up to the router top-k (pair->visit == num_visits: no visit).
+    const int v_first = pair ? pair->visit : 0;
+    const int v_end = pair ? std::min(num_visits, pair->visit + 1) : num_visits;
+    __nv_bfloat16* const moe_x = pair ? pair->x : d_uq_;
+    for (int v = v_first; v < v_end; ++v) {
         const VisitSpec& vs = cfg_.visits[v];
         const LayerWeights& lw = layers_[vs.physical_layer];
         const int blk_idx = vs.physical_layer / block_sz;
@@ -805,7 +984,6 @@ void ModelRunner::enqueue_48_visits(int rows,
         // Visit ShortConv state pointers
         float* v_conv = conv_base + static_cast<size_t>(v) * conv_stride;
         float* attn_conv_st = v_conv;
-        float* mlp_conv_st = v_conv + 3 * C;
         float* k_conv_st = v_conv + 6 * C;
         float* v_conv_st = v_conv + 6 * C + 3 * KV;
 
@@ -948,14 +1126,16 @@ void ModelRunner::enqueue_48_visits(int rows,
         }
         launch_rms_norm_bf16(nullptr, d_ar_out_,
                              reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
-                             d_uq_, rows, C, EPS, stream);
+                             moe_x, rows, C, EPS, stream);
 
         // MoE Router + Top-K + Experts
-        launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
+        launch_rowdot_bf16(moe_x, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
                            nullptr, d_router_scores_, rows, E, C, 1, stream);
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
-                        d_moe_pick_, d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+                        pair ? pair->pick : d_moe_pick_, pair ? pair->wts : d_moe_wts_, rows, E, KTOP, cfg_.route_scale, stream);
+        // Pair prefill: the experts of this visit run for both streams in prefill_pair_with_taps.
+        if (pair) return;
         if (d_moe_trace_) trace_moe_pick(v, rows, stream);
 
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
@@ -1070,61 +1250,15 @@ void ModelRunner::enqueue_48_visits(int rows,
             }
             launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
         } else {
-            launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
-                            rows, KTOP, E, 64, stream);
-            const int max_items = std::min(rows * KTOP, (rows * KTOP + 63) / 64 + E);
-            if (moe_qt == QuantType::NVFP4) {
-                launch_moe_nvfp4_w13_swiglu_prefill(
-                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
-                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
-                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(2)),
-                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
-                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
-                launch_moe_nvfp4_w2_prefill(
-                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
-                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
-                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
-                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
-                    d_moe_w2_, max_items, C, M, stream);
-            } else if (moe_qt == QuantType::MXFP8) {
-                launch_moe_mxfp8_w13_swiglu_prefill(
-                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
-                    lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
-                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
-                launch_moe_mxfp8_w2_prefill(
-                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
-                    lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
-                    d_moe_w2_, max_items, C, M, stream);
-            } else {
-                launch_moe_nf3_w13_swiglu_prefill(
-                    d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
-                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
-                    reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(1)),
-                    lw.moe_w13->sub_ptr(2),
-                    reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
-                    d_moe_act_, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
-                launch_moe_nf3_w2_prefill(
-                    d_moe_act_, d_moe_items_, d_moe_item_count_, d_moe_members_,
-                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(0)),
-                    reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
-                    lw.moe_w2->sub_ptr(2),
-                    reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
-                    d_moe_w2_, max_items, C, M, stream);
-            }
-            launch_moe_combine_batch(d_moe_w2_, d_moe_pick_, d_moe_wts_, d_moe_out_, rows, KTOP, C, stream);
+            enqueue_moe_prefill(lw, d_uq_, d_moe_pick_, d_moe_wts_, d_moe_items_, d_moe_members_, d_moe_item_count_,
+                                d_moe_act_, d_moe_w2_, d_moe_out_, rows, stream);
         }
 
-        // mlp_sconv (mode 2): write directly to blocks[blk_idx+1] when closing a non-final physical block!
         if (v_saved_x) {
             cudaMemcpyAsync(v_saved_x + kMaxVerify * C, d_moe_out_,
                             static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
         }
-        __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
-                                     ? d_blocks_[blk_idx + 1]
-                                     : d_partial_bf16_;
-        launch_sconv_batch(d_moe_out_, mlp_conv_st,
-                           reinterpret_cast<const __nv_bfloat16*>(lw.mlp_sconv_w->ptr),
-                           nullptr, nullptr, d_resid_fp32_, mlp_dst, rows, 0, C, 2, stream);
+        enqueue_mlp_sconv(v, rows, d_moe_out_, slot, stream);
     }
 
     // 2. Final output AttnRes + Norm (+ Tap 48 capture) + Unembed + Softcap + Top-1
@@ -1174,6 +1308,180 @@ void ModelRunner::enqueue_48_visits(int rows,
         }
         launch_top1_fp32(d_logits_, VOCAB, VOCAB, 1, d_top1_val_, d_top1_id_, stream);
     }
+}
+
+void ModelRunner::enqueue_moe_prefill(const LayerWeights& lw, const __nv_bfloat16* x, const int32_t* pick,
+                                      const float* wts, int32_t* items, int32_t* members, int32_t* item_count,
+                                      __nv_bfloat16* act, __nv_bfloat16* w2, __nv_bfloat16* out, int rows,
+                                      cudaStream_t stream) {
+    const int C = cfg_.hidden_size;
+    const int E = cfg_.n_routed_experts;
+    const int KTOP = cfg_.num_experts_per_tok;
+    const int M = cfg_.intermediate_size;
+    const QuantType moe_qt = lw.moe_w13->meta.qtype;
+    launch_moe_plan(pick, items, members, item_count,
+                    rows, KTOP, E, 64, stream);
+    const int max_items = std::min(rows * KTOP, (rows * KTOP + 63) / 64 + E);
+    if (moe_qt == QuantType::NVFP4) {
+        launch_moe_nvfp4_w13_swiglu_prefill(
+            x, items, item_count, members,
+            lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+            reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(2)),
+            reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+            act, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+        launch_moe_nvfp4_w2_prefill(
+            act, items, item_count, members,
+            lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+            reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
+            reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+            w2, max_items, C, M, stream);
+    } else if (moe_qt == QuantType::MXFP8) {
+        launch_moe_mxfp8_w13_swiglu_prefill(
+            x, items, item_count, members,
+            lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
+            act, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+        launch_moe_mxfp8_w2_prefill(
+            act, items, item_count, members,
+            lw.moe_w2->sub_ptr(0), lw.moe_w2->sub_ptr(1),
+            w2, max_items, C, M, stream);
+    } else {
+        launch_moe_nf3_w13_swiglu_prefill(
+            x, items, item_count, members,
+            reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
+            reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(1)),
+            lw.moe_w13->sub_ptr(2),
+            reinterpret_cast<const float*>(lw.moe_w13->sub_ptr(3)),
+            act, max_items, KTOP, M, C, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap, stream);
+        launch_moe_nf3_w2_prefill(
+            act, items, item_count, members,
+            reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(0)),
+            reinterpret_cast<const uint32_t*>(lw.moe_w2->sub_ptr(1)),
+            lw.moe_w2->sub_ptr(2),
+            reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
+            w2, max_items, C, M, stream);
+    }
+    launch_moe_combine_batch(w2, pick, wts, out, rows, KTOP, C, stream);
+}
+
+void ModelRunner::enqueue_mlp_sconv(int v, int rows, const __nv_bfloat16* moe_out, ActiveLocalSlot* slot,
+                                    cudaStream_t stream) {
+    const int C = cfg_.hidden_size;
+    const VisitSpec& vs = cfg_.visits[v];
+    const LayerWeights& lw = layers_[vs.physical_layer];
+    const int block_sz = cfg_.n_layers_per_attn_res_block;
+    const int blk_idx = vs.physical_layer / block_sz;
+    const int max_phys_blocks = cfg_.num_hidden_layers / block_sz;
+    float* mlp_conv_st = static_cast<float*>(slot->conv_state_vram) +
+                         static_cast<size_t>(v) * cfg_.conv_state_floats_per_visit() + 3 * C;
+    // mlp_sconv (mode 2): write directly to blocks[blk_idx+1] when closing a non-final physical block!
+    __nv_bfloat16* mlp_dst = (vs.closes_attn_res_block && (blk_idx + 1 < max_phys_blocks))
+                                 ? d_blocks_[blk_idx + 1]
+                                 : d_partial_bf16_;
+    launch_sconv_batch(moe_out, mlp_conv_st,
+                       reinterpret_cast<const __nv_bfloat16*>(lw.mlp_sconv_w->ptr),
+                       nullptr, nullptr, d_resid_fp32_, mlp_dst, rows, 0, C, 2, stream);
+}
+
+void ModelRunner::swap_pair_stream_bufs() {
+    for (int i = 0; i < 8; ++i) std::swap(d_blocks_[i], d_pair_blocks_[i]);
+    std::swap(d_partial_bf16_, d_pair_partial_);
+    std::swap(d_resid_fp32_, d_pair_resid_);
+    std::swap(d_msg_bank0_, d_pair_bank0_);
+    std::swap(d_msg_bank1_, d_pair_bank1_);
+    std::swap(d_tap_buf_, d_pair_taps_);
+    std::swap(d_block_table_, d_pair_block_table_);
+    std::swap(h_embed_stage_, h_pair_embed_stage_);
+    std::swap(h_block_table_stage_, h_pair_block_table_stage_);
+}
+
+void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& b, bool* batched) {
+    if (batched) *batched = false;
+    PrefillPairSlice* sl[2] = {&a, &b};
+    ActiveLocalSlot* slots[2] = {nullptr, nullptr};
+    bool pair_ok = moe_prefill_batch_ready() && !d_moe_trace_ && a.seq && b.seq && a.seq != b.seq &&
+                   prefill_pair_rows_ok(a.num_tokens, b.num_tokens, rcfg_.max_prefill_chunk);
+    if (pair_ok) {
+        slots[0] = a.seq->pin_active_slot(*kv_pool_);
+        slots[1] = b.seq->pin_active_slot(*kv_pool_);
+        // Both streams need their own resident slot at the same time (a virtual-slot swap for B can take A's).
+        pair_ok = slots[0] && slots[1] && slots[0] != slots[1] && a.seq->pin_active_slot(*kv_pool_) == slots[0];
+    }
+    for (int s = 0; s < 2 && pair_ok; ++s) {
+        const int target_total = sl[s]->seq->num_tokens + sl[s]->num_tokens;
+        pair_ok = target_total <= rcfg_.max_seq_len && ensure_seq_blocks(*sl[s]->seq, target_total);
+    }
+    if (!pair_ok) {
+        // Same calls as the scheduler makes without the switch; each call reports its own error.
+        for (int s = 0; s < 2; ++s) {
+            sl[s]->err.clear();
+            sl[s]->ok = sl[s]->seq && prefill_with_taps(*sl[s]->seq, sl[s]->tokens, sl[s]->num_tokens, false, sl[s]->tap_cb,
+                                                        nullptr, nullptr, &sl[s]->err);
+        }
+        return;
+    }
+
+    const int C = cfg_.hidden_size;
+    const int KTOP = cfg_.num_experts_per_tok;
+    const int num_visits = cfg_.num_visits();
+    const int rows[2] = {a.num_tokens, b.num_tokens};
+    const int pos0[2] = {a.seq->num_tokens, b.seq->num_tokens};
+    const bool taps[2] = {static_cast<bool>(a.tap_cb) && d_tap_buf_ != nullptr,
+                          static_cast<bool>(b.tap_cb) && d_pair_taps_ != nullptr};
+    const size_t row_off[2] = {0, static_cast<size_t>(rows[0])};
+
+    // Stream B uses the second buffer set: every launch of B is between two swaps.
+    for (int s = 0; s < 2; ++s) {
+        if (s == 1) swap_pair_stream_bufs();
+        upload_block_table(*sl[s]->seq, stream_);
+        if (s == 1) swap_pair_stream_bufs();
+    }
+    for (int v = 0; v < num_visits; ++v) {
+        for (int s = 0; s < 2; ++s) {
+            if (s == 1) swap_pair_stream_bufs();
+            // d_embed_in_ is in the phase union: the embed lookup of a stream is right before its visit 0.
+            if (v == 0) lookup_embed_to_device(sl[s]->tokens, rows[s], stream_);
+            const PrefillPairCtx ctx{v, d_pair_x_ + row_off[s] * C, d_pair_pick_ + row_off[s] * KTOP,
+                                     d_pair_wts_ + row_off[s] * KTOP};
+            enqueue_48_visits(rows[s], pos0[s], false, false, taps[s], false, slots[s], stream_, false, v != 0, &ctx);
+            if (s == 1) swap_pair_stream_bufs();
+        }
+        const LayerWeights& lw = layers_[cfg_.visits[v].physical_layer];
+        enqueue_moe_prefill(lw, d_pair_x_, d_pair_pick_, d_pair_wts_, d_pair_items_, d_pair_members_, d_pair_item_count_,
+                            d_pair_act_, d_pair_w2_, d_pair_out_, rows[0] + rows[1], stream_);
+        for (int s = 0; s < 2; ++s) {
+            if (s == 1) swap_pair_stream_bufs();
+            enqueue_mlp_sconv(v, rows[s], d_pair_out_ + row_off[s] * C, slots[s], stream_);
+            if (s == 1) swap_pair_stream_bufs();
+        }
+    }
+    for (int s = 0; s < 2; ++s) {
+        sl[s]->ok = true;
+        sl[s]->err.clear();
+        if (!taps[s]) continue;
+        if (s == 1) swap_pair_stream_bufs();
+        // Part after the visits: final AttnRes + norm + tap 48 of this stream.
+        const PrefillPairCtx fin{num_visits, nullptr, nullptr, nullptr};
+        enqueue_48_visits(rows[s], pos0[s], false, false, true, false, slots[s], stream_, false, true, &fin);
+        const __nv_bfloat16* tap_buf = d_tap_buf_;
+        if (s == 1) swap_pair_stream_bufs();
+        if (!sl[s]->tap_cb(tap_buf, pos0[s], rows[s], &sl[s]->err)) sl[s]->ok = false;
+    }
+    std::string sync_err;
+    if (!check_cuda(cudaStreamSynchronize(stream_), "prefill pair sync", &sync_err)) {
+        for (int s = 0; s < 2; ++s) {
+            sl[s]->ok = false;
+            sl[s]->err = sync_err;
+        }
+        return;
+    }
+    // As prefill_with_taps: the KV of the chunk is written; a tap callback error leaves the sequence not advanced.
+    for (int s = 0; s < 2; ++s) {
+        if (!sl[s]->ok) continue;
+        sl[s]->seq->num_tokens = pos0[s] + rows[s];
+        slots[s]->current_pos = pos0[s] + rows[s];
+    }
+    g_moe_pf_batch_pairs.fetch_add(1);
+    if (batched) *batched = true;
 }
 
 bool ModelRunner::prefill(SequenceKvState& seq,

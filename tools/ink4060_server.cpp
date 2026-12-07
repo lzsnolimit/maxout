@@ -460,6 +460,7 @@ int main(int argc, char** argv) {
     rcfg.use_cuda_graph = use_graph;
     rcfg.use_l2_pinning = use_l2;
     rcfg.enable_dspark = use_dspark;
+    rcfg.moe_prefill_batch = ModelRunner::moe_prefill_batch_env();
 
     ModelRunner runner;
     if (!runner.init(weights, pool, cuda_be, rcfg, &err)) {
