@@ -260,6 +260,12 @@ public:
     // Per-class eager profile of the fused 4-way rounds (see MultiProf). Off: graph replay as usual.
     void set_multi_prof(bool on);
     MultiProf* multi_prof() const { return mprof_on_ ? mprof_ : nullptr; }
+    // Diagnostic (CLI --dump-attn): the next eager multi-stream verify round (set_multi_prof(true)) writes the
+    // inputs and the output of its global verify attention launches of the first and the last global visit to
+    // <prefix>-v<global visit>-s<stream>.bin (engine/attn_dump.hpp), then the dump switches itself off.
+    // An empty prefix switches it off. attn_dump_files() = number of files written so far.
+    void set_attn_dump(const std::string& prefix) { attn_dump_prefix_ = prefix; }
+    int attn_dump_files() const { return attn_dump_files_; }
     // MoE router trace: when enabled, every MoE visit with rows <= kMoeTraceMaxRows copies its top-k ids
     // (D2D) into a trace buffer, and decode_step / verify_block / verify_block_multi bypass CUDA Graph replay
     // so that no captured graph ever contains the trace copies.
@@ -366,6 +372,8 @@ private:
     RoundProfiler* rprof_ = nullptr;
     MultiProf* mprof_ = MultiProf::from_env();
     bool mprof_on_ = (mprof_ != nullptr);
+    std::string attn_dump_prefix_;
+    int attn_dump_files_ = 0;
     // INK4060_HASH_TRACE=<file> diagnostic: per (visit, site, stream) buffer hashes of every multi verify round.
     static constexpr int kHashSites = 12;
     static constexpr int kHashSlots = (48 + 1) * kHashSites * 4;

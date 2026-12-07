@@ -385,6 +385,48 @@ bool reference_kernels_forced();
 // Number of launches that used a fast kernel (tests check that a comparison is not reference against reference).
 uint64_t attn_global_fast_launches();
 
+// Tensor-core global k3v3 verify attention for decode rounds (1..kAttnTcMaxRows rows per stream). Off by default:
+// its output bits differ from the reference kernels (BF16 tensor-core arithmetic, the class of the prefill
+// attention kernel). INK4060_ATTN_TC_DECODE=<v> selects it at start: bit 0 = on, bit 1 = Q as a BF16 pair,
+// bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation; an even value is off). The master switch
+// INK4060_REFERENCE_KERNELS=1 and INK4060_ATTN_FAST=0 force it off. set_attn_tc_decode_override: -1 = environment,
+// else the value as above. attn_tc_decode_mode() returns the selection in effect (0 = off).
+// launch_attn_k8v4_global_verify_split uses it for rows <= kAttnTcMaxRows when the selection is not 0.
+constexpr int kAttnTcSplits = 4;    // split entries per (row, head) that the kernel writes to part_o / part_ml
+constexpr int kAttnTcMaxRows = 5;   // 3 q heads per KV head: 15 of the 16 rows of one mma tile
+void set_attn_tc_decode_override(int mode);
+int attn_tc_decode_mode();
+uint64_t attn_tc_decode_launches();
+struct AttnTcVerifyStream {
+    const __nv_bfloat16* q_raw;       // [rows, heads * 128]
+    const __nv_bfloat16* rel_tab;     // [rows, heads, rel_extent] or nullptr
+    const int32_t* block_table;
+    float* part_o;                    // [rows, heads, kAttnMaxSplits, 128], not shared with another stream
+    float2* part_ml;                  // [rows, heads, kAttnMaxSplits]
+    const DecodeStepMeta* meta;       // position from meta->pos when not nullptr, else pos0
+    int32_t pos0;
+    int32_t rows;
+};
+struct AttnTcVerifyArgs {
+    AttnTcVerifyStream s[4];
+};
+struct AttnTcVerifyOut {
+    const __nv_bfloat16* sink;        // [rows, heads]
+    const __nv_bfloat16* gate;        // [rows, heads * 128]
+    __nv_bfloat16* out;               // [rows, heads * 128]
+};
+// All streams of a verify visit in one launch (grid z = stream) plus one merge launch per stream. Each stream gets
+// the output bits of its own launch_attn_k8v4_global_verify_split call with the tensor-core path on. Returns false
+// and launches nothing when the tensor-core path is off or the launch is outside its configuration (the caller
+// then uses the per-stream launches). Not used by the engine yet.
+bool launch_attn_k3v3_global_verify_tc_multi(
+    const AttnTcVerifyArgs& a, const AttnTcVerifyOut* outs, int num_streams,
+    const __nv_bfloat16* q_scale, const uint8_t* global_kv_slab,
+    int global_visit_idx, int num_global_visits,
+    int heads, int kv_heads, int rel_extent, float qk_clip, float floor_pos, float alpha,
+    cudaStream_t stream,
+    const uint8_t* host_kv_slab = nullptr, int kv_is_k4v4 = 0);
+
 // Prefill kernel selection for A/B runs and bit-identity tests: true routes the global k3v3 prefill attention and
 // the sm_89 NVFP4 / NF3 MoE prefill to the reference kernels (same output bits, slower). Default: false, or true
 // when INK4060_PREFILL_REFERENCE=1 is set. Returns the previous selection.

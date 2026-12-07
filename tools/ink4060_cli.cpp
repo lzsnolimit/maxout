@@ -909,7 +909,7 @@ int run_ctx_only_bench(ModelRunner& runner, DynamicKvPool& pool,
         }
         std::printf("    [CTX-HASH] ctx=%d dspark=%d tokens=%d hash=%016llx\n", ctx, use_dspark ? 1 : 0, ctx_hash_n,
                     static_cast<unsigned long long>(ctx_hash));
-        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
+        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu attn_tc_decode=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)), static_cast<unsigned long long>(attn_tc_decode_launches()));
 
         size_t host_used = 0;
         for (int32_t b : seq.global_blocks) {
@@ -1301,6 +1301,7 @@ int main(int argc, char** argv) {
     std::string kld_ref_path;
     KldOptions kld_opt;
     bool round_profile = false;
+    std::string dump_attn_prefix;  // --dump-attn PREFIX (with --multi-ctx and --round-profile): see engine/attn_dump.hpp
     std::vector<std::string> count_token_files;
     std::vector<int> ctx_lengths = {2048, 16384, 32768, 65536, 102400, 128000};
 
@@ -1359,6 +1360,7 @@ int main(int argc, char** argv) {
         else if (a == "--kld-tokens") kld_opt.score_tokens = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--kld-chunk-rows") kld_opt.chunk_rows = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--round-profile") round_profile = true;
+        else if (a == "--dump-attn") dump_attn_prefix = next_val();
         else if (a == "--dspark-kv-window") {
             dspark_kv_window = std::max(0, std::atoi(next_val().c_str()));
             if (dspark_kv_window > 0) dspark_kv_window = std::max(dspark_kv_window, 2048);
@@ -1410,7 +1412,7 @@ int main(int argc, char** argv) {
                      "[--no-graph] [--no-l2-pin] [--bench-phase4] [--ctx-only N1,N2] "
                      "[--eval-kld-dump <file>] [--eval-kld-ref <file>] [--kld-corpus <file>] "
                      "[--kld-prefix N --kld-prefix-file <file>] [--kld-tokens M] "
-                     "[--round-profile (with --test-dspark)] [--count-tokens <file> ...]\n",
+                     "[--round-profile (with --test-dspark)] [--dump-attn <prefix> (with --multi-ctx --round-profile)] [--count-tokens <file> ...]\n",
                      argv[0]);
         return 1;
     }
@@ -1719,7 +1721,7 @@ int main(int argc, char** argv) {
             }
         };
         print_mc_hashes("MULTI-CTX-HASH");
-        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
+        std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu attn_tc_decode=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)), static_cast<unsigned long long>(attn_tc_decode_launches()));
         std::fflush(stdout);
         if (round_profile && !multi_mixed) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
@@ -1729,6 +1731,9 @@ int main(int argc, char** argv) {
             drafter->set_multi_prof(mp);
             mp->reset_stats();
             mp->print_every_ = 0;
+            // --dump-attn: the first eager round writes its global verify attention inputs (first and last global
+            // visit, each stream). The copies add time to that round only; ignore its profile numbers.
+            if (!dump_attn_prefix.empty()) runner.set_attn_dump(dump_attn_prefix);
             int prof_rounds = 0;
             for (; prof_rounds < 32; ++prof_rounds) {
                 bool all_active = true;
@@ -1757,6 +1762,10 @@ int main(int argc, char** argv) {
                 }
             }
             mp->print();
+            if (!dump_attn_prefix.empty()) {
+                runner.set_attn_dump("");
+                std::printf("    [DUMP-ATTN] %d files written\n", runner.attn_dump_files());
+            }
             drafter->set_multi_prof(nullptr);
             runner.set_multi_prof(false);
             print_mc_hashes("MULTI-CTX-HASH-AFTER-PROF");
@@ -2466,7 +2475,7 @@ int main(int argc, char** argv) {
             }
             std::printf("[HASH] greedy 32 tokens at pos %d: tokens_fnv=%016llx last=%d\n", seq.num_tokens,
                         static_cast<unsigned long long>(h), t);
-            std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)));
+            std::printf("    [LAUNCH-COUNT] attn_global_fast=%llu prefill_staged_attn=%llu prefill_lut_moe=%llu prefill_tr_moe=%llu decfix_local_attn=%llu decfix_kv_multi=%llu decfix_moe_tab=%llu attn_tc_decode=%llu (a graph capture counts once, a replay does not count)\n", static_cast<unsigned long long>(attn_global_fast_launches()), static_cast<unsigned long long>(prefill_staged_attn_launches()), static_cast<unsigned long long>(prefill_lut_moe_launches()), static_cast<unsigned long long>(prefill_tr_moe_launches()), static_cast<unsigned long long>(decfix_launches(0)), static_cast<unsigned long long>(decfix_launches(1)), static_cast<unsigned long long>(decfix_launches(2)), static_cast<unsigned long long>(attn_tc_decode_launches()));
         }
         {
             // Wall time of plain (not profiled) chunks at this position: the difference to the profile total is the

@@ -253,7 +253,7 @@ Common runtime, profiling, and A/B verification flags (see [`tools/ink4060_cli.c
 | `--eval-kld-dump` / `--eval-kld-ref` | Dump or compare token log-probs (supports `--kld-corpus`, `--kld-prefix`, `--kld-tokens`, `--kld-chunk-rows R`). |
 | `--round-profile` | Enable per-round DSpark timing breakdown. |
 
-Kernel A/B environment switches: `INK4060_REFERENCE_KERNELS=1` (master switch: all paths use the reference kernels), `INK4060_FUSE_EVICT=0` (scheduler: fused rounds do not free prefix-cache blocks; A/B only), `INK4060_PREFILL_REFERENCE=1` (force reference prefill kernels), `INK4060_ATTN_FAST=0` (disable fast global `k3v3` decode/verify kernels), `INK4060_DISABLE_SM120_FP4=1` (disable SM120 FP4 path), and on feature branches: `INK4060_DECFIX=<mask>` (`perf/decfix`), `INK4060_MOE_PF_TR=<mask>` (`perf/prefill2`).
+Kernel A/B environment switches: `INK4060_REFERENCE_KERNELS=1` (master switch: all paths use the reference kernels), `INK4060_FUSE_EVICT=0` (scheduler: fused rounds do not free prefix-cache blocks; A/B only), `INK4060_PREFILL_REFERENCE=1` (force reference prefill kernels), `INK4060_ATTN_FAST=0` (disable fast global `k3v3` decode/verify kernels), `INK4060_ATTN_TC_DECODE=1|3|5|7` (experimental, off by default, output bits change: tensor-core global verify attention for decode rounds; bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair), `INK4060_DISABLE_SM120_FP4=1` (disable SM120 FP4 path), and on feature branches: `INK4060_DECFIX=<mask>` (`perf/decfix`), `INK4060_MOE_PF_TR=<mask>` (`perf/prefill2`).
 
 ---
 
