@@ -111,6 +111,49 @@ Strict HTTP A/B (test port, live-equivalent flags, `--chunk 1024`, cache on; A =
 
 Fused coverage `0.998..1.000` and `rr_reason_blocks` `0` in all runs. The two single-run rows are one sample per side: an indication, not a result. The same prompts gave the same output hashes with A and B (2 cold prompt sets, 1 cache-hit set in 13 runs). A 4 x 72K cache hit that must move 18K idle VRAM blocks to RAM (16 new tokens per stream): prefill `17.6..20.3 s` with A (37 requests) against `6.4..9.2 s` with B (65 requests); a cache hit from SSD on a new server (no eviction): `7.8..8.0 s` with both. CPU-only benchmark of the eviction calls (`ink4060_test_prefix_evict --bench`, same block counts as the server, Ryzen 5 5600G, MSVC): RAM tier full `30.1..47.2 s` -> `2.2..2.9 s` per cold 4 x 72K run (`87..136` -> `6.3..8.4 ms` per call); RAM tier with space `4.25` -> `0.29 s`; the 8 checkpoint inserts of a run `2.4..6.2` -> `0.08..0.17 s`. The gate limits for cold prefill (`scripts/perf_gate_baseline.json`) are still the empty-cache values.
 
+### 2.4 Bit-Identical Batch of 2026-12-07: Strict End-to-End A/B
+
+This batch merges the single-node kernel work (MoE prefill wide kernel and two-pair fragment decode, interleaved global and staged local prefill attention, relative bias inside the local attention kernel, wide-tile dense GEMM, decode small-kernel chain, drafter kernels), the batched MoE prefill of two streams, the asynchronous SSD restore and the per-stream output queue. With the default switches every kernel path gives the output bits of `INK4060_REFERENCE_KERNELS=1` (CLI, fixed schedule: 8 of 8 token hashes at `4 x 72K` and at `4 x 1.2K`, also with `INK4060_MOE_PF_BATCH=1`; `--chunk-scan`, 29 lengths, `differ=0`). The path that changes output bits (`INK4060_ATTN_TC_DECODE`) is off and is not part of these numbers.
+
+**End to end (HTTP).** Test port, live-equivalent flags (`--kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192`, `INK4060_MULTI_FUSE=31`, prefix cache on, RAM tier automatic). A = server of the previous `main` with the previous start configuration. B = server of this batch with `INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` (KV pool equal to A at an equal VRAM budget). Order `A B B A A B B A A B`. Each run: a new server process on a copy of an SSD cache directory that the same exe made (three cold `4 x 72K` runs), `4 short` and `1 short` with new prompts, `4 x 72K` cache hits until the RAM tier is 100 % full, then the measured cold `4 x 72K` run with prompts that no server has seen (0 cached tokens, 1,024 new tokens per stream). **Client on the server host (loopback)**, 4 streams started 50 ms apart. Prefill = first request start .. first token of the last stream; step sum = server `prefill_ms_sum`; decode = client-side aggregate tok/s (first token of any stream .. last token of any stream); round = server loop iteration of a fused-4 round. Values: mean (min..max).
+
+| Scenario (HTTP, 4 streams unless stated) | Metric | A | B | Result |
+|---|---|---|---|---|
+| `4 x 72K` cold (287,842 prompt tokens), RAM tier full, 5 runs per side | Prefill (all streams) | `181.34 s` (`180.58..182.01`) | **`130.76 s`** (`130.15..131.22`) | **`-27.9 %`**, ranges do not overlap |
+| | Timed prefill steps / outside the steps | `177.23 s` / `4.12 s` | `127.92 s` / `2.84 s` | |
+| | Fused-4 round | `102.63 ms` (`101.32..103.62`) | **`96.32 ms`** (`94.80..98.82`) | **`-6.1 %`**, ranges do not overlap |
+| | Decode tok/s, all streams | `127.1` (`120.5..132.9`) | `130.8` (`116.2..140.9`) | ranges overlap; each run has its own prompts (a stream that ends late decodes alone). With the same prompts (the three runs of the next two rows): `+7.2..+7.4 %` |
+| | Fused coverage, `rr_reason_blocks`, pair steps / fallbacks | `0.998..1.000`, `0`, - | `0.999..1.000`, `0`, `140` / `0` | |
+| `4 x 72K` cold, empty cache (1 run per side) | Prefill / round | `176.45 s` / `102.22 ms` | `129.06 s` / `95.21 ms` | one run per side: indication |
+| `4 x 72K` cold, RAM tier has space (2 runs per side) | Prefill / round | `179.38 s` / `103.45 ms` | `130.70 s` / `96.27 ms` | `-27.1 %` |
+| `4 x 72K` cache hit from SSD on a new server (6 runs per side, 64 new tokens) | First token of the last stream | `6.38 s` (`6.35..6.43`) | `5.67 s` (`5.61..5.71`) | `-11.1 %`; scheduler-thread admission time `5.45 s -> 0.08 s` |
+| `4 x 72K` cache hit from VRAM (6 runs per side) | First token of the last stream | `0.774 s` (`0.762..0.783`) | `0.625 s` (`0.621..0.634`) | `-19.2 %` |
+| `4 short` (4 x 1.2K prompt tokens, 256 new), new server, 6 runs per side | Fused-4 round | `63.85 ms` (`62.85..64.48`) | `57.28 ms` (`56.88..57.69`) | `-10.3 %` |
+| | First token of the last stream | `3.39 s` (`3.23..3.50`) | `2.55 s` (`2.51..2.64`) | `-24.7 %` |
+| | Decode tok/s, all streams | `183.8` (`168.6..200.9`) | `204.3` (`196.7..213.2`) | ranges overlap, prompts differ per run. Same prompts, 1 pair: `193.3` -> `216.5` |
+| `1 short` (1.2K prompt tokens, 256 new), 6 runs per side | First token / decode tok/s | `0.955 s` / `49.9` (`45.6..56.8`) | `0.794 s` / `51.9` (`47.7..55.2`) | first token `-16.9 %`; decode: prompts differ per run, no provable change (same prompt, 1 pair: `45.6` -> `46.6`) |
+| 3 streams decode, 1 cold 72K request arrives (2 runs per side) | First token of the new request | `49.5`, `50.4 s` | `39.3`, `39.1 s` | `-21.6 %` |
+| | Decode of the 3 streams during that prefill, per stream | `4.3..5.3 tok/s` | `5.8..6.8 tok/s` | one prefill chunk runs after each decode round in both servers |
+
+- **Loopback against a network client.** One pair of the main scenario was driven by `scripts/perf_gate.py` over a tunnel (round trip 322 ms): prefill `186.08 s` (A) and `133.60 s` (B), decode `119.5` and `108.9 tok/s`, round `103.59` and `96.82 ms`. The uploads of the four prompts end at different times, so the prefill is 3..5 s longer and the client-side decode tok/s is lower and noisier; the server-side values are the same. In the tunnel run of B the first stream had its first token about 5.7 s before the last one, so the client-side aggregate decode value is lower although the round is faster and all streams end 55 s earlier. The numbers of sections 2.1 and 2.3 were measured over that tunnel.
+- **Stress on B** (30 minutes, 256 requests: long decoders, `4 x 20K`, 72K cache hits, cold 72K, client cancels, clients that stop reading): no request without an end, `restore_sync_fallbacks` 0 of 194 restores, `rr_reason_blocks` 0. A client that stops reading is cancelled after 50 s (TCP buffers full, then the 30 s send timeout); the three other streams kept `84.7..87.2 tok/s` per stream in that time. An SSD restore of a 72K prefix while three streams decode: first token after `1.51`, `1.54 s` (`1.82 s` on an idle server); `/api/status` answered in 6 ms or less during the restore.
+- **GPU clock warm-up at admission (`INK4060_ADMIT_WARMUP`, code default on).** Measured on B, single requests after 5 s / 60 s of idle: a 72K SSD hit is `0.21..0.39 s` faster with it (`1.59` against `1.80 s`), a short prompt is equal, a 72K hit from the RAM tier is `0.05 s` slower (`1.412 s`, `1.398..1.446`, against `1.363 s`, `1.327..1.380`; 8 hits each). The production start command sets `INK4060_ADMIT_WARMUP=0`. The A/B table above was measured with the switch on; with it off the short scenarios are equal (`4 short` first token `2.54 s`, round `56.98 ms`, 2 runs) and the `4 x 72K` SSD hit is `5.96 s`.
+- **Output over HTTP.** Cold `4 x 72K` runs with the same prompts gave the same 12 output hashes with A and B. In a burst of four cache-hit requests on an idle server the first stream (in the VRAM-hit burst up to three streams) has another output than with A, and B gave two output sets for the VRAM-hit burst: the asynchronous restore admits the four requests in one pass, so the first stream no longer runs single-stream steps before the others join. The bits of a stream depend on the fused width of its rounds (see Known Issues); no kernel differs.
+- **VRAM.** The pair prefill uses 63 MiB of scratch; the headroom of the pool sizing is lower by the same amount, so the KV pool is equal (315,296 tokens for both configurations at the same budget in one session). Physical free VRAM of B: `541..575 MiB` when the server is ready, `293..353 MiB` after a cold `4 x 72K` run with the RAM tier full, `113 MiB` in the worst state of the stress (54 CUDA graph captures).
+
+**CLI, full model, fixed schedule (one run each; the CLI prefills one stream after the other, or two pairs).**
+
+| Measurement | `fe4eb9b` (before the batch) | This batch | With `INK4060_MOE_PF_BATCH=1` |
+|---|---|---|---|
+| Prefill of `4 x 72K` | `173.40 s` (1,660.9 tok/s) | `131.35 s` (2,192.6 tok/s) | `124.86 s` (2,306.6 tok/s) |
+| Fused-4 decode round, `4 x 72K` / `4 x 1.2K` | `106.43` / `68.19 ms` | `99.53` / `62.59 ms` | `99.82` / `62.00 ms` |
+| One 1024-row prefill chunk, 1 stream, at position 0 / 36K / 72K (component profile) | `458.8` / `605.2` / `723.1 ms` | `349.3` / `460.2` / `559.5 ms` | not applicable (one stream) |
+| Reference kernels in the same build (`INK4060_REFERENCE_KERNELS=1`) | | prefill `201.09 s`, round `171.37 ms` | |
+
+Isolated kernel numbers of the single nodes (micro-benchmarks, each against its own baseline in the same batch) are in the node reports and in `docs/PERF_SWITCHES.md`; they are not end-to-end numbers.
+
+**Gate limits (`scripts/perf_gate_baseline.json`), re-recorded for this server:** `short4` decode `150 -> 165 tok/s`, prefill `6 -> 4 s`, round `72 -> 63 ms`; `short1` decode `39 -> 40 tok/s`, prefill `3 -> 2 s`; `long72` decode `86 -> 92 tok/s`, prefill `196 -> 147 s`, round `112 -> 107 ms`. The `4 x 74.1K` limits are those of 2026-12-06 (not measured in this A/B).
+
 ---
 
 ## 3. Known Issues

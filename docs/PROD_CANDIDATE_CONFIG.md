@@ -1,8 +1,8 @@
-# Production candidate configuration (not deployed)
+# Production configuration of the 2026-12-07 batch (was: candidate configuration)
 
-This file is the one place for the start configuration that the end-to-end A/B measures against the configuration
-of today. Code defaults are not changed: the candidate is two start settings. It goes to production only after
-the complete end-to-end A/B.
+This file is the one place for the start configuration that the end-to-end A/B of 2026-12-07 measured against the
+configuration of before ("today" below = before that batch). Code defaults are not changed: the candidate is two start
+settings, and production adds `INK4060_ADMIT_WARMUP=0` (see "Result of the end-to-end A/B").
 
 ## Today (`D:\ink4060\run-18080.cmd`)
 
@@ -82,9 +82,29 @@ The server prints (and `/api/status` has in `vram_config`):
 
 Remove `set INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` together.
 
+## Result of the end-to-end A/B (2026-12-07, HTTP, loopback client, README section 2.4)
+
+- Cold `4 x 72K`, RAM tier full, 5 runs per side: prefill 181.34 s -> 130.76 s, fused-4 round 102.63 -> 96.32 ms;
+  `prefill_pair_steps` 140 and `prefill_pair_fallbacks` 0 in each run of the candidate.
+- Pool: 315,296 tokens for the configuration of before and for the candidate at the same budget (2,738.6 MiB) in one
+  session. Physical free VRAM of the candidate: 541..575 MiB when the server is ready, 113 MiB in the worst state of a 30-minute
+  stress run (54 CUDA graph captures).
+- `INK4060_ADMIT_WARMUP`: production sets `0`. With the warm-up a single 72K hit from the RAM tier after 5 s of idle was
+  0.05 s slower (1.412 s against 1.363 s, 8 hits each, ranges do not overlap); a single 72K SSD hit was 0.21..0.39 s
+  faster and a short prompt was equal. The rule of the A/B was: on only if it helps or is neutral in every state.
+
+Production start command:
+
+```
+set INK4060_MULTI_FUSE=31
+set INK4060_MOE_PF_BATCH=1
+set INK4060_ADMIT_WARMUP=0
+ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
+```
+
 ## Other defaults of this build (no start setting)
 
-- `INK4060_ADMIT_WARMUP` (on): GPU clock warm-up at admission. `set INK4060_ADMIT_WARMUP=0` turns it off.
+- `INK4060_ADMIT_WARMUP` (code default on): GPU clock warm-up at admission. Production sets `INK4060_ADMIT_WARMUP=0`.
 - TCP keepalive on client connections and the `[CONN]` log line: always on.
 
 See `docs/PERF_SWITCHES.md` for all switches and counters.

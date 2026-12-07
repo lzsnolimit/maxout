@@ -77,7 +77,9 @@ block of 1 row runs eagerly also in production and uses the FP32 prefill kernel 
 | GPU clock warm-up at admission (`src/engine/gpu_warmup.hpp`): when a generation request comes in or a cache restore runs, and no model work runs, and the GPU has been idle for 250 ms or more, a thread launches a one-block spin kernel (0.4 ms, clock registers only, no memory access) again and again until the first model step, at most 1 s after the last trigger | `INK4060_ADMIT_WARMUP` (on) | `0`: no warm-up | `/metrics` `ink4060_admit_warmup_starts_total`, `ink4060_admit_warmup_kernels_total`; `/api/status` `admit_warmup`, `admit_warmup_starts` |
 | TCP keepalive on client connections (first probe after 60 s without traffic, then each 15 s, 10 probes: a dead path is seen after 150..210 s, a drop of up to 150 s is survived) and one `[CONN]` line on stdout for each request whose connection died before the request ended | none | - | `/metrics` `ink4060_stream_client_disconnects_total` (all causes: closed by the client, failed send, send timeout, full outbox); `/api/status` `stream_client_disconnects` |
 
-The warm-up changes no output bit: its kernel reads the GPU timer and the cycle counter only. It is not in the
+The warm-up changes no output bit: its kernel reads the GPU timer and the cycle counter only. Production sets
+`INK4060_ADMIT_WARMUP=0` (end-to-end A/B of 2026-12-07: a 72K SSD hit is 0.21..0.39 s faster with the warm-up, a 72K hit
+from the RAM tier 0.05 s slower; see `docs/PROD_CANDIDATE_CONFIG.md`). It is not in the
 launch counter list and the master switch does not turn it off.
 
 ## Memory report of the server (no switch)
