@@ -1,11 +1,12 @@
 # Fast-path switches and launch counters
 
-All fast paths give the same output bits as the path that they replace. Each has an environment switch (read one
-time, at the first use) and a launch counter. The master switch `INK4060_REFERENCE_KERNELS=1` (a value that is not
+All fast paths of the first two tables give the same output bits as the path that they replace. The one path
+that changes output bits has its own table ("Paths that change output bits") and is off by default. Each path has
+an environment switch (read one time, at the first use) and a launch counter. The master switch `INK4060_REFERENCE_KERNELS=1` (a value that is not
 0) forces the reference path of every kernel fast path and wins over each switch and each run-time override.
 
 The counters are printed by the CLI in the `[LAUNCH-COUNT]` line (`name=value`) and by the server in `/metrics`
-(`ink4060_<name>_launches_total`, or `_rounds_total` for `dspark_ingest_batch`). The list is in
+(`ink4060_<name>_launches_total`; `_rounds_total` for `dspark_ingest_batch`, `_pairs_total` for `moe_pf_batch`). The list is in
 `src/engine/launch_counters.hpp`. A CUDA graph capture counts one time; a graph replay does not count. A counter
 that stays 0 while its path is selected shows a fallback (shape, alignment or device not supported).
 
@@ -35,6 +36,18 @@ Routing rule without a switch: a single dense Q6 launch with rows <= 32 and N in
 stays on the 64x64-tile kernel, because the wide tile is slower for that shape.
 
 The wide MoE prefill kernel is not used by a launcher whose transposed-tile bit is set.
+
+## Paths that change output bits (off by default)
+
+| Path | Phase | Switch (default) | Values | Counter | Off under master switch |
+|---|---|---|---|---|---|
+| Tensor-core global verify attention (`attn_k3v3_global_verify_tc_kernel`): Q K^T and P V on BF16 tensor cores | decode: verify launches with 1..5 rows (fused rounds, single-stream verify blocks of 1..5 rows) and prefill launches of 1..5 rows that end at position 256 or later (`pos0 + rows >= 256`) | `INK4060_ATTN_TC_DECODE` (**off**) | bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair: `1` fastest, `7` smallest deviation; an even value, `0` or a negative value = off | `attn_tc_decode` | yes |
+
+With the switch off (default) the output bits are those of the tables above. With the switch on, launches with
+6..8 rows and the single-token decode step stay on the FP32 kernels, so the arithmetic of global attention then
+depends on the row count of the launch. The switch also needs every condition of the fast global attention path (`attn_fast_ok`
+in `kernels/ink4060_phase4_kernels.cu`; among them `INK4060_ATTN_FAST` not 0, k3v3 global KV, 3 query heads for each
+KV head, compute capability 8.9, VRAM-only slab); if one is not met, the FP32 kernels run and the counter stays 0.
 
 ## Scheduler paths (not kernel paths; the master switch does not change them)
 

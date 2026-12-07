@@ -512,6 +512,8 @@ struct KldOptions {
     int prefix_tokens = 0;     // --kld-prefix N: prefill N tokens of context before scoring
     int score_tokens = 0;      // --kld-tokens M: tokens to score (0 = all corpus tokens, or 512 with a prefix)
     int chunk_rows = 1;        // --kld-chunk-rows R: score every R-th token from an R-row forward (multi-row path)
+    int ref_rows = 1;          // --kld-ref-rows Q: the reference was dumped with --kld-chunk-rows Q
+    bool per_token = false;    // --kld-per-token: one "[KLD-TOK]" line for each compared token
 };
 
 // Teacher-forced KLD / Top-1 / Top-5 against a dumped reference distribution.
@@ -520,6 +522,9 @@ struct KldOptions {
 // teacher-forced decode steps, so each scored token sees at least N tokens of context.
 // Dump format (unchanged): uint32 T, uint32 V, then T x V float32 log-probs. The reference must come from a
 // run with the same tokens (same corpus, prefix and M); only T is checked.
+// A dump with --kld-chunk-rows R > 1 holds only the scored tokens (every R-th token, T = M / R rows). A later run
+// reads it with --kld-ref-rows R; its own --kld-chunk-rows can be another value, and the tokens that the two
+// runs both score are compared (A/B of an output-changing kernel against a different row grouping).
 int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& tok, const KldOptions& opt) {
     std::string err;
     std::vector<int32_t> ids;
@@ -579,8 +584,9 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
             std::fclose(ref_fp);
             return 1;
         }
-        if (ref_T != T) {
-            std::fprintf(stderr, "KLD ref token count mismatch: ref=%u vs cur=%zu\n", ref_T, T);
+        const size_t want_T = T / static_cast<size_t>(std::max(1, opt.ref_rows));
+        if (ref_T != want_T) {
+            std::fprintf(stderr, "KLD ref token count mismatch: ref=%u vs cur=%zu\n", ref_T, want_T);
             std::fclose(ref_fp);
             return 1;
         }
@@ -615,24 +621,22 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     per_tok_kld.reserve(T);
     size_t top1_match = 0;
     size_t top5_match = 0;
+    double sum_maxdp = 0.0, max_maxdp = 0.0, sum_rms = 0.0, max_kld = 0.0;
     std::vector<float> logits;
     std::vector<float> lps;
 
     const int R = std::max(1, opt.chunk_rows);
-    if (R > 1 && !dump_path.empty()) {
-        std::fprintf(stderr, "--kld-chunk-rows only compares against --eval-kld-ref (no dump)\n");
-        seq.release_all(pool);
-        return 1;
-    }
+    const size_t ref_R = static_cast<size_t>(std::max(1, opt.ref_rows));
     size_t n_scored = 0;
     for (size_t j = 0; j < T; ++j) {
         const size_t i = start + j;
         int32_t pred = -1;
+        const bool ref_has = ref_fp && (j + 1) % ref_R == 0;   // the reference holds a row for this token
         // R > 1: tokens [i+1-R, i] run as one R-row forward (multi-row kernels); only its last row is scored.
         if (R > 1 && (j + 1) % static_cast<size_t>(R) != 0) {
             // The reference is streamed: read past the row of a token that is not scored, so that
-            // scored token j stays aligned with reference row j.
-            if (ref_fp && std::fread(ref_lps.data(), sizeof(float), ref_V, ref_fp) != ref_V) {
+            // scored token j stays aligned with its reference row.
+            if (ref_has && std::fread(ref_lps.data(), sizeof(float), ref_V, ref_fp) != ref_V) {
                 std::fprintf(stderr, "Truncated KLD reference file at token %zu\n", j);
                 close_ref();
                 seq.release_all(pool);
@@ -652,14 +656,14 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
             return 1;
         }
         const uint32_t V = static_cast<uint32_t>(logits.size());
-        if (j == 0 && !dump_path.empty()) {
+        if (n_scored == 1 && !dump_path.empty()) {
             dump_fp = std::fopen(dump_path.c_str(), "wb");
             if (!dump_fp) {
                 std::fprintf(stderr, "Failed to open dump path: %s\n", dump_path.c_str());
                 seq.release_all(pool);
                 return 1;
             }
-            const uint32_t t_u32 = static_cast<uint32_t>(T);
+            const uint32_t t_u32 = static_cast<uint32_t>(T / static_cast<size_t>(R));
             std::fwrite(&t_u32, 4, 1, dump_fp);
             std::fwrite(&V, 4, 1, dump_fp);
         }
@@ -680,7 +684,7 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
         sum_nll -= static_cast<double>(lps[static_cast<size_t>(ids[i + 1])]);
 
         if (dump_fp) std::fwrite(lps.data(), sizeof(float), V, dump_fp);
-        if (ref_fp) {
+        if (ref_has) {
             if (std::fread(ref_lps.data(), sizeof(float), ref_V, ref_fp) != ref_V) {
                 std::fprintf(stderr, "Truncated KLD reference file at token %zu\n", j);
                 if (dump_fp) std::fclose(dump_fp);
@@ -689,17 +693,25 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
                 return 1;
             }
             const float* r = ref_lps.data();
-            double kl = 0.0;
+            double kl = 0.0, maxdp = 0.0, sq = 0.0;
             uint32_t ref_best = 0, q_best = 0;
             float ref_max = r[0], q_max = lps[0];
             for (uint32_t v = 0; v < ref_V; ++v) {
                 if (r[v] > ref_max) { ref_max = r[v]; ref_best = v; }
                 if (lps[v] > q_max) { q_max = lps[v]; q_best = v; }
                 const double p = std::exp(static_cast<double>(r[v]));
-                kl += p * (static_cast<double>(r[v]) - static_cast<double>(lps[v]));
+                const double d = static_cast<double>(r[v]) - static_cast<double>(lps[v]);
+                kl += p * d;
+                maxdp = std::max(maxdp, std::fabs(p - std::exp(static_cast<double>(lps[v]))));
+                sq += d * d;
             }
             if (kl < 0.0) kl = 0.0;
+            const double rms = std::sqrt(sq / static_cast<double>(ref_V));   // of the log-prob differences
             sum_kld += kl;
+            max_kld = std::max(max_kld, kl);
+            sum_maxdp += maxdp;
+            max_maxdp = std::max(max_maxdp, maxdp);
+            sum_rms += rms;
             per_tok_kld.push_back(kl);
             if (q_best == ref_best) ++top1_match;
             int better = 0;
@@ -708,6 +720,11 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
                 if (lps[v] > ref_score_in_q) ++better;
             }
             if (better < 5) ++top5_match;
+            if (opt.per_token) {
+                std::printf("[KLD-TOK] j=%zu pos=%zu kl=%.4e maxdp=%.5f rms_lp=%.4f top1=%d top5=%d ref_p1=%.5f ref_top=%u cur_top=%u\n",
+                            j, i + 1, kl, maxdp, rms, q_best == ref_best ? 1 : 0, better < 5 ? 1 : 0,
+                            std::exp(static_cast<double>(ref_max)), ref_best, q_best);
+            }
         }
     }
     if (dump_fp) std::fclose(dump_fp);
@@ -716,20 +733,25 @@ int run_kld_eval(ModelRunner& runner, DynamicKvPool& pool, const BpeTokenizer& t
     seq.release_all(pool);
 
     if (R > 1) T = n_scored;
+    const size_t n_cmp = per_tok_kld.size();
     const double avg_nll = sum_nll / static_cast<double>(T);
     const double ppl = std::exp(avg_nll);
     std::printf("\n[KLD-EVAL] Source=%s | Prefix=%zu | Tokens=%zu | KV=%s | avg_NLL=%.5f | PPL=%.4f",
                 source.c_str(), (start > 0 ? start + 1 : 0), T, pool.layout().label(), avg_nll, ppl);
     if (!dump_path.empty()) std::printf(" | dumped=%s", dump_path.c_str());
-    if (have_ref) {
+    if (have_ref && n_cmp > 0) {
         std::sort(per_tok_kld.begin(), per_tok_kld.end());
         const double p99 = per_tok_kld[std::min(per_tok_kld.size() - 1, (per_tok_kld.size() * 99) / 100)];
+        const double n = static_cast<double>(n_cmp);
         std::printf(" | KLD=%.6f (p99=%.6f) | Top1=%.2f%% | Top5=%.2f%%",
-                    sum_kld / static_cast<double>(T), p99,
-                    100.0 * top1_match / static_cast<double>(T),
-                    100.0 * top5_match / static_cast<double>(T));
+                    sum_kld / n, p99, 100.0 * top1_match / n, 100.0 * top5_match / n);
+        std::printf("\n[KLD-EVAL2] compared=%zu chunk_rows=%d ref_rows=%zu | KLD mean=%.6e median=%.6e p99=%.6e max=%.6e | "
+                    "max_prob_diff mean=%.6f max=%.6f | rms_logprob_diff mean=%.5f | top1_same=%zu top5_same=%zu",
+                    n_cmp, R, ref_R, sum_kld / n, per_tok_kld[n_cmp / 2], p99, max_kld, sum_maxdp / n, max_maxdp,
+                    sum_rms / n, top1_match, top5_match);
     }
     std::printf("\n");
+    print_launch_counts();
     std::fflush(stdout);
     return 0;
 }
@@ -1311,6 +1333,7 @@ int main(int argc, char** argv) {
     KldOptions kld_opt;
     bool round_profile = false;
     std::string dump_attn_prefix;  // --dump-attn PREFIX (with --multi-ctx and --round-profile): see engine/attn_dump.hpp
+    std::string dump_gen_path;     // --dump-gen FILE (with --multi-ctx): the generated token ids of each stream, as text
     std::vector<std::string> count_token_files;
     std::vector<int> ctx_lengths = {2048, 16384, 32768, 65536, 102400, 128000};
 
@@ -1368,6 +1391,9 @@ int main(int argc, char** argv) {
         else if (a == "--kld-prefix-file") kld_opt.prefix_file = next_val();
         else if (a == "--kld-tokens") kld_opt.score_tokens = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--kld-chunk-rows") kld_opt.chunk_rows = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--kld-ref-rows") kld_opt.ref_rows = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--kld-per-token") kld_opt.per_token = true;
+        else if (a == "--dump-gen") dump_gen_path = next_val();
         else if (a == "--round-profile") round_profile = true;
         else if (a == "--dump-attn") dump_attn_prefix = next_val();
         else if (a == "--dspark-kv-window") {
@@ -1421,7 +1447,8 @@ int main(int argc, char** argv) {
                      "[--ssd-cache-gb 200] [--chunk B] [--dspark] [--test-dspark] "
                      "[--no-graph] [--no-l2-pin] [--bench-phase4] [--ctx-only N1,N2] "
                      "[--eval-kld-dump <file>] [--eval-kld-ref <file>] [--kld-corpus <file>] "
-                     "[--kld-prefix N --kld-prefix-file <file>] [--kld-tokens M] "
+                     "[--kld-prefix N --kld-prefix-file <file>] [--kld-tokens M] [--kld-chunk-rows R] [--kld-ref-rows Q] "
+                     "[--kld-per-token] [--dump-gen <file> (with --multi-ctx)] "
                      "[--round-profile (with --test-dspark)] [--dump-attn <prefix> (with --multi-ctx --round-profile)] [--count-tokens <file> ...]\n",
                      argv[0]);
         return 1;
@@ -1764,6 +1791,23 @@ int main(int argc, char** argv) {
         print_mc_hashes("MULTI-CTX-HASH");
         print_launch_counts();
         std::fflush(stdout);
+        // --dump-gen: one line for each stream, "<tag> <stream> <count> <token ids>". "G" = after the graph rounds,
+        // "P" = after the profile rounds (all tokens). For the token-level A/B of an output-changing kernel.
+        auto dump_gens = [&](const char* tag, const char* mode) {
+            if (dump_gen_path.empty()) return;
+            FILE* gf = std::fopen(dump_gen_path.c_str(), mode);
+            if (!gf) {
+                std::fprintf(stderr, "Failed to open --dump-gen file %s\n", dump_gen_path.c_str());
+                return;
+            }
+            for (int s = 0; s < 4; ++s) {
+                std::fprintf(gf, "%s %d %zu", tag, s, gens[s].size());
+                for (int32_t t : gens[s]) std::fprintf(gf, " %d", t);
+                std::fprintf(gf, "\n");
+            }
+            std::fclose(gf);
+        };
+        dump_gens("G", "w");
         if (round_profile && !multi_mixed) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
             // as in the graph rounds, so the token stream continues without change (hash line below).
@@ -1772,14 +1816,11 @@ int main(int argc, char** argv) {
             drafter->set_multi_prof(mp);
             mp->reset_stats();
             mp->print_every_ = 0;
-            // --dump-attn: the first eager round writes its global verify attention inputs (first and last global
-            // visit, each stream). The copies add time to that round only; ignore its profile numbers.
-            if (!dump_attn_prefix.empty()) runner.set_attn_dump(dump_attn_prefix);
-            int prof_rounds = 0;
-            for (; prof_rounds < 32; ++prof_rounds) {
+            // One eager fused round of the 4 streams. 1 = done, 0 = a stream has ended (no round ran), -1 = error.
+            auto eager_round = [&]() -> int {
                 bool all_active = true;
                 for (int s = 0; s < 4; ++s) all_active = all_active && anchors[s] != cfg.eos_token_id;
-                if (!all_active) break;
+                if (!all_active) return 0;
                 std::vector<int32_t> ems[4];
                 DSparkDrafter::SpeculativeStreamItem items[4]{};
                 for (int s = 0; s < 4; ++s) {
@@ -1792,7 +1833,7 @@ int main(int argc, char** argv) {
                 }
                 if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
                     std::fprintf(stderr, "speculative_step_multi(4) failed in the profile rounds: %s\n", err.c_str());
-                    return 1;
+                    return -1;
                 }
                 for (int s = 0; s < 4; ++s) {
                     for (int32_t t : ems[s]) {
@@ -1801,16 +1842,29 @@ int main(int argc, char** argv) {
                         if (t == cfg.eos_token_id) break;
                     }
                 }
+                return 1;
+            };
+            int prof_rounds = 0;
+            for (; prof_rounds < 32; ++prof_rounds) {
+                const int rr = eager_round();
+                if (rr < 0) return 1;
+                if (rr == 0) break;
             }
             mp->print();
+            print_mc_hashes("MULTI-CTX-HASH-AFTER-PROF");
+            dump_gens("P", "a");
+            std::fflush(stdout);
+            // --dump-attn: one more eager round, after the profile and the hashes, writes its global verify attention
+            // inputs (first and last global visit, each stream). The profile numbers above do not contain it.
             if (!dump_attn_prefix.empty()) {
+                runner.set_attn_dump(dump_attn_prefix);
+                if (eager_round() < 0) return 1;
                 runner.set_attn_dump("");
                 std::printf("    [DUMP-ATTN] %d files written\n", runner.attn_dump_files());
+                std::fflush(stdout);
             }
             drafter->set_multi_prof(nullptr);
             runner.set_multi_prof(false);
-            print_mc_hashes("MULTI-CTX-HASH-AFTER-PROF");
-            std::fflush(stdout);
         }
         for (int s = 0; s < 4; ++s) {
             drafter->release_seq(dseqs[s]);

@@ -263,17 +263,17 @@ struct Ctx {
 
     // kind 0: decode (seq_len = P + 1), 1: verify with d_meta (16 splits), 2: verify with host pos0.
     // in_row: first row of the input buffers (q, rel, sink, gate) that the launch uses; the outputs start at row 0.
-    void launch(int kind, int P, int rows, bool use_rel, int in_row = 0) {
+    void launch(int kind, int P, int rows, bool use_rel, int in_row = 0, cudaStream_t st = nullptr) {
         const size_t ir = static_cast<size_t>(in_row);
         const __nv_bfloat16* r = use_rel ? rel + ir * H * REXT : nullptr;
         if (kind == 0) {
             launch_paged_attn_k8v4_decode_meta(q + ir * H * 128, qs, r, sink + ir * H, gate + ir * H * 128, slab, bt, dm, po, pml,
-                                               out, visit, visits, H, KVH, REXT, qk_clip, floor_pos, alpha, nullptr, nullptr, 0,
+                                               out, visit, visits, H, KVH, REXT, qk_clip, floor_pos, alpha, st, nullptr, 0,
                                                CODE);
         } else {
             launch_attn_k8v4_global_verify_split(q + ir * H * 128, qs, r, sink + ir * H, gate + ir * H * 128, slab, bt, po, pml,
                                                  out, kind == 1 ? -12345 : P, rows, visit, visits, H, KVH, REXT, qk_clip,
-                                                 floor_pos, alpha, nullptr, nullptr, 0, CODE, kind == 1 ? dm : nullptr);
+                                                 floor_pos, alpha, st, nullptr, 0, CODE, kind == 1 ? dm : nullptr);
         }
     }
 
@@ -1063,6 +1063,84 @@ bool same_bits(const Snap& a, const Snap& b, int rows_a0, int rows_b0, int rows)
 
 bool load_dump(const std::string& path, Ctx& c, HostIn& hi, AttnDumpData& d);
 size_t dump_out_diff(Ctx& c, const AttnDumpData& d);
+
+// CUDA graph capture of the tensor-core verify launch, as the fused verify rounds of the engine do it. For each
+// selection the FIRST launch of its kernel instance in this process is inside the capture, so the shared-memory
+// attribute is set during a capture. Checks: the capture takes the tensor-core path (the counter moves by one, a
+// replay does not count), a replay gives the bits of an eager launch of the same selection, a replay reads the
+// position from d_meta (the argument struct is captured by value), and the bits are not those of the fp32 path.
+// Must run before any other tensor-core launch of the process.
+int run_tc_graph() {
+    if (!device_is_sm89()) {
+        std::printf("tc-graph: this device is not compute capability 8.9, the tensor-core verify kernel is not used\nPASS\n");
+        return 0;
+    }
+    size_t errors = 0;
+    auto fail = [&](const char* what, int a = 0) {
+        if (++errors <= 30) std::printf("TC GRAPH ERROR %s (selection %d)\n", what, a);
+    };
+    Ctx c;
+    c.init(6000 + BUFR + 16, 2, 4063);
+    c.fill_kv(1, 9101);
+    c.fill_inputs(9101);
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    Snap g1, g2, e1, e2, f1;
+    auto grab = [&](Snap& s) {
+        s.po.resize(c.n_po);
+        s.pml.resize(c.n_pml * 2);
+        s.out.resize(c.n_out);
+        CK(cudaMemcpy(s.po.data(), c.po, c.n_po * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s.pml.data(), c.pml, c.n_pml * 8, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s.out.data(), c.out, c.n_out * 2, cudaMemcpyDeviceToHost));
+    };
+    auto replay = [&](cudaGraphExec_t exec, int P, Snap& s) {
+        CK(cudaMemset(c.po, 0, c.n_po * 4));
+        CK(cudaMemset(c.pml, 0, c.n_pml * 8));
+        CK(cudaMemset(c.out, 0, c.n_out * 2));
+        c.set_meta(P);
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        grab(s);
+    };
+    const int P1 = 3000, P2 = 5003, rows = 4;
+    const size_t out_words = static_cast<size_t>(rows) * H * 128;
+    size_t cases = 0;
+    for (int tc : {7, 1, 3, 5}) {
+        set_attn_global_fast_override(1);
+        set_attn_tc_decode_override(tc);
+        c.set_meta(P1);
+        const uint64_t n0 = attn_tc_decode_launches();
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        c.launch(1, P1, rows, true, 0, st);
+        CK(cudaStreamEndCapture(st, &graph));
+        if (attn_tc_decode_launches() != n0 + 1) fail("the capture did not take the tensor-core path", tc);
+        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        set_attn_tc_decode_override(0);   // a captured graph keeps the selection of its capture
+        replay(exec, P1, g1);
+        replay(exec, P2, g2);
+        if (attn_tc_decode_launches() != n0 + 1) fail("a graph replay moved the launch counter", tc);
+        run_tc_snap(c, 1, tc, 1, P1, rows, true, 0, e1);
+        run_tc_snap(c, 1, tc, 1, P2, rows, true, 0, e2);
+        run_tc_snap(c, 1, 0, 1, P1, rows, true, 0, f1);
+        if (!same_bits(g1, e1, 0, 0, MAXR)) fail("graph replay differs from the eager launch", tc);
+        if (!same_bits(g2, e2, 0, 0, MAXR)) fail("graph replay at the second position differs from the eager launch", tc);
+        if (std::memcmp(g1.out.data(), g2.out.data(), out_words * 2) == 0) fail("the replay did not read the position from d_meta", tc);
+        if (std::memcmp(g1.out.data(), f1.out.data(), out_words * 2) == 0) fail("the graph holds the fp32 bits", tc);
+        CK(cudaGraphExecDestroy(exec));
+        CK(cudaGraphDestroy(graph));
+        cases += 4;
+    }
+    set_attn_tc_decode_override(0);
+    set_attn_global_fast_override(-1);
+    CK(cudaStreamDestroy(st));
+    c.release();
+    std::printf("tc-graph: %zu checks, %zu errors (first tensor-core launch of each selection inside a graph capture)\n", cases, errors);
+    std::printf(errors ? "FAIL\n" : "PASS\n");
+    return errors ? 1 : 0;
+}
 
 int run_tc_suite(bool full) {
     if (!device_is_sm89()) {
@@ -1880,6 +1958,7 @@ using namespace attn_fast_test;
 
 int main(int argc, char** argv) {
     bool full = false, bench = false, big = false, tc = false, tc_dev = false, tc_bench = false, tc_var = false;
+    bool tc_graph = false;
     int visits = 8, only_mode = -1, only_rows = 0, only_ctx = 0, repeat = 1, rounds = 4;
     std::vector<int> ps;
     std::vector<std::string> replay;
@@ -1893,6 +1972,7 @@ int main(int argc, char** argv) {
         else if (a == "--rows" && i + 1 < argc) only_rows = std::atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) only_ctx = std::atoi(argv[++i]);
         else if (a == "--tc") tc = true;
+        else if (a == "--tc-graph") tc_graph = true;
         else if (a == "--tc-dev") tc_dev = true;
         else if (a == "--tc-bench") tc_bench = true;
         else if (a == "--tc-var") tc_var = true;
@@ -1930,13 +2010,16 @@ int main(int argc, char** argv) {
         std::printf("--tc-var needs the standalone build with -DINK4060_TC_VARIANT_BENCH\n");
         return 2;
     }
-    if (tc) return run_tc_suite(full);
+    if (tc_graph) return run_tc_graph();
+    // the graph test must see the first tensor-core launch of the process
+    if (tc) return run_tc_graph() != 0 ? 1 : run_tc_suite(full);
     int rc = 0;
     for (int r = 0; r < repeat && rc == 0; ++r) {
         if (repeat > 1) std::printf("== repeat %d of %d\n", r + 1, repeat);
         rc = big ? run_big() : run_suite(full, only_mode);
     }
     // the default run (CTest) also runs the tensor-core suite
+    if (rc == 0 && !big && !full && only_mode < 0) rc = run_tc_graph();
     if (rc == 0 && !big && !full && only_mode < 0) rc = run_tc_suite(false);
     return rc;
 }
