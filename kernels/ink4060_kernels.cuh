@@ -454,12 +454,15 @@ int set_moe_prefill_transposed(int mask);
 // Number of MoE prefill launches (W13 and W2 count separately) with the transposed remainder tile enabled.
 uint64_t prefill_tr_moe_launches();
 // Wide MoE prefill kernel (256 threads: two 64-column groups share one x tile load; per-block scale decode tables;
-// ldmatrix A fragments; 64 registers). Same output bits as the 128-thread kernels. Mask: bit 0 = NF3, bit 1 = NVFP4.
-// Default 3, or the value of INK4060_MOE_PF_WIDE when set; 0 under INK4060_REFERENCE_KERNELS=1. A negative mask
+// ldmatrix A fragments; 64 registers). Same output bits as the 128-thread kernels. Mask: bit 0 = NF3, bit 1 = NVFP4,
+// bit 2 = two-pair fragment decode in the wide kernel (two BF16 pairs per table lookup; same fragment words).
+// Default 7, or the value of INK4060_MOE_PF_WIDE when set; 0 under INK4060_REFERENCE_KERNELS=1. A negative mask
 // selects the default / environment value again. Returns the previous mask.
 int set_moe_prefill_wide(int mask);
 // Number of MoE prefill launches (W13 and W2 count separately) that used the wide kernel.
 uint64_t prefill_wide_moe_launches();
+// Number of those launches that used the two-pair fragment decode (mask bit 2).
+uint64_t prefill_dec4_moe_launches();
 
 void launch_attn_k8v4_global_verify_split(
     const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale, const __nv_bfloat16* rel_tab,

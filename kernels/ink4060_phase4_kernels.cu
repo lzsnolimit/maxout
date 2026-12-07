@@ -6578,6 +6578,26 @@ __device__ __forceinline__ uint32_t e2m1_pair(const Lut8& L, uint32_t p) {
     const uint32_t hb = __byte_perm(L.hi0, L.hi1, sel) ^ (((p & 0x08u) << 4) | ((p & 0x80u) << 8));
     return __byte_perm(lb, hb, 0x5140);
 }
+// Two E2M1 pairs from one pair of table lookups: pb = code byte of b0 | code byte of b1 << 8 (nibbles n0..n3).
+// Byte j of lb / hb is the low / high byte of table entry n_j & 7 and bit 3 of n_j goes to bit 7 of byte j of hb,
+// so b0 = e2m1_pair(L, pb & 0xff) and b1 = e2m1_pair(L, pb >> 8 & 0xff). Bits 16..31 of pb are ignored.
+__device__ __forceinline__ void e2m1_pair2(const Lut8& L, uint32_t pb, uint32_t& b0, uint32_t& b1) {
+    const uint32_t sel = pb & 0x7777u;
+    const uint32_t lb = __byte_perm(L.lo0, L.lo1, sel);
+    const uint32_t y = __byte_perm(pb, 0u, 0x1100);   // code bytes 0, 0, 1, 1
+    const uint32_t hb = __byte_perm(L.hi0, L.hi1, sel) ^ (((y << 4) & 0x00800080u) | (y & 0x80008000u));
+    b0 = __byte_perm(lb, hb, 0x5140);
+    b1 = __byte_perm(lb, hb, 0x7362);
+}
+// Two NF3 pairs from one pair of table lookups: b0 = L.pair(nf3_sel(lo, hh)), b1 = L.pair(nf3_sel(lo >> 16, hh >> 8)).
+__device__ __forceinline__ void nf3_pair2(const Lut8& L, uint32_t lo, uint32_t hh, uint32_t& b0, uint32_t& b1) {
+    const uint32_t u = (lo & 0x00030003u) | ((lo & 0x000c000cu) << 2);
+    const uint32_t sel = (u & 0x33u) | ((u >> 8) & 0x3300u) | ((hh & 0x0101u) << 2) | ((hh & 0x0202u) << 5);
+    const uint32_t lb = __byte_perm(L.lo0, L.lo1, sel);
+    const uint32_t hb = __byte_perm(L.hi0, L.hi1, sel);
+    b0 = __byte_perm(lb, hb, 0x5140);
+    b1 = __byte_perm(lb, hb, 0x7362);
+}
 
 __device__ __forceinline__ void tc_store_w13_swiglu_epilogue_64(
     const float (&acc)[4][2][4], const int32_t* __restrict__ sm_pair, int cnt,
@@ -7586,6 +7606,15 @@ struct MoePfNvfp4 {
         b0_hi = e2m1_pair(L1, c1p[t]);
         b1_hi = e2m1_pair(L1, c1p[t + 4]);
     }
+    // the same fragments with one 16-byte load of the codes, one 2-byte load of the scales and e2m1_pair2
+    __device__ static __forceinline__ void decode4(const S& s, const Lut8* tab, int lr, int gg, int t,
+                                                   uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi) {
+        const uint4 cv = *reinterpret_cast<const uint4*>(&s.codes[lr][gg * 16]);
+        const uint32_t sc2 = *reinterpret_cast<const uint16_t*>(&s.sc[lr][2 * gg]);
+        const uint32_t selt = static_cast<uint32_t>(t | ((t + 4) << 4));   // byte t of the first and of the second word
+        e2m1_pair2(tab[sc2 & 0xffu], __byte_perm(cv.x, cv.y, selt), b0_lo, b1_lo);
+        e2m1_pair2(tab[sc2 >> 8], __byte_perm(cv.z, cv.w, selt), b0_hi, b1_hi);
+    }
 };
 
 struct MoePfNf3 {
@@ -7609,10 +7638,21 @@ struct MoePfNf3 {
         b0_hi = L.pair(nf3_sel(yy, hh >> 16));
         b1_hi = L.pair(nf3_sel(yy >> 16, hh >> 24));
     }
+    // the same fragments with one 8-byte load of the low code bits and nf3_pair2
+    __device__ static __forceinline__ void decode4(const S& s, const Lut8* tab, int lr, int gg, int t,
+                                                   uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi) {
+        const Lut8 L = tab[s.sc[lr][gg]];
+        const uint2 lo = *reinterpret_cast<const uint2*>(&s.lo2[lr][2 * gg]);
+        const uint32_t hh = s.hi1[lr][gg] >> (2 * t);
+        nf3_pair2(L, lo.x >> (4 * t), hh, b0_lo, b1_lo);
+        nf3_pair2(L, lo.y >> (4 * t), hh >> 16, b0_hi, b1_hi);
+    }
 };
 
 // W13: x = hidden rows [rows][K], out = act [pairs][M], N = 2 M. W2: x = act [pairs][K], out = [pairs][N].
-template <class F, bool W13>
+// D4: the fragments come from F::decode4 (two pairs per table lookup, wide loads of the staged bytes): fewer
+// integer instructions between the mma, same fragment words.
+template <class F, bool W13, bool D4>
 __global__ void __launch_bounds__(256, 4) moe_prefill_wide_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ items,
@@ -7685,7 +7725,8 @@ __global__ void __launch_bounds__(256, 4) moe_prefill_wide_kernel(
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int lr = warp * 16 + nt * 8 + g;
-                    F::decode(sw[h], tab, lr, gg, t, b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
+                    if (D4) F::decode4(sw[h], tab, lr, gg, t, b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
+                    else F::decode(sw[h], tab, lr, gg, t, b_lo[nt][0], b_lo[nt][1], b_hi[nt][0], b_hi[nt][1]);
                 }
 #pragma unroll
                 for (int mt = 0; mt < 4; ++mt) {
@@ -9620,21 +9661,24 @@ int set_moe_prefill_transposed(int mask) {
     return prev;
 }
 
-// Wide MoE prefill kernel (moe_prefill_wide_kernel): a mask, bit 0 = NF3 launchers, bit 1 = NVFP4 launchers.
-// Default 3, or the value of INK4060_MOE_PF_WIDE when set (0 = the 128-thread table-decode kernels). Off under the
-// master switch and under the prefill reference selection. A launcher with its transposed-tile bit set keeps the
-// 128-thread kernel (the wide kernel has no transposed tile).
-static constexpr int MOE_PREFILL_WIDE_DEFAULT = 3;
+// Wide MoE prefill kernel (moe_prefill_wide_kernel): a mask, bit 0 = NF3 launchers, bit 1 = NVFP4 launchers,
+// bit 2 = two-pair fragment decode (decode4) in the wide kernel.
+// Default 7, or the value of INK4060_MOE_PF_WIDE when set (0 = the 128-thread table-decode kernels, 3 = the wide
+// kernel with the one-pair decode). Off under the master switch and under the prefill reference selection. A
+// launcher with its transposed-tile bit set keeps the 128-thread kernel (the wide kernel has no transposed tile).
+static constexpr int MOE_PREFILL_WIDE_DEFAULT = 7;
 static std::atomic<int> g_moe_prefill_wide{-1};
 static std::atomic<uint64_t> g_prefill_wide_moe_launches{0};
 uint64_t prefill_wide_moe_launches() { return g_prefill_wide_moe_launches.load(); }
+static std::atomic<uint64_t> g_prefill_dec4_moe_launches{0};
+uint64_t prefill_dec4_moe_launches() { return g_prefill_dec4_moe_launches.load(); }
 
 static int moe_prefill_wide_mask() {
     if (reference_kernels_forced() || !attn_fast_arch_ok()) return 0;   // verified bit for bit on compute capability 8.9 only
     int v = g_moe_prefill_wide.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("INK4060_MOE_PF_WIDE");
-        v = e ? (std::atoi(e) & 3) : MOE_PREFILL_WIDE_DEFAULT;
+        v = e ? (std::atoi(e) & 7) : MOE_PREFILL_WIDE_DEFAULT;
         g_moe_prefill_wide.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -9642,7 +9686,7 @@ static int moe_prefill_wide_mask() {
 
 int set_moe_prefill_wide(int mask) {
     const int prev = moe_prefill_wide_mask();
-    g_moe_prefill_wide.store(mask < 0 ? -1 : (mask & 3), std::memory_order_relaxed);  // negative: default / environment
+    g_moe_prefill_wide.store(mask < 0 ? -1 : (mask & 7), std::memory_order_relaxed);  // negative: default / environment
     return prev;
 }
 
@@ -10516,9 +10560,16 @@ void launch_moe_nvfp4_w13_swiglu_prefill(
                     x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
             } else if (moe_prefill_wide_mask() & 2) {
                 g_prefill_wide_moe_launches.fetch_add(1);
-                moe_prefill_wide_kernel<MoePfNvfp4, true><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
-                    x, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, act_out, top_k, 2 * M, K, M,
-                    gate_cap, up_cap);
+                if (moe_prefill_wide_mask() & 4) {
+                    g_prefill_dec4_moe_launches.fetch_add(1);
+                    moe_prefill_wide_kernel<MoePfNvfp4, true, true><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
+                        x, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, act_out, top_k, 2 * M, K, M,
+                        gate_cap, up_cap);
+                } else {
+                    moe_prefill_wide_kernel<MoePfNvfp4, true, false><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
+                        x, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, act_out, top_k, 2 * M, K, M,
+                        gate_cap, up_cap);
+                }
             } else {
                 moe_nvfp4_w13_swiglu_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                     x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
@@ -10548,9 +10599,16 @@ void launch_moe_nvfp4_w2_prefill(
                     act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
             } else if (moe_prefill_wide_mask() & 2) {
                 g_prefill_wide_moe_launches.fetch_add(1);
-                moe_prefill_wide_kernel<MoePfNvfp4, false><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
-                    act, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, scratch_w2, 1, N, K, 0,
-                    0.0f, 0.0f);
+                if (moe_prefill_wide_mask() & 4) {
+                    g_prefill_dec4_moe_launches.fetch_add(1);
+                    moe_prefill_wide_kernel<MoePfNvfp4, false, true><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
+                        act, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, scratch_w2, 1, N, K, 0,
+                        0.0f, 0.0f);
+                } else {
+                    moe_prefill_wide_kernel<MoePfNvfp4, false, false><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
+                        act, items, item_count, members, MoePfNvfp4::W{codes, scales, amax, outer_den}, scratch_w2, 1, N, K, 0,
+                        0.0f, 0.0f);
+                }
             } else {
                 moe_nvfp4_w2_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                     act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
@@ -10577,9 +10635,16 @@ void launch_moe_nf3_w13_swiglu_prefill(
                 x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
         } else if (moe_prefill_wide_mask() & 1) {
             g_prefill_wide_moe_launches.fetch_add(1);
-            moe_prefill_wide_kernel<MoePfNf3, true><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
-                x, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, act_out, top_k, 2 * M, K, M,
-                gate_cap, up_cap);
+            if (moe_prefill_wide_mask() & 4) {
+                g_prefill_dec4_moe_launches.fetch_add(1);
+                moe_prefill_wide_kernel<MoePfNf3, true, true><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
+                    x, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, act_out, top_k, 2 * M, K, M,
+                    gate_cap, up_cap);
+            } else {
+                moe_prefill_wide_kernel<MoePfNf3, true, false><<<dim3((2 * M + 127) / 128, max_items), 256, 0, stream>>>(
+                    x, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, act_out, top_k, 2 * M, K, M,
+                    gate_cap, up_cap);
+            }
         } else {
             moe_nf3_w13_swiglu_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                 x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
@@ -10604,8 +10669,14 @@ void launch_moe_nf3_w2_prefill(
                 act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
         } else if (moe_prefill_wide_mask() & 1) {
             g_prefill_wide_moe_launches.fetch_add(1);
-            moe_prefill_wide_kernel<MoePfNf3, false><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
-                act, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, scratch_w2, 1, N, K, 0, 0.0f, 0.0f);
+            if (moe_prefill_wide_mask() & 4) {
+                g_prefill_dec4_moe_launches.fetch_add(1);
+                moe_prefill_wide_kernel<MoePfNf3, false, true><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
+                    act, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, scratch_w2, 1, N, K, 0, 0.0f, 0.0f);
+            } else {
+                moe_prefill_wide_kernel<MoePfNf3, false, false><<<dim3((N + 127) / 128, max_items), 256, 0, stream>>>(
+                    act, items, item_count, members, MoePfNf3::W{lo2, hi1, scales, outer}, scratch_w2, 1, N, K, 0, 0.0f, 0.0f);
+            }
         } else {
             moe_nf3_w2_prefill_kernel<true, false><<<grid, 128, 0, stream>>>(
                 act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
