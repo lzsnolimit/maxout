@@ -392,6 +392,12 @@ bool set_prefill_reference_kernels(bool on);
 // Number of launches that used the cp.async-staged global k3v3 prefill attention kernel, and the table-decode
 // NVFP4 / NF3 MoE prefill kernels (W13 and W2 count separately). For tests and A/B evidence.
 uint64_t prefill_staged_attn_launches();
+// Interleaved variant of the staged global k3v3 prefill attention (double-buffered tiles, table dequant between
+// the mma of the previous tile; same output bits). Default: on, or off when INK4060_PREFILL_ATTN_IL=0 is set. The
+// reference selections (set_prefill_reference_kernels, INK4060_REFERENCE_KERNELS=1) win. Returns the previous
+// selection. prefill_il_attn_launches() counts its launches; prefill_staged_attn_launches() counts them too.
+bool set_prefill_attn_interleaved(bool on);
+uint64_t prefill_il_attn_launches();
 uint64_t prefill_lut_moe_launches();
 // Transposed remainder tile of the table-decode MoE prefill kernels: an item with 1..8 rows after its last full
 // 16-row tile computes these rows with the weights as the mma A operand and the rows as the B operand (same

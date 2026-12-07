@@ -3116,6 +3116,415 @@ __global__ void __launch_bounds__(256) attn_g3_prefill_tc_kernel(
     }
 }
 
+// =============================================================================
+// 10d. Global k3v3 prefill attention, interleaved (same math as attn_g3_prefill_tc_kernel: bit-identical outputs)
+//      Measured on sm_89: integer and shared-memory instructions of a warp overlap with its HMMA, and a phase in
+//      which all warps of a CTA run only ALU instructions leaves the tensor cores idle. So:
+//      - the K/V tiles and the staged raw bytes are double-buffered, and the dequant of tile n + 1 runs between
+//        the HMMA of Q K^T of tile n (one barrier per tile instead of two);
+//      - the dequant is a byte-table lookup (PRMT), one 16 B store per piece: 295 instead of 717 instructions per
+//        thread and tile;
+//      - one staging thread per key, at the end of the tile.
+//      80,960 B of dynamic shared memory per CTA (one CTA per SM, as before). Tile boundaries, mma k-step order,
+//      online-softmax rescale points, exp2f inputs and accumulation order are those of attn_g3_prefill_tc_kernel.
+// =============================================================================
+// Selector bits of the high code bits of one piece (8 dims, hi byte h): bit j of h goes to bit 2 of the selector
+// nibble that holds the low code bits of dim j (nibble order d0, d2, d1, d3 in each 16-bit half).
+__device__ __forceinline__ uint32_t g3_hi_sel(uint32_t h) {
+    return ((h & 1u) << 2) | ((h & 2u) << 9) | ((h & 4u) << 4) | ((h & 8u) << 11) |
+           ((h & 16u) << 14) | ((h & 32u) << 21) | ((h & 64u) << 16) | ((h & 128u) << 23);
+}
+
+constexpr int kG3IlSmemBytes = 2 * 32768 + 2 * 64 * kG3StageStride + 1024 + 64;
+
+template <int G>
+__global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ rel_tab,
+    const __nv_bfloat16* __restrict__ sink,
+    const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ kv_base,
+    const uint8_t* __restrict__ host_kv_slab,
+    int32_t vram_blocks,
+    const int32_t* __restrict__ block_table,
+    __nv_bfloat16* __restrict__ out,
+    int pos0, int rows,
+    int visit_sub_idx, int num_global_visits,
+    int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha_log, int k4v4) {
+    constexpr bool IS_GLOBAL = true;
+    constexpr int window = 0;  // not used by the global path
+    constexpr int kDim = 128;
+    constexpr int kKeys = 64;
+    constexpr int kWarps = 8;
+    constexpr int kPairs = kWarps * 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+
+    extern __shared__ __align__(16) uint8_t sm_dyn[];
+    uint16_t* sm_kv = reinterpret_cast<uint16_t*>(sm_dyn);                 // 2 x (K[64][128] + V[64][128]) BF16
+    uint8_t* sm_raw = sm_dyn + 2 * 32768;                                   // 2 x 64 staged keys
+    uint32_t* sm_lut = reinterpret_cast<uint32_t*>(sm_raw + 2 * kKeys * kG3StageStride);
+    int32_t* sm_bt = reinterpret_cast<int32_t*>(sm_lut + 256);              // [4][4] physical blocks of 4 tiles
+
+    const int total = rows * G;
+    const int m0 = static_cast<int>(blockIdx.x) * kPairs;
+    if (m0 >= total) return;
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int w0 = m0 + warp * 16;
+    const bool busy = (w0 < total);
+    const bool full = (w0 + 15 < total);
+
+    sm_lut[tid] = g3_hi_sel(static_cast<uint32_t>(tid));
+
+    int pos[2], row_lo[2];
+    bool ok[2];
+    size_t prow[2];
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int mr = w0 + g + i * 8;
+        ok[i] = busy && (mr < total);
+        const int lr = ok[i] ? (mr / G) : 0;
+        const int gg = ok[i] ? (mr - lr * G) : 0;
+        pos[i] = ok[i] ? (pos0 + lr) : -1;
+        row_lo[i] = IS_GLOBAL ? 0 : max(0, pos[i] - window + 1);
+        prow[i] = static_cast<size_t>(lr) * heads + kvh * G + gg;
+    }
+    {
+        uint16_t* qbuf = sm_kv + warp * (8 * kDim);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll 1
+            for (int r = 0; r < 8; ++r) {
+                const int mr = w0 + i * 8 + r;
+                uint2 q_u2 = make_uint2(0u, 0u);
+                if (busy && mr < total) {
+                    const int lr = mr / G;
+                    const int gg = mr - lr * G;
+                    const int h = kvh * G + gg;
+                    const int pos_q = pos0 + lr;
+                    const __nv_bfloat16* qr = q_raw + (static_cast<size_t>(lr) * heads + h) * kDim;
+                    float qv[4];
+                    float q_ss = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        qv[e] = bf_f(__ldg(qr + lane * 4 + e)) * bf_f(__ldg(q_scale + h * kDim + lane * 4 + e));
+                        q_ss = __fmaf_rn(qv[e], qv[e], q_ss);
+                    }
+                    const float q_fac = fminf(qk_clip / (sqrtf(warp_sum(q_ss)) + 1e-6f), 1.0f);
+                    const float tau = IS_GLOBAL
+                                          ? (1.0f + alpha_log * logf(fmaxf(static_cast<float>(pos_q + 1) / floor_pos, 1.0f)))
+                                          : 1.0f;
+                    float qf[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float qc = bf_round(qv[e] * q_fac);
+                        qf[e] = IS_GLOBAL ? bf_round(qc * tau) : qc;
+                    }
+                    if (IS_GLOBAL && (k4v4 & 2)) kv_rotate_fwd(qf, lane);  // rotated-domain keys (global k3v3)
+                    q_u2 = make_uint2(pack_bf16_pair(qf[0], qf[1]), pack_bf16_pair(qf[2], qf[3]));
+                }
+                *reinterpret_cast<uint2*>(qbuf + r * kDim + lane * 4) = q_u2;
+            }
+            __syncwarp();
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(qbuf + g * kDim + 16 * k + 2 * t);
+                qa[k][i] = src[0];
+                qa[k][i + 2] = src[4];
+            }
+            __syncwarp();
+        }
+    }
+    const int blk_hi = pos0 + min(m0 + kPairs - 1, total - 1) / G;
+    auto stage_bt = [&](int tile) {
+        if (tid < 4) {
+            const int blk = tile * 4 + tid;
+            if (blk * 16 <= blk_hi) cp_async4(smem_u32(sm_bt + (tile & 3) * 4 + tid), block_table + blk);
+        }
+    };
+    const size_t tok_bytes = kv_tok_bytes(k4v4, IS_GLOBAL, kv_heads);
+    const size_t visit_stride = 16ULL * tok_bytes;
+    const size_t Hs = static_cast<size_t>(kv_heads);
+    // Stage the raw bytes of the 64 keys of tile `tile` with cp.async: one thread per key (the lanes 0..7 of each
+    // warp), 8 copies.
+    const bool st_thread = (lane < 8);
+    const int st_k = warp * 8 + lane;
+    auto stage_tile = [&](int tile) {
+        if (st_thread) {
+            const int kp = tile * kKeys + st_k;
+            if (kp <= blk_hi) {
+                const int32_t phys_blk = sm_bt[(tile & 3) * 4 + (st_k >> 4)];
+                const uint8_t* tok_ptr = global_kv_tok_ptr_ro(
+                    kv_base, host_kv_slab, vram_blocks, phys_blk,
+                    visit_sub_idx, num_global_visits, kp & 15, visit_stride, tok_bytes);
+                const uint32_t dst = smem_u32(sm_raw + (tile & 1) * (kKeys * kG3StageStride) + st_k * kG3StageStride);
+                cp_async16(dst, tok_ptr + kvh * 32);
+                cp_async16(dst + 16, tok_ptr + kvh * 32 + 16);
+                cp_async16(dst + 32, tok_ptr + Hs * 32 + kvh * 16);
+                cp_async16(dst + 48, tok_ptr + Hs * 48 + kvh * 32);
+                cp_async16(dst + 64, tok_ptr + Hs * 48 + kvh * 32 + 16);
+                cp_async16(dst + 80, tok_ptr + Hs * 80 + kvh * 16);
+                cp_async4(dst + 96, tok_ptr + Hs * 96 + kvh * 4);
+                cp_async4(dst + 100, tok_ptr + Hs * 100 + kvh * 4);
+            }
+        }
+    };
+
+    // Table dequant. Thread = key * 4 + kv * 2 + half takes the pieces 8 half .. 8 half + 7 (64 dims, two scale
+    // groups) of K (kv = 0) or V (kv = 1) of one key. The 8 values (c - 3.5) * scale of a group are exact in BF16:
+    // their high and low bytes are two 8-byte tables, and PRMT with one code per selector nibble gives 4 values.
+    const int st_key = tid >> 2;
+    const int dq_kv = (tid >> 1) & 1;
+    const int dq_half = tid & 1;
+    uint32_t dq_lo[4], dq_hi[2], dq_scs = 0u, dq_live = 0u;
+    uint32_t t_ln = 0u, t_lp = 0u, t_hn = 0u, t_hp = 0u;
+    uint4* dq_dst = nullptr;
+    auto dq_begin = [&](int tile) {
+        const uint8_t* raw = sm_raw + (tile & 1) * (kKeys * kG3StageStride) + st_key * kG3StageStride;
+        const uint4 lo = *reinterpret_cast<const uint4*>(raw + dq_kv * 48 + dq_half * 16);
+        const uint2 hi = *reinterpret_cast<const uint2*>(raw + dq_kv * 48 + 32 + dq_half * 8);
+        dq_scs = *reinterpret_cast<const uint16_t*>(raw + 96 + dq_kv * 4 + dq_half * 2);
+        dq_lo[0] = lo.x; dq_lo[1] = lo.y; dq_lo[2] = lo.z; dq_lo[3] = lo.w;
+        dq_hi[0] = hi.x; dq_hi[1] = hi.y;
+        dq_live = (tile * kKeys + st_key <= blk_hi) ? 0xffffffffu : 0u;  // keys after the last row: zeros
+        dq_dst = reinterpret_cast<uint4*>(sm_kv + (tile & 1) * (2 * kKeys * kDim) + dq_kv * (kKeys * kDim));
+    };
+    auto dq_group = [&](int gg) {
+        const float sc = e4m3_pos_decode((dq_scs >> (8 * gg)) & 0xffu);
+        const uint32_t m0b = static_cast<uint32_t>(__float_as_int(0.5f * sc));
+        const uint32_t m1b = static_cast<uint32_t>(__float_as_int(1.5f * sc));
+        const uint32_t m2b = static_cast<uint32_t>(__float_as_int(2.5f * sc));
+        const uint32_t m3b = static_cast<uint32_t>(__float_as_int(3.5f * sc));
+        const uint32_t x01 = __byte_perm(m0b, m1b, 0x7632);  // [L0 H0 L1 H1] (L = bits 16..23, H = bits 24..31)
+        const uint32_t x23 = __byte_perm(m2b, m3b, 0x7632);
+        // code c = lo2 | hi << 2: c = 0..3 -> -(3.5 - c) * scale, c = 4..7 -> (c - 3.5) * scale
+        t_lp = __byte_perm(x01, x23, 0x6420) & dq_live;
+        t_hp = __byte_perm(x01, x23, 0x7531) & dq_live;
+        t_ln = __byte_perm(x01, x23, 0x0246) & dq_live;
+        t_hn = (__byte_perm(x01, x23, 0x1357) | 0x80808080u) & dq_live;
+    };
+    auto dq_piece = [&](int q) {
+        const uint32_t e = __byte_perm(dq_lo[q >> 1], 0u, (q & 1) ? 0x4342 : 0x4140);  // [b0 0 b1 0]
+        const uint32_t hb = (dq_hi[q >> 2] >> (8 * (q & 3))) & 0xffu;
+        const uint32_t sel = ((e | (e << 6)) & 0x33333333u) | sm_lut[hb];
+        const uint32_t sel1 = sel >> 16;
+        const uint32_t l0 = __byte_perm(t_ln, t_lp, sel);
+        const uint32_t h0 = __byte_perm(t_hn, t_hp, sel);
+        const uint32_t l1 = __byte_perm(t_ln, t_lp, sel1);
+        const uint32_t h1 = __byte_perm(t_hn, t_hp, sel1);
+        dq_dst[fa_swizzle_piece(st_key, dq_half * 8 + q) >> 3] =
+            make_uint4(__byte_perm(l0, h0, 0x6240), __byte_perm(l0, h0, 0x7351),
+                       __byte_perm(l1, h1, 0x6240), __byte_perm(l1, h1, 0x7351));
+    };
+
+    stage_bt(0);
+    stage_bt(1);
+    stage_bt(2);
+    cp_async_wait_all();
+    __syncthreads();
+    stage_tile(0);
+    stage_tile(1);
+    cp_async_wait_all();
+    __syncthreads();
+    dq_begin(0);
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        if ((q & 3) == 0) dq_group(q >> 2);
+        dq_piece(q);
+    }
+
+    const int w_first = pos0 + w0 / G;
+    const int w_last = pos0 + min(w0 + 15, total - 1) / G;
+
+    float acc[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+
+    const float attn_scale = rsqrtf(128.0f);
+    const float scale_log2e = attn_scale * kLog2e;
+    const int k_row = lane & 7;
+    const int k_pc = lane >> 3;
+    const int v_row = lane & 15;
+    const int v_pc = lane >> 4;
+
+    // Tile n = keys 64n..64n+63 (the global path starts at key 0, so every tile starts on a block boundary).
+    for (int kt = 0; kt <= blk_hi; kt += kKeys) {
+        const int tile = kt / kKeys;
+        // Here: K/V of this tile are dequantized (buffer tile & 1), the raw bytes of tile + 1 and the block ids of
+        // tile + 2 are staged. The raw buffer tile & 1 and the block id slot (tile + 3) & 3 are free.
+        cp_async_wait_all();
+        __syncthreads();
+        const uint16_t* sm_k = sm_kv + (tile & 1) * (2 * kKeys * kDim);
+        const uint16_t* sm_v = sm_k + kKeys * kDim;
+        const bool dq = (kt + kKeys <= blk_hi);
+        const bool act = busy && kt <= w_last;
+        // Fast path (>98% of tiles at 16K..100K): all keys live & all dist >= rel_extent (bias == 0)
+        const bool fast = act && full && (kt + kKeys - 1 + rel_extent <= w_first);
+        if (dq) dq_begin(tile + 1);
+
+        float sc[8][4];
+        float mx[2] = {-INFINITY, -INFINITY};
+        auto qk = [&](int j) {
+            sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                uint32_t b[4];
+                ldmatrix4(b, smem_u32(sm_k + fa_swizzle_piece(8 * j + k_row, 2 * k + k_pc)));
+                mma_bf16_m16n8k16(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
+                mma_bf16_m16n8k16(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
+            }
+        };
+        auto fast_scale = [&](int j) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = e >> 1;
+                sc[j][e] *= scale_log2e;
+                mx[i] = fmaxf(mx[i], sc[j][e]);
+            }
+        };
+        if (fast && dq) {
+            // The common tile: piece j of the next tile between the HMMA of key group j of this tile.
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if ((j & 3) == 0) dq_group(j >> 2);
+                dq_piece(j);
+                qk(j);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) fast_scale(j);
+        } else {
+            if (dq) {
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    if ((q & 3) == 0) dq_group(q >> 2);
+                    dq_piece(q);
+                }
+            }
+            if (act) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) qk(j);
+                if (fast) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) fast_scale(j);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int i = e >> 1;
+                            const int kp = kt + 8 * j + 2 * t + (e & 1);
+                            const bool live = ok[i] && kp <= pos[i];
+                            const int d = pos[i] - kp;
+                            const float bias = (live && rel_tab && d < rel_extent)
+                                                   ? bf_f(__ldg(rel_tab + prow[i] * rel_extent + d))
+                                                   : 0.0f;
+                            sc[j][e] = live ? ((sc[j][e] * attn_scale + bias) * kLog2e) : -INFINITY;
+                            mx[i] = fmaxf(mx[i], sc[j][e]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (act) {
+            uint32_t pk[8][2];
+            float alpha[2], mu[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+                const float mn = fmaxf(m[i], mx[i]);
+                mu[i] = (mn == -INFINITY) ? 0.0f : mn;
+                alpha[i] = (m[i] == -INFINITY) ? 0.0f : exp2f(m[i] - mu[i]);
+                m[i] = mn;
+                l[i] *= alpha[i];
+            }
+
+            // 3. Softmax exp2f -> BF16 P fragments + rescale running acc
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint16_t p[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    const float ev = exp2f(sc[j][e] - mu[i]);
+                    p[e] = __bfloat16_as_ushort(__float2bfloat16_rn(ev));
+                    l[i] += bf_u16(p[e]);
+                }
+                pk[j][0] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+                pk[j][1] = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16);
+            }
+            // x * 1.0f == x: skip the rescale when the running max of both rows is unchanged
+            if (alpha[0] != 1.0f || alpha[1] != 1.0f) {
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    acc[n][0] *= alpha[0];
+                    acc[n][1] *= alpha[0];
+                    acc[n][2] *= alpha[1];
+                    acc[n][3] *= alpha[1];
+                }
+            }
+
+            // 4. P @ V via Tensor Cores (ldmatrix.trans on sm_v)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t a0 = pk[2 * u][0];
+                const uint32_t a1 = pk[2 * u][1];
+                const uint32_t a2 = pk[2 * u + 1][0];
+                const uint32_t a3 = pk[2 * u + 1][1];
+#pragma unroll
+                for (int n = 0; n < 16; n += 2) {
+                    uint32_t b[4];
+                    ldmatrix4t(b, smem_u32(sm_v + fa_swizzle_piece(16 * u + v_row, n + v_pc)));
+                    mma_bf16_m16n8k16(acc[n], a0, a1, a2, a3, b[0], b[1]);
+                    mma_bf16_m16n8k16(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
+                }
+            }
+        }
+        // The raw buffer tile & 1 is consumed (barrier above): stage tile + 2 into it, and the block ids of tile + 3.
+        stage_tile(tile + 2);
+        stage_bt(tile + 3);
+    }
+
+    // Epilogue: fold sink logit + apply sigmoid(gate) + write BF16 pairs
+    if (busy) {
+        if (IS_GLOBAL && (k4v4 & 2)) tc_rows_rotate_inv(acc, lane);  // back from the rotated domain (linear)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+            if (!ok[i]) continue;
+            const float sk2 = bf_f(__ldg(sink + prow[i])) * kLog2e;
+            const float mf = (l[i] > 0.0f) ? fmaxf(m[i], sk2) : sk2;
+            const float a = (l[i] > 0.0f) ? exp2f(m[i] - mf) : 0.0f;
+            const float denom = l[i] * a + exp2f(sk2 - mf);
+            const float inv_d = a / denom;
+            const __nv_bfloat16* gr = gate + prow[i] * kDim;
+            __nv_bfloat16* dst = out + prow[i] * kDim;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                const int d0 = 8 * n + 2 * t;
+                const float y0 = acc[n][2 * i] * inv_d;
+                const float y1 = acc[n][2 * i + 1] * inv_d;
+                const float gv0 = bf_f(__ldg(gr + d0));
+                const float gv1 = bf_f(__ldg(gr + d0 + 1));
+                const float o0 = y0 * (1.0f / (1.0f + expf(-gv0)));
+                const float o1 = y1 * (1.0f / (1.0f + expf(-gv1)));
+                *reinterpret_cast<__nv_bfloat162*>(dst + d0) = __floats2bfloat162_rn(o0, o1);
+            }
+        }
+    }
+}
+
 // Split-K FlashDecoding Global Paged Attention for 1 <= rows <= 8 (saturates all 34 SMs at 2K..128K!)
 template <int G>
 __global__ void __launch_bounds__(256) attn_k8v4_global_verify_split_kernel(
@@ -7794,6 +8203,39 @@ bool set_prefill_reference_kernels(bool on) {
 static std::atomic<uint64_t> g_prefill_staged_attn_launches{0};
 static std::atomic<uint64_t> g_prefill_lut_moe_launches{0};
 uint64_t prefill_staged_attn_launches() { return g_prefill_staged_attn_launches.load(); }
+
+// Interleaved global k3v3 prefill attention kernel (attn_g3_prefill_il_kernel): on by default, off with
+// INK4060_PREFILL_ATTN_IL=0, with set_prefill_attn_interleaved(false) or with the reference selections (then the
+// cp.async-staged kernel or the reference kernel runs). Same output bits for each selection.
+static std::atomic<int> g_prefill_attn_il{-1};
+static std::atomic<uint64_t> g_prefill_il_attn_launches{0};
+uint64_t prefill_il_attn_launches() { return g_prefill_il_attn_launches.load(); }
+
+static bool prefill_attn_interleaved() {
+    int v = g_prefill_attn_il.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("INK4060_PREFILL_ATTN_IL");
+        v = (e && std::atoi(e) == 0) ? 0 : 1;
+        g_prefill_attn_il.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+bool set_prefill_attn_interleaved(bool on) {
+    const bool prev = prefill_attn_interleaved();
+    g_prefill_attn_il.store(on ? 1 : 0, std::memory_order_relaxed);
+    return prev;
+}
+
+// The interleaved kernel needs 80,960 B of dynamic shared memory: raise the limit of the instantiation once.
+// False when the device refuses it (the launcher then uses the staged kernel).
+// The result is cached for the process: the engine uses one device and one CUDA context.
+template <int G>
+static bool g3_il_smem_ready() {
+    static const bool ok = cudaFuncSetAttribute(attn_g3_prefill_il_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                kG3IlSmemBytes) == cudaSuccess;
+    return ok;
+}
 uint64_t prefill_lut_moe_launches() { return g_prefill_lut_moe_launches.load(); }
 static std::atomic<uint64_t> g_prefill_tr_moe_launches{0};
 uint64_t prefill_tr_moe_launches() { return g_prefill_tr_moe_launches.load(); }
@@ -7868,6 +8310,24 @@ void launch_attn_k8v4_prefill(
                             (reinterpret_cast<uintptr_t>(host_kv_slab) % 16 == 0);
         if (staged) {
             g_prefill_staged_attn_launches.fetch_add(1);
+            if (prefill_attn_interleaved() &&
+                (G == 3 ? g3_il_smem_ready<3>() : G == 2 ? g3_il_smem_ready<2>() : g3_il_smem_ready<1>())) {
+                g_prefill_il_attn_launches.fetch_add(1);
+                if (G == 3) {
+                    attn_g3_prefill_il_kernel<3><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
+                        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
+                        visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                } else if (G == 2) {
+                    attn_g3_prefill_il_kernel<2><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
+                        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
+                        visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                } else {
+                    attn_g3_prefill_il_kernel<1><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
+                        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,
+                        visit_sub_idx, num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                }
+                return;
+            }
             if (G == 3) {
                 attn_g3_prefill_tc_kernel<3><<<tc_grid, 256, 0, stream>>>(
                     q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows,

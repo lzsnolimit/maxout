@@ -1840,8 +1840,9 @@ static int test_multi_stream_fusion_bit_identity(cudaStream_t stream) {
     return 0;
 }
 
-// Global k3v3 prefill attention: the cp.async-staged kernel against the pre-staging kernel
-// (set_prefill_reference_kernels(true)), bit for bit. Covers G = 3 / 2 / 1, an odd kv_heads count (no
+// Global k3v3 prefill attention: the interleaved kernel (default) and the cp.async-staged kernel
+// (set_prefill_attn_interleaved(false)) against the pre-staging kernel (set_prefill_reference_kernels(true)),
+// bit for bit. Covers G = 3 / 2 / 1, an odd kv_heads count (no
 // staging: the launcher must fall back), partial CTAs and warps, positions around the 64-key tile and 16-token
 // block boundaries, the relative-bias window, shuffled block tables, the two-tier (VRAM + host) slab and three
 // scale ranges (typical, any byte, zero and subnormal).
@@ -1849,7 +1850,7 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
     Rng rng;
     const int REXT = 256, WIN = 1024, CODE = 3;
     const int shapes[][2] = {{24, 8}, {16, 8}, {8, 8}, {12, 4}, {6, 2}, {9, 3}};
-    const int rows_l[] = {9, 16, 43, 128, 171, 300, 512};
+    const int rows_l[] = {9, 16, 43, 128, 171, 300, 512, 1024};
     const int pos_l[] = {0, 1, 15, 63, 64, 65, 250, 1023, 1024, 4100, 9000};
     int n = 0, cases = 0, staged_cases = 0, unaligned_cases = 0;
     for (const auto& hk : shapes) {
@@ -1860,7 +1861,9 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                 const int H = hk[0], KVH = hk[1];
                 const int NV = 1 + (idx % 8), visit = idx % NV;
                 const int scale_mode = idx % 3;
-                const bool use_rel = (idx % 5) != 0, host_split = (idx % 4) == 1;
+                // rel_extent 0: no bias window, so the last tile of a row can take the fast path without a next tile
+                const int rext = ((idx % 9) == 4) ? 0 : REXT;
+                const bool use_rel = (idx % 5) != 0 && rext != 0, host_split = (idx % 4) == 1;
                 // A slab that is not 16 B aligned cannot be staged: the launcher must use the reference kernel.
                 const size_t kv_off = ((idx % 7) == 3) ? 8 : 0;
                 const size_t tok = static_cast<size_t>(KVH) * 104;
@@ -1893,7 +1896,7 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                 auto rel = rand_bf(static_cast<size_t>(rows) * H * REXT, -1.0f, 1.0f);
                 auto sink = rand_bf(static_cast<size_t>(rows) * H, -2.0f, 2.0f);
                 auto gate = rand_bf(on, -2.0f, 2.0f);
-                __nv_bfloat16 *d_q, *d_qs, *d_rel, *d_sink, *d_gate, *d_ref, *d_new;
+                __nv_bfloat16 *d_q, *d_qs, *d_rel, *d_sink, *d_gate, *d_ref, *d_new, *d_stg;
                 uint8_t *d_kv, *d_host = nullptr;
                 int32_t* d_bt;
                 if (upload(&d_q, q) || upload(&d_qs, qs) || upload(&d_rel, rel) || upload(&d_sink, sink) ||
@@ -1903,36 +1906,47 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                 CUDA_CHECK(cudaMalloc(&d_new, on * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemset(d_ref, 0x5a, on * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMalloc(&d_stg, on * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMemset(d_stg, 0x3c, on * sizeof(__nv_bfloat16)));
                 if (idx % 4 == 0) {
                     // master switch: the reference kernel runs with the default (staged) selection
                     set_reference_kernels_override(1);
-                    const uint64_t m0 = prefill_staged_attn_launches();
+                    const uint64_t m0 = prefill_staged_attn_launches(), mi0 = prefill_il_attn_launches();
                     launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
-                                             d_new, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
+                                             d_new, pos0, rows, 1, visit, NV, WIN, H, KVH, rext, 22.627417f, 8192.0f,
                                              0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
                     const uint64_t m1 = prefill_staged_attn_launches();
                     set_reference_kernels_override(-1);
-                    CHECK(m1 == m0);
+                    CHECK(m1 == m0 && prefill_il_attn_launches() == mi0);
                     // poison d_new again: the staged launch below must write every output element by itself
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
                 }
+                const bool prev_il0 = set_prefill_attn_interleaved(true);  // not the value of INK4060_PREFILL_ATTN_IL
                 const bool prev_sel = set_prefill_reference_kernels(true);
-                const uint64_t n0 = prefill_staged_attn_launches();
+                const uint64_t n0 = prefill_staged_attn_launches(), i0 = prefill_il_attn_launches();
                 launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
-                                         d_ref, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
+                                         d_ref, pos0, rows, 1, visit, NV, WIN, H, KVH, rext, 22.627417f, 8192.0f,
                                          0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
-                const uint64_t n1 = prefill_staged_attn_launches();
+                const uint64_t n1 = prefill_staged_attn_launches(), i1 = prefill_il_attn_launches();
                 set_prefill_reference_kernels(false);
                 launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
-                                         d_new, pos0, rows, 1, visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f,
+                                         d_new, pos0, rows, 1, visit, NV, WIN, H, KVH, rext, 22.627417f, 8192.0f,
                                          0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
-                const uint64_t n2 = prefill_staged_attn_launches();
+                const uint64_t n2 = prefill_staged_attn_launches(), i2 = prefill_il_attn_launches();
+                // the cp.async-staged kernel without the interleaved variant
+                const bool prev_il = set_prefill_attn_interleaved(false);
+                launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv + kv_off, d_bt, nullptr,
+                                         d_stg, pos0, rows, 1, visit, NV, WIN, H, KVH, rext, 22.627417f, 8192.0f,
+                                         0.1f, stream, d_host, static_cast<int32_t>(vram_blocks), CODE, nullptr);
+                const uint64_t n3 = prefill_staged_attn_launches(), i3 = prefill_il_attn_launches();
+                CHECK(prev_il && set_prefill_attn_interleaved(true) == false);
                 set_prefill_reference_kernels(prev_sel);
+                set_prefill_attn_interleaved(prev_il0);
                 // routing: the reference selection never uses the staged kernel; the default selection uses it for
                 // an even kv_heads count on a 16 B aligned slab only
                 const uint64_t want_staged = (KVH % 2 == 0 && kv_off == 0) ? 1u : 0u;
-                if (n1 != n0 || n2 - n1 != want_staged) {
+                if (n1 != n0 || n2 - n1 != want_staged || i1 != i0 || i2 - i1 != want_staged || n3 - n2 != want_staged || i3 != i2) {
                     std::fprintf(stderr, "staged prefill routing error: H=%d KVH=%d rows=%d pos0=%d kv_off=%zu: staged launches %llu "
                                          "(reference selection), %llu (default selection), expected 0 and %llu\n",
                                  H, KVH, rows, pos0, kv_off, static_cast<unsigned long long>(n1 - n0),
@@ -1942,7 +1956,9 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 std::vector<__nv_bfloat16> a(on), b(on);
                 if (download(a, d_ref) || download(b, d_new)) return 1;
-                if (!bits_equal(a, b, on)) {
+                std::vector<__nv_bfloat16> c(on);
+                if (download(c, d_stg)) return 1;
+                if (!bits_equal(a, b, on) || !bits_equal(a, c, on)) {
                     std::fprintf(stderr, "staged prefill mismatch: H=%d KVH=%d rows=%d pos0=%d NV=%d visit=%d scale=%d rel=%d host=%d\n",
                                  H, KVH, rows, pos0, NV, visit, scale_mode, use_rel ? 1 : 0, host_split ? 1 : 0);
                     return 1;
@@ -1950,13 +1966,13 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
                 staged_cases += (KVH % 2 == 0 && kv_off == 0) ? 1 : 0;
                 unaligned_cases += (kv_off != 0) ? 1 : 0;
                 cudaFree(d_q); cudaFree(d_qs); cudaFree(d_rel); cudaFree(d_sink); cudaFree(d_gate);
-                cudaFree(d_kv); cudaFree(d_bt); cudaFree(d_ref); cudaFree(d_new);
+                cudaFree(d_kv); cudaFree(d_bt); cudaFree(d_ref); cudaFree(d_new); cudaFree(d_stg);
                 if (d_host) cudaFree(d_host);
             }
         }
     }
     CHECK(staged_cases > 100 && unaligned_cases > 10);
-    std::printf("[PASS] global k3v3 staged prefill attention bit-identical to the reference kernel (%d staged cases, %d fallback cases)\n",
+    std::printf("[PASS] global k3v3 interleaved and staged prefill attention bit-identical to the reference kernel (%d staged cases, %d fallback cases)\n",
                 staged_cases, cases - staged_cases);
     return 0;
 }
