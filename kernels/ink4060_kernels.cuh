@@ -549,9 +549,11 @@ bool decfix_on(int bit);
 uint64_t decfix_launches(int bit_index);
 // Test / tuning hook: rows per block of the fast local attention (1..8; 0 = default, INK4060_LOCAL_RPB or 4).
 void set_decfix_local_rows_per_block(int rpb);
-// Test / tuning hook: warp layout of the fast local attention for blocks of <= 4 rows (2 wide kernel, 1 split,
-// 0 not split, -1 default).
+// Test / tuning hook: warp layout of the fast local attention for blocks of <= 4 rows (3 wide kernel V2, 2 wide
+// kernel, 1 split, 0 not split, -1 default = INK4060_LOCAL_SPLIT or 3).
 void set_decfix_local_split(int split);
+// Launches of the wide kernel V2 (layout 3) of the fast local attention (a graph capture counts once).
+uint64_t decfix_local_wide2_launches();
 // Test hook: which m16 MoE kernels use the per-item scale table (mask: 1 NVFP4 W13, 2 NVFP4 W2, 4 NF3 W13,
 // 8 NF3 W2; -1 = default, INK4060_MOE_M16_TAB or 9). Needs the kDecfixMoeTab bit.
 void set_decfix_moe_tab_mask(int mask);

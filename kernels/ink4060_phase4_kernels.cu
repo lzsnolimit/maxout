@@ -6938,8 +6938,8 @@ constexpr int kLfLead = 2;                 // fetch lead in tiles
 constexpr int kLfRing = kLfLead + 3;       // raw tiles alive: k - 2 .. k + kLfLead
 constexpr int kLfRawTok = 144;             // K codes 64, V codes 64, K scales 8, V scales 8
 static_assert(kLfLead == 2, "the prologue and the cp.async.wait_group count are written for a lead of 2 tiles");
-static size_t lf_smem_bytes(int rows) {
-    return 4ULL * 4 * kLfT * 128 + static_cast<size_t>(kLfRing) * kLfT * kLfRawTok + 24ULL * kLfT * rows * 3 + 12ULL * rows * 3;
+static size_t lf_smem_bytes(int rows, int ks = 128) {   // ks = row stride of the K / V tiles (floats)
+    return 4ULL * 4 * kLfT * ks + static_cast<size_t>(kLfRing) * kLfT * kLfRawTok + 24ULL * kLfT * rows * 3 + 12ULL * rows * 3;
 }
 static int lf_threads(int rows, bool split) {
     const int rp = (rows + 1) / 2;
@@ -7238,19 +7238,27 @@ __global__ void __launch_bounds__(NT, 1) attn_local_k4v4_verify_fast_kernel(
 // ---- Wide layout for blocks of <= 4 rows: fewer instructions per key than the layouts above ----
 // Same stages, barriers, shared-memory tiles and arithmetic as attn_local_k4v4_verify_fast_kernel; the lanes hold
 // more dims, so one warp instruction does the work of more (row, head, key) items:
-//   chain warps: ceil(3 R / 2); a half-warp owns one (row, head) chain, lane li owns dims 8 li .. 8 li + 7;
+//   chain warps: ceil(3 R / 2); a half-warp owns one (row, head) chain, lane li owns dims 8 li .. 8 li + 7 (V2: below);
 //   dot warps:   12 = 3 heads x 4 key pairs; 4 lanes own one (row, key) score: lane j owns the reference lanes
 //                j + 4 u (u = 0..7), so the xor 16, 8, 4 levels of warp_sum are adds in registers
 //                (x[u] + x[u + 4], then y[u] + y[u + 2], then z[0] + z[1]) and the xor 2, 1 levels are shuffles
 //                inside the 4 lanes;
 //   3 softmax warps, 1 fetch warp, 4 decode warps (K and V, 4 keys each).
+// V2 (perf/node-d6, default): fewer shared-memory wavefronts per tile, same operations in the same order:
+//   the K / V tile rows are 144 floats apart (the 2 keys that a dot warp reads in one 8-lane phase fall in different
+//   banks: no 2-way conflict); chain lane li owns dims 4 li .. 4 li + 3 and 64 + 4 li .. 64 + 4 li + 3 (8 lanes of a
+//   phase read 128 contiguous bytes); the chain key loop is unrolled and always computes fma(b, v, o * al)
+//   (o * 1.0f == o, so the bits are those of the reference branch al == 1.0f).
 static int lw_threads(int rows) { return 32 * ((3 * rows + 1) / 2 + 12 + 3 + 1 + 4); }
+constexpr int kLwKsV2 = 144;   // V2 row stride of the K / V tiles (floats)
 
+template <bool V2>
 __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     AttnLocalMultiArgs a, const __nv_bfloat16* __restrict__ q_scale,
     int visit_sub_idx, int window, int heads, int kv_heads, int rel_extent, float qk_clip, int rpb) {
     constexpr int G = 3;
     constexpr int T = kLfT;
+    constexpr int KS = V2 ? kLwKsV2 : 128;   // row stride of the K / V tiles (floats)
     extern __shared__ __align__(16) uint8_t lw_sm[];
 
     const int s = static_cast<int>(blockIdx.z);
@@ -7292,8 +7300,8 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     const int pos = eff_pos0 + row;
     const int row_lo = max(0, pos - window + 1);
 
-    float* const sKV = reinterpret_cast<float*>(lw_sm);                  // [tile parity][K, V][T][128]
-    uint8_t* const sRaw = reinterpret_cast<uint8_t*>(sKV + 4 * T * 128); // [kLfRing][T][kLfRawTok]
+    float* const sKV = reinterpret_cast<float*>(lw_sm);                  // [tile parity][K, V][T][KS]
+    uint8_t* const sRaw = reinterpret_cast<uint8_t*>(sKV + 4 * T * KS);  // [kLfRing][T][kLfRawTok]
     float* const sS = reinterpret_cast<float*>(sRaw + kLfRing * T * kLfRawTok);   // scores [tile parity][T][NQ]
     float2* const sAB = reinterpret_cast<float2*>(sS + 2 * T * NQ);      // (expf(m_prev - m), b) [tile parity][T][NQ]
     float* const sMc = reinterpret_cast<float*>(sAB + 2 * T * NQ);       // chain max after the tile [tile parity][NQ]
@@ -7380,7 +7388,7 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
             for (int i = 0; i < 4; ++i) {
                 x[i] = static_cast<float>(static_cast<int>((pack >> (4 * i)) & 0xfu) - 8) * sc;
             }
-            *reinterpret_cast<float4*>(sKV + (((n & 1) * 2 + which) * T + t) * 128 + lane * 4) = make_float4(x[0], x[1], x[2], x[3]);
+            *reinterpret_cast<float4*>(sKV + (((n & 1) * 2 + which) * T + t) * KS + lane * 4) = make_float4(x[0], x[1], x[2], x[3]);
         }
     };
 
@@ -7394,17 +7402,42 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     int rs_k = 0, rs_v = kLfRing - 2, rs_f = kLfLead;
     for (int k = 0; k < ntiles + 3; ++k) {
         if (is_acc) {
-            // chain of tile k - 3 for the (row, head) of the half-warp, 8 dims per lane
+            // chain of tile k - 3 for the (row, head) of the half-warp, 8 dims per lane (V2: 4 li.., 64 + 4 li..)
             const int n = k - 3;
-            if (n >= 0 && n < ntiles && row_ok) {
+            if (V2 && n >= 0 && n < ntiles && row_ok) {
                 const int kt = k_lo + n * T;
                 const int t_beg = max(0, row_lo - kt);
                 const int t_end = min(min(T, k_hi - kt), pos - kt + 1);
-                const float* vrow = sKV + ((n & 1) * 2 + 1) * T * 128 + li * 8;
+                const float* vrow = sKV + ((n & 1) * 2 + 1) * T * KS + li * 4;
+                const float2* ab = sAB + (n & 1) * T * NQ + c_chain;
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float4 v0 = *reinterpret_cast<const float4*>(vrow + t * KS);
+                    const float4 v1 = *reinterpret_cast<const float4*>(vrow + t * KS + 64);
+                    const float2 e = ab[t * NQ];
+                    if (t >= t_beg && t < t_end) {
+                        const float al = (l_w > 0.0f) ? e.x : 0.0f;
+                        const float b = e.y;
+                        l_w = l_w * al + b;
+                        qd[0][0] = __fmaf_rn(b, v0.x, qd[0][0] * al);
+                        qd[0][1] = __fmaf_rn(b, v0.y, qd[0][1] * al);
+                        qd[0][2] = __fmaf_rn(b, v0.z, qd[0][2] * al);
+                        qd[0][3] = __fmaf_rn(b, v0.w, qd[0][3] * al);
+                        qd[1][0] = __fmaf_rn(b, v1.x, qd[1][0] * al);
+                        qd[1][1] = __fmaf_rn(b, v1.y, qd[1][1] * al);
+                        qd[1][2] = __fmaf_rn(b, v1.z, qd[1][2] * al);
+                        qd[1][3] = __fmaf_rn(b, v1.w, qd[1][3] * al);
+                    }
+                }
+            } else if (!V2 && n >= 0 && n < ntiles && row_ok) {
+                const int kt = k_lo + n * T;
+                const int t_beg = max(0, row_lo - kt);
+                const int t_end = min(min(T, k_hi - kt), pos - kt + 1);
+                const float* vrow = sKV + ((n & 1) * 2 + 1) * T * KS + li * 8;
                 const float2* ab = sAB + (n & 1) * T * NQ + c_chain;
                 for (int t = t_beg; t < t_end; ++t) {
-                    const float4 v0 = *reinterpret_cast<const float4*>(vrow + t * 128);
-                    const float4 v1 = *reinterpret_cast<const float4*>(vrow + t * 128 + 4);
+                    const float4 v0 = *reinterpret_cast<const float4*>(vrow + t * KS);
+                    const float4 v1 = *reinterpret_cast<const float4*>(vrow + t * KS + 4);
                     const float2 e = ab[t * NQ];
                     const float al = (l_w > 0.0f) ? e.x : 0.0f;
                     const float b = e.y;
@@ -7438,7 +7471,7 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
                 const int t = 2 * p_dot + (grp & 1);
                 const int kp = kt + t;
                 const bool valid = row_ok && kp < k_hi && kp <= pos && kp >= row_lo;
-                const float* krow = sKV + ((n & 1) * 2 * T + t) * 128 + j * 4;
+                const float* krow = sKV + ((n & 1) * 2 * T + t) * KS + j * 4;
                 float x[8];
 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
@@ -7503,7 +7536,7 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     if (warp == w_fetch) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     if (!is_acc || !row_ok) return;
 
-    // ---- epilogue of the reference, 8 dims per lane ----
+    // ---- epilogue of the reference, 8 dims per lane (V2: dims 4 li + 64 (i >> 2) + (i & 3)) ----
     {
         const int h = kvh * G + g_own;
         const size_t rh = static_cast<size_t>(row_base + row) * heads + h;
@@ -7512,13 +7545,14 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
         const float mf = (l_w > 0.0f) ? fmaxf(m_f, sk) : sk;
         const float al = (l_w > 0.0f) ? expf(m_f - mf) : 0.0f;
         const float denom = l_w * al + expf(sk - mf);
-        const __nv_bfloat16* gr = a.gate[s] + rh * 128 + li * 8;
-        __nv_bfloat16* dst = a.out[s] + rh * 128 + li * 8;
+        const __nv_bfloat16* gr = a.gate[s] + rh * 128;
+        __nv_bfloat16* dst = a.out[s] + rh * 128;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+            const int d = V2 ? li * 4 + (i >> 2) * 64 + (i & 3) : li * 8 + i;
             const float y = (qd[i >> 2][i & 3] * al) / denom;
-            const float gv = bf_f(__ldg(gr + i));
-            dst[i] = to_bf(y * (1.0f / (1.0f + expf(-gv))));
+            const float gv = bf_f(__ldg(gr + d));
+            dst[d] = to_bf(y * (1.0f / (1.0f + expf(-gv))));
         }
     }
 }
@@ -7527,9 +7561,11 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
 static std::atomic<int> g_lf_rpb_override{0};
 static std::atomic<int> g_lf_split_override{-1};
 void set_decfix_local_rows_per_block(int rpb) { g_lf_rpb_override.store(rpb); }
-// Warp layout of blocks with <= 4 rows: 2 = wide kernel (default, INK4060_LOCAL_SPLIT), 1 = split layout,
-// 0 = one chain warp per row, -1 = default.
+// Warp layout of blocks with <= 4 rows: 3 = wide kernel V2 (default, INK4060_LOCAL_SPLIT), 2 = wide kernel
+// (before perf/node-d6), 1 = split layout, 0 = one chain warp per row, -1 = default.
 void set_decfix_local_split(int split) { g_lf_split_override.store(split); }
+static std::atomic<uint64_t> g_local_wide2_launches{0};
+uint64_t decfix_local_wide2_launches() { return g_local_wide2_launches.load(); }
 static int lf_rows_per_block() {
     static const int env_v = [] {
         const int e = decfix_env_int("INK4060_LOCAL_RPB", 4);
@@ -7561,12 +7597,16 @@ static bool launch_attn_local_k4v4_verify_fast(
     dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>((max_rows + rpb - 1) / rpb),
               static_cast<unsigned>(num_streams));
     decfix_count(kDecfixLocalAttn);
-    static const int split_env = decfix_env_int("INK4060_LOCAL_SPLIT", 2);
+    static const int split_env = decfix_env_int("INK4060_LOCAL_SPLIT", 3);
     const int split_ov = g_lf_split_override.load(std::memory_order_relaxed);
     const int layout = (rpb <= 4) ? (split_ov < 0 ? split_env : split_ov) : 0;
     const bool split = layout == 1;
-    if (layout == 2) {
-        attn_local_k4v4_verify_wide_kernel<<<grid, lw_threads(rpb), lf_smem_bytes(rpb), stream>>>(
+    if (layout == 3) {
+        g_local_wide2_launches.fetch_add(1, std::memory_order_relaxed);
+        attn_local_k4v4_verify_wide_kernel<true><<<grid, lw_threads(rpb), lf_smem_bytes(rpb, kLwKsV2), stream>>>(
+            a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, rpb);
+    } else if (layout == 2) {
+        attn_local_k4v4_verify_wide_kernel<false><<<grid, lw_threads(rpb), lf_smem_bytes(rpb), stream>>>(
             a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, rpb);
     } else if (split) {
         attn_local_k4v4_verify_fast_kernel<832, true><<<grid, lf_threads(rpb, true), lf_smem_bytes(rpb), stream>>>(

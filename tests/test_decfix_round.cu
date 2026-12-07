@@ -261,10 +261,12 @@ int test_local_attention(cudaStream_t stream, bool bench) {
             // master switch: the reference kernel runs with the fast path selected
             set_decfix_override(kDecfixLocalAttn);
             set_reference_kernels_override(1);
+            const uint64_t w0 = decfix_local_wide2_launches();
             if (rig.launch(c, 1, stream)) return 1;
             CUDA_CHECK(cudaStreamSynchronize(stream));
             set_reference_kernels_override(-1);
             CHECK(decfix_launches(0) == n0);
+            CHECK(decfix_local_wide2_launches() == w0);
         }
         CUDA_CHECK(cudaMemcpy(o_ref.data(), rig.d_out[0], rig.out_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
         // the reference must have written every row (guards against an empty comparison)
@@ -277,17 +279,26 @@ int test_local_attention(cudaStream_t stream, bool bench) {
         }
         CHECK(untouched < static_cast<size_t>(total_rows) * QW / 64);
         // rows per block and warp layout: the default, then the other block shapes on a part of the cases
-        const int n_rpb = (ci % 4 == 0) ? 15 : 1;
+        // layouts: default (wide V2), split, unsplit, wide (before perf/node-d6)
+        // (all layouts and block shapes also for every case with more than 4 rows: rows per block 8 = layout 0)
+        int case_max_rows = 0;
+        for (int s = 0; s < c.ns; ++s) case_max_rows = std::max(case_max_rows, c.rows[s]);
+        const int n_rpb = (ci % 4 == 0 || case_max_rows > 4) ? 20 : ((ci % 4 == 2) ? 2 : 1);
         for (int rj = 0; rj < n_rpb; ++rj) {
-            const int ri = rj % 5;
+            const int ri = (n_rpb == 2) ? 0 : rj % 5;
+            // -1 = default (wide V2), 3 = wide V2 selected explicitly
+            const int layout = (n_rpb == 2) ? (rj == 0 ? -1 : 2) : (rj < 5 ? (rj == 1 ? 3 : -1) : (rj < 10 ? 1 : (rj < 15 ? 0 : 2)));
             CUDA_CHECK(cudaMemset(rig.d_out[1], 0xA5, rig.out_n * sizeof(__nv_bfloat16)));
             set_decfix_override(kDecfixLocalAttn);
             set_decfix_local_rows_per_block(rpb_list[ri]);
-            set_decfix_local_split(rj < 5 ? -1 : (rj < 10 ? 1 : 0));
+            set_decfix_local_split(layout);
             const uint64_t n1 = decfix_launches(0);
+            const uint64_t w1 = decfix_local_wide2_launches();
             if (rig.launch(c, 1, stream)) return 1;
             CUDA_CHECK(cudaStreamSynchronize(stream));
             CHECK(decfix_launches(0) == n1 + 1);
+            const bool v2_expected = (layout == -1 || layout == 3) && std::min(rpb_list[ri], case_max_rows) <= 4;
+            CHECK(decfix_local_wide2_launches() == w1 + (v2_expected ? 1u : 0u));
             CUDA_CHECK(cudaMemcpy(o_fast.data(), rig.d_out[1], rig.out_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
             if (std::memcmp(o_ref.data(), o_fast.data(), rig.out_n * sizeof(__nv_bfloat16)) != 0) {
                 size_t bad = 0, first = rig.out_n;
@@ -299,7 +310,7 @@ int test_local_attention(cudaStream_t stream, bool bench) {
                 }
                 std::fprintf(stderr, "FAIL local attention case %zu rpb %d layout %d: %zu words differ, first at row %zu head %zu dim %zu "
                              "(ns %d rows %d %d %d %d pos %d %d %d %d meta %d rel %d visit %d mode %d)\n",
-                             ci, rpb_list[ri], rj < 5 ? 2 : (rj < 10 ? 1 : 0), bad, first / QW, (first % QW) / 128, first % 128, c.ns, c.rows[0], c.rows[1],
+                             ci, rpb_list[ri], layout, bad, first / QW, (first % QW) / 128, first % 128, c.ns, c.rows[0], c.rows[1],
                              c.rows[2], c.rows[3], c.pos0[0], c.pos0[1], c.pos0[2], c.pos0[3], c.use_meta ? 1 : 0,
                              c.use_rel ? 1 : 0, c.visit, c.scale_mode);
                 return 1;
@@ -329,7 +340,8 @@ int test_local_attention(cudaStream_t stream, bool bench) {
     }
     set_decfix_override(-1);
     std::printf("[PASS] decfix local attention pipeline bit-identical to attn_k8v4_local_multi_kernel | %zu cases, %d "
-                "comparisons (rows per block 4/1/2/3/8; wide, split and unsplit warp layouts), fast launches counted, 3 fallback routes\n",
+                "comparisons (rows per block 4/1/2/3/8; wide V2, wide, split and unsplit warp layouts), fast and wide V2 launches counted, "
+                "4 fallback routes\n",
                 cases.size(), n_checked);
 
     if (bench) {
@@ -341,11 +353,11 @@ int test_local_attention(cudaStream_t stream, bool bench) {
         for (int s = 0; s < 4; ++s) h_meta[s] = {c.pos0[s], c.pos0[s] + 4};
         CUDA_CHECK(cudaMemcpy(rig.d_meta, h_meta, sizeof(h_meta), cudaMemcpyHostToDevice));
         const int reps = 200;
-        const int modes[] = {0, 4, 2, 1, 14, 12, 24};
+        const int modes[] = {0, 4, 34, 2, 1, 14, 12, 24};
         for (int m : modes) {
             set_decfix_override(m == 0 ? 0 : kDecfixLocalAttn);
             set_decfix_local_rows_per_block(m % 10);
-            set_decfix_local_split(m >= 20 ? 0 : (m >= 10 ? 1 : -1));
+            set_decfix_local_split(m >= 30 ? 2 : (m >= 20 ? 0 : (m >= 10 ? 1 : -1)));
             for (int i = 0; i < 20; ++i) rig.launch(c, 1, stream);
             CUDA_CHECK(cudaEventRecord(e0, stream));
             for (int i = 0; i < reps; ++i) rig.launch(c, 1, stream);
@@ -354,7 +366,7 @@ int test_local_attention(cudaStream_t stream, bool bench) {
             const double us = elapsed_us(e0, e1) / reps;
             if (m == 0) std::printf("[BENCH] local attention 4 streams x 4 rows, window 1024: reference %.1f us/launch\n", us);
             else std::printf("[BENCH] local attention 4 streams x 4 rows, window 1024: fast rows/block %d%s: %.1f us/launch\n",
-                             m % 10, m >= 20 ? " unsplit" : (m >= 10 ? " split" : " wide"), us);
+                             m % 10, m >= 30 ? " wide" : (m >= 20 ? " unsplit" : (m >= 10 ? " split" : " default (wide V2 for <= 4)")), us);
         }
         set_decfix_local_split(-1);
         set_decfix_local_rows_per_block(0);
