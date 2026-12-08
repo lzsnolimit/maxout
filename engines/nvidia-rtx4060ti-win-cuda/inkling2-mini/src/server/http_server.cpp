@@ -2100,6 +2100,7 @@ void ContinuousScheduler::worker_loop() {
     double trace_pump_ms = 0.0;  // host_times_.pump_ms at the last trace line
     uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0, it_single_tokens = 0, it_fused_tokens = 0;
     uint64_t it_short_steps = 0, it_burst_steps = 0;   // interleave policy (src/server/sched_policy.hpp)
+    double it_short_ms = 0.0;
     bool it_gate_held = false;
     size_t it_active = 0, it_prefilling = 0, it_ctx = 0;
     int it_rr_reason = 0;  // 0 none, 1 prefill, 2 ineligible, 3 blocks, 4 width
@@ -2128,7 +2129,11 @@ void ContinuousScheduler::worker_loop() {
     };
 
     while (running_.load()) {
-        if (active.empty()) reload_sched_ctl();
+        if (active.empty()) {
+            // No request is active, and none is in admission: the policy file can change the policy.
+            if (!restoring_job_ && admit_batch_.empty() && paused.empty()) reload_sched_ctl();
+            if (sched_trace_) std::fflush(sched_trace_);
+        }
         {
             std::unique_lock<std::mutex> lk(mu_);
             // kRestore: only a cache restore runs: sleep until its I/O thread has data for this thread (the 50 ms
@@ -2180,7 +2185,7 @@ void ContinuousScheduler::worker_loop() {
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
             it_ctx = tot_toks;
             if (have_prev) {
-                sched_gate_after_iteration(gate_, it_prefill_steps > 0, it_prefill_ms,
+                sched_gate_after_iteration(gate_, it_prefill_steps > it_short_steps, it_prefill_ms - it_short_ms,
                                            it_kind == 'F' || it_single_steps > 0, it_gpu_ms + it_single_ms);
                 if (it_single_steps > 0) last_single_ms_ = it_single_ms / static_cast<double>(it_single_steps);
             }
@@ -2238,6 +2243,7 @@ void ContinuousScheduler::worker_loop() {
         it_gpu_ms = it_post_ms = it_prefill_ms = it_finish_ms = it_single_ms = 0.0;
         it_emitted = it_prefill_steps = it_single_steps = it_finishes = it_single_tokens = it_fused_tokens = 0;
         it_short_steps = it_burst_steps = 0;
+        it_short_ms = 0.0;
         it_gate_held = false;
         it_rr_reason = 0;
         it_interleaved = false;
@@ -2431,7 +2437,9 @@ void ContinuousScheduler::worker_loop() {
                     ok = step_prefill(cur_job, err);
                     ++it_prefill_steps;
                     ++it_short_steps;
-                    it_prefill_ms += ms_since(st0);
+                    const double short_step_ms = ms_since(st0);
+                    it_prefill_ms += short_step_ms;
+                    it_short_ms += short_step_ms;
                     pump_cache_writes(false);
                     if (ok && cur_job.prefill_done && !cur_job.resuming_prefill &&
                         (cur_job.next_token == cfg_.eos_token_id ||
@@ -2466,7 +2474,8 @@ void ContinuousScheduler::worker_loop() {
             if (policy_.any()) {
                 const ActiveJob* const pj = active[i].get();
                 const bool pf = is_prefilling(*pj);
-                if ((pf && !gate_open) || (!pf && pf_pass > 0) ||
+                // A cancelled job is not held by the gate: its end frees its KV blocks and its place.
+                if ((pf && !gate_open && !pj->req->cancelled.load()) || (!pf && pf_pass > 0) ||
                     std::find(short_done.begin(), short_done.end(), pj) != short_done.end()) {
                     ++i;
                     continue;
@@ -2479,8 +2488,12 @@ void ContinuousScheduler::worker_loop() {
                 std::vector<PrefillPeek> peeks;
                 peeks.reserve(active.size());
                 for (const auto& j : active) {
-                    peeks.push_back(peek_prefill(
-                        *j, rest_only && std::find(fused_set.begin(), fused_set.end(), j.get()) != fused_set.end()));
+                    // A job that takes no action in this pass is passed over as a job of the fused round is.
+                    const bool no_action =
+                        (rest_only && std::find(fused_set.begin(), fused_set.end(), j.get()) != fused_set.end()) ||
+                        (policy_.any() && ((pf_pass > 0 && !is_prefilling(*j)) ||
+                                           std::find(short_done.begin(), short_done.end(), j.get()) != short_done.end()));
+                    peeks.push_back(peek_prefill(*j, no_action));
                 }
                 const size_t k = prefill_pair_partner(peeks, i, scfg_.prefill_chunk_tokens, true,
                                                       drafter_ ? drafter_->free_global_blocks() : 0);

@@ -77,6 +77,11 @@ int main() {
         const SchedPolicy tm = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1024, "17");
         CHECK(!tm.gated() && tm.any() && tm.tail_min == 17);
         CHECK(!sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, "1", 1024, "17").any());
+        // tail and quantum together: the final chunk must fit in one chunk of the quantum
+        CHECK(sched_policy_parse(nullptr, nullptr, nullptr, "128", nullptr, nullptr, 1024, "113").tail_min == 113);
+        CHECK(sched_policy_parse(nullptr, nullptr, nullptr, "128", nullptr, nullptr, 1024, "114").tail_min == 0);
+        CHECK(sched_policy_parse(nullptr, nullptr, nullptr, "256", nullptr, nullptr, 1024, "17").tail_min == 17);
+        CHECK(sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1024, "600").tail_min == 0);
         // the quantum is off for a server chunk that is not larger
         CHECK(sched_policy_parse(nullptr, nullptr, nullptr, "512", nullptr, nullptr, 512).pf_quantum == 0);
     }
@@ -90,6 +95,15 @@ int main() {
         CHECK(!sched_policy_from_text("rounds=3", "1", 1024).any());
         CHECK(sched_policy_from_text(sched_policy_text(t), nullptr, 1024).short_first == 1500);
         CHECK(sched_policy_from_text("tail=17", nullptr, 1024).tail_min == 17);
+        CHECK(sched_policy_from_text("rounds=2 rounds=5", nullptr, 1024).decode_rounds == 5);   // the last one wins
+        CHECK(sched_policy_from_text("rounds= burst=3", nullptr, 1024).decode_rounds == 1);     // empty value: default
+        CHECK(sched_policy_from_text("rounds= burst=3", nullptr, 1024).pf_burst == 3);
+        {
+            const SchedPolicy all = sched_policy_parse("7", "30", "999", "384", "5", nullptr, 1024, "40");
+            const SchedPolicy back = sched_policy_from_text(sched_policy_text(all), nullptr, 1024);
+            CHECK(back.decode_rounds == 7 && back.decode_pct == 30 && back.short_first == 999 && back.pf_quantum == 384 &&
+                  back.pf_burst == 5 && back.tail_min == 40);
+        }
         CHECK(sched_policy_from_text("tail=17 rounds=2", nullptr, 1024).decode_rounds == 2);
     }
     // least rows of the final chunk and the position of the last checkpoint
@@ -114,6 +128,14 @@ int main() {
     CHECK(sched_last_checkpoint_pos(12770, 17, 16) == 12752);
     CHECK(sched_last_checkpoint_pos(12768, 0, 16) == 12752);
     CHECK(sched_last_checkpoint_pos(12768, 17, 16) == 12736);
+    CHECK(sched_last_checkpoint_pos(0, 0, 16) == 0);
+    CHECK(sched_last_checkpoint_pos(0, 17, 16) == 0);
+    for (int tm = 17; tm <= 512; tm += 33) {
+        for (int total = tm; total <= tm + 2100; total += 7) {
+            const int pos = sched_last_checkpoint_pos(total, tm, 16);
+            CHECK(pos % 16 == 0 && total - pos >= tm && total - pos <= tm + 15);
+        }
+    }
     // gate: the default policy is always open; no decoder is always open
     {
         SchedPolicy d{};
@@ -138,6 +160,39 @@ int main() {
         CHECK(g.rounds_since_pf == 2 && g.decode_ms_since_pf == 130.0);
         sched_gate_after_iteration(g, true, 400.0, true, 60.0);
         CHECK(g.rounds_since_pf == 0 && g.decode_ms_since_pf == 0.0 && g.last_pf_pass_ms == 400.0);
+    }
+    // The chunks of the short-turn-first rule are not given to the gate state (the caller passes the gated pass
+    // only): with one short request in each third iteration the long prefill still gets its pass.
+    {
+        SchedPolicy k4{};
+        k4.decode_rounds = 4;
+        SchedGateState g{};
+        int passes = 0;
+        for (int i = 0; i < 40; ++i) {
+            const bool open = sched_prefill_gate_open(k4, g, 1, 60.0);
+            passes += open ? 1 : 0;
+            sched_gate_after_iteration(g, open, open ? 400.0 : 0.0, true, 60.0);   // short steps of i % 3 == 0: not passed
+        }
+        CHECK(passes == 10);
+    }
+    // pct rule, direct
+    {
+        SchedPolicy p95{};
+        p95.decode_pct = 95;
+        SchedGateState g{};
+        CHECK(sched_prefill_gate_open(p95, g, 1, 60.0));   // no earlier pass: nothing to pay for
+        g.last_pf_pass_ms = 100.0;                          // need 1900 ms of decode
+        g.decode_ms_since_pf = 1800.0;
+        CHECK(!sched_prefill_gate_open(p95, g, 1, 60.0));
+        CHECK(sched_prefill_gate_open(p95, g, 1, 100.0));
+        CHECK(sched_prefill_gate_open(p95, g, 0, 0.0));
+        SchedPolicy both{};
+        both.decode_rounds = 3;
+        both.decode_pct = 50;
+        SchedGateState h{};
+        CHECK(!sched_prefill_gate_open(both, h, 1, 60.0));  // rounds rule first, with no earlier pass
+        h.rounds_since_pf = 2;
+        CHECK(sched_prefill_gate_open(both, h, 1, 60.0));
     }
     // loop model: k rounds for each pass
     {
@@ -192,6 +247,8 @@ int main() {
         CHECK(sched_prefill_passes(b, true, 2) == 4);
         CHECK(sched_prefill_passes(b, true, 0) == 1);    // no decoder: each iteration is a prefill pass already
         CHECK(sched_prefill_passes(b, false, 2) == 1);   // gate closed
+        b.pf_burst = 0;
+        CHECK(sched_prefill_passes(b, true, 2) == 1);
     }
     std::printf("[PASS] scheduler interleave policy\n");
     return 0;

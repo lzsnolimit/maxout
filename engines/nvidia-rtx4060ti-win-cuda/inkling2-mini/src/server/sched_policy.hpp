@@ -20,7 +20,10 @@
 //   INK4060_SCHED_TAIL_MIN=n       (17..512, default 0) the last cache checkpoint of a prompt is put so that the
 //                                                      final chunk (the one that gives the first token) has
 //                                                      n .. n + 15 rows, not 1 .. 16. Other launch shapes for
-//                                                      the last prompt tokens: the output can change.
+//                                                      the last prompt tokens: the output can change. Limits: the
+//                                                      final chunk is still shorter when the system prefix or
+//                                                      the cached prefix ends after the new position; with a
+//                                                      quantum the value is used only if n + 15 <= quantum.
 // All are off (defaults) under INK4060_REFERENCE_KERNELS=1.
 #include <algorithm>
 #include <cstddef>
@@ -86,6 +89,8 @@ inline SchedPolicy sched_policy_parse(const char* rounds, const char* pct, const
     p.pf_quantum = sched_policy_quantum(sched_policy_int(quantum, 0, 0, 1 << 20), chunk);
     p.pf_burst = sched_policy_int(burst, 1, 1, 64);
     p.tail_min = sched_policy_tail_min(sched_policy_int(tail_min, 0, 0, 1 << 20), chunk);
+    // A final chunk of tail_min .. tail_min + 15 rows must fit in one chunk of the quantum.
+    if (p.pf_quantum > 0 && p.tail_min + 15 > p.pf_quantum) p.tail_min = 0;
     return p;
 }
 
@@ -135,7 +140,9 @@ inline bool sched_prefill_gate_open(const SchedPolicy& p, const SchedGateState& 
     return true;
 }
 
-// Update of the gate state at the end of an iteration.
+// Update of the gate state at the end of an iteration. `prefill_ran` / `prefill_ms`: the chunks of the gated pass
+// only (not the chunks of the short-turn-first rule, which the gate does not hold: they must not reset the count,
+// or a flow of short requests keeps a long prefill out for ever).
 inline void sched_gate_after_iteration(SchedGateState& g, bool prefill_ran, double prefill_ms, bool decode_ran,
                                        double decode_ms) {
     if (prefill_ran) {
