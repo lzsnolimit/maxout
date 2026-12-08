@@ -2045,7 +2045,7 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
                 const DSparkSeqState& d = *dseqs[s];
                 tok3[s] = spec_est_tokens(d.pos_acc, kSpecDefaultDrafts);
                 tok_d[s] = spec_est_tokens(d.pos_acc, rc.depth);
-                if (lk_k[s] > 0) {
+                if (lk_k[s] > 0 && d.lk_acc.rounds >= kLookupMinEvidence) {
                     tok3[s] = std::max(tok3[s], spec_est_tokens(d.lk_acc, std::min(kSpecDefaultDrafts, lk_k[s])));
                     tok_d[s] = std::max(tok_d[s], spec_est_tokens(d.lk_acc, std::min(rc.depth, lk_k[s])));
                 }
@@ -2063,11 +2063,19 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
             spec_plan_round(rc, num_streams, est, pos0s, ns_arr);
         }
         for (int s = 0; s < num_streams; ++s) dseqs[s]->spec_ns = ns_arr[s];
+        if (!(rc.alloc && rc.bounded)) {
+            spec_mode_.deep = false;
+            spec_mode_.streak = 0;
+        }
+    } else {
+        // a round with a sampling stream or with 1..3 fixed drafts: the next greedy round starts from the start rule
+        spec_mode_.deep = false;
+        spec_mode_.streak = 0;
     }
     if (lookup_round) {
         for (int s = 0; s < num_streams; ++s) {
-            use_lk[s] = lk_k[s] > 0 && spec_est_tokens(dseqs[s]->lk_acc, std::min(ns_arr[s], lk_k[s])) >
-                                           spec_est_tokens(dseqs[s]->pos_acc, ns_arr[s]);
+            use_lk[s] = lk_k[s] > 0 && dseqs[s]->lk_acc.rounds >= kLookupMinEvidence &&
+                        spec_est_tokens(dseqs[s]->lk_acc, std::min(ns_arr[s], lk_k[s])) > spec_est_tokens(dseqs[s]->pos_acc, ns_arr[s]);
         }
     }
     note_round_shape(num_streams, ns_arr);

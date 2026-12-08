@@ -69,6 +69,11 @@ inline int lookup_propose(const std::vector<int32_t>& hist, int max_out, int32_t
     return max_out;
 }
 
+// A lookup estimate is used (for the choice of the draft source and in the bounded depth rule) only after this
+// many scored rounds of the stream: a new estimate has the start value of PosAcceptEst, which says nothing about
+// the lookup drafts of this text.
+constexpr int kLookupMinEvidence = 4;
+
 // Leading tokens of a draft list that equal the tokens of the round (`emitted` = accepted drafts and the token
 // of the verifier after them): the result of a draft source that the round did not use, for its estimate.
 // *tested = positions with a known result (the first wrong position is known, positions after it are not).
@@ -424,9 +429,11 @@ struct SpecFair {
     int min_rounds = 12;       // rounds of evidence of each stream before its first deep round
     int dwell = 4;             // consecutive rounds that meet the rule before the first deep round
 };
-// The start values (gain_in, min_rounds, dwell) come from the replay on HTTP acceptance sequences
-// (tests/data/spec_http_seq.txt): with 0.04 / 8 / 3 the estimate of 8 rounds started deep rounds that did not pay
-// (-1.8 % and -1.1 % in two runs of 512 tokens); with 0.10 / 12 / 4 no run loses more than 0.4 %.
+// The start values (gain_in, min_rounds, dwell) were chosen on the offline replay of 7 HTTP runs
+// (tests/data/spec_http_seq.txt; a model for drafts 4..7 and for the round time, not a measurement): with
+// 0.04 / 8 / 3 the estimate of 8 rounds started deep rounds that did not pay in the replay (-1.8 % and -1.1 % in
+// two runs of 512 tokens); with 0.10 / 12 / 4 no run of the replay loses more than 0.4 %. The values are tuned on
+// the same 7 runs; no HTTP run of the rule exists yet.
 inline SpecFair parse_spec_fair(const char* s) {
     SpecFair f;
     float v[5] = {f.fair, f.gain_in, f.gain_out, static_cast<float>(f.min_rounds), static_cast<float>(f.dwell)};
@@ -522,7 +529,8 @@ inline bool spec_plan_bounded(const SpecRoundCfg& c, int n, const float* tok3, c
         }
         const float gain = (sumD / tD) / (std::max(1e-6f, sum3) / t3);
         if (st->deep) {
-            want = worst >= 1.0f - c.fair.fair - c.fair.stay_slack && gain >= 1.0f + c.fair.gain_out;
+            // a stream without evidence (a new stream in the place of one that ended) stops the deep rounds
+            want = evidence && worst >= 1.0f - c.fair.fair - c.fair.stay_slack && gain >= 1.0f + c.fair.gain_out;
         } else {
             const bool ok = evidence && worst >= 1.0f - c.fair.fair && gain >= 1.0f + c.fair.gain_in;
             st->streak = ok ? st->streak + 1 : 0;

@@ -437,9 +437,9 @@ int ModelRunner::spec_depth_env() {
     return v;
 }
 
-size_t ModelRunner::graph_cache_limit_bytes() {
-    static const size_t v = graph_cache_mib_in_force(std::getenv("INK4060_GRAPH_CACHE_MIB"), spec_depth_env()) * 1024ULL * 1024ULL;
-    return v;
+size_t ModelRunner::graph_cache_limit_bytes(int max_prefill_chunk, bool fused_graphs) {
+    return graph_cache_mib_in_force(std::getenv("INK4060_GRAPH_CACHE_MIB"), spec_depth_for_chunk(spec_depth_env(), max_prefill_chunk),
+                                    fused_graphs) * 1024ULL * 1024ULL;
 }
 
 void ModelRunner::fused_row_class(int ref_rows, int* lo, int* hi) {
@@ -872,8 +872,9 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     stream_ = cuda_backend_->stream();
     multi_drafts_ = spec_depth_for_chunk(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
                                          rcfg.max_prefill_chunk);
-    DecodeCudaGraph::set_budget_limit(rcfg.graph_cache_bytes >= 0 ? static_cast<size_t>(rcfg.graph_cache_bytes)
-                                                                   : graph_cache_limit_bytes(),
+    DecodeCudaGraph::set_budget_limit(rcfg.graph_cache_bytes >= 0
+                                          ? static_cast<size_t>(rcfg.graph_cache_bytes)
+                                          : graph_cache_limit_bytes(rcfg.max_prefill_chunk, rcfg.enable_dspark && rcfg.use_cuda_graph),
                                       parse_graph_node_bytes(std::getenv("INK4060_GRAPH_NODE_BYTES")));
 
     if (!bind_weights(err)) return false;

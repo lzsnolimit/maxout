@@ -901,6 +901,16 @@ int test_bounded_rule() {
     q_edge[2] = lo_q - 0.08f;
     fill(q_edge, t3, t7);
     CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &st3, ns) && st3.switches == 2);  // well below: stops
+    // deep rounds stop when a stream has no evidence (a new stream took the place of one that ended)
+    {
+        SpecModeState sn;
+        fill(q_high, t3, t7);
+        for (int r = 0; r < 3; ++r) spec_plan_bounded(c, 4, t3, t7, many, pos72, &sn, ns);
+        CHECK(sn.deep);
+        const int fresh[4] = {50, 0, 50, 50};
+        CHECK(!spec_plan_bounded(c, 4, t3, t7, fresh, pos72, &sn, ns) && !sn.deep && ns[1] == 3);
+    }
+    CHECK(kLookupMinEvidence == 4);
 
     // the total gain must hold: all streams at the limit of no gain do not start deep rounds
     const float q_mid[4] = {0.78f, 0.78f, 0.78f, 0.78f};
@@ -986,6 +996,8 @@ int test_graph_budget() {
     CHECK(graph_cache_mib_in_force(nullptr, 7) == kGraphCacheDeepMibDefault && graph_cache_mib_in_force(nullptr, 4) == 64);
     CHECK(graph_cache_mib_in_force("96", 3) == 96 && graph_cache_mib_in_force("0", 7) == 0);
     CHECK(graph_cache_mib_in_force("x", 7) == 64 && graph_cache_mib_in_force("99999", 3) == 0 && graph_cache_mib_in_force("-1", 7) == 64);
+    // no fused-round graphs (DSpark off or graphs off): no budget, also with the variable
+    CHECK(graph_cache_mib_in_force(nullptr, 7, false) == 0 && graph_cache_mib_in_force("96", 7, false) == 0);
 
     GraphBudget b;
     CHECK(!b.enabled() && b.victims(0).empty());

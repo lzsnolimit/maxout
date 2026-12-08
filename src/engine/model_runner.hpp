@@ -359,7 +359,9 @@ public:
     static int spec_depth_env();
     // Byte limit of the CUDA graphs of the fused rounds (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
     // 64 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool.
-    static size_t graph_cache_limit_bytes();
+    // The depth in force follows the chunk rule (a prefill chunk below 64 rows keeps depth 3); without DSpark or
+    // without CUDA graphs there are no fused-round graphs and the limit is 0.
+    static size_t graph_cache_limit_bytes(int max_prefill_chunk, bool fused_graphs);
     // Largest draft count / verify row count of a stream and largest row count of a fused verify of this runner.
     int multi_drafts_per_stream() const { return multi_drafts_; }
     int multi_rows_per_stream() const { return multi_drafts_ + 1; }

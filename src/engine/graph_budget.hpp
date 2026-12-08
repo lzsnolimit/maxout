@@ -30,12 +30,15 @@ inline size_t parse_graph_node_bytes(const char* s) {
     return (end != s && *end == '\0' && v > 0 && v < (1L << 30)) ? static_cast<size_t>(v) : kGraphBytesPerNodeDefault;
 }
 
-// Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 1..4096 sets it. Without the variable: `default_deep_mib` when
+// Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 0..4096 sets it (0 = none). Without the variable: `default_deep_mib` when
 // deeper speculation is on (`spec_drafts` above `default_drafts`), else 0 = no byte budget (the count limit of
 // each cache stays, the pool is not changed).
 constexpr size_t kGraphCacheDeepMibDefault = 64;
-inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, int default_drafts = 3,
+// `fused_graphs` = the fused rounds exist and use CUDA graphs (DSpark on, graphs on); without them there is nothing
+// to budget and the pool keeps its size. `spec_drafts` = the depth in force (after the chunk rule).
+inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, bool fused_graphs = true, int default_drafts = 3,
                                        size_t default_deep_mib = kGraphCacheDeepMibDefault) {
+    if (!fused_graphs) return 0;
     if (text && *text) {
         char* end = nullptr;
         const long v = std::strtol(text, &end, 10);

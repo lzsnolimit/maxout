@@ -57,8 +57,9 @@ public:
     // set_budgeted(true) is counted from its capture to its reset. After a capture (end_capture) the least
     // recently used budgeted graphs of the process are reset until the estimated bytes are inside the limit; the
     // graph just captured stays. A reset graph is captured again at its next use (callers test is_captured()).
-    // Limit 0 (default) = no budget. All budgeted graphs must be used from one thread, and none may be in flight
-    // when another is captured (the fused round synchronises its stream before a capture and after each launch).
+    // Limit 0 (default) = no budget. All budgeted graphs must be captured, launched and reset from one thread, and
+    // none may be in flight when another is captured (the fused round synchronises its stream before a capture and
+    // after each launch). budget_info() can be called from any thread (the counts are under a mutex).
     void set_budgeted(bool on) { budgeted_ = on; }
     void touch() const;                      // most recently used (call at each launch of a budgeted graph)
     static void set_budget_limit(size_t bytes, size_t bytes_per_node);   // bytes_per_node 0 = the default estimate

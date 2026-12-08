@@ -312,6 +312,11 @@ static int test_context_budget_rule(const std::string& cfg_path) {
         }
         // the limit in force: none at the default depth, 64 MiB with a depth above 3, the variable wins
         CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force(nullptr, 7) == 64 && graph_cache_mib_in_force("32", 7) == 32);
+        // the environment of this test has no depth switch: no budget for any chunk, and none without DSpark
+        if (!std::getenv("INK4060_SPEC_DEPTH") && !std::getenv("INK4060_GRAPH_CACHE_MIB")) {
+            CHECK(ModelRunner::graph_cache_limit_bytes(1024, true) == 0 && ModelRunner::graph_cache_limit_bytes(8, true) == 0);
+        }
+        CHECK(ModelRunner::graph_cache_limit_bytes(1024, false) == 0);
         // the server has 2 shapes for a round of 4 streams with the bounded depth rule, 1 for fewer streams
         CHECK(spec_bounded_shape_count(4, 7) == 2 && spec_bounded_shape_count(3, 7) == 1 && spec_bounded_shape_count(2, 7) == 1);
     }
