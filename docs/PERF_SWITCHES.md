@@ -268,3 +268,11 @@ change them, and they have no launch counter of their own.
 | `INK4060_DISABLE_SM120_FP4` (off) | `1`: no native FP4 path on compute capability 12.0 |
 | `INK4060_ROUND_PROFILE`, `INK4060_MULTI_PROF`, `INK4060_SCHED_TRACE`, `INK4060_HASH_SITES`, `INK4060_HASH_TRACE`, `INK4060_POISON`, `INK4060_GRAPH_AUDIT`, `INK4060_GRAPH_DOT`, `INK4060_MULTI_REPEAT` (all off) | Diagnostics (profiles, traces, hashes, graph dumps) |
 | `INK4060_NO_OPEN` (off) | `1`: the server does not open the browser |
+
+## Drafter KV window (`--dspark-kv-window`, production `16384` since the batch of 2026-12-08)
+
+A start option, not an environment switch. The drafter keeps the layer-1 KV of the last N tokens of each sequence. A
+passage that the model copies from more than N tokens back gets a low draft acceptance (measured: 1.463 -> 2.869 of 3
+accepted drafts for each round on a text with the copy source about 9,930 tokens back). Cost: 22.5 MiB of the pool
+reserve for each 4,096 tokens of window (about 3,545 pool tokens with `k4v4-g3`), and about 0.3 ms of drafter time for
+each round. Values and measurements: `docs/PROD_CANDIDATE_CONFIG.md`.

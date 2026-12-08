@@ -1,5 +1,9 @@
 {
  "_comment": [
+  "Production since the batch of 2026-12-08: exe of perf/integ5 and --dspark-kv-window 16384 (pool about 295,100..296,200",
+  "tokens; min_max_context_tokens stays 292000). Tunnel pair of that batch (test port, long72, one run each, A = exe and",
+  "window of before, B = new): prefill 127.70 / 121.13 s, fused4 round 65.09 / 63.90 ms, decode 197.1 / 198.7 tok/s.",
+  "The limits below are not changed by that batch (B is not slower than A in any gate scenario).",
   "Limits of scripts/perf_gate.py for the RTX 4060 Ti 16 GB server with the live flags: weights dq6-pi, --kv-quant k4v4-g3,",
   "--chunk 1024, --dspark-kv-window 8192, --vram-headroom-mib 152, INK4060_MULTI_FUSE=31, INK4060_MOE_PF_BATCH=1,",
   "INK4060_ADMIT_WARMUP=0, INK4060_ATTN_TC_DECODE=7 (production since 2026-12-08 01:21 UTC), prefix cache on (RAM + SSD).",

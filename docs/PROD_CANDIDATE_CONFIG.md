@@ -172,3 +172,31 @@ long72 gate limits of commit `fe713ae` (decode `92 tok/s`, round `107 ms`).
 - TCP keepalive on client connections and the `[CONN]` log line: always on.
 
 See `docs/PERF_SWITCHES.md` for all switches and counters.
+
+## Drafter KV window 16384 (batch of 2026-12-08)
+
+Start command of the batch of 2026-12-08: the production command with `--dspark-kv-window 16384` (was `8192`). No other
+start setting changes; `INK4060_SPEC_DEPTH` is not set.
+
+| Value | 8192 | 12288 | 16384 | 24576 |
+|---|---|---|---|---|
+| Drafter KV in the reserve | 50.9 MiB | 73.4 MiB | 95.9 MiB | 140.9 MiB |
+| Pool cost at equal free VRAM | 0 | about 3,545 tokens | about 7,090 tokens | about 14,180 tokens |
+| Far-copy text (4 equal prompts of 20,005 tokens, CLI): accepted drafts of 3 / tok/s | 1.463 / 245.1 | 2.874 / 381.6 | 2.869 / 377.0 | 2.869 / 374.8 |
+| `4 x 72K` code (CLI): accepted drafts of stream 3 / tok/s of all streams | 1.270 / 186.6 | 2.714 / 206.7 | 2.714 / 205.4 | 2.732 / 204.2 |
+| Drafter time for each round (`4 x 72K`) | 5.08 ms | 5.44 ms | 5.74 ms | 6.51 ms |
+
+- Why 16384 and not 12288: on the two measured texts 12288 gives the same gain for half the pool cost (the copy source
+  of these texts lies about 9,930 tokens back). 16384 also covers text that repeats up to about 16,000 tokens back,
+  which these two texts do not show. If the pool margin is more important, `12288` gives back about 3,545 tokens; it is
+  a start setting only.
+- Pool: production has 302,160..303,280 tokens with 8192, so about 295,100..296,200 with 16384 (calculated). The
+  capacity floor `4 x 72K` + 1,024 new tokens for each stream needs about 291,640 tokens: margin about 3,500..4,600
+  tokens in total, about 860..1,140 more new tokens for each stream. Beyond the margin the server pauses one stream
+  (`victim_pauses`) until blocks are free; the requests complete (measured with 4,096 new tokens for each stream).
+- Cache: the drafter checkpoints of the prefix cache hold the KV of their window. A checkpoint made with 8192 loads with
+  16384 (the context of the drafter then starts 8,192 tokens back and grows); a checkpoint made with 16384 loads with
+  8192 (the newest blocks only). Measured: `4 x 72K` hits from an SSD cache that was written with 8192 give the same
+  cached token count (287,312) and the same output with 16384. No entry must be deleted.
+- Output: the tokens do not depend on the window in a fixed schedule. Over HTTP a stream can end in another round, and
+  the text of the other streams can differ from that point (see README 2.5).
