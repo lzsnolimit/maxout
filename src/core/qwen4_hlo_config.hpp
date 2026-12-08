@@ -21,6 +21,10 @@ struct HloConfig {
     bool use_async_ple_prefetch = true;  // QWEN4_HLO_ASYNC_PLE
     bool use_multi_mtp = true;           // QWEN4_HLO_MULTI_MTP (0=off, 1=default max 3 ways, 2..8=custom max ways)
     int multi_mtp_max_ways = 3;          // Auto-gate multi-way MTP to W<=3 (plain HLO beats multi-MTP at W>=4)
+    // Round 3 HLO switches (all gated by QWEN4_REF=1 and individually toggleable for clean ablation)
+    bool use_p3_gemm_q8_v2 = true;       // QWEN4_HLO_P3_GEMM_Q8_V2 (half4 Q8 dequant + branchless full-tile + vec epilogue)
+    bool use_p3_moe_pf_v2 = true;        // QWEN4_HLO_P3_MOE_PF_V2 (32x64 BK=32 <=16KiB vec epilogue + down 32x64_k64 vec epilogue)
+    bool use_p3_bf16_32x32 = true;       // QWEN4_HLO_P3_BF16_32X32 (BF16 32x32_k64 MMA for moe_gate)
 
     static bool env_flag_raw(bool ref_on, const char* name, bool default_val) {
         if (ref_on) return false;
@@ -47,6 +51,9 @@ struct HloConfig {
             c.use_qsa_prefill_mma = env_flag_raw(c.ref_mode, "QWEN4_HLO_QSA_PREFILL_MMA", true);
             c.use_qsa_decode_mma = env_flag_raw(c.ref_mode, "QWEN4_HLO_QSA_DECODE_MMA", true);
             c.use_async_ple_prefetch = env_flag_raw(c.ref_mode, "QWEN4_HLO_ASYNC_PLE", true);
+            c.use_p3_gemm_q8_v2 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P3_GEMM_Q8_V2", true);
+            c.use_p3_moe_pf_v2 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P3_MOE_PF_V2", true);
+            c.use_p3_bf16_32x32 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P3_BF16_32X32", true);
             if (c.ref_mode) {
                 c.use_multi_mtp = false;
                 c.multi_mtp_max_ways = 0;
@@ -77,6 +84,9 @@ struct HloCounters {
     std::atomic<uint64_t> multi_mtp_steps{0};
     std::atomic<uint64_t> multi_mtp_drafts{0};
     std::atomic<uint64_t> multi_mtp_accepted{0};
+    std::atomic<uint64_t> p3_gemm_q8_v2_hits{0};
+    std::atomic<uint64_t> p3_moe_pf_v2_hits{0};
+    std::atomic<uint64_t> p3_bf16_32x32_hits{0};
     std::atomic<uint64_t> fallback_hits{0};
 
     static HloCounters& get() {
@@ -97,6 +107,9 @@ struct HloCounters {
         multi_mtp_steps.store(0, std::memory_order_relaxed);
         multi_mtp_drafts.store(0, std::memory_order_relaxed);
         multi_mtp_accepted.store(0, std::memory_order_relaxed);
+        p3_gemm_q8_v2_hits.store(0, std::memory_order_relaxed);
+        p3_moe_pf_v2_hits.store(0, std::memory_order_relaxed);
+        p3_bf16_32x32_hits.store(0, std::memory_order_relaxed);
         fallback_hits.store(0, std::memory_order_relaxed);
     }
 
@@ -105,7 +118,7 @@ struct HloCounters {
             out,
             "[HLO-COUNTERS] ref=%d | moe_sort_par=%llu moe_dec_down=%llu moe_pf32x64=%llu "
             "gemm32x32=%llu smallm_mma=%llu qsa_idx_mma=%llu qsa_pf_mma=%llu qsa_dec_mma=%llu "
-            "async_ple=%llu multi_mtp=%llu(%llu/%llu) fallbacks=%llu\n",
+            "async_ple=%llu multi_mtp=%llu(%llu/%llu) p3[q8v2=%llu mpfv2=%llu bf32=%llu] fallbacks=%llu\n",
             HloConfig::get().ref_mode ? 1 : 0,
             static_cast<unsigned long long>(moe_sort_par_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(moe_dec_down_fast_hits.load(std::memory_order_relaxed)),
@@ -119,6 +132,9 @@ struct HloCounters {
             static_cast<unsigned long long>(multi_mtp_steps.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(multi_mtp_accepted.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(multi_mtp_drafts.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(p3_gemm_q8_v2_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(p3_moe_pf_v2_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(p3_bf16_32x32_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(fallback_hits.load(std::memory_order_relaxed)));
     }
 };

@@ -2759,3 +2759,642 @@ kernel void qwen4_gemm_mma_16x64_k64_kernel(
     if (has_m8) { ST16X64(a10, 8, 0); ST16X64(a11, 8, 8); }
     #undef ST16X64
 }
+
+// =============================================================================
+// 8. HLO Pass 3 Kernels
+// =============================================================================
+
+// 8A. Dense Q8 Prefill MMA v2: BM=64 x BN=64 x BK=32, native half4 Q8 dequant,
+//     branchless sg_rem==32 inner loop, and 2-tile bfloat4 vectorized epilogue (half barriers)!
+// Grid: ((N + 63) / 64, (M + 63) / 64, 1), TG: (128, 1, 1)
+kernel void qwen4_gemm_mma_q8_v2_kernel(
+    device bfloat* out_bf16 [[buffer(0)]],
+    device float* out_f32 [[buffer(1)]],
+    const device bfloat* x [[buffer(2)]],
+    const device uint* w_u32 [[buffer(3)]],
+    const device bfloat* scales [[buffer(4)]],
+    const device bfloat* biases [[buffer(5)]],
+    constant LinearArgs& args [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int n0 = int(tgid.x) * 64;
+    const int m0 = int(tgid.y) * 64;
+    if (n0 >= args.N || m0 >= args.M) return;
+
+    constexpr int kStr = 40;
+    threadgroup half sA[64][kStr];
+    threadgroup half sB[64][kStr];
+    threadgroup float sC[4][128];
+
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a22 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a23 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a32 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a33 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const int sg_m = int(sg >> 1) * 32;
+    const int sg_n = int(sg & 1u) * 32;
+    const int sg_rem = min(32, args.M - (m0 + sg_m));
+    const bool full_sg_m = (sg_rem == 32);
+
+    const int row_loc = int(tid >> 1);
+    const int lk16 = int(tid & 1u) * 16;
+    const int gm = m0 + row_loc;
+    const int gn = n0 + row_loc;
+    const bool valid_gm = (gm < args.M);
+    const bool valid_gn = (gn < args.N);
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+
+    const device bfloat* x_row = valid_gm ? (x + size_t(gm) * size_t(K) + lk16) : x;
+    const size_t gn_safe = size_t(valid_gn ? gn : 0);
+    const device uint4* w_row = reinterpret_cast<const device uint4*>(w_u32 + gn_safe * size_t(args.packed_k_u32) + (lk16 >> 2));
+    const device bfloat* s_row = scales + gn_safe * size_t(args.groups_per_row);
+    const device bfloat* b_row = biases + gn_safe * size_t(args.groups_per_row);
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        threadgroup half4* dstA = reinterpret_cast<threadgroup half4*>(&sA[row_loc][lk16]);
+        if (valid_gm) {
+            const device bfloat4* srcA = reinterpret_cast<const device bfloat4*>(x_row + k0);
+            dstA[0] = half4(float4(srcA[0]));
+            dstA[1] = half4(float4(srcA[1]));
+            dstA[2] = half4(float4(srcA[2]));
+            dstA[3] = half4(float4(srcA[3]));
+        } else {
+            dstA[0] = half4(0.0h); dstA[1] = half4(0.0h);
+            dstA[2] = half4(0.0h); dstA[3] = half4(0.0h);
+        }
+
+        threadgroup half4* dstB = reinterpret_cast<threadgroup half4*>(&sB[row_loc][lk16]);
+        if (valid_gn) {
+            const int g = (k0 + lk16) >> gs_shift;
+            const half sc = half(float(s_row[g]));
+            const half bi = half(float(b_row[g]));
+            const uint4 w = w_row[k0 >> 4];
+            dstB[0] = fma(half4(as_type<uchar4>(w.x)), sc, bi);
+            dstB[1] = fma(half4(as_type<uchar4>(w.y)), sc, bi);
+            dstB[2] = fma(half4(as_type<uchar4>(w.z)), sc, bi);
+            dstB[3] = fma(half4(as_type<uchar4>(w.w)), sc, bi);
+        } else {
+            dstB[0] = half4(0.0h); dstB[1] = half4(0.0h);
+            dstB[2] = half4(0.0h); dstB[3] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (full_sg_m) {
+            #pragma unroll
+            for (int kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 mb0, mb1, mb2, mb3, ma0, ma1;
+                simdgroup_load(mb0, &sB[sg_n + 0][kk],  kStr, ulong2(0, 0), true);
+                simdgroup_load(mb1, &sB[sg_n + 8][kk],  kStr, ulong2(0, 0), true);
+                simdgroup_load(mb2, &sB[sg_n + 16][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(mb3, &sB[sg_n + 24][kk], kStr, ulong2(0, 0), true);
+
+                simdgroup_load(ma0, &sA[sg_m + 0][kk], kStr);
+                simdgroup_load(ma1, &sA[sg_m + 8][kk], kStr);
+                simdgroup_multiply_accumulate(a00, ma0, mb0, a00);
+                simdgroup_multiply_accumulate(a01, ma0, mb1, a01);
+                simdgroup_multiply_accumulate(a02, ma0, mb2, a02);
+                simdgroup_multiply_accumulate(a03, ma0, mb3, a03);
+                simdgroup_multiply_accumulate(a10, ma1, mb0, a10);
+                simdgroup_multiply_accumulate(a11, ma1, mb1, a11);
+                simdgroup_multiply_accumulate(a12, ma1, mb2, a12);
+                simdgroup_multiply_accumulate(a13, ma1, mb3, a13);
+
+                simdgroup_load(ma0, &sA[sg_m + 16][kk], kStr);
+                simdgroup_load(ma1, &sA[sg_m + 24][kk], kStr);
+                simdgroup_multiply_accumulate(a20, ma0, mb0, a20);
+                simdgroup_multiply_accumulate(a21, ma0, mb1, a21);
+                simdgroup_multiply_accumulate(a22, ma0, mb2, a22);
+                simdgroup_multiply_accumulate(a23, ma0, mb3, a23);
+                simdgroup_multiply_accumulate(a30, ma1, mb0, a30);
+                simdgroup_multiply_accumulate(a31, ma1, mb1, a31);
+                simdgroup_multiply_accumulate(a32, ma1, mb2, a32);
+                simdgroup_multiply_accumulate(a33, ma1, mb3, a33);
+            }
+        } else if (sg_rem > 0) {
+            #pragma unroll
+            for (int kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 mb0, mb1, mb2, mb3, ma;
+                simdgroup_load(mb0, &sB[sg_n + 0][kk],  kStr, ulong2(0, 0), true);
+                simdgroup_load(mb1, &sB[sg_n + 8][kk],  kStr, ulong2(0, 0), true);
+                simdgroup_load(mb2, &sB[sg_n + 16][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(mb3, &sB[sg_n + 24][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(ma, &sA[sg_m + 0][kk], kStr);
+                simdgroup_multiply_accumulate(a00, ma, mb0, a00); simdgroup_multiply_accumulate(a01, ma, mb1, a01);
+                simdgroup_multiply_accumulate(a02, ma, mb2, a02); simdgroup_multiply_accumulate(a03, ma, mb3, a03);
+                if (sg_rem > 8) {
+                    simdgroup_load(ma, &sA[sg_m + 8][kk], kStr);
+                    simdgroup_multiply_accumulate(a10, ma, mb0, a10); simdgroup_multiply_accumulate(a11, ma, mb1, a11);
+                    simdgroup_multiply_accumulate(a12, ma, mb2, a12); simdgroup_multiply_accumulate(a13, ma, mb3, a13);
+                }
+                if (sg_rem > 16) {
+                    simdgroup_load(ma, &sA[sg_m + 16][kk], kStr);
+                    simdgroup_multiply_accumulate(a20, ma, mb0, a20); simdgroup_multiply_accumulate(a21, ma, mb1, a21);
+                    simdgroup_multiply_accumulate(a22, ma, mb2, a22); simdgroup_multiply_accumulate(a23, ma, mb3, a23);
+                }
+                if (sg_rem > 24) {
+                    simdgroup_load(ma, &sA[sg_m + 24][kk], kStr);
+                    simdgroup_multiply_accumulate(a30, ma, mb0, a30); simdgroup_multiply_accumulate(a31, ma, mb1, a31);
+                    simdgroup_multiply_accumulate(a32, ma, mb2, a32); simdgroup_multiply_accumulate(a33, ma, mb3, a33);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sg_rem <= 0) return;
+    threadgroup float* myC0 = &sC[sg][0];
+    threadgroup float* myC1 = &sC[sg][64];
+    const bool fast_bf4 = (!args.out_f32) && ((args.N & 3) == 0) && (n0 + sg_n + 32 <= args.N);
+    const int r_loc4 = int(lane >> 2);
+    const int c4 = int(lane & 3u);
+    const int c_off4 = ((c4 >= 2) ? 64 : 0) + r_loc4 * 8 + ((c4 & 1) << 2);
+
+    #define STORE_Q8_PAIR(M0, M1, RM, RN) \
+        simdgroup_store(M0, myC0, 8); \
+        simdgroup_store(M1, myC1, 8); \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        if (fast_bf4) { \
+            const int r = m0 + sg_m + (RM) + r_loc4; \
+            if (r < args.M) { \
+                const int c = n0 + sg_n + (RN) + (c4 << 2); \
+                const float4 fv = float4(myC0[c_off4 + 0], myC0[c_off4 + 1], myC0[c_off4 + 2], myC0[c_off4 + 3]); \
+                *reinterpret_cast<device bfloat4*>(out_bf16 + size_t(r) * size_t(args.N) + size_t(c)) = bfloat4(fv); \
+            } \
+        } else { \
+            for (int p = 0; p < 4; ++p) { \
+                const int idx = int(lane) + p * 32; \
+                const int t_sub = idx >> 6; \
+                const int sub = idx & 63; \
+                const int r = m0 + sg_m + (RM) + (sub >> 3); \
+                const int c = n0 + sg_n + (RN) + (t_sub << 3) + (sub & 7); \
+                if (r < args.M && c < args.N) { \
+                    const float v = myC0[idx]; \
+                    if (args.out_f32) out_f32[size_t(r) * size_t(args.N) + size_t(c)] = v; \
+                    else out_bf16[size_t(r) * size_t(args.N) + size_t(c)] = bfloat(v); \
+                } \
+            } \
+        } \
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    STORE_Q8_PAIR(a00, a01, 0,  0); STORE_Q8_PAIR(a02, a03, 0,  16);
+    if (sg_rem > 8)  { STORE_Q8_PAIR(a10, a11, 8,  0); STORE_Q8_PAIR(a12, a13, 8,  16); }
+    if (sg_rem > 16) { STORE_Q8_PAIR(a20, a21, 16, 0); STORE_Q8_PAIR(a22, a23, 16, 16); }
+    if (sg_rem > 24) { STORE_Q8_PAIR(a30, a31, 24, 0); STORE_Q8_PAIR(a32, a33, 24, 16); }
+    #undef STORE_Q8_PAIR
+}
+
+// 8B. Prefill MoE Gate+Up MMA v2: tile_m=32, BN=64, BK=32 (14.5 KiB SRAM <= 16 KiB -> 2 TGs/core on M4 Pro!
+//     Same low SRAM + 8 N-tiles/expert as 32x64, plus vectorized bfloat4 fused SwiGLU epilogue!)
+// Grid: ((inter_size + 63) / 64, max_tiles, 1), TG: (128, 1, 1)
+kernel void qwen4_moe_grouped_gate_up_mma_32x64_v2_kernel(
+    device bfloat* inter_out [[buffer(0)]],
+    const device bfloat* x [[buffer(1)]],
+    const device int* sorted_pairs [[buffer(2)]],
+    const device int* tile_meta [[buffer(3)]],
+    const device int* tile_count [[buffer(4)]],
+    const device uint* gw_u32 [[buffer(5)]],
+    const device bfloat* g_sc [[buffer(6)]],
+    const device bfloat* g_bi [[buffer(7)]],
+    const device uint* uw_u32 [[buffer(8)]],
+    const device bfloat* u_sc [[buffer(9)]],
+    const device bfloat* u_bi [[buffer(10)]],
+    constant MoeGroupedArgs& args [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int tile_idx = int(tgid.y);
+    if (tile_idx >= tile_count[0]) return;
+    const int e = tile_meta[tile_idx * 3 + 0];
+    const int start_pos = tile_meta[tile_idx * 3 + 1];
+    const int cnt = tile_meta[tile_idx * 3 + 2];  // 1..32
+    const int n0 = int(tgid.x) * 64;
+    if (n0 >= args.N) return;
+
+    constexpr int kStr = 40;
+    threadgroup int sPairs[32];
+    threadgroup half sA[32][kStr];
+    threadgroup half sBg[64][kStr];
+    threadgroup half sBu[64][kStr];
+    threadgroup float sCg[4][64], sCu[4][64];
+    if (int(tid) < cnt) sPairs[tid] = sorted_pairs[start_pos + int(tid)];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int sg_n = int(sg) * 16;
+    simdgroup_float8x8 g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+    const int ar = int(tid >> 2);
+    const int ac = int(tid & 3u) * 8;
+    const bool valid_ar = (ar < cnt);
+    const device bfloat* a_row = valid_ar ? (x + size_t(sPairs[ar] / args.top_k) * size_t(K) + ac) : x;
+
+    const int bn = int(tid >> 1);
+    const int lk16 = int(tid & 1u) * 16;
+    const int gn = n0 + bn;
+    const bool valid_gn = (gn < args.N);
+    const size_t row_idx = size_t(e) * size_t(args.N) + size_t(valid_gn ? gn : 0);
+    const device uint2* gw2 = reinterpret_cast<const device uint2*>(gw_u32 + row_idx * size_t(args.packed_k_u32));
+    const device uint2* uw2 = reinterpret_cast<const device uint2*>(uw_u32 + row_idx * size_t(args.packed_k_u32));
+    const device bfloat* gs_row = g_sc + row_idx * size_t(args.groups_per_row);
+    const device bfloat* gb_row = g_bi + row_idx * size_t(args.groups_per_row);
+    const device bfloat* us_row = u_sc + row_idx * size_t(args.groups_per_row);
+    const device bfloat* ub_row = u_bi + row_idx * size_t(args.groups_per_row);
+    const bool has_m8  = (cnt > 8);
+    const bool has_m16 = (cnt > 16);
+    const bool has_m24 = (cnt > 24);
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        threadgroup half4* dstA = reinterpret_cast<threadgroup half4*>(&sA[ar][ac]);
+        if (valid_ar) {
+            const device bfloat4* srcA = reinterpret_cast<const device bfloat4*>(a_row + k0);
+            dstA[0] = half4(float4(srcA[0])); dstA[1] = half4(float4(srcA[1]));
+        } else { dstA[0] = half4(0.0h); dstA[1] = half4(0.0h); }
+
+        threadgroup half4* dstBg = reinterpret_cast<threadgroup half4*>(&sBg[bn][lk16]);
+        threadgroup half4* dstBu = reinterpret_cast<threadgroup half4*>(&sBu[bn][lk16]);
+        if (valid_gn) {
+            const int gk = k0 + lk16, gg = gk >> gs_shift;
+            const half gs = half(float(gs_row[gg])), gb = half(float(gb_row[gg]));
+            const half us = half(float(us_row[gg])), ub = half(float(ub_row[gg]));
+            const uint2 gw = gw2[gk >> 4];
+            const uint2 uw = uw2[gk >> 4];
+            dstBg[0] = fma(half4(half(gw.x & 15u), half((gw.x >> 4) & 15u), half((gw.x >> 8) & 15u), half((gw.x >> 12) & 15u)), gs, gb);
+            dstBg[1] = fma(half4(half((gw.x >> 16) & 15u), half((gw.x >> 20) & 15u), half((gw.x >> 24) & 15u), half((gw.x >> 28) & 15u)), gs, gb);
+            dstBg[2] = fma(half4(half(gw.y & 15u), half((gw.y >> 4) & 15u), half((gw.y >> 8) & 15u), half((gw.y >> 12) & 15u)), gs, gb);
+            dstBg[3] = fma(half4(half((gw.y >> 16) & 15u), half((gw.y >> 20) & 15u), half((gw.y >> 24) & 15u), half((gw.y >> 28) & 15u)), gs, gb);
+            dstBu[0] = fma(half4(half(uw.x & 15u), half((uw.x >> 4) & 15u), half((uw.x >> 8) & 15u), half((uw.x >> 12) & 15u)), us, ub);
+            dstBu[1] = fma(half4(half((uw.x >> 16) & 15u), half((uw.x >> 20) & 15u), half((uw.x >> 24) & 15u), half((uw.x >> 28) & 15u)), us, ub);
+            dstBu[2] = fma(half4(half(uw.y & 15u), half((uw.y >> 4) & 15u), half((uw.y >> 8) & 15u), half((uw.y >> 12) & 15u)), us, ub);
+            dstBu[3] = fma(half4(half((uw.y >> 16) & 15u), half((uw.y >> 20) & 15u), half((uw.y >> 24) & 15u), half((uw.y >> 28) & 15u)), us, ub);
+        } else {
+            dstBg[0] = half4(0.0h); dstBg[1] = half4(0.0h); dstBg[2] = half4(0.0h); dstBg[3] = half4(0.0h);
+            dstBu[0] = half4(0.0h); dstBu[1] = half4(0.0h); dstBu[2] = half4(0.0h); dstBu[3] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (has_m24) {
+            #pragma unroll
+            for (int kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 ma, bg0, bg1, bu0, bu1;
+                simdgroup_load(bg0, &sBg[sg_n + 0][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(bg1, &sBg[sg_n + 8][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(bu0, &sBu[sg_n + 0][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(bu1, &sBu[sg_n + 8][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(ma, &sA[0][kk], kStr);
+                simdgroup_multiply_accumulate(g00, ma, bg0, g00); simdgroup_multiply_accumulate(g01, ma, bg1, g01);
+                simdgroup_multiply_accumulate(u00, ma, bu0, u00); simdgroup_multiply_accumulate(u01, ma, bu1, u01);
+                simdgroup_load(ma, &sA[8][kk], kStr);
+                simdgroup_multiply_accumulate(g10, ma, bg0, g10); simdgroup_multiply_accumulate(g11, ma, bg1, g11);
+                simdgroup_multiply_accumulate(u10, ma, bu0, u10); simdgroup_multiply_accumulate(u11, ma, bu1, u11);
+                simdgroup_load(ma, &sA[16][kk], kStr);
+                simdgroup_multiply_accumulate(g20, ma, bg0, g20); simdgroup_multiply_accumulate(g21, ma, bg1, g21);
+                simdgroup_multiply_accumulate(u20, ma, bu0, u20); simdgroup_multiply_accumulate(u21, ma, bu1, u21);
+                simdgroup_load(ma, &sA[24][kk], kStr);
+                simdgroup_multiply_accumulate(g30, ma, bg0, g30); simdgroup_multiply_accumulate(g31, ma, bg1, g31);
+                simdgroup_multiply_accumulate(u30, ma, bu0, u30); simdgroup_multiply_accumulate(u31, ma, bu1, u31);
+            }
+        } else {
+            #pragma unroll
+            for (int kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 ma, bg0, bg1, bu0, bu1;
+                simdgroup_load(bg0, &sBg[sg_n + 0][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(bg1, &sBg[sg_n + 8][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(bu0, &sBu[sg_n + 0][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(bu1, &sBu[sg_n + 8][kk], kStr, ulong2(0, 0), true);
+                simdgroup_load(ma, &sA[0][kk], kStr);
+                simdgroup_multiply_accumulate(g00, ma, bg0, g00); simdgroup_multiply_accumulate(g01, ma, bg1, g01);
+                simdgroup_multiply_accumulate(u00, ma, bu0, u00); simdgroup_multiply_accumulate(u01, ma, bu1, u01);
+                if (has_m8) {
+                    simdgroup_load(ma, &sA[8][kk], kStr);
+                    simdgroup_multiply_accumulate(g10, ma, bg0, g10); simdgroup_multiply_accumulate(g11, ma, bg1, g11);
+                    simdgroup_multiply_accumulate(u10, ma, bu0, u10); simdgroup_multiply_accumulate(u11, ma, bu1, u11);
+                }
+                if (has_m16) {
+                    simdgroup_load(ma, &sA[16][kk], kStr);
+                    simdgroup_multiply_accumulate(g20, ma, bg0, g20); simdgroup_multiply_accumulate(g21, ma, bg1, g21);
+                    simdgroup_multiply_accumulate(u20, ma, bu0, u20); simdgroup_multiply_accumulate(u21, ma, bu1, u21);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* myG = &sCg[sg][0];
+    threadgroup float* myU = &sCu[sg][0];
+    const bool fast_bf4 = ((args.N & 3) == 0) && (n0 + sg_n + 16 <= args.N);
+    #define STGU32_V2(GM, UM, TI, TJ) \
+        simdgroup_store(GM, myG, 8); simdgroup_store(UM, myU, 8); \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        if (fast_bf4) { \
+            if (lane < 16u) { \
+                const int r = (TI) + int(lane >> 1); \
+                if (r < cnt) { \
+                    const int col = int(lane & 1u) << 2; \
+                    const int base = int(lane >> 1) * 8 + col; \
+                    float4 ov; \
+                    ov.x = fast_silu(float(bfloat(myG[base + 0]))) * float(bfloat(myU[base + 0])); \
+                    ov.y = fast_silu(float(bfloat(myG[base + 1]))) * float(bfloat(myU[base + 1])); \
+                    ov.z = fast_silu(float(bfloat(myG[base + 2]))) * float(bfloat(myU[base + 2])); \
+                    ov.w = fast_silu(float(bfloat(myG[base + 3]))) * float(bfloat(myU[base + 3])); \
+                    *reinterpret_cast<device bfloat4*>(inter_out + size_t(sPairs[r]) * size_t(args.N) + size_t(n0 + sg_n + (TJ) + col)) = bfloat4(ov); \
+                } \
+            } \
+        } else { \
+            for (int p = 0; p < 2; ++p) { \
+                const int idx = int(lane) + p * 32; \
+                const int r = (TI) + (idx >> 3), gn_o = n0 + sg_n + (TJ) + (idx & 7); \
+                if (r < cnt && gn_o < args.N) { \
+                    const float gv = float(bfloat(myG[idx])), uv = float(bfloat(myU[idx])); \
+                    inter_out[size_t(sPairs[r]) * size_t(args.N) + size_t(gn_o)] = bfloat(fast_silu(gv) * uv); \
+                } \
+            } \
+        } \
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    STGU32_V2(g00, u00, 0, 0); STGU32_V2(g01, u01, 0, 8);
+    if (has_m8)  { STGU32_V2(g10, u10, 8,  0); STGU32_V2(g11, u11, 8,  8); }
+    if (has_m16) { STGU32_V2(g20, u20, 16, 0); STGU32_V2(g21, u21, 16, 8); }
+    if (has_m24) { STGU32_V2(g30, u30, 24, 0); STGU32_V2(g31, u31, 24, 8); }
+    #undef STGU32_V2
+}
+
+// 8B2. Prefill MoE Down MMA v2: tile_m=32, BN=64, BK=64 + 2-tile bfloat4 epilogue (half epilogue barriers!)
+// Grid: ((hidden_size + 63) / 64, max_tiles, 1), TG: (128, 1, 1)
+kernel void qwen4_moe_grouped_down_mma_32x64_k64_v2_kernel(
+    device bfloat* down_out [[buffer(0)]],
+    const device bfloat* inter_in [[buffer(1)]],
+    const device int* sorted_pairs [[buffer(2)]],
+    const device int* tile_meta [[buffer(3)]],
+    const device int* tile_count [[buffer(4)]],
+    const device uint* dw_u32 [[buffer(5)]],
+    const device bfloat* d_sc [[buffer(6)]],
+    const device bfloat* d_bi [[buffer(7)]],
+    constant MoeGroupedArgs& args [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int tile_idx = int(tgid.y);
+    if (tile_idx >= tile_count[0]) return;
+    const int e = tile_meta[tile_idx * 3 + 0];
+    const int start_pos = tile_meta[tile_idx * 3 + 1];
+    const int cnt = tile_meta[tile_idx * 3 + 2];  // 1..32
+    const int n0 = int(tgid.x) * 64;
+    if (n0 >= args.N) return;
+
+    constexpr int kStr = 72;
+    threadgroup int sPairs[32];
+    threadgroup half sA[32][kStr];
+    threadgroup half sB[64][kStr];
+    threadgroup float sC[4][128];
+    if (int(tid) < cnt) sPairs[tid] = sorted_pairs[start_pos + int(tid)];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int sg_n = int(sg) * 16;
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+    const int ar = int(tid >> 2), ac0 = int(tid & 3u) * 16;
+    const bool valid_ar = (ar < cnt);
+    const device bfloat* a_row = valid_ar ? (inter_in + size_t(sPairs[ar]) * size_t(K) + ac0) : inter_in;
+
+    const int bn = int(tid >> 1), lk32 = int(tid & 1u) * 32, gn = n0 + bn;
+    const bool valid_gn = (gn < args.N);
+    const size_t row_idx = size_t(e) * size_t(args.N) + size_t(valid_gn ? gn : 0);
+    const device uint4* dw4 = reinterpret_cast<const device uint4*>(dw_u32 + row_idx * size_t(args.packed_k_u32));
+    const device bfloat* ds_row = d_sc + row_idx * size_t(args.groups_per_row);
+    const device bfloat* db_row = d_bi + row_idx * size_t(args.groups_per_row);
+    const bool has_m8  = (cnt > 8);
+    const bool has_m16 = (cnt > 16);
+    const bool has_m24 = (cnt > 24);
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        threadgroup half4* dstA = reinterpret_cast<threadgroup half4*>(&sA[ar][ac0]);
+        if (valid_ar) {
+            const device bfloat4* srcA = reinterpret_cast<const device bfloat4*>(a_row + k0);
+            dstA[0] = half4(float4(srcA[0])); dstA[1] = half4(float4(srcA[1]));
+            dstA[2] = half4(float4(srcA[2])); dstA[3] = half4(float4(srcA[3]));
+        } else {
+            dstA[0] = half4(0.0h); dstA[1] = half4(0.0h);
+            dstA[2] = half4(0.0h); dstA[3] = half4(0.0h);
+        }
+
+        threadgroup half4* dstB = reinterpret_cast<threadgroup half4*>(&sB[bn][lk32]);
+        if (valid_gn) {
+            const int gk = k0 + lk32, g = gk >> gs_shift;
+            const half sc = half(float(ds_row[g])), bi = half(float(db_row[g]));
+            const uint4 w4 = dw4[gk >> 5];
+            dstB[0] = fma(half4(half(w4.x & 15u), half((w4.x >> 4) & 15u), half((w4.x >> 8) & 15u), half((w4.x >> 12) & 15u)), sc, bi);
+            dstB[1] = fma(half4(half((w4.x >> 16) & 15u), half((w4.x >> 20) & 15u), half((w4.x >> 24) & 15u), half((w4.x >> 28) & 15u)), sc, bi);
+            dstB[2] = fma(half4(half(w4.y & 15u), half((w4.y >> 4) & 15u), half((w4.y >> 8) & 15u), half((w4.y >> 12) & 15u)), sc, bi);
+            dstB[3] = fma(half4(half((w4.y >> 16) & 15u), half((w4.y >> 20) & 15u), half((w4.y >> 24) & 15u), half((w4.y >> 28) & 15u)), sc, bi);
+            dstB[4] = fma(half4(half(w4.z & 15u), half((w4.z >> 4) & 15u), half((w4.z >> 8) & 15u), half((w4.z >> 12) & 15u)), sc, bi);
+            dstB[5] = fma(half4(half((w4.z >> 16) & 15u), half((w4.z >> 20) & 15u), half((w4.z >> 24) & 15u), half((w4.z >> 28) & 15u)), sc, bi);
+            dstB[6] = fma(half4(half(w4.w & 15u), half((w4.w >> 4) & 15u), half((w4.w >> 8) & 15u), half((w4.w >> 12) & 15u)), sc, bi);
+            dstB[7] = fma(half4(half((w4.w >> 16) & 15u), half((w4.w >> 20) & 15u), half((w4.w >> 24) & 15u), half((w4.w >> 28) & 15u)), sc, bi);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dstB[i] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 8) {
+            simdgroup_half8x8 mb0, mb1, ma;
+            simdgroup_load(mb0, &sB[sg_n + 0][kk], kStr, ulong2(0, 0), true);
+            simdgroup_load(mb1, &sB[sg_n + 8][kk], kStr, ulong2(0, 0), true);
+            simdgroup_load(ma, &sA[0][kk], kStr);
+            simdgroup_multiply_accumulate(a00, ma, mb0, a00); simdgroup_multiply_accumulate(a01, ma, mb1, a01);
+            if (has_m8) {
+                simdgroup_load(ma, &sA[8][kk], kStr);
+                simdgroup_multiply_accumulate(a10, ma, mb0, a10); simdgroup_multiply_accumulate(a11, ma, mb1, a11);
+            }
+            if (has_m16) {
+                simdgroup_load(ma, &sA[16][kk], kStr);
+                simdgroup_multiply_accumulate(a20, ma, mb0, a20); simdgroup_multiply_accumulate(a21, ma, mb1, a21);
+            }
+            if (has_m24) {
+                simdgroup_load(ma, &sA[24][kk], kStr);
+                simdgroup_multiply_accumulate(a30, ma, mb0, a30); simdgroup_multiply_accumulate(a31, ma, mb1, a31);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* myC0 = &sC[sg][0];
+    threadgroup float* myC1 = &sC[sg][64];
+    const bool fast_bf4 = ((args.N & 3) == 0) && (n0 + sg_n + 16 <= args.N);
+    #define STDN64_PAIR(M0, M1, TI) \
+        simdgroup_store(M0, myC0, 8); simdgroup_store(M1, myC1, 8); \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        if (fast_bf4) { \
+            const int r = (TI) + int(lane >> 2); \
+            if (r < cnt) { \
+                const int c4 = int(lane & 3u); \
+                const int off = ((c4 >= 2) ? 64 : 0) + int(lane >> 2) * 8 + ((c4 & 1) << 2); \
+                const float4 fv = float4(myC0[off + 0], myC0[off + 1], myC0[off + 2], myC0[off + 3]); \
+                *reinterpret_cast<device bfloat4*>(down_out + size_t(sPairs[r]) * size_t(args.N) + size_t(n0 + sg_n + (c4 << 2))) = bfloat4(fv); \
+            } \
+        } else { \
+            for (int p = 0; p < 4; ++p) { \
+                const int idx = int(lane) + p * 32; \
+                const int t_sub = idx >> 6, sub = idx & 63; \
+                const int r = (TI) + (sub >> 3), gn_o = n0 + sg_n + (t_sub << 3) + (sub & 7); \
+                if (r < cnt && gn_o < args.N) down_out[size_t(sPairs[r]) * size_t(args.N) + size_t(gn_o)] = bfloat(myC0[idx]); \
+            } \
+        } \
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    STDN64_PAIR(a00, a01, 0);
+    if (has_m8)  { STDN64_PAIR(a10, a11, 8); }
+    if (has_m16) { STDN64_PAIR(a20, a21, 16); }
+    if (has_m24) { STDN64_PAIR(a30, a31, 24); }
+    #undef STDN64_PAIR
+}
+
+// 8F. Narrow-N BF16 Prefill MMA: BM=32 x BN=32 x BK=64 (specialized for moe_gate N=256 K=2048 BF16 -> 4x faster!)
+// Grid: ((N + 31) / 32, (M + 31) / 32, 1), TG: (128, 1, 1)
+kernel void qwen4_gemm_mma_bf16_32x32_k64_kernel(
+    device bfloat* out_bf16 [[buffer(0)]],
+    device float* out_f32 [[buffer(1)]],
+    const device bfloat* x [[buffer(2)]],
+    const device bfloat* w_bf16 [[buffer(3)]],
+    constant LinearArgs& args [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int n0 = int(tgid.x) * 32;
+    const int m0 = int(tgid.y) * 32;
+    if (n0 >= args.N || m0 >= args.M) return;
+
+    constexpr int kStr = 72;
+    threadgroup bfloat sA[32][kStr];
+    threadgroup bfloat sB[32][kStr];
+    threadgroup float sC[4][128];
+
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const int sg_m = int(sg >> 1) * 16;
+    const int sg_n = int(sg & 1u) * 16;
+    const int row_loc = int(tid >> 2);
+    const int ck16 = int(tid & 3u) * 16;
+    const int gm = m0 + row_loc;
+    const int gn = n0 + row_loc;
+    const bool valid_gm = (gm < args.M);
+    const bool valid_gn = (gn < args.N);
+    const int K = args.K;
+
+    const device bfloat* x_row = valid_gm ? (x + size_t(gm) * size_t(K) + ck16) : x;
+    const device bfloat* w_row = valid_gn ? (w_bf16 + size_t(gn) * size_t(K) + ck16) : w_bf16;
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        threadgroup bfloat4* dstA = reinterpret_cast<threadgroup bfloat4*>(&sA[row_loc][ck16]);
+        if (valid_gm) {
+            const device bfloat4* srcA = reinterpret_cast<const device bfloat4*>(x_row + k0);
+            dstA[0] = srcA[0]; dstA[1] = srcA[1]; dstA[2] = srcA[2]; dstA[3] = srcA[3];
+        } else {
+            dstA[0] = bfloat4(0.0bf); dstA[1] = bfloat4(0.0bf); dstA[2] = bfloat4(0.0bf); dstA[3] = bfloat4(0.0bf);
+        }
+        threadgroup bfloat4* dstB = reinterpret_cast<threadgroup bfloat4*>(&sB[row_loc][ck16]);
+        if (valid_gn) {
+            const device bfloat4* srcB = reinterpret_cast<const device bfloat4*>(w_row + k0);
+            dstB[0] = srcB[0]; dstB[1] = srcB[1]; dstB[2] = srcB[2]; dstB[3] = srcB[3];
+        } else {
+            dstB[0] = bfloat4(0.0bf); dstB[1] = bfloat4(0.0bf); dstB[2] = bfloat4(0.0bf); dstB[3] = bfloat4(0.0bf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 8) {
+            simdgroup_bfloat8x8 ma0, ma1, mb0, mb1;
+            simdgroup_load(ma0, &sA[sg_m + 0][kk], kStr);
+            simdgroup_load(ma1, &sA[sg_m + 8][kk], kStr);
+            simdgroup_load(mb0, &sB[sg_n + 0][kk], kStr, ulong2(0, 0), true);
+            simdgroup_load(mb1, &sB[sg_n + 8][kk], kStr, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(a00, ma0, mb0, a00);
+            simdgroup_multiply_accumulate(a01, ma0, mb1, a01);
+            simdgroup_multiply_accumulate(a10, ma1, mb0, a10);
+            simdgroup_multiply_accumulate(a11, ma1, mb1, a11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* myC0 = &sC[sg][0];
+    threadgroup float* myC1 = &sC[sg][64];
+    const bool fast_f4 = (args.out_f32 != 0) && ((args.N & 3) == 0) && (n0 + sg_n + 16 <= args.N);
+    const bool fast_bf4 = (!args.out_f32) && ((args.N & 3) == 0) && (n0 + sg_n + 16 <= args.N);
+    #define STBF32_PAIR(M0, M1, RM) \
+        simdgroup_store(M0, myC0, 8); simdgroup_store(M1, myC1, 8); \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        if (fast_f4 || fast_bf4) { \
+            const int r = m0 + sg_m + (RM) + int(lane >> 2); \
+            if (r < args.M) { \
+                const int c4 = int(lane & 3u); \
+                const int off = ((c4 >= 2) ? 64 : 0) + int(lane >> 2) * 8 + ((c4 & 1) << 2); \
+                const float4 fv = float4(myC0[off + 0], myC0[off + 1], myC0[off + 2], myC0[off + 3]); \
+                const size_t ooff = size_t(r) * size_t(args.N) + size_t(n0 + sg_n + (c4 << 2)); \
+                if (fast_f4) *reinterpret_cast<device float4*>(out_f32 + ooff) = fv; \
+                else *reinterpret_cast<device bfloat4*>(out_bf16 + ooff) = bfloat4(fv); \
+            } \
+        } else { \
+            for (int p = 0; p < 4; ++p) { \
+                const int idx = int(lane) + p * 32; \
+                const int t_sub = idx >> 6, sub = idx & 63; \
+                const int r = m0 + sg_m + (RM) + (sub >> 3), c = n0 + sg_n + (t_sub << 3) + (sub & 7); \
+                if (r < args.M && c < args.N) { \
+                    const float v = myC0[idx]; \
+                    if (args.out_f32) out_f32[size_t(r) * size_t(args.N) + size_t(c)] = v; \
+                    else out_bf16[size_t(r) * size_t(args.N) + size_t(c)] = bfloat(v); \
+                } \
+            } \
+        } \
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    STBF32_PAIR(a00, a01, 0);
+    STBF32_PAIR(a10, a11, 8);
+    #undef STBF32_PAIR
+}

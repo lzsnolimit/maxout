@@ -300,9 +300,31 @@ void op_linear(bf16_t* out_bf16, float* out_f32, const bf16_t* x, const QuantLin
             return;
         }
     }
+    // HLO Pass 3F: Narrow-N BF16 Prefill MMA (BM=32 x BN=32 x BK=64) for moe_gate (N=256 K=2048 BF16)
+    if (!use_gemv && w.bits == 0 && hlo.use_p3_bf16_32x32 && w.N <= 1024 && (w.K % 64 == 0)) {
+        id<MTLComputePipelineState> pso = c->pipeline("qwen4_gemm_mma_bf16_32x32_k64_kernel");
+        if (pso) {
+            auto se = c->acquire_encoder_concurrent(r, 1, wr, 1);
+            if (!se) return;
+            [se.enc setComputePipelineState:pso];
+            set_buf(se.enc, out_bf16, 0);
+            set_buf(se.enc, out_f32, 1);
+            set_buf(se.enc, x, 2);
+            set_buf(se.enc, w.bf16_weight, 3);
+            [se.enc setBytes:&args length:sizeof(args) atIndex:4];
+            const NSUInteger gx = static_cast<NSUInteger>((w.N + 31) / 32);
+            const NSUInteger gy = static_cast<NSUInteger>((M + 31) / 32);
+            [se.enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            HloCounters::get().p3_bf16_32x32_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     if (!use_gemv && w.bits == 8) {
-        id<MTLComputePipelineState> pso = c->pipeline("qwen4_gemm_mma_q8_kernel");
+        const bool use_q8_v2 = hlo.use_p3_gemm_q8_v2 && (w.K % 32 == 0) && (w.group_size >= 32);
+        id<MTLComputePipelineState> pso = c->pipeline(
+            use_q8_v2 ? "qwen4_gemm_mma_q8_v2_kernel" : "qwen4_gemm_mma_q8_kernel");
         if (!pso) return;
+        if (use_q8_v2) HloCounters::get().p3_gemm_q8_v2_hits.fetch_add(1, std::memory_order_relaxed);
         auto se = c->acquire_encoder_concurrent(r, 1, wr, 1);
         if (!se) return;
         [se.enc setComputePipelineState:pso];
@@ -1206,14 +1228,18 @@ void op_moe_prefill_grouped(bf16_t* out,
         [se.enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // 2. Grouped Gate+Up+SwiGLU (MMA for M>=9, expert-coalesced GEMV for M=2..8)
+    // 2. Grouped Gate+Up+SwiGLU (MMA for M>=13, expert-coalesced GEMV for M=2..12)
     {
+        const bool use_gu_v2 = use_pf32 && hlo.use_p3_moe_pf_v2;
         id<MTLComputePipelineState> pso_gu = c->pipeline(
             use_mma
-                ? (use_pf32 ? "qwen4_moe_grouped_gate_up_mma_32x64_kernel" : "qwen4_moe_grouped_gate_up_mma_kernel")
+                ? (use_gu_v2 ? "qwen4_moe_grouped_gate_up_mma_32x64_v2_kernel"
+                             : (use_pf32 ? "qwen4_moe_grouped_gate_up_mma_32x64_kernel"
+                                         : "qwen4_moe_grouped_gate_up_mma_kernel"))
                 : "qwen4_moe_grouped_decode_gate_up_kernel");
         if (!pso_gu) return;
-        if (use_pf32) HloCounters::get().moe_pf_16x64_hits.fetch_add(1, std::memory_order_relaxed);
+        if (use_gu_v2) HloCounters::get().p3_moe_pf_v2_hits.fetch_add(1, std::memory_order_relaxed);
+        else if (use_pf32) HloCounters::get().moe_pf_16x64_hits.fetch_add(1, std::memory_order_relaxed);
         MetalMemRange r[4] = {
             MetalMemRange::make(x, static_cast<size_t>(M) * switch_gate.K * sizeof(bf16_t)),
             MetalMemRange::make(sorted_pairs, sp_bytes),
@@ -1240,7 +1266,8 @@ void op_moe_prefill_grouped(bf16_t* out,
         set_buf(se.enc, switch_up.biases, 10);
         [se.enc setBytes:&gargs length:sizeof(gargs) atIndex:11];
         const NSUInteger gx = use_mma
-            ? static_cast<NSUInteger>(use_pf32 ? ((switch_gate.N + 63) / 64) : ((switch_gate.N + 31) / 32))
+            ? static_cast<NSUInteger>(use_pf32 ? ((switch_gate.N + 63) / 64)
+                                               : ((switch_gate.N + 31) / 32))
             : static_cast<NSUInteger>((switch_gate.N + 3) / 4);
         [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(max_tiles), 1)
                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1248,9 +1275,12 @@ void op_moe_prefill_grouped(bf16_t* out,
 
     // 3. Grouped Down (MMA for M>=9, peak-BW 16-lane uint4 GEMV for M=2..8 K=512 Q4)
     {
+        const bool use_dn_v2 = use_pf32 && hlo.use_p3_moe_pf_v2;
         id<MTLComputePipelineState> pso_dn = c->pipeline(
             use_mma
-                ? (use_pf32 ? "qwen4_moe_grouped_down_mma_32x64_k64_kernel" : "qwen4_moe_grouped_down_mma_kernel")
+                ? (use_dn_v2 ? "qwen4_moe_grouped_down_mma_32x64_k64_v2_kernel"
+                             : (use_pf32 ? "qwen4_moe_grouped_down_mma_32x64_k64_kernel"
+                                         : "qwen4_moe_grouped_down_mma_kernel"))
                 : (use_dec_dn_fast ? "qwen4_moe_grouped_decode_down_q4_k512_kernel" : "qwen4_moe_grouped_decode_down_kernel"));
         if (!pso_dn) return;
         if (use_dec_dn_fast) HloCounters::get().moe_dec_down_fast_hits.fetch_add(1, std::memory_order_relaxed);

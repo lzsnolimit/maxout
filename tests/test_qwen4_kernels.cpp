@@ -119,7 +119,7 @@ void test_affine_linear(int bits, int group_size, int M, int N, int K) {
     std::vector<float> got(y_f32, y_f32 + static_cast<size_t>(M) * N);
     char label[128];
     std::snprintf(label, sizeof(label), "affine_linear_q%d_g%d_M%d_N%d_K%d", bits, group_size, M, N, K);
-    // MMA uses fp16 dequant tile so tol is ~0.05; GEMV accumulates in fp32 so tol is ~1e-3.
+    // MMA uses fp16 dequant tile so tol is ~0.08; GEMV accumulates in fp32 so tol is ~2e-3.
     check_close(label, got, ref, (M >= 9) ? 0.08f : 2e-3f);
 
     metal_free_shared(x_dev);
@@ -373,27 +373,28 @@ void test_moe_router_and_grouped() {
     }
     check_close("moe_prefill_grouped_vs_decode", got_v, ref_v, 0.08f);
 
-    // Also verify M=4 expert-coalesced grouped decode path against ungrouped decode!
-    {
-        const int M4 = 4;
+    // Also verify M=4 and M=6 expert-coalesced grouped decode paths against ungrouped decode!
+    for (int Md : {4, 6}) {
         metal_begin_step_batch();
-        op_moe_gate_up_swiglu(inter_sc, x, topk_ids, ql_g, ql_u, M4, top_k);
-        op_moe_down_combine(out_ref, inter_sc, topk_ids, topk_w, ql_d, sh_out, sh_gate, M4, top_k);
+        op_moe_gate_up_swiglu(inter_sc, x, topk_ids, ql_g, ql_u, Md, top_k);
+        op_moe_down_combine(out_ref, inter_sc, topk_ids, topk_w, ql_d, sh_out, sh_gate, Md, top_k);
         metal_end_step_batch();
         (void)metal_sync(nullptr);
 
         metal_begin_step_batch();
         op_moe_prefill_grouped(out_grp, inter_sc, down_sc, sp, eo, tm, tc,
-                               x, topk_ids, topk_w, ql_g, ql_u, ql_d, sh_out, sh_gate, M4, E_test, top_k);
+                               x, topk_ids, topk_w, ql_g, ql_u, ql_d, sh_out, sh_gate, Md, E_test, top_k);
         metal_end_step_batch();
         (void)metal_sync(nullptr);
 
-        std::vector<float> g4(M4 * hidden), r4(M4 * hidden);
-        for (int i = 0; i < M4 * hidden; ++i) {
-            g4[i] = bf16_to_f32(out_grp[i]);
-            r4[i] = bf16_to_f32(out_ref[i]);
+        std::vector<float> gd(Md * hidden), rd(Md * hidden);
+        for (int i = 0; i < Md * hidden; ++i) {
+            gd[i] = bf16_to_f32(out_grp[i]);
+            rd[i] = bf16_to_f32(out_ref[i]);
         }
-        check_close("moe_grouped_decode_M4_vs_ref", g4, r4, 0.002f);
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "moe_grouped_decode_M%d_vs_ref", Md);
+        check_close(lbl, gd, rd, 0.002f);
     }
 
     metal_free_shared(logits); metal_free_shared(topk_ids); metal_free_shared(topk_w);
@@ -1814,6 +1815,45 @@ void test_qsa_indexer_300k_streaming_topk() {
     metal_free_shared(sel);
 }
 
+void test_pass3_hlo_kernels() {
+    // 1. Dense Q8 Prefill v2 (qwen4_gemm_mma_q8_v2_kernel): M=64, N=2048, K=2048 (full_sg_m + fast_bf4!)
+    test_affine_linear(8, 64, 64, 2048, 2048);
+    // 2. Narrow-N Q8 Prefill MMA (M=64, N=260, K=2048)
+    test_affine_linear(8, 64, 64, 260, 2048);
+    // 3. Narrow-N BF16 Prefill MMA (qwen4_gemm_mma_bf16_32x32_k64_kernel): moe_gate shape M=64, N=256, K=2048 (out_f32=true)
+    {
+        const int M = 64, N = 256, K = 2048;
+        std::mt19937 rng(991);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        auto* x_dev = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * K * sizeof(bf16_t)));
+        auto* w_dev = static_cast<bf16_t*>(metal_alloc_shared(size_t(N) * K * sizeof(bf16_t)));
+        auto* y_f32 = static_cast<float*>(metal_alloc_shared(size_t(M) * N * sizeof(float)));
+        std::vector<float> x_ref(size_t(M) * K), w_ref(size_t(N) * K);
+        for (size_t i = 0; i < x_ref.size(); ++i) { x_dev[i] = f32_to_bf16(dist(rng)); x_ref[i] = bf16_to_f32(x_dev[i]); }
+        for (size_t i = 0; i < w_ref.size(); ++i) { w_dev[i] = f32_to_bf16(dist(rng)); w_ref[i] = bf16_to_f32(w_dev[i]); }
+        QuantLinear ql{};
+        ql.bf16_weight = w_dev;
+        ql.E = 1; ql.N = N; ql.K = K; ql.bits = 0; ql.group_size = 0;
+        metal_begin_step_batch();
+        op_linear(nullptr, y_f32, x_dev, ql, M, true);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+        std::vector<float> ref(size_t(M) * N, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) acc += double(x_ref[size_t(m) * K + k]) * double(w_ref[size_t(n) * K + k]);
+                ref[size_t(m) * N + n] = float(acc);
+            }
+        }
+        std::vector<float> got(y_f32, y_f32 + size_t(M) * N);
+        check_close("p3_bf16_32x32_k64_M64_N256_K2048", got, ref, 2e-2f);
+        metal_free_shared(x_dev);
+        metal_free_shared(w_dev);
+        metal_free_shared(y_f32);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1853,6 +1893,7 @@ int main(int argc, char** argv) {
     test_paged_qsa_q8_vs_bf16();
     test_multi_mtp_verify2_exact();
     test_qsa_indexer_300k_streaming_topk();
+    test_pass3_hlo_kernels();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d test(s)\n", g_failures);
