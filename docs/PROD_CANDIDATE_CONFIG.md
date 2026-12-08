@@ -173,6 +173,26 @@ long72 gate limits of commit `fe713ae` (decode `92 tok/s`, round `107 ms`).
 
 See `docs/PERF_SWITCHES.md` for all switches and counters.
 
+## Byte budget of the decode CUDA graphs (second batch of 2026-12-08)
+
+Start command: the production command with one more line, `set INK4060_GRAPH_CACHE_MIB=120`. The lookup drafts and
+the deeper speculation of the same code are not set (see `docs/PERF_SWITCHES.md` for their A/B).
+
+- What it does: all decode CUDA graphs (fused rounds and single-stream steps, verify and draft) share 120 MiB (16
+  graphs); the graph that was used least recently is released when a new shape is captured. The budget is not taken
+  out of the KV pool, so the pool does not change.
+- Why: without the budget each new shape of a round keeps its graph, outside the reserve of the pool. In the
+  measured sequences the lowest physical free VRAM was `105 .. 183 MiB` and the dedicated memory of the process went
+  above its budget (`15,588 .. 15,652` against `15,341 MiB`). With the budget: `405 .. 427 MiB` free and at most
+  `15,366 MiB` dedicated in 31 minutes of recorded coding-agent sessions (408 requests, 0 failed).
+- Output: the tokens do not change. Fixed schedule (CLI, full model): `4 x 72K` code and `4 x 20K` far copy give the
+  same tokens and the same lengths as production. HTTP: cold `4 x 72K` twice, all 8 texts equal; 3 single sessions
+  (30 requests), all texts equal.
+- Speed: cold `4 x 72K` `156.3` and `152.2 tok/s` on both sides (round `67.5` and `67.9..68.1 ms`); single sessions
+  inside 0.6 % in wall time. Cost: a shape that left the budget is captured again (about 4 ms each; `0.2 %` of the
+  time of a session with subagents).
+- Back: remove the line and restart the server.
+
 ## Drafter KV window 16384 (batch of 2026-12-08)
 
 Start command of the batch of 2026-12-08: the production command with `--dspark-kv-window 16384` (was `8192`). No other

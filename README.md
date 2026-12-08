@@ -235,6 +235,17 @@ Measured with exe B and the window 8192 (one pair each, output identical to A in
   `rr_reason_blocks` 0 on both sides. The physical free VRAM goes down with each new CUDA graph on both sides
   (A: `439.9` -> `141.8 MiB` with 56 graphs after 12 rounds; B: `429.9` -> `121.7 MiB` with 65 graphs after 12 rounds,
   no change in 3 more rounds). This graph memory is outside the reserve of the pool; a limit by bytes is planned.
+- **Second batch of 2026-12-08: byte budget of the decode CUDA graphs.** The start command has
+  `INK4060_GRAPH_CACHE_MIB=120`: the lowest physical free VRAM in recorded coding-agent sessions goes from
+  `105..183 MiB` to `405..427 MiB`; tokens and speed do not change (`docs/PROD_CANDIDATE_CONFIG.md`).
+- **Measured in the second batch, off by default:** prompt-lookup drafts (`INK4060_SPEC_LOOKUP=1`) with the bounded
+  depth rule (`INK4060_SPEC_DEPTH=7`): `+13 .. +71 %` decode for 4 streams that print long parts of the prompt again;
+  no change for new code, for 1 stream and for recorded coding-agent sessions (lookup drafts gave about 1 % of their
+  output tokens). Not in the start command.
+- **Where the time of a coding-agent session goes** (production, recorded session with subagents, 67 requests,
+  350 s): decode about 72 % of the wall time (42 % of it in single-stream steps, 50 % in rounds of 2 and 3
+  streams, 7 % in rounds of 4), prefill 15 %, the rest is tool time of the client. The performance gate has this
+  session as scenario `pisub` (`scripts/perf_gate.py`).
 - **Not in this batch (measured, off by default):** `INK4060_SPEC_DEPTH=7` over HTTP at `4 x 72K`: decode
   `147.8` -> `139.4 tok/s` and physical free VRAM down to `61.8 MiB` (many graph shapes); see `docs/PERF_SWITCHES.md`.
 
