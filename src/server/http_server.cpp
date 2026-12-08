@@ -2042,6 +2042,9 @@ void ContinuousScheduler::worker_loop() {
         it_t0 = now_t0;
 
         try_admit(active, paused);
+        // Admission time of this iteration ends here: the pump call below has its own timer (host.pump_ms). With the
+        // pump inside this interval, admit_ms_sum of a cold 4 x 72K group read 268 ms in place of about 3 ms.
+        const double admit_only_ms = ms_since(now_t0);
         pump_cache_writes(pump_limited());
 
         // GPU clock warm-up: model work of this iteration starts now (the warm-up launches nothing more), or the
@@ -2113,7 +2116,7 @@ void ContinuousScheduler::worker_loop() {
         it_prefilling = 0;
         for (const auto& j : active) it_prefilling += is_prefilling(*j) ? 1 : 0;
         have_prev = !active.empty();
-        it_admit_ms = ms_since(now_t0);
+        it_admit_ms = admit_only_ms;
 
         const size_t res_slots = std::max<size_t>(1, pool_.stats().max_local_slots);
         // When a fused round ran, the round-robin pass below only serves the jobs that were not in it
