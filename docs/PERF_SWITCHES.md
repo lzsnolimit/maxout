@@ -214,7 +214,20 @@ process and each launch that the mask gave to the n-tile kernel raises `attn_tc_
 gate fails when `ink4060_attn_tc_ntile_fallback_launches_total` is not 0. In situ (4 x 72K, 32-row rounds):
 global attention 18.1 -> 12.8 ms for each round; no effect on rounds of 4 rows for each stream.
 
-## Deeper speculation in fused rounds (`INK4060_SPEC_DEPTH`, off in the code, `7` in the production start command)
+## Deeper speculation in fused rounds (`INK4060_SPEC_DEPTH`, off in the code, not in the production start command)
+
+**Do not set `INK4060_SPEC_DEPTH` above 3 on the server at this time.** HTTP A/B of 2026-12-08 (test port, production
+flags, cache on, loopback client, cold `4 x 72K` code prompts, 1024 new tokens for each stream, 3 runs for each side with
+the same prompts; A = depth 3, B = depth 7 with the row allocator): decode, sum of all streams, client:
+`150.2..154.4 tok/s` -> `138.9..139.8 tok/s` (loss); fused-4 round `67.1..67.4 ms` -> `72.6..80.4 ms`; tokens for each
+fused round `10.75` -> `10.96`; drafted tokens `+9 %`, accepted drafts `+3 %`. Two causes were seen. (1) Each new
+combination of row counts is a new CUDA graph: 105 graph captures in 3 runs against 24, about 5.3 MiB of VRAM for each
+graph outside the reserve of the pool; the lowest physical free VRAM sample was `61.8 MiB` (depth 3: `409.9 MiB`).
+(2) With the draft acceptance of these prompts (about 0.6 for each drafted token) the deep rounds cost more time than
+their tokens give. The CLI gain of the switch (fixed schedule, text with a higher acceptance) did not show over HTTP.
+The first 1,000 or more tokens of each stream were the same with depth 3 and depth 7 (CLI); over HTTP the text of a
+stream can differ after the first stream ends, because the row counts of the later rounds differ.
+
 
 | Switch (default) | Effect |
 |---|---|
