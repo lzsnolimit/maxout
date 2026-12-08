@@ -425,6 +425,26 @@ constexpr int kAttnTcMaxRows = 8;    // above kAttnTcTileRows: the kernel with t
 void set_attn_tc_decode_override(int mode);
 int attn_tc_decode_mode();
 uint64_t attn_tc_decode_launches();
+// n-tile kernel of the tensor-core path: the same output bits with fewer HMMA (attn_k3v3_global_verify_tcn_kernel).
+// INK4060_ATTN_TC_NTILE=<mask>: bit 0 = launches of 6..8 rows, bit 1 = launches of 1..2 rows and the decode step,
+// bit 2 = launches of 3..5 rows; 0 = the row-tile kernels for all row counts. It has an effect only when the
+// tensor-core path is on. set_attn_tc_ntile_override: negative = environment, else the mask.
+// attn_tc_ntile_launches() counts its launches (they are counted in attn_tc_decode_launches() too).
+// The bit equality rests on a device property (an mma result does not depend on the operand that holds each
+// factor). Before its first launch of a selection the n-tile kernel is checked against the row-tile kernel on fixed
+// inputs; on a difference the row-tile kernels stay in use and attn_tc_ntile_selfcheck_fallbacks() counts the
+// launches that the mask gave to the n-tile kernel. set_attn_tc_ntile_selfcheck_override(0) acts as a failed check
+// (tests); a negative value gives the real result. attn_tc_ntile_selfcheck_ms(): wall time of the last check.
+constexpr int kAttnTcNtileDefault = 0;   // off: the integration decides the default (measured best value: 3)
+void set_attn_tc_ntile_override(int mask);
+int attn_tc_ntile_mask();
+uint64_t attn_tc_ntile_launches();
+uint64_t attn_tc_ntile_selfcheck_fallbacks();
+void set_attn_tc_ntile_selfcheck_override(int v);
+float attn_tc_ntile_selfcheck_ms();
+// The self-check of a selection (1, 3, 5, 7) now, not cached (a call at model load; tests). perturb = true gives
+// different inputs to the two kernels: the result must be false.
+bool attn_tc_ntile_selfcheck_probe(int selection, bool perturb = false);
 struct AttnTcVerifyStream {
     const __nv_bfloat16* q_raw;       // [rows, heads * 128]
     const __nv_bfloat16* rel_tab;     // [rows, heads, rel_extent] or nullptr
