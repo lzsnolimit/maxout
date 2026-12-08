@@ -515,9 +515,47 @@ struct Q6LinearDesc {
 };
 constexpr int kQ6GroupMax = 6;
 // Runs up to kQ6GroupMax Q6 linears with the same rows and K in one launch, bit-identical to separate
-// launch_gemm_q6_g32_prefill calls. Returns false (nothing launched) unless rows is 9..16, K > 0, K % 256 == 0, every
-// N <= 16384 and every weight pointer is 16 B aligned; the caller then launches them one by one.
+// launch_gemm_q6_g32_prefill calls. Returns false (nothing launched) unless rows is 9..16 (1..16 with the row-class
+// switch below), K > 0, K % 256 == 0, every N <= 16384 and every weight pointer is 16 B aligned; the caller then
+// launches them one by one.
 bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream);
+
+// Row-class switch (perf/node-rowclass). Off by default, because it changes output bits of decode launches with
+// 1..15 rows. INK4060_ROWCLASS16=1 (value exactly 1) selects it at start; INK4060_REFERENCE_KERNELS=1 forces it off.
+// It applies to decode launches only (decode step, verify blocks, fused verify rounds): it is on only while the
+// calling thread is in a decode scope (set_rowclass16_decode_scope, opened by ModelRunner around the launches of
+// a decode step or a verify round). Prefill chunks, the drafter and all other callers are outside the scope, so
+// their bits (and the cached prefix KV) do not change. When it is on, a decode launch of 1..15 rows uses the
+// kernels of a 16-row verify round (BF16 tensor-core arithmetic), so that the bits of a row do not depend on the
+// number of rows in its launch or on its index in the launch:
+//   - Q6_G32 dense linears and the unembed: the tensor-core GEMM kernels for 1..8 rows, not the FP32 GEMV kernels
+//     (launch_gemm_q6_g32_prefill, launch_gemm_q6_g32_m16_group, ModelRunner::launch_linear);
+//   - NVFP4 / NF3 MoE experts: the m16 kernels for 1..15 rows, not the FP32 decode / verify kernels (ModelRunner);
+//   - loop gate: the batch kernels for 1 row, not the scalar kernels (launch_loop_gate);
+//   - the single-token decode step runs as a 1-row verify launch (ModelRunner::decode_step).
+// Not changed: Q8_G32 dense tensors and MXFP8 experts (not in the production model) keep their row rules; the
+// drafter keeps its own row rule (it selects draft tokens only).
+// set_rowclass16_override: -1 = environment, 0 = off, 1 = on (the master switch still wins). A captured CUDA graph
+// keeps the selection of its capture. rowclass16_route() returns rowclass16_on() and counts the call when it is
+// true: call it only where the switch changes the kernel choice. rowclass16_launches() returns that count.
+void set_rowclass16_override(int mode);
+// Decode scope of the calling thread (thread-local, false at start): rowclass16_on() is false outside it.
+// Returns the previous value.
+bool set_rowclass16_decode_scope(bool decode);
+bool rowclass16_on();
+bool rowclass16_route();
+uint64_t rowclass16_launches();
+
+// Local (SWA) attention of a single-stream verify launch (step meta, 1..8 rows) through the launcher of the fused
+// round (launch_attn_k8v4_local_multi with one stream: the decode-round fast kernel when its configuration holds,
+// else the kernel with the body of launch_attn_k8v4_prefill). Same output bits as launch_attn_k8v4_prefill.
+// On by default; INK4060_SOLO_LOCAL_FAST=0 or INK4060_REFERENCE_KERNELS=1 keeps launch_attn_k8v4_prefill.
+// set_solo_local_fast_override: -1 = environment, 0 = off, 1 = on (the master switch still wins).
+// solo_local_fast_route() returns the selection and counts the call when it is true; solo_local_fast_launches()
+// returns that count (a graph capture counts once).
+void set_solo_local_fast_override(int mode);
+bool solo_local_fast_route();
+uint64_t solo_local_fast_launches();
 // Runs up to kQ6GroupMax Q6 linears with the same rows (> 16) and K in one launch of the wide-tile prefill GEMM,
 // bit-identical to separate launch_gemm_q6_g32_prefill calls. Returns false (nothing launched) unless rows > 16,
 // K % 64 == 0, x / lo4 / hi2 are 16 B aligned, scales 4 B aligned, the GPU is sm_89 and the wide path is on

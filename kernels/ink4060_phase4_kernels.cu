@@ -8523,7 +8523,9 @@ void launch_loop_gate(
                          norm_concat_2c_scratch + 2 * c0);
         return;
     }
-    if (rows >= 2 && rows <= 16 && norm_concat_2c_scratch != nullptr && ((C & 7) == 0) && ((rank & 7) == 0) && rank <= 128) {
+    // Row-class switch: 1 row uses the batch kernels (the per-row arithmetic of 2..16 rows), not the scalar kernels.
+    const bool batch_shape = norm_concat_2c_scratch != nullptr && ((C & 7) == 0) && ((rank & 7) == 0) && rank <= 128;
+    if (batch_shape && rows <= 16 && (rows >= 2 || rowclass16_route())) {
         loop_gate_norm_concat_kernel<<<rows, 256, 0, stream>>>(h_fp32, m_fp32, norm_concat_2c_scratch, C, eps);
         const unsigned up_blocks = static_cast<unsigned>((C + 63) / 64);
 #define LAUNCH_LOOP_BATCH(R)                                                                                           \
@@ -8532,6 +8534,7 @@ void launch_loop_gate(
         loop_gate_up_batch_kernel<R><<<up_blocks, 64, 0, stream>>>(h_fp32, m_fp32, zeta_bf16, forget_bf16, gain_bf16, out_fp32, C, rank); \
         return;
         switch (rows) {
+            LAUNCH_LOOP_BATCH(1)
             LAUNCH_LOOP_BATCH(2)
             LAUNCH_LOOP_BATCH(3)
             LAUNCH_LOOP_BATCH(4)
@@ -10298,6 +10301,43 @@ static bool dense_m16_enabled() {
     static const bool v = [] { const char* e = std::getenv("INK4060_DENSE_M16"); return !(e && e[0] == '0'); }();
     return v;
 }
+
+// Row-class switch (perf/node-rowclass, see ink4060_kernels.cuh): off by default, it changes output bits.
+static std::atomic<int> g_rowclass16_override{-1};
+static std::atomic<uint64_t> g_rowclass16_launches{0};
+static thread_local bool t_rowclass16_decode_scope = false;
+void set_rowclass16_override(int mode) { g_rowclass16_override.store(mode); }
+bool set_rowclass16_decode_scope(bool decode) {
+    const bool prev = t_rowclass16_decode_scope;
+    t_rowclass16_decode_scope = decode;
+    return prev;
+}
+uint64_t rowclass16_launches() { return g_rowclass16_launches.load(); }
+bool rowclass16_on() {
+    static const bool env_on = [] { const char* e = std::getenv("INK4060_ROWCLASS16"); return e && std::strcmp(e, "1") == 0; }();
+    if (!t_rowclass16_decode_scope || reference_kernels_forced()) return false;
+    const int ov = g_rowclass16_override.load(std::memory_order_relaxed);
+    return ov < 0 ? env_on : ov != 0;
+}
+bool rowclass16_route() {
+    if (!rowclass16_on()) return false;
+    g_rowclass16_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// Single-stream verify local attention on the launcher of the fused round (see ink4060_kernels.cuh): same bits.
+static std::atomic<int> g_solo_local_fast_override{-1};
+static std::atomic<uint64_t> g_solo_local_fast_launches{0};
+void set_solo_local_fast_override(int mode) { g_solo_local_fast_override.store(mode); }
+uint64_t solo_local_fast_launches() { return g_solo_local_fast_launches.load(); }
+bool solo_local_fast_route() {
+    static const bool env_on = [] { const char* e = std::getenv("INK4060_SOLO_LOCAL_FAST"); return !(e && e[0] == '0'); }();
+    if (reference_kernels_forced()) return false;
+    const int ov = g_solo_local_fast_override.load(std::memory_order_relaxed);
+    if (!(ov < 0 ? env_on : ov != 0)) return false;
+    g_solo_local_fast_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 static bool q6_m16_smem_ok(const void* lo4, const void* hi2, const void* scales, int K) {
     static const bool on = [] { const char* e = std::getenv("INK4060_DENSE_SMEM"); return !(e && e[0] == '0'); }();
     const uintptr_t a = reinterpret_cast<uintptr_t>(lo4) | reinterpret_cast<uintptr_t>(hi2) | reinterpret_cast<uintptr_t>(scales);
@@ -10419,7 +10459,8 @@ void launch_gemm_q6_g32_prefill(
     const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
     __nv_bfloat16* out_bf16, float* out_fp32, int rows, int N, int K, cudaStream_t stream) {
     if (rows <= 0 || N <= 0 || K <= 0) return;
-    if (rows == 1) {
+    // Row-class switch: 1 row uses the tensor-core kernels below, as 2..16 rows do.
+    if (rows == 1 && !rowclass16_route()) {
         launch_gemv_q6_g32(x, lo4, hi2, scales, out_bf16, out_fp32, N, K, stream);
         return;
     }
@@ -10461,7 +10502,9 @@ bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K,
     // batched GEMV in ModelRunner::launch_linear), so the outputs equal the separate launches bit for bit.
     // perf/node-speck: 17..32 rows of a fused verify round (same bits per row, see speck_dense_launch).
     if (n >= 1 && n <= kQ6GroupMax && speck_dense_rows(rows, K) && speck_dense_launch<2, 4, 8>(d, n, rows, K, 48 * 1024, stream)) return true;
-    if (n < 1 || n > kQ6GroupMax || rows < 9 || rows > 16 || K <= 0 || !dense_m16_enabled()) return false;
+    // Row-class switch: rows 1..8 also run the m16 tile there, so the group takes them.
+    const int min_rows = rowclass16_on() ? 1 : 9;
+    if (n < 1 || n > kQ6GroupMax || rows < min_rows || rows > 16 || K <= 0 || !dense_m16_enabled()) return false;
     Q6M16GroupParams P{};
     int tiles = 0;
     for (int i = 0; i < n; ++i) {
@@ -10474,6 +10517,7 @@ bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K,
     P.rows = rows;
     P.K = K;
     gemm_q6_g32_m16_group_kernel<4><<<(tiles + 3) / 4, 128, 0, stream>>>(P);
+    if (rows < 9) g_rowclass16_launches.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

@@ -47,6 +47,8 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"speck_class", "launches", speck_launches(0)},
         {"speck_fuse", "launches", speck_launches(1)},
         {"speck_dense", "launches", speck_launches(2)},
+        {"rowclass16", "launches", rowclass16_launches()},
+        {"solo_local_fast", "launches", solo_local_fast_launches()},
     };
 }
 
