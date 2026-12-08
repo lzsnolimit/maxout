@@ -1130,7 +1130,8 @@ static bool run_spec_sched(ModelRunner& r, DynamicKvPool& pool, const InklingCon
 
 // True when the streams `ids` of `a` have the tokens of `ref` (over the common length) and every tap of `a` at a
 // position that `ref` also has is equal bit for bit. Adds the compared counts.
-static bool spec_same(const SpecSched& a, const SpecSched& ref, int n, const int* ids, size_t* n_tok, size_t* n_tap) {
+static bool spec_same(const SpecSched& a, const SpecSched& ref, int n, const int* ids, size_t* n_tok, size_t* n_tap,
+                      size_t* tap_diff = nullptr) {
     for (int i = 0; i < n; ++i) {
         const std::vector<int32_t>& x = a.emitted[static_cast<size_t>(ids[i])];
         const std::vector<int32_t>& y = ref.emitted[static_cast<size_t>(ids[i])];
@@ -1141,7 +1142,11 @@ static bool spec_same(const SpecSched& a, const SpecSched& ref, int n, const int
     for (const auto& kv : a.taps) {
         const auto it = ref.taps.find(kv.first);
         if (it == ref.taps.end()) continue;
-        if (kv.second != it->second) return false;
+        if (kv.second != it->second) {
+            if (!tap_diff) return false;   // tap_diff: the different taps are counted and the tokens decide
+            ++*tap_diff;
+            continue;
+        }
         ++*n_tap;
     }
     return true;
@@ -1185,7 +1190,7 @@ static void spec_diff_report(const char* label, const SpecSched& a, const SpecSc
 // position must be those of the 16-row round for all shapes of 16 rows or more (one row class).
 static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_ptr<CudaMemoryBackend>& cuda_be,
                            const InklingConfig& cfg, const std::vector<int32_t>& prompt, const RunnerConfig& base,
-                           bool k4v4_g3, int tc_mode) {
+                           bool k4v4_g3, int tc_mode, bool need_taps) {
     const KvLayout layout = KvLayout::from_config(cfg, k4v4_g3, k4v4_g3);
     DynamicKvPool pool(layout, 256ULL * layout.global_block_bytes(), 4, cuda_be);
     set_attn_tc_decode_override(tc_mode);
@@ -1247,13 +1252,27 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     // INK4060_TEST_3D_DIAG=1: a difference is reported and the gate goes on (it still fails at its end).
     const char* diag_env = std::getenv("INK4060_TEST_3D_DIAG");
     const bool diag_on = diag_env && diag_env[0] == '1';
-    size_t n_tok = 0, n_tap = 0;
-    if (!spec_same(ref, disc, 4, ids4, &n_tok, &n_tap)) {
-        // not an effect of the depth: both schedules are 4 x 4 row rounds of the default runner
-        std::fprintf(stderr, "[%s] FAIL (16-row rounds only): rounds with accepted drafts differ from rounds with rejected drafts\n", label);
+    size_t n_tok = 0, n_tap = 0, base_tap_diff = 0, tap_diff = 0;
+    // The 16-row rounds of the default runner with accepted drafts against those with rejected drafts: not an effect
+    // of the depth. Where the tap bits of a position depend on its row index in the round already (measured: the FP32
+    // global verify attention, INK4060_ATTN_TC_DECODE off), the taps cannot be asserted for other shapes either:
+    // the tokens are asserted and the tap differences are counted. need_taps: this configuration must be strict.
+    if (!spec_same(ref, disc, 4, ids4, &n_tok, &n_tap, &base_tap_diff)) {
+        std::fprintf(stderr, "[%s] FAIL (16-row rounds only): tokens of rounds with accepted drafts differ from rounds with rejected drafts\n", label);
         spec_diff_report(label, ref, disc, 4, ids4, 4);
-        if (!diag_on) return 1;
-        pre_fail = 1;
+        return 1;
+    }
+    const bool strict = base_tap_diff == 0;
+    size_t* const td = strict ? nullptr : &tap_diff;
+    if (!strict) {
+        std::printf("[%s] note: default runner, 4 x 4 row rounds: %zu of %zu position taps depend on the accept pattern (row index of the "
+                    "position in its round); tokens are asserted for this configuration, tap differences are counted\n", label,
+                    base_tap_diff, base_tap_diff + n_tap);
+        if (diag_on) spec_diff_report(label, ref, disc, 4, ids4, 4);
+        if (need_taps) {
+            std::fprintf(stderr, "[%s] FAIL: this configuration must give equal taps for the 16-row rounds\n", label);
+            return 1;
+        }
     }
     for (int s = 0; s < 4; ++s) CHECK(ref.emitted[static_cast<size_t>(s)].size() == 1 + 11 * 4);
     // The default runner holds 4 rows for each stream
@@ -1296,7 +1315,7 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
                 std::fprintf(stderr, "[%s] %d rows failed: %s\n", label, rows, err.c_str());
                 return 1;
             }
-            if (!spec_same(deep, ref, sh.n, sh.ids, &d_tok, &d_tap)) {
+            if (!spec_same(deep, ref, sh.n, sh.ids, &d_tok, &d_tap, td)) {
                 std::fprintf(stderr, "[%s] FAIL: %d streams, %d rows (%d %d %d %d), wrong_mod %d: tokens or taps differ from the 16-row round\n",
                              label, sh.n, rows, sh.counts[0], sh.counts[1], sh.counts[2], sh.counts[3], wrong_mod);
                 spec_diff_report(label, deep, ref, sh.n, sh.ids, 1);
@@ -1313,8 +1332,8 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     CHECK(ModelRunner::spec_deep_rounds() - deep0 == deep_want);
     CHECK(ModelRunner::spec_split_launches() > split0);
     std::printf("[%s] 5..8 rows per stream, 16..32 rows per round (9 shapes, with and without rejected drafts): %zu token values and "
-                "%zu position taps identical to the 4 x 4 row rounds; %llu rounds above 16 rows\n",
-                label, d_tok, d_tap, static_cast<unsigned long long>(deep_want));
+                "%zu position taps identical to the 4 x 4 row rounds; %llu rounds above 16 rows; taps different and not asserted: %zu\n",
+                label, d_tok, d_tap, static_cast<unsigned long long>(deep_want), tap_diff);
     // Kernel paths that these rounds queued (a CUDA graph capture counts once): wide-tile dense GEMM above 16 rows,
     // tensor-core / FP32 fast global verify attention, fused small-kernel launches (16 rows or fewer), fast local
     // attention. Report only: the mini model does not reach every production path.
@@ -1349,7 +1368,7 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
                 for (int wrong_mod = 0; wrong_mod <= 5; wrong_mod += 5) {
                     SpecSched x;
                     CHECK(run_spec_sched(r7, pool, cfg, prompt, sh.n, sh.ids, sh.counts, kRounds, &disc_n.emitted, wrong_mod, x, err));
-                    if (!spec_same(x, ref_n, sh.n, sh.ids, &c_tok, &c_tap)) {
+                    if (!spec_same(x, ref_n, sh.n, sh.ids, &c_tok, &c_tap, td)) {
                         std::fprintf(stderr, "[%s] FAIL: %d streams, %d rows (%d %d %d), wrong_mod %d: tokens or taps differ from the %d x 4 row round "
                                      "(row class %d..%d)\n", label, sh.n, rows, sh.counts[0], sh.counts[1], sh.counts[2], wrong_mod, n, lo, hi);
                         spec_diff_report(label, x, ref_n, sh.n, sh.ids, 1);
@@ -1390,6 +1409,15 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
         ModelRunner::set_spec_split_override(-1);
         CHECK(whole_ok);
         size_t t = 0, tp = 0;
+        // eager 4 x 4 row rounds of the default runner: the reference of the eager path (host positions)
+        SpecSched e_ref;
+        r3.set_cuda_graph(false);
+        CHECK(run_spec_sched(r3, pool, cfg, prompt, 4, ids4, c4, 6, &disc.emitted, 0, e_ref, err));
+        r3.set_cuda_graph(true);
+        const bool eager_ref_same = spec_same(e_ref, ref, 4, ids4, &t, &tp);
+        const bool eager_deep_same = spec_same(e_split, e_ref, big.n, big.ids, &t, &tp);
+        std::printf("[%s] probe: eager 4 x 4 row rounds (default runner): %s the graph rounds; 32 rows eager: %s the eager 4 x 4 row rounds\n",
+                    label, eager_ref_same ? "EQUAL to" : "DIFFER from", eager_deep_same ? "EQUAL to" : "DIFFER from");
         const bool eager_same = spec_same(e_split, ref, big.n, big.ids, &t, &tp);
         const bool whole_same = spec_same(e_whole, e_split, big.n, big.ids, &t, &tp);
         std::printf("[%s] probe: 32 rows eager (host positions): %s the graph rounds; row-dot and loop gate in one launch above "
@@ -1792,11 +1820,11 @@ int main() {
     // 4-row rounds: the layout of this test, then the production layout (k4v4-g3) with the FP32 and with the
     // tensor-core global verify attention (INK4060_ATTN_TC_DECODE=7, production).
     {
-        const int g1 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, false, 0);
+        const int g1 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, false, 0, false);
         const char* diag_env = std::getenv("INK4060_TEST_3D_DIAG");
         if (g1 != 0 && !(diag_env && diag_env[0] == '1')) return 1;
-        const int g2 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 0);
-        const int g3 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 7);
+        const int g2 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 0, false);
+        const int g3 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 7, true);
         if (g1 != 0 || g2 != 0 || g3 != 0) return 1;
     }
 
