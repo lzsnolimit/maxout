@@ -1,11 +1,11 @@
-#include "core/sampling.hpp"
+#include <pinpoint/sampling.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <random>
 #include <utility>
 
-namespace ink4060 {
+namespace pinpoint {
 
 void compute_sampling_probs(const float* logits, int vocab_size, float temperature, float top_p,
                             std::vector<float>& out_probs) {
@@ -210,4 +210,121 @@ int32_t sample_logits_host(const float* logits, int vocab_size, const SamplingPa
     return probs[keep - 1].second;
 }
 
-}  // namespace ink4060
+int32_t sample_from_probs_host(const std::vector<float>& probs, uint64_t seed, uint64_t step_salt) {
+    if (probs.empty()) return 0;
+    double sum = 0.0;
+    int32_t last_nonzero = 0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        if (probs[i] > 0.0f) {
+            sum += static_cast<double>(probs[i]);
+            last_nonzero = static_cast<int32_t>(i);
+        }
+    }
+    if (sum <= 0.0) return 0;
+    std::mt19937_64 rng(seed ^ (step_salt * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL));
+    std::uniform_real_distribution<double> dist(0.0, sum);
+    const double r = dist(rng);
+    double acc = 0.0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        if (probs[i] > 0.0f) {
+            acc += static_cast<double>(probs[i]);
+            if (acc >= r) return static_cast<int32_t>(i);
+        }
+    }
+    return last_nonzero;
+}
+
+SpecVerifyResult speculative_verify_step_probs(const std::vector<float>& target_probs,
+                                               const std::vector<float>* draft_probs,
+                                               int32_t draft_tok,
+                                               uint64_t seed,
+                                               uint64_t step_salt) {
+    SpecVerifyResult res{};
+    const int V = static_cast<int>(target_probs.size());
+    if (V <= 0) return res;
+
+    std::mt19937_64 rng(seed ^ (step_salt * 0x9E3779B97F4A7C15ULL + 0x94D049BB133111EBULL));
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    const double px = (draft_tok >= 0 && draft_tok < V) ? static_cast<double>(target_probs[static_cast<size_t>(draft_tok)]) : 0.0;
+    double qx = 1.0;
+    if (draft_probs && static_cast<int>(draft_probs->size()) == V && draft_tok >= 0 && draft_tok < V) {
+        qx = static_cast<double>((*draft_probs)[static_cast<size_t>(draft_tok)]);
+    }
+
+    const double accept_prob = (qx > 0.0) ? std::min(1.0, px / qx) : 0.0;
+    if (u01(rng) < accept_prob) {
+        res.accepted = true;
+        res.emitted_token = draft_tok;
+        return res;
+    }
+
+    // Rejected: resample from residual distribution norm(max(0, p - q)).
+    double res_sum = 0.0;
+    int32_t last_pos = 0;
+    if (draft_probs && static_cast<int>(draft_probs->size()) == V) {
+        for (int i = 0; i < V; ++i) {
+            const double diff = static_cast<double>(target_probs[static_cast<size_t>(i)]) -
+                                static_cast<double>((*draft_probs)[static_cast<size_t>(i)]);
+            if (diff > 0.0) {
+                res_sum += diff;
+                last_pos = i;
+            }
+        }
+        if (res_sum > 1e-12) {
+            const double r = u01(rng) * res_sum;
+            double acc = 0.0;
+            for (int i = 0; i < V; ++i) {
+                const double diff = static_cast<double>(target_probs[static_cast<size_t>(i)]) -
+                                    static_cast<double>((*draft_probs)[static_cast<size_t>(i)]);
+                if (diff > 0.0) {
+                    acc += diff;
+                    if (acc >= r) {
+                        res.accepted = false;
+                        res.emitted_token = i;
+                        return res;
+                    }
+                }
+            }
+            res.accepted = false;
+            res.emitted_token = last_pos;
+            return res;
+        }
+    } else {
+        // Deterministic draft q(draft_tok) = 1 => max(0, p - q) = p[i] for i != draft_tok, 0 for draft_tok.
+        for (int i = 0; i < V; ++i) {
+            if (i == draft_tok) continue;
+            const double pi = static_cast<double>(target_probs[static_cast<size_t>(i)]);
+            if (pi > 0.0) {
+                res_sum += pi;
+                last_pos = i;
+            }
+        }
+        if (res_sum > 1e-12) {
+            const double r = u01(rng) * res_sum;
+            double acc = 0.0;
+            for (int i = 0; i < V; ++i) {
+                if (i == draft_tok) continue;
+                const double pi = static_cast<double>(target_probs[static_cast<size_t>(i)]);
+                if (pi > 0.0) {
+                    acc += pi;
+                    if (acc >= r) {
+                        res.accepted = false;
+                        res.emitted_token = i;
+                        return res;
+                    }
+                }
+            }
+            res.accepted = false;
+            res.emitted_token = last_pos;
+            return res;
+        }
+    }
+
+    // Degenerate numerical fallback (e.g. p == q everywhere): sample directly from p.
+    res.accepted = false;
+    res.emitted_token = sample_from_probs_host(target_probs, seed, step_salt ^ 0x5555555555555555ULL);
+    return res;
+}
+
+}  // namespace pinpoint
