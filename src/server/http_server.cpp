@@ -798,7 +798,7 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
     if (const char* e = std::getenv("INK4060_SCHED_TRACE"); e && *e) {
         sched_trace_ = std::fopen(e, "w");
         if (sched_trace_) {
-            std::fprintf(sched_trace_, "t_ms kind ways gpu_ms post_ms prefill_ms single_ms finish_ms admit_ms iter_ms emitted active prefilling captures ctx_tokens\n");
+            std::fprintf(sched_trace_, "t_ms kind ways gpu_ms post_ms prefill_ms single_ms finish_ms admit_ms iter_ms emitted active prefilling captures ctx_tokens pump_ms\n");
             std::printf("[SCHED] per-iteration trace -> %s\n", e);
         }
     }
@@ -1974,6 +1974,7 @@ void ContinuousScheduler::worker_loop() {
     int it_ways = 0;
     double it_gpu_ms = 0.0, it_post_ms = 0.0, it_prefill_ms = 0.0, it_finish_ms = 0.0, it_admit_ms = 0.0;
     double it_single_ms = 0.0;
+    double trace_pump_ms = 0.0;  // host_times_.pump_ms at the last trace line
     uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0, it_single_tokens = 0, it_fused_tokens = 0;
     size_t it_active = 0, it_prefilling = 0, it_ctx = 0;
     int it_rr_reason = 0;  // 0 none, 1 prefill, 2 ineligible, 3 blocks, 4 width
@@ -2015,11 +2016,13 @@ void ContinuousScheduler::worker_loop() {
         const Clk::time_point now_t0 = Clk::now();
         const double prev_iter_ms = have_prev ? std::chrono::duration<double, std::milli>(now_t0 - it_t0).count() : 0.0;
         if (have_prev && sched_trace_) {
-            std::fprintf(sched_trace_, "%.3f %c %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %llu %zu %zu %llu %zu\n",
+            std::fprintf(sched_trace_, "%.3f %c %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %llu %zu %zu %llu %zu %.3f\n",
                          std::chrono::duration<double, std::milli>(it_t0 - loop_t0).count(), it_kind, it_ways,
                          it_gpu_ms, it_post_ms, it_prefill_ms, it_single_ms, it_finish_ms, it_admit_ms, prev_iter_ms,
                          static_cast<unsigned long long>(it_emitted), it_active, it_prefilling,
-                         static_cast<unsigned long long>(DecodeCudaGraph::total_captures()), it_ctx);
+                         static_cast<unsigned long long>(DecodeCudaGraph::total_captures()), it_ctx,
+                         host_times_.pump_ms - trace_pump_ms);
+            trace_pump_ms = host_times_.pump_ms;
             if ((sched_.iterations & 63ULL) == 0) std::fflush(sched_trace_);
         }
         it_t0 = now_t0;

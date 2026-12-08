@@ -182,6 +182,10 @@ PrefixCacheTuning PrefixCacheTuning::from_env() {
         const long n = std::strtol(e, nullptr, 10);
         t.persist_stage_bufs = (n > 0) ? static_cast<size_t>(std::min<long>(n, 16)) : 0;
     }
+    if (const char* e = std::getenv("INK4060_CKPT_PUMP_BUFS"); e && *e) {
+        const long n = std::strtol(e, nullptr, 10);
+        t.persist_pump_bufs = (n > 0) ? static_cast<size_t>(std::min<long>(n, 16)) : 0;
+    }
     return t;
 }
 
@@ -304,11 +308,12 @@ void PrefixCache::persist_start_locked(std::shared_ptr<PersistJob> job) {
 // Copies the next blocks of `job` into the free stage buffers (one synchronisation for all of them) and gives
 // the buffers to the writer thread. true: each block of the job is staged. (A job that the writer thread ended
 // after a failed write can get one more batch here; persist_finish_locked takes its buffers back.)
-bool PrefixCache::persist_fill_locked(PersistJob& job) {
+bool PrefixCache::persist_fill_locked(PersistJob& job, size_t& bufs_left) {
     const size_t gblk_bytes = pool_.layout().global_block_bytes();
     const size_t stage_blocks = job.store->stage_buffer_bytes() / gblk_bytes;
     std::vector<PersistJob::Batch> batches;
-    while (job.fill_pack < job.packs.size()) {
+    while (job.fill_pack < job.packs.size() && bufs_left > 0) {
+        --bufs_left;
         uint8_t* buf = nullptr;
         {
             std::lock_guard<std::mutex> lk(persist_mu_);
@@ -402,7 +407,7 @@ void PrefixCache::persist_release_stage_locked() {
     persist_stage_.clear();
 }
 
-bool PrefixCache::persist_pump_locked() {
+bool PrefixCache::persist_pump_locked(size_t max_bufs) {
     if (persist_jobs_.empty()) return false;
     NsTimer pump_timer(host_.persist_pump_ns);
     // Complete the jobs that the writer thread has ended (it takes them in order).
@@ -421,21 +426,22 @@ bool PrefixCache::persist_pump_locked() {
         }
     }
     // Stage blocks for the writer thread: the first job first; a later job only when all before it are staged.
+    size_t bufs_left = (max_bufs > 0) ? max_bufs : static_cast<size_t>(-1);
     for (size_t i = 0; i < persist_jobs_.size(); ++i) {
-        if (!persist_fill_locked(*persist_jobs_[i])) break;
+        if (!persist_fill_locked(*persist_jobs_[i], bufs_left)) break;
     }
     return true;
 }
 
 bool PrefixCache::persist_pump() {
     std::lock_guard<std::mutex> lk(mu_);
-    return persist_pump_locked();
+    return persist_pump_locked(tuning_.persist_pump_bufs);
 }
 
 void PrefixCache::persist_drain_locked() {
     if (persist_jobs_.empty()) return;
     host_.persist_drains += persist_jobs_.size();
-    while (persist_pump_locked()) {
+    while (persist_pump_locked(0)) {
         NsTimer wait_timer(host_.persist_wait_ns);
         const std::shared_ptr<PersistJob> front = persist_jobs_.front();
         bool unstaged = false;

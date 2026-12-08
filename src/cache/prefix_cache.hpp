@@ -155,6 +155,10 @@ struct PrefixCacheTuning {
     // checkpoint file itself: the owner thread copies the blocks from VRAM into the stage buffers in later
     // persist_pump calls and a writer thread makes the checksums and the files. See PrefixCache::persist_pump.
     size_t persist_stage_bufs = 4;
+    // INK4060_CKPT_PUMP_BUFS=<N> (default 0 = no limit): the largest count of stage buffers that one persist_pump
+    // call fills (N x 16 MiB of VRAM -> RAM copy in the call). A call that completes the pending writes (drain)
+    // has no limit.
+    size_t persist_pump_bufs = 0;
 
     static PrefixCacheTuning from_env();
 };
@@ -416,9 +420,9 @@ private:
     void persist_notify_owner();
     void persist_thread_start_locked();
     void persist_start_locked(std::shared_ptr<PersistJob> job);
-    bool persist_fill_locked(PersistJob& job);
+    bool persist_fill_locked(PersistJob& job, size_t& bufs_left);
     void persist_finish_locked(std::shared_ptr<PersistJob> job);
-    bool persist_pump_locked();
+    bool persist_pump_locked(size_t max_bufs);
     void persist_drain_locked();
     void persist_drain_idle_locked();
     int32_t block_owners_locked(BlockId id) const;

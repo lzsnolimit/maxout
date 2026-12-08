@@ -931,6 +931,138 @@ int test_deferred_write_threads() {
 // Eviction: kept RAM buffers, queued copies, index check
 // ------------------------------------------------------------------------------------------------------------
 
+// INK4060_CKPT_PUMP_BUFS: one persist_pump call fills at most that count of stage buffers; a drain has no limit.
+int test_deferred_write_pump_limit() {
+    for (size_t limit : {size_t{0}, size_t{1}}) {
+        Env e;
+        PrefixCacheTuning t = tuning(4);
+        t.persist_pump_bufs = limit;
+        CHECK(e.open(96, 1 << 20, 64ULL << 20, t));
+        const auto t1 = make_tokens(7, 100), t2 = make_tokens(9, 5000), t3 = make_tokens(5, 9000);
+        SequenceKvState s1, s2, s3;
+        CHECK(e.make_seq(s1, t1) && e.make_seq(s2, t2) && e.make_seq(s3, t3));
+        CHECK(e.cache->insert_checkpoint(t1, s1) > 0 && e.cache->insert_checkpoint(t2, s2) > 0 &&
+              e.cache->insert_checkpoint(t3, s3) > 0);
+        CHECK(e.cache->host_stats().persist_pending == 3 && e.cache->host_stats().persist_blocks == 0);
+        CHECK(e.cache->persist_pump());
+        CHECK(e.cache->host_stats().persist_blocks == (limit ? 7u : 21u));  // one buffer holds one of these jobs
+        e.cache->persist_drain();
+        const PrefixCacheHostStats h = e.cache->host_stats();
+        CHECK(h.persist_blocks == 21 && h.persist_done == 3 && h.persist_failed == 0 && h.persist_pending == 0);
+        s1.release_all(*e.pool);
+        s2.release_all(*e.pool);
+        s3.release_all(*e.pool);
+        CHECK(e.check_hit(t1) == 0 && e.check_hit(t2) == 0 && e.check_hit(t3) == 0);
+        CHECK(e.backend->errors == 0);
+    }
+    std::printf("[PASS] test_deferred_write_pump_limit\n");
+    return 0;
+}
+
+// A hard stop of the process while deferred writes are pending. The state of the SSD directory at that moment is
+// copied (complete files of the first prefix, a part-written temporary pack file of the second prefix) and a new
+// store and cache are opened on the copy, as a new process does.
+//   - the complete prefix gives a hit with the right bytes;
+//   - the prefix in work is not in the cache (no hit, no error); its temporary file is removed at the open;
+//   - the same prefix can be stored again and then gives a hit;
+//   - packs without their checkpoint file, and a file with the final name that is cut, give no hit and no error.
+int test_deferred_write_hard_stop() {
+    const auto A = make_tokens(6, 100), B = make_tokens(8, 700000);
+    const fs::path snap = make_temp_dir("snap"), snap2 = make_temp_dir("snap2"), snap3 = make_temp_dir("snap3");
+    auto count_tmp = [](const fs::path& root) {
+        size_t n = 0;
+        for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+            if (it->is_regular_file() && it->path().extension() == ".tmp") ++n;
+        }
+        return n;
+    };
+    {
+        Env e;
+        CHECK(e.open(64, 1 << 20, 64ULL << 20, tuning(1)));
+        SequenceKvState a, b;
+        CHECK(e.make_seq(a, A) && e.make_seq(b, B));
+        CHECK(e.cache->insert_checkpoint(A, a) > 0);
+        e.pump_all();  // A is complete on SSD
+        CHECK(e.cache->insert_checkpoint(B, b) > 0);
+        // No pump: the writer thread has made the temporary pack file of B (header) and waits for the blocks.
+        for (int i = 0; i < 500 && count_tmp(e.root) == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(count_tmp(e.root) == 1);
+        CHECK(e.cache->stats().ssd_checkpoints_stored == 2);  // the index of the stopped process had B
+        std::error_code ec;
+        for (const fs::path& dst : {snap, snap2, snap3}) {
+            fs::copy(e.root, dst, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+            CHECK(!ec);
+        }
+        a.release_all(*e.pool);
+        b.release_all(*e.pool);
+    }
+    CHECK(count_tmp(snap) == 1 && count_files(snap, "blk_") == 1 && count_files(snap, "ckpt_") == 1);
+    {
+        Env e;  // the new process
+        CHECK(e.open(64, 1 << 20, 64ULL << 20, tuning(4), true, snap));
+        CHECK(count_tmp(e.root) == 0);
+        CHECK(e.cache->stats().ssd_blocks_stored == 6 && e.cache->stats().ssd_checkpoints_stored == 1);
+        CHECK(e.check_hit(A) == 0);
+        SequenceKvState q;
+        q.local_slot_id = e.pool->acquire_local_slot();
+        const PrefixAcquireResult miss = e.cache->acquire_prefix(B, q);
+        CHECK(miss.reused_tokens == 0 && q.global_blocks.empty());
+        e.pool->release_local_slot(q.local_slot_id);
+        SequenceKvState b;
+        CHECK(e.make_seq(b, B));
+        CHECK(e.cache->insert_checkpoint(B, b) == static_cast<int>(B.size()));
+        e.pump_all();
+        b.release_all(*e.pool);
+        CHECK(e.cache->evict_vram_to_ram(64) > 0);
+        e.cache->evict_ram_lru(1 << 20);
+        CHECK(e.check_hit(B) == 0 && e.backend->errors == 0);
+    }
+    // Stop between the last pack and the checkpoint file: the packs of A are there, its checkpoint file is not.
+    {
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(snap2); it != fs::recursive_directory_iterator(); ++it) {
+            if (it->is_regular_file() && it->path().filename().string().rfind("ckpt_", 0) == 0) {
+                fs::remove(it->path(), ec);
+                break;
+            }
+        }
+        Env e;
+        CHECK(e.open(64, 1 << 20, 64ULL << 20, tuning(4), true, snap2));
+        CHECK(e.cache->stats().ssd_checkpoints_stored == 0);
+        SequenceKvState q;
+        q.local_slot_id = e.pool->acquire_local_slot();
+        CHECK(e.cache->acquire_prefix(A, q).reused_tokens == 0 && q.global_blocks.empty());
+        e.pool->release_local_slot(q.local_slot_id);
+        SequenceKvState a;
+        CHECK(e.make_seq(a, A));
+        CHECK(e.cache->insert_checkpoint(A, a) == static_cast<int>(A.size()));
+        e.pump_all();
+        a.release_all(*e.pool);
+        CHECK(e.check_hit(A) == 0 && e.backend->errors == 0);
+    }
+    // A pack file with its final name that is cut (the writer can not make this: it renames a complete file).
+    {
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(snap3); it != fs::recursive_directory_iterator(); ++it) {
+            if (it->is_regular_file() && it->path().filename().string().rfind("blk_", 0) == 0 &&
+                it->path().extension() == ".bin") {
+                fs::resize_file(it->path(), it->file_size() / 2, ec);
+                break;
+            }
+        }
+        CHECK(!ec);
+        Env e;
+        CHECK(e.open(64, 1 << 20, 64ULL << 20, tuning(4), true, snap3));
+        SequenceKvState q;
+        q.local_slot_id = e.pool->acquire_local_slot();
+        CHECK(e.cache->acquire_prefix(A, q).reused_tokens == 0 && q.global_blocks.empty());
+        e.pool->release_local_slot(q.local_slot_id);
+        CHECK(e.backend->errors == 0);
+    }
+    std::printf("[PASS] test_deferred_write_hard_stop\n");
+    return 0;
+}
+
 // An insert while a restore of acquire_prefix_async is in work uses the direct write: the restore reads the store
 // on another thread with no cache lock, so each index entry must have its file. Scenario: the store budget takes
 // the checkpoint that the restore will read, and another stream stores it again before the read.
@@ -1113,10 +1245,18 @@ void set_env(const char* name, const char* value) {
 }
 
 int test_tuning_from_env() {
-    const char* names[] = {"INK4060_EVICT_INDEX", "INK4060_EVICT_RECYCLE", "INK4060_EVICT_BATCH_COPY", "INK4060_CKPT_ASYNC"};
+    const char* names[] = {"INK4060_EVICT_INDEX", "INK4060_EVICT_RECYCLE", "INK4060_EVICT_BATCH_COPY", "INK4060_CKPT_ASYNC",
+                           "INK4060_CKPT_PUMP_BUFS"};
     for (const char* n : names) set_env(n, nullptr);
     PrefixCacheTuning t = PrefixCacheTuning::from_env();
     CHECK(t.lru_index && !t.lru_index_check && t.block_recycle_max == 256 && t.batch_copy && t.persist_stage_bufs == 4);
+    CHECK(t.persist_pump_bufs == 0);
+    set_env("INK4060_CKPT_PUMP_BUFS", "99");
+    CHECK(PrefixCacheTuning::from_env().persist_pump_bufs == 16);
+    set_env("INK4060_CKPT_PUMP_BUFS", "-1");
+    CHECK(PrefixCacheTuning::from_env().persist_pump_bufs == 0);
+    set_env("INK4060_CKPT_PUMP_BUFS", "2");
+    CHECK(PrefixCacheTuning::from_env().persist_pump_bufs == 2);
     set_env("INK4060_EVICT_INDEX", "0");
     set_env("INK4060_EVICT_RECYCLE", "0");
     set_env("INK4060_EVICT_BATCH_COPY", "0");
@@ -1328,6 +1468,8 @@ int main(int argc, char** argv) {
     if (test_deferred_write_fallbacks_and_failure() != 0) return 1;
     if (test_deferred_write_prune_of_held_blocks() != 0) return 1;
     if (test_deferred_write_threads() != 0) return 1;
+    if (test_deferred_write_pump_limit() != 0) return 1;
+    if (test_deferred_write_hard_stop() != 0) return 1;
     if (test_deferred_write_with_restore() != 0) return 1;
     if (test_persist_notify_removed() != 0) return 1;
     if (test_evict_recycle_and_batch_copy() != 0) return 1;
