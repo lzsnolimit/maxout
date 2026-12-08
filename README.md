@@ -4,12 +4,12 @@
 
 **Native C++20 / Metal 3.1 + Metal 4.0 MPP inference engine for Qwen4-35B-A3B on Apple Silicon**
 
-[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20Metal%203.1%20%2B%204.0-2563eb?style=flat-square)](#5-build--quick-start)
+[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20Metal%203.1%20%2B%204.0-2563eb?style=flat-square)](#6-build--quick-start)
 [![Device](https://img.shields.io/badge/M4%20Pro%2020--Core%2048GB-Verified-1f883d?style=flat-square)](#2-standard-benchmark-results-apple-m4-pro-48-gib)
-[![Context Pool](https://img.shields.io/badge/Paged%20Q8%20KV-500K%20Tokens-0969da?style=flat-square)](#3-architecture--key-optimizations)
+[![Context Pool](https://img.shields.io/badge/Paged%20Q8%20KV-500K%20Tokens-0969da?style=flat-square)](#4-architecture--key-optimizations)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
-[Benchmark Methodology](#1-standard-benchmark-methodologies) | [Benchmarks](#2-standard-benchmark-results-apple-m4-pro-48-gib) | [Architecture](#3-architecture--key-optimizations) | [Quality Parity](#4-zero-loss-quality-verification) | [Quick Start](#5-build--quick-start)
+[Benchmark Methodology](#1-standard-benchmark-methodologies) | [Benchmarks](#2-standard-benchmark-results-apple-m4-pro-48-gib) | [M4 Pro Hardware](#3-apple-m4-pro-apple9-hardware-characteristics--why-prefill-leads) | [Architecture](#4-architecture--key-optimizations) | [Quality Parity](#5-zero-loss-quality-verification) | [Quick Start](#6-build--quick-start)
 
 </div>
 
@@ -125,7 +125,26 @@ Public community benchmarks on Apple M4 Pro (48 GiB, 273 GB/s) across common run
 
 ---
 
-## 3. Architecture & Key Optimizations
+## 3. Apple M4 Pro (Apple9) Hardware Characteristics & Why Prefill Leads
+
+Generic inference engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`) typically reach `300 - 630 tok/s` on `pp512` on M4 Pro and drop sharply on long sparse contexts (`407 tok/s` at `2.5K` on local `oMLX`). `qwen4-metal` sustains **`950 -> 905 tok/s` (`2K -> 64K`)** and **`797 tok/s` (`300K`)** by designing directly around five empirically measured Apple9 hardware characteristics (full probe report and confirmed dead ends: [`docs/M4_PRO_HARDWARE_GUIDE.md`](docs/M4_PRO_HARDWARE_GUIDE.md)):
+
+1. **True Apple9 Compute & Memory Ceilings (`8.00 TFLOPS` / `265.4 GB/s`)**:
+   - FP16, BF16, and FP32 execute at **1x rate** on M4 Pro (`bfloat*bfloat->float` hits **`8.00 TFLOPS`** with zero penalty vs FP16; `half` accumulation drops to `1.74 TF`).
+   - Real DRAM peak is **`265.4 GB/s`** (`97.2%` of 273 GB/s nominal). `StorageModeShared` is within `< 1%` of `StorageModePrivate` beyond 4x SLC (`104 MB`), and verifying `M = 4..6` tokens costs only **`0.98x - 1.05x`** of `M = 1` (`M = 8..16` costs `1.26x - 1.42x`), directly unlocking 2x-3.5x zero-loss speculative decode.
+2. **Breaking MoE's Hidden Prefill Bandwidth Wall (`T = 1024` on 24 MiB SLC)**:
+   - With `256` routed experts (Top-8), standard `T = 512` chunks average only `16` tokens/expert (half-empty `BM=32` MMA tiles) while streaming **18.1 GB** of Q4 MoE weights per 512 tokens (`~75 ms` pure DRAM floor).
+   - Adaptive **`T = 1024`** chunking halves MoE weight bytes/token and fills complete `BM=32` tiles (`avg cnt = 32`), hitting the 24 MiB SLC sweet spot (beating both `T=512` and `T=2048`), stacked with `uchar4` vectorized Q4 unpack on MoE `down` (`-17%`).
+3. **Strict `<= 16 KiB` Threadgroup SRAM Discipline**:
+   - Exceeding `16 KiB` threadgroup SRAM on Apple9 drops occupancy from **2 TGs/core -> 1 TG/core**, causing **`+16% to +23%`** slowdown. Every high-TG prefill kernel in `qwen4-metal` is budgeted `<= 16 KiB`.
+4. **Native Metal 4.0 `mpp::tensor_ops::matmul2d` (`7.68 TFLOPS` = 96% Silicon Peak)**:
+   - Beats Apple's own Metal 3 `MPSMatrixMultiplication` (`6.82 - 7.19 TF`). Deployed on pure BF16 `300K qsa_indexer` (`7.25 TF`, `64.3 -> 54.2 ms`) and `moe_router` (`6.4 -> 4.45 ms`), paired with a barrier-free 11-bit histogram Top-512 kernel (`-38%..-53%`), eliminating the `> 2K` sparse-prefill cliff. (Group-64 affine `mpp` drops to `4.12 TF`, so quantized GEMMs stay on custom Metal 3.1 kernels.)
+5. **Apple9 Lane-Map Repacking & Compiler Trap Avoidance**:
+   - Exploits the exact Apple9 `8x8` `simdgroup_matrix` lane map for zero-`sB`/zero-`sC` direct-register narrow-N Q8 repacking (`hc.down_and_inject` `1.48x`), avoids Apple9's C-array `simdgroup_float8x8 a[4][4]` stack-spill trap (`+22 ms`) and `4x4` FP32 MMA spill cliff (`1.39 TF`), fuses Qwen4's heterogeneous GDN + QSA + 4-stream HC + PLE pipeline (`~0.6 ms` CPU encode/chunk), and keeps QSA strictly on `bfloat` (never FP16) while keeping Q8 MMA on `half`/`float` (never 7-bit `bfloat`).
+
+---
+
+## 4. Architecture & Key Optimizations
 
 - **Metal 3.1 + Metal 4.0 MPP Hybrid Kernel Suite** (`kernels/metal/`):
   - **Metal 4.0 `mpp::tensor_ops::matmul2d`** (`qwen4_m4_mpp.metal`, `-std=metal4.0`): zero-SRAM-C, zero-barrier 300K QSA indexer (`64.3 -> 54.2 ms`, bit-exact `0.000000`) and BF16 MoE router.
@@ -144,7 +163,7 @@ Public community benchmarks on Apple M4 Pro (48 GiB, 273 GB/s) across common run
 
 ---
 
-## 4. Zero-Loss Quality Verification
+## 5. Zero-Loss Quality Verification
 
 Every optimization is gated by strict numerical and end-to-end parity checks:
 - **Perplexity (`--eval-ppl`, 917-tok prose)**: HLO `mean_nll=1.330262 / ppl=3.7820` vs `QWEN4_REF=1` `1.323800 / 3.7577` (within BF16/MMA rounding parity; `0` FP16 MMA in QSA).
@@ -153,7 +172,7 @@ Every optimization is gated by strict numerical and end-to-end parity checks:
 
 ---
 
-## 5. Build & Quick Start
+## 6. Build & Quick Start
 
 ### Build (macOS Apple Silicon, Xcode / Command Line Tools, CMake >= 3.24)
 
