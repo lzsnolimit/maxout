@@ -89,6 +89,8 @@ struct MetalStreamContext::ProfStats {
         uint64_t calls = 0;
     };
     std::unordered_map<std::string, Entry> by_kernel;
+    std::unordered_map<std::string, Entry> by_tag;
+    std::vector<id<MTLCommandBuffer>> step_cmds;
 };
 
 MetalStreamContext::ScopedEncoder::~ScopedEncoder() {
@@ -186,7 +188,7 @@ MetalStreamContext::SplitKSlot MetalStreamContext::qsa_split_slot(int slot) {
 
 id<MTLComputePipelineState> MetalStreamContext::pipeline(const char* name) {
     if (!device_ || !library_ || !name) return nil;
-    if (__builtin_expect(prof_step_target_ >= 0, 0)) {
+    if (__builtin_expect(prof_armed_ || prof_step_target_ >= 0, 0)) {
         last_pipe_name_ = name;
     }
     std::string err_msg;
@@ -265,6 +267,7 @@ void MetalStreamContext::barrier_for_serial_locked(id<MTLComputeCommandEncoder> 
     if (!serial_mode_ && enc) {
         if (has_dispatches_in_enc_) {
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (__builtin_expect(trace_sync_ || collect_step_stats_, 0)) ++barriers_in_step_;
             if (hazards_) {
                 hazards_->dirty_reads.clear();
                 hazards_->dirty_writes.clear();
@@ -302,19 +305,19 @@ id<MTLComputeCommandEncoder> MetalStreamContext::ensure_encoder() {
 MetalStreamContext::ScopedEncoder MetalStreamContext::acquire_encoder() {
     ScopedEncoder se;
     se.lock = std::unique_lock<std::recursive_mutex>(stream_mu_);
+    const bool prof_now = is_prof_active_locked();
     if (__builtin_expect(mid_flush_threshold_ > 0 && batch_depth_ > 0 &&
-                         dispatches_in_cmd_ >= mid_flush_threshold_ &&
-                         !(prof_step_target_ >= 0 && sync_count_ == prof_step_target_), 0)) {
+                         dispatches_in_cmd_ >= mid_flush_threshold_ && !prof_now, 0)) {
         commit_active();
     }
     ++dispatches_in_cmd_;
-    if (__builtin_expect(trace_sync_, 0)) {
+    if (__builtin_expect(trace_sync_ || collect_step_stats_, 0)) {
         if (enc_count_in_step_ == 0) step_cpu_start_s_ = mono_sec();
         ++enc_count_in_step_;
     }
     se.enc = ensure_encoder_locked();
     barrier_for_serial_locked(se.enc);
-    if (__builtin_expect(prof_step_target_ >= 0 && sync_count_ == prof_step_target_ && se.enc != nil, 0)) {
+    if (__builtin_expect(prof_now && se.enc != nil, 0)) {
         se.owner = this;
         se.prof_name = last_pipe_name_ ? last_pipe_name_ : "unknown";
     }
@@ -355,6 +358,7 @@ void MetalStreamContext::prepare_concurrent_locked(
     }
     if (need_barrier && has_dispatches_in_enc_) {
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (__builtin_expect(trace_sync_ || collect_step_stats_, 0)) ++barriers_in_step_;
         hazards_->dirty_reads.clear();
         hazards_->dirty_writes.clear();
         pending_serial_barrier_ = false;
@@ -374,19 +378,19 @@ MetalStreamContext::ScopedEncoder MetalStreamContext::acquire_encoder_concurrent
     if (serial_mode_) return acquire_encoder();
     ScopedEncoder se;
     se.lock = std::unique_lock<std::recursive_mutex>(stream_mu_);
+    const bool prof_now = is_prof_active_locked();
     if (__builtin_expect(mid_flush_threshold_ > 0 && batch_depth_ > 0 &&
-                         dispatches_in_cmd_ >= mid_flush_threshold_ &&
-                         !(prof_step_target_ >= 0 && sync_count_ == prof_step_target_), 0)) {
+                         dispatches_in_cmd_ >= mid_flush_threshold_ && !prof_now, 0)) {
         commit_active();
     }
     ++dispatches_in_cmd_;
-    if (__builtin_expect(trace_sync_, 0)) {
+    if (__builtin_expect(trace_sync_ || collect_step_stats_, 0)) {
         if (enc_count_in_step_ == 0) step_cpu_start_s_ = mono_sec();
         ++enc_count_in_step_;
     }
     se.enc = ensure_encoder_locked();
     prepare_concurrent_locked(se.enc, reads, n_reads, writes, n_writes);
-    if (__builtin_expect(prof_step_target_ >= 0 && sync_count_ == prof_step_target_ && se.enc != nil, 0)) {
+    if (__builtin_expect(prof_now && se.enc != nil, 0)) {
         se.owner = this;
         se.prof_name = last_pipe_name_ ? last_pipe_name_ : "unknown";
     }
@@ -414,10 +418,35 @@ void MetalStreamContext::finish_prof_dispatch_locked(const char* name) {
         }
         const double t0 = [cb GPUStartTime];
         const double t1 = [cb GPUEndTime];
-        auto& e = prof_->by_kernel[name];
-        if (t0 > 0.0 && t1 >= t0) e.gpu_ms += (t1 - t0) * 1000.0;
+        const double dt_ms = (t0 > 0.0 && t1 >= t0) ? (t1 - t0) * 1000.0 : 0.0;
+        const std::string tag = prof_tag_ ? std::string(prof_tag_) : std::string("untagged");
+        const std::string key = tag + " | " + name;
+        auto& e = prof_->by_kernel[key];
+        e.gpu_ms += dt_ms;
         e.calls += 1;
+        auto& te = prof_->by_tag[tag];
+        te.gpu_ms += dt_ms;
+        te.calls += 1;
     }
+}
+
+void MetalStreamContext::arm_prof_next_step() {
+    std::lock_guard<std::recursive_mutex> lk(stream_mu_);
+    if (!prof_) prof_ = std::make_unique<ProfStats>();
+    prof_->by_kernel.clear();
+    prof_->by_tag.clear();
+    prof_armed_ = true;
+}
+
+void MetalStreamContext::get_last_step_stats(double& gpu_ms, double& cpu_enc_ms, double& wait_ms,
+                                             uint64_t& dispatches, uint64_t& barriers, uint64_t& commits) const {
+    std::lock_guard<std::recursive_mutex> lk(stream_mu_);
+    gpu_ms = last_gpu_ms_;
+    cpu_enc_ms = last_cpu_enc_ms_;
+    wait_ms = last_wait_ms_;
+    dispatches = last_dispatches_;
+    barriers = last_barriers_;
+    commits = last_commits_;
 }
 
 void MetalStreamContext::commit_active() {
@@ -430,6 +459,11 @@ void MetalStreamContext::commit_active() {
         reset_hazard_state_locked();
         if (active_cmd_) {
             [active_cmd_ commit];
+            if (__builtin_expect(trace_sync_ || collect_step_stats_, 0)) {
+                ++commits_in_step_;
+                if (!prof_) prof_ = std::make_unique<ProfStats>();
+                prof_->step_cmds.push_back(active_cmd_);
+            }
             last_committed_cmd_ = active_cmd_;
             active_cmd_ = nil;
         }
@@ -439,15 +473,30 @@ void MetalStreamContext::commit_active() {
 bool MetalStreamContext::sync(std::string* err) {
     std::lock_guard<std::recursive_mutex> lk(stream_mu_);
     @autoreleasepool {
-        const double t_pre_commit = trace_sync_ ? mono_sec() : 0.0;
+        const bool track = trace_sync_ || collect_step_stats_;
+        const double t_pre_commit = track ? mono_sec() : 0.0;
         commit_active();
         double gpu_ms = 0.0;
         if (last_committed_cmd_) {
             [last_committed_cmd_ waitUntilCompleted];
-            if (trace_sync_) {
-                const double g0 = [last_committed_cmd_ GPUStartTime];
-                const double g1 = [last_committed_cmd_ GPUEndTime];
-                if (g0 > 0.0 && g1 >= g0) gpu_ms = (g1 - g0) * 1000.0;
+            if (track) {
+                if (prof_ && !prof_->step_cmds.empty()) {
+                    double min_g0 = 1e30, max_g1 = 0.0;
+                    for (id<MTLCommandBuffer> cb : prof_->step_cmds) {
+                        const double g0 = [cb GPUStartTime];
+                        const double g1 = [cb GPUEndTime];
+                        if (g0 > 0.0 && g1 >= g0) {
+                            if (g0 < min_g0) min_g0 = g0;
+                            if (g1 > max_g1) max_g1 = g1;
+                        }
+                    }
+                    if (max_g1 >= min_g0 && min_g0 < 1e29) gpu_ms = (max_g1 - min_g0) * 1000.0;
+                    prof_->step_cmds.clear();
+                } else {
+                    const double g0 = [last_committed_cmd_ GPUStartTime];
+                    const double g1 = [last_committed_cmd_ GPUEndTime];
+                    if (g0 > 0.0 && g1 >= g0) gpu_ms = (g1 - g0) * 1000.0;
+                }
             }
             if ([last_committed_cmd_ status] == MTLCommandBufferStatusError) {
                 NSError* e = [last_committed_cmd_ error];
@@ -460,28 +509,52 @@ bool MetalStreamContext::sync(std::string* err) {
             }
             last_committed_cmd_ = nil;
         }
-        if (__builtin_expect(trace_sync_, 0) && enc_count_in_step_ > 0) {
+        if (__builtin_expect(track, 0) && enc_count_in_step_ > 0) {
             const double t_done = mono_sec();
             const double cpu_enc_ms = (t_pre_commit - step_cpu_start_s_) * 1000.0;
             const double wait_ms = (t_done - t_pre_commit) * 1000.0;
-            std::fprintf(stderr, "[METAL-TRACE step=%d] encs=%llu cpu_enc=%.2fms wait=%.2fms gpu=%.2fms total=%.2fms\n",
-                         sync_count_, static_cast<unsigned long long>(enc_count_in_step_),
-                         cpu_enc_ms, wait_ms, gpu_ms, cpu_enc_ms + wait_ms);
+            last_gpu_ms_ = gpu_ms;
+            last_cpu_enc_ms_ = cpu_enc_ms;
+            last_wait_ms_ = wait_ms;
+            last_dispatches_ = enc_count_in_step_;
+            last_barriers_ = barriers_in_step_;
+            last_commits_ = commits_in_step_;
+            if (trace_sync_) {
+                std::fprintf(stderr,
+                             "[METAL-TRACE step=%d] encs=%llu barriers=%llu commits=%llu cpu_enc=%.2fms wait=%.2fms gpu=%.2fms total=%.2fms\n",
+                             sync_count_, static_cast<unsigned long long>(enc_count_in_step_),
+                             static_cast<unsigned long long>(barriers_in_step_),
+                             static_cast<unsigned long long>(commits_in_step_),
+                             cpu_enc_ms, wait_ms, gpu_ms, cpu_enc_ms + wait_ms);
+            }
             enc_count_in_step_ = 0;
+            barriers_in_step_ = 0;
+            commits_in_step_ = 0;
         }
-        if (__builtin_expect(prof_step_target_ >= 0 && sync_count_ == prof_step_target_ && prof_, 0)) {
+        if (__builtin_expect(is_prof_active_locked() && prof_ && !prof_->by_kernel.empty(), 0)) {
+            std::vector<std::pair<std::string, ProfStats::Entry>> tags(prof_->by_tag.begin(), prof_->by_tag.end());
+            std::sort(tags.begin(), tags.end(), [](const auto& a, const auto& b) { return a.second.gpu_ms > b.second.gpu_ms; });
+            double tot = 0.0;
+            for (const auto& r : tags) tot += r.second.gpu_ms;
+            std::fprintf(stderr, "\n=== [METAL-NODE-PROF step=%d] sum_gpu=%.2f ms ===\n", sync_count_, tot);
+            for (const auto& r : tags) {
+                std::fprintf(stderr, "  [NODE] %-26s : %7.2f ms (%5.1f%%)  calls=%4llu  avg=%6.1f us\n",
+                             r.first.c_str(), r.second.gpu_ms, tot > 0 ? 100.0 * r.second.gpu_ms / tot : 0.0,
+                             static_cast<unsigned long long>(r.second.calls),
+                             r.second.calls ? r.second.gpu_ms * 1000.0 / r.second.calls : 0.0);
+            }
             std::vector<std::pair<std::string, ProfStats::Entry>> rows(prof_->by_kernel.begin(), prof_->by_kernel.end());
             std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.gpu_ms > b.second.gpu_ms; });
-            double tot = 0.0;
-            for (const auto& r : rows) tot += r.second.gpu_ms;
-            std::fprintf(stderr, "\n=== [METAL-KERNEL-PROF step=%d] total_gpu=%.2f ms ===\n", sync_count_, tot);
+            std::fprintf(stderr, "--- [METAL-KERNEL-DETAIL step=%d] ---\n", sync_count_);
             for (const auto& r : rows) {
-                std::fprintf(stderr, "  %-38s : %7.2f ms (%5.1f%%)  calls=%4llu  avg=%6.1f us\n",
+                std::fprintf(stderr, "  %-58s : %7.2f ms (%5.1f%%)  calls=%4llu  avg=%6.1f us\n",
                              r.first.c_str(), r.second.gpu_ms, tot > 0 ? 100.0 * r.second.gpu_ms / tot : 0.0,
                              static_cast<unsigned long long>(r.second.calls),
                              r.second.calls ? r.second.gpu_ms * 1000.0 / r.second.calls : 0.0);
             }
             prof_->by_kernel.clear();
+            prof_->by_tag.clear();
+            prof_armed_ = false;
         }
         ++sync_count_;
         if (!last_error_.empty()) {
@@ -855,5 +928,28 @@ bool metal_query_memory(size_t& free_bytes, size_t& total_bytes) {
 }
 std::string metal_device_name() { return MetalRegistry::instance().device_name(); }
 std::string metal_init_error() { return MetalRegistry::instance().init_error(); }
+
+void metal_prof_set_tag(const char* tag) {
+    if (auto* s = MetalRegistry::instance().default_stream()) s->set_prof_tag(tag);
+}
+void metal_prof_arm_next_step() {
+    if (auto* s = MetalRegistry::instance().default_stream()) s->arm_prof_next_step();
+}
+bool metal_prof_is_armed() {
+    auto* s = MetalRegistry::instance().default_stream();
+    return s ? s->is_prof_active() : false;
+}
+void metal_set_collect_step_stats(bool enable) {
+    if (auto* s = MetalRegistry::instance().default_stream()) s->set_collect_step_stats(enable);
+}
+void metal_get_last_step_stats(double& gpu_ms, double& cpu_enc_ms, double& wait_ms,
+                               uint64_t& dispatches, uint64_t& barriers, uint64_t& commits) {
+    if (auto* s = MetalRegistry::instance().default_stream()) {
+        s->get_last_step_stats(gpu_ms, cpu_enc_ms, wait_ms, dispatches, barriers, commits);
+    } else {
+        gpu_ms = cpu_enc_ms = wait_ms = 0.0;
+        dispatches = barriers = commits = 0;
+    }
+}
 
 }  // namespace qwen4

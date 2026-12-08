@@ -161,16 +161,39 @@ private:
     std::unique_ptr<HazardState> hazards_;
 
     bool trace_sync_ = false;
+    bool prof_armed_ = false;
+    bool collect_step_stats_ = false;
     int prof_step_target_ = -1;
     int mid_flush_threshold_ = 384;
     int dispatches_in_cmd_ = 0;
     int sync_count_ = 0;
     uint64_t enc_count_in_step_ = 0;
+    uint64_t barriers_in_step_ = 0;
+    uint64_t commits_in_step_ = 0;
     double step_cpu_start_s_ = 0.0;
+    double last_gpu_ms_ = 0.0;
+    double last_cpu_enc_ms_ = 0.0;
+    double last_wait_ms_ = 0.0;
+    uint64_t last_dispatches_ = 0;
+    uint64_t last_barriers_ = 0;
+    uint64_t last_commits_ = 0;
     const char* last_pipe_name_ = nullptr;
+    const char* prof_tag_ = nullptr;
     struct ProfStats;
     std::unique_ptr<ProfStats> prof_;
     void finish_prof_dispatch_locked(const char* name);
+    bool is_prof_active_locked() const {
+        return prof_armed_ || (prof_step_target_ >= 0 && sync_count_ == prof_step_target_);
+    }
+
+public:
+    void set_prof_tag(const char* tag) { prof_tag_ = tag; }
+    void arm_prof_next_step();
+    void set_collect_step_stats(bool en) { collect_step_stats_ = en; }
+    bool is_prof_active() const { return prof_armed_ || prof_step_target_ >= 0; }
+    void get_last_step_stats(double& gpu_ms, double& cpu_enc_ms, double& wait_ms,
+                             uint64_t& dispatches, uint64_t& barriers, uint64_t& commits) const;
+private:
 };
 
 class MetalRegistry {
@@ -221,5 +244,29 @@ bool metal_memset_async(void* dst, int value, size_t bytes, std::string* err = n
 bool metal_query_memory(size_t& free_bytes, size_t& total_bytes);
 std::string metal_device_name();
 std::string metal_init_error();
+
+// Zero-overhead profiling and step-stats hooks (inactive unless explicitly armed).
+void metal_prof_set_tag(const char* tag);
+void metal_prof_arm_next_step();
+bool metal_prof_is_armed();
+void metal_set_collect_step_stats(bool enable);
+void metal_get_last_step_stats(double& gpu_ms, double& cpu_enc_ms, double& wait_ms,
+                               uint64_t& dispatches, uint64_t& barriers, uint64_t& commits);
+
+struct ScopedMetalProfTag {
+    const char* prev = nullptr;
+    bool active = false;
+    explicit ScopedMetalProfTag(const char* tag) {
+        if (__builtin_expect(metal_prof_is_armed(), 0)) {
+            active = true;
+            metal_prof_set_tag(tag);
+        }
+    }
+    ~ScopedMetalProfTag() {
+        if (__builtin_expect(active, 0)) {
+            metal_prof_set_tag(nullptr);
+        }
+    }
+};
 
 }  // namespace qwen4
