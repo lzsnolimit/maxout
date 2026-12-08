@@ -53,7 +53,7 @@ public:
     static uint64_t total_captures();
     static double total_capture_ms();
 
-    // Byte budget of the shape-keyed graphs of the fused rounds (engine/graph_budget.hpp). A graph with
+    // Byte budget of the decode graphs: fused rounds and single-stream steps (engine/graph_budget.hpp). A graph with
     // set_budgeted(true) is counted from its capture to its reset. After a capture (end_capture) the least
     // recently used budgeted graphs of the process are reset until the estimated bytes are inside the limit; the
     // graph just captured stays. A reset graph is captured again at its next use (callers test is_captured()).

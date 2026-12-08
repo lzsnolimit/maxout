@@ -48,7 +48,7 @@ struct RunnerConfig {
     // Largest draft count of a stream in a fused round: 3..7. 0 = INK4060_SPEC_DEPTH (default 3). Above 3 the
     // DSpark runner holds runner_spec_extra_bytes() more scratch.
     int multi_drafts_per_stream = 0;
-    // Byte limit of the CUDA graphs of the fused rounds. -1 (default) = ModelRunner::graph_cache_limit_bytes()
+    // Byte limit of the decode CUDA graphs (fused rounds and single-stream steps). -1 (default) = ModelRunner::graph_cache_limit_bytes()
     // (environment); 0 = no byte budget; tests set a small limit.
     long long graph_cache_bytes = -1;
     // INK4060_PF_PAIR2 (needs moe_prefill_batch): the pair prefill runs the two streams on two CUDA streams.
@@ -357,7 +357,7 @@ public:
     // ---- INK4060_SPEC_DEPTH (off by default): 5..8 verify rows for each stream in fused rounds ----
     // Depth in force from the environment: INK4060_SPEC_DEPTH=4..7, else 3; 3 with INK4060_REFERENCE_KERNELS=1.
     static int spec_depth_env();
-    // Byte limit of the CUDA graphs of the fused rounds (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
+    // Byte limit of the decode CUDA graphs, fused rounds and single-stream steps (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
     // 120 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool
     // only with INK4060_GRAPH_CACHE_CHARGE=1.
     // The depth in force follows the chunk rule (a prefill chunk below 64 rows keeps depth 3); without DSpark or

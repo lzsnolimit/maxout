@@ -8,6 +8,7 @@
 #include "engine/graph_budget.hpp"
 #include "engine/spec_scratch.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -794,6 +795,32 @@ int test_lookup() {
     }
     CHECK(lookup_propose(lng, 2, out, kLookupMinMatch, kLookupWindow, &m) == 2 && m == kLookupMaxMatch && out[0] == 100 && out[1] == 101);
     CHECK(lookup_propose(lng, 2, out) == 2);   // defaults
+    // the scan stops at the first match of kLookupMaxMatch tokens. `rep` (one token only) has such a match at the
+    // most recent place, so its scan is one place long. `full` is `rep` with another token 32 places before the
+    // end: no place has a match above 31 tokens, so the scan reads every place. Same length, so the time of `rep`
+    // must be a small part of the time of `full` (best of 5 for each; the results are the same with a full scan).
+    {
+        const int len = 200000;
+        const std::vector<int32_t> rep(static_cast<size_t>(len), 5);
+        std::vector<int32_t> full = rep;
+        full[static_cast<size_t>(len - kLookupMaxMatch)] = 6;
+        long long ns_rep = -1, ns_full = -1;
+        for (int r = 0; r < 5; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int k_rep = lookup_propose(rep, 2, out, kLookupMinMatch, kLookupWindow, &m);
+            const auto t1 = std::chrono::steady_clock::now();
+            CHECK(k_rep == 2 && m == kLookupMaxMatch && out[0] == 5 && out[1] == 5);
+            const auto t2 = std::chrono::steady_clock::now();
+            const int k_full = lookup_propose(full, 2, out, kLookupMinMatch, kLookupWindow, &m);
+            const auto t3 = std::chrono::steady_clock::now();
+            CHECK(k_full == 2 && m == kLookupMaxMatch - 1 && out[0] == 6 && out[1] == 5);
+            const long long a = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+            const long long b = std::chrono::duration_cast<std::chrono::nanoseconds>(t3 - t2).count();
+            if (ns_rep < 0 || a < ns_rep) ns_rep = a;
+            if (ns_full < 0 || b < ns_full) ns_full = b;
+        }
+        CHECK(ns_full > 0 && ns_rep * 20 < ns_full);
+    }
 
     // shadow score against the tokens of the round
     const int32_t em[3] = {4, 5, 6};
@@ -911,6 +938,49 @@ int test_bounded_rule() {
         CHECK(!spec_plan_bounded(c, 4, t3, t7, fresh, pos72, &sn, ns) && !sn.deep && ns[1] == 3);
     }
     CHECK(kLookupMinEvidence == 4);
+    // a change of shape resets the streak: after deep rounds stop, the start rule must hold for `dwell` rounds again
+    {
+        SpecModeState sr;
+        fill(q_high, t3, t7);
+        for (int r = 0; r < 3; ++r) spec_plan_bounded(c, 4, t3, t7, many, pos72, &sr, ns);
+        CHECK(sr.deep && sr.streak == 0 && sr.switches == 1);
+        const int fresh[4] = {50, 0, 50, 50};
+        CHECK(!spec_plan_bounded(c, 4, t3, t7, fresh, pos72, &sr, ns) && sr.streak == 0 && sr.switches == 2);
+        CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &sr, ns) && sr.streak == 1);
+        CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &sr, ns) && sr.streak == 2 && sr.switches == 2);
+        CHECK(spec_plan_bounded(c, 4, t3, t7, many, pos72, &sr, ns) && sr.streak == 0 && sr.switches == 3 && sr.deep_rounds == 2);
+    }
+    // deep rounds go on only with a total gain of `gain_out`: with every stream fair (the same ratio for all
+    // streams, above 1) a gain below gain_out stops them, a gain above it keeps them
+    {
+        SpecRoundCfg cg = c;
+        cg.fair = parse_spec_fair("0.05,0.04,0.03,8,3");
+        CHECK(near(cg.fair.gain_out, 0.03f));
+        int d3[4] = {3, 3, 3, 3}, d7[4] = {7, 7, 7, 7};
+        const float k72[4] = {72.0f, 72.0f, 72.0f, 72.0f};
+        const float ms_ratio = spec_round_ms(cg.cost, 4, d7, k72) / spec_round_ms(cg.cost, 4, d3, k72);
+        float g3[4], g7[4];
+        auto with_gain = [&](float gain) {
+            for (int s = 0; s < 4; ++s) {
+                g3[s] = 3.0f;
+                g7[s] = 3.0f * ms_ratio * gain;
+            }
+        };
+        SpecModeState sg;
+        with_gain(1.10f);
+        for (int r = 0; r < 3; ++r) spec_plan_bounded(cg, 4, g3, g7, many, pos72, &sg, ns);
+        CHECK(sg.deep && sg.switches == 1);
+        with_gain(1.05f);    // below gain_in, above gain_out: stays deep
+        CHECK(spec_plan_bounded(cg, 4, g3, g7, many, pos72, &sg, ns) && sg.switches == 1);
+        with_gain(1.015f);   // every stream gains (no fairness loss), but the gain is below gain_out: stops
+        CHECK(!spec_plan_bounded(cg, 4, g3, g7, many, pos72, &sg, ns) && !sg.deep && sg.switches == 2 && ns[0] == 3);
+        cg.fair.gain_out = 0.0f;   // the same round with gain_out 0 keeps the deep shape
+        SpecModeState s0;
+        with_gain(1.10f);
+        for (int r = 0; r < 3; ++r) spec_plan_bounded(cg, 4, g3, g7, many, pos72, &s0, ns);
+        with_gain(1.015f);
+        CHECK(spec_plan_bounded(cg, 4, g3, g7, many, pos72, &s0, ns) && s0.switches == 1);
+    }
 
     // the total gain must hold: all streams at the limit of no gain do not start deep rounds
     const float q_mid[4] = {0.78f, 0.78f, 0.78f, 0.78f};
@@ -1199,7 +1269,7 @@ int test_round_glue() {
     return 0;
 }
 
-// ---- node-spech: byte budget of the fused-round graphs ----
+// ---- node-spech: byte budget of the decode graphs (fused rounds and single-stream steps) ----
 int test_graph_budget() {
     CHECK(graph_bytes_estimate(0) == kGraphBytesFlatDefault && graph_bytes_estimate(5000) == kGraphBytesFlatDefault);
     CHECK(graph_bytes_estimate(1000, 100) == kGraphBytesFixed + 100000);
@@ -1215,6 +1285,35 @@ int test_graph_budget() {
     CHECK(graph_cache_mib_in_force("x", 7) == 120 && graph_cache_mib_in_force("99999", 3) == 0 && graph_cache_mib_in_force("-1", 7) == 120);
     // no fused-round graphs (DSpark off or graphs off): no budget, also with the variable
     CHECK(graph_cache_mib_in_force(nullptr, 7, false) == 0 && graph_cache_mib_in_force("96", 7, false) == 0);
+    // floor: a value of the variable below 4 graphs is raised to 4 graphs (30 MiB); 0, unset and the defaults are not
+    CHECK(kGraphCacheFloorMib == 30 && kGraphCacheFloorMib * 1024 * 1024 >= kGraphCacheFloorGraphs * kGraphBytesFlatDefault &&
+          (kGraphCacheFloorMib - 1) * 1024 * 1024 < kGraphCacheFloorGraphs * kGraphBytesFlatDefault);
+    CHECK(graph_cache_mib_in_force("1", 3) == 30 && graph_cache_mib_in_force("14", 7) == 30 && graph_cache_mib_in_force("29", 7) == 30);
+    CHECK(graph_cache_mib_in_force("30", 3) == 30 && graph_cache_mib_in_force("31", 3) == 31 && graph_cache_mib_in_force("4096", 3) == 4096);
+    CHECK(graph_cache_mib_in_force("0", 3) == 0 && graph_cache_mib_in_force("5", 7, false) == 0);
+    {
+        bool raised = true;
+        CHECK(graph_cache_mib_in_force("29", 7, true, 3, kGraphCacheDeepMibDefault, &raised) == 30 && raised);
+        CHECK(graph_cache_mib_in_force("30", 7, true, 3, kGraphCacheDeepMibDefault, &raised) == 30 && !raised);
+        raised = true;
+        CHECK(graph_cache_mib_in_force("0", 7, true, 3, kGraphCacheDeepMibDefault, &raised) == 0 && !raised);
+        raised = true;
+        CHECK(graph_cache_mib_in_force(nullptr, 7, true, 3, kGraphCacheDeepMibDefault, &raised) == 120 && !raised);
+        raised = true;
+        CHECK(graph_cache_mib_in_force(nullptr, 3, true, 3, kGraphCacheDeepMibDefault, &raised) == 0 && !raised);
+        raised = true;
+        CHECK(graph_cache_mib_in_force("x", 7, true, 3, kGraphCacheDeepMibDefault, &raised) == 120 && !raised);
+        raised = true;
+        CHECK(graph_cache_mib_in_force("5", 7, false, 3, kGraphCacheDeepMibDefault, &raised) == 0 && !raised);
+        // a default below the floor is the choice of the caller: not raised
+        CHECK(graph_cache_mib_in_force(nullptr, 7, true, 3, 8, &raised) == 8 && !raised);
+    }
+    CHECK(graph_cache_floor_line("5", 7) ==
+          "[GRAPH-CACHE] INK4060_GRAPH_CACHE_MIB=5 is below the floor of 30 MiB (4 graphs); the byte budget in force is 30 MiB");
+    CHECK(graph_cache_floor_line("29", 3).find("INK4060_GRAPH_CACHE_MIB=29 ") != std::string::npos);
+    CHECK(graph_cache_floor_line(nullptr, 7).empty() && graph_cache_floor_line("", 3).empty() && graph_cache_floor_line("0", 7).empty());
+    CHECK(graph_cache_floor_line("30", 7).empty() && graph_cache_floor_line("96", 3).empty() && graph_cache_floor_line("x", 7).empty());
+    CHECK(graph_cache_floor_line("5", 7, false).empty());
 
     GraphBudget b;
     CHECK(!b.enabled() && b.victims(0).empty());
@@ -1270,6 +1369,88 @@ int test_graph_budget() {
         CHECK(s.used() <= s.limit() && s.count() <= 4);
     }
     CHECK(s.evictions() > 0 && s.evictions() <= 12 && s.peak() <= 5 * g);
+
+    // Single-stream graphs and draft graphs are counted with the fused-round graphs. Graph ids of this model:
+    // fused round: 1000 + shape * 2 + kind (0 = draft, 1 = verify); slot: 2000 + slot * 100 + kind * 10 + rows
+    // (kind 0 = decode, 1 = draft, 2 = verify).
+    auto use = [](GraphBudget& gb, uint64_t id, size_t bytes) {   // launch of a graph: capture it when it is not live
+        if (gb.has(id)) {
+            gb.touch(id);
+            return false;
+        }
+        gb.add(id, bytes);
+        for (uint64_t x : gb.victims(id)) gb.evict(x);
+        return true;
+    };
+    const size_t flat = graph_bytes_estimate(0);
+    const auto slot_graph = [](int slot, int kind, int rows) { return 2000u + static_cast<uint64_t>(slot * 100 + kind * 10 + rows); };
+    // the default budget (120 MiB = 16 graphs): the 2 shapes of a 4-stream round and the 11 graphs of one slot fit
+    {
+        GraphBudget d;
+        d.set_limit(kGraphCacheDeepMibDefault * 1024 * 1024);
+        int captures = 0;
+        for (int r = 0; r < 200; ++r) {
+            const uint64_t shape = static_cast<uint64_t>((r / 9) % 2);
+            captures += use(d, 1000 + shape * 2, flat);       // draft graph of the fused round
+            captures += use(d, 1000 + shape * 2 + 1, flat);   // verify graph of the fused round
+            const int drafts = 3 + r % 5;                     // single-stream step of slot 0 with 3..7 drafts
+            captures += use(d, slot_graph(0, 0, 1), flat);
+            captures += use(d, slot_graph(0, 1, drafts), flat);
+            captures += use(d, slot_graph(0, 2, drafts + 1), flat);
+            CHECK(d.used() <= d.limit());
+        }
+        CHECK(captures == 15 && d.count() == 15 && d.used() == 15 * flat && d.evictions() == 0 && d.peak() == 15 * flat);
+        // the draft graphs and the single-stream graphs have the same weight as the fused verify graphs: 2 more
+        // graphs of an other slot go above 16, and the least recently used graph (of any kind) goes
+        CHECK(use(d, slot_graph(1, 0, 1), flat) && d.count() == 16 && d.evictions() == 0);
+        CHECK(use(d, slot_graph(1, 1, 3), flat) && d.count() == 16 && d.evictions() == 1 && d.used() <= d.limit());
+        CHECK(!d.has(slot_graph(0, 1, 3)) && d.has(1000) && d.has(1002) && d.has(slot_graph(0, 2, 4)));   // last use: round 195
+    }
+    // single steps of 4 slots (44 graphs) in 16 places: inside the limit at all times, the graphs of the step in
+    // progress stay, and each change of slot captures again
+    {
+        GraphBudget q;
+        q.set_limit(kGraphCacheDeepMibDefault * 1024 * 1024);
+        int captures = 0;
+        for (int r = 0; r < 400; ++r) {
+            const int slot = (r / 5) % 4, drafts = 3 + r % 5;
+            const uint64_t dec = slot_graph(slot, 0, 1), dr = slot_graph(slot, 1, drafts), ve = slot_graph(slot, 2, drafts + 1);
+            captures += use(q, dec, flat);
+            captures += use(q, dr, flat);
+            captures += use(q, ve, flat);
+            CHECK(q.has(dec) && q.has(dr) && q.has(ve) && q.used() <= q.limit() && q.count() <= 16);
+        }
+        CHECK(q.peak() == 17 * flat && q.evictions() > 0 && static_cast<uint64_t>(captures) == q.evictions() + q.count());
+    }
+    // the floor (4 graphs) holds the draft and verify graphs of a fused round and of a single-stream step: no
+    // capture after the first 4. A budget of 1 graph (below the floor) captures 2 graphs in every round.
+    {
+        GraphBudget fl, one;
+        fl.set_limit(kGraphCacheFloorMib * 1024 * 1024);
+        one.set_limit(flat);
+        int cap_floor = 0, cap_one = 0;
+        for (int r = 0; r < 50; ++r) {
+            for (uint64_t id : {uint64_t{1000}, uint64_t{1001}, slot_graph(0, 1, 3), slot_graph(0, 2, 4)}) cap_floor += use(fl, id, flat);
+            for (uint64_t id : {uint64_t{1000}, uint64_t{1001}}) cap_one += use(one, id, flat);
+        }
+        CHECK(cap_floor == 4 && fl.evictions() == 0 && fl.count() == 4 && fl.used() <= fl.limit());
+        CHECK(cap_one == 100 && one.evictions() == 99 && one.count() == 1);
+    }
+    // INK4060_GRAPH_NODE_BYTES: graphs of different kinds have different sizes, and the budget counts bytes
+    {
+        const size_t per_node = parse_graph_node_bytes("2600");
+        const size_t fused = graph_bytes_estimate(4000, per_node), step = graph_bytes_estimate(1130, per_node), dr = graph_bytes_estimate(300, per_node);
+        CHECK(fused == kGraphBytesFixed + 4000 * 2600 && fused > step && step > dr);
+        GraphBudget n;
+        n.set_limit(2 * fused + 2 * step + dr);
+        CHECK(use(n, 1000, dr) && use(n, 1001, fused) && use(n, slot_graph(0, 1, 3), dr) && use(n, slot_graph(0, 2, 4), step));
+        CHECK(n.evictions() == 0 && n.used() == fused + step + 2 * dr);
+        CHECK(use(n, 1003, fused) && n.evictions() == 0 && n.used() == 2 * fused + step + 2 * dr);   // still inside
+        CHECK(use(n, slot_graph(1, 2, 8), step));   // above: only the oldest small draft graph must go
+        CHECK(n.evictions() == 1 && !n.has(1000) && n.has(1001) && n.used() == 2 * fused + 2 * step + dr && n.used() <= n.limit());
+        CHECK(use(n, 1005, fused));                 // the next victim is the oldest graph, a large one
+        CHECK(n.evictions() == 2 && !n.has(1001) && n.has(slot_graph(0, 1, 3)) && n.used() <= n.limit());
+    }
     const std::string mt = graph_cache_metrics(64u << 20, 32u << 20, 48u << 20, 5, 7, 9, 1234);
     CHECK(mt.find("ink4060_graph_cache_limit_mib 64.0") != std::string::npos &&
           mt.find("ink4060_graph_cache_used_mib 32.0") != std::string::npos &&

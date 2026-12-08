@@ -295,8 +295,9 @@ static int test_context_budget_rule(const std::string& cfg_path) {
             CHECK(lost >= static_cast<int>(more / blk) * kKvBlockTokens && lost <= static_cast<int>(more / blk + 1) * kKvBlockTokens);
             last = spec;
         }
-        // Byte budget of the fused-round CUDA graphs (engine/graph_budget.hpp): the budget is a part of the reserve
-        // and comes out of the pool; no budget = the sizing of today.
+        // Byte budget of the decode CUDA graphs (engine/graph_budget.hpp): bytes that the server charges
+        // (INK4060_GRAPH_CACHE_CHARGE=1 only) are a part of the reserve and come out of the pool; nothing charged
+        // (the default) = the sizing of today.
         const size_t g64 = 64ULL * MiB;
         auto graphs_for = [&](int drafts, size_t graph_bytes) {
             return compute_auto_context_budget_for(free_b, total_b, true, cfg, true, 4, 1024, 0, 0, 152, true, 0, true, 8192, 5, drafts, graph_bytes);

@@ -636,8 +636,9 @@ AutoContextBudget compute_auto_context_budget_for(
     const size_t eff_headroom_mib = (wddm_headroom_mib == 512) ? 215ULL : wddm_headroom_mib;
     const size_t wddm_headroom = eff_headroom_mib * 1024ULL * 1024ULL;
 
-    // The CUDA graphs of the fused rounds hold device memory that no other item of the reserve counts; with a
-    // byte budget (engine/graph_budget.hpp) the budget comes out of the KV pool.
+    // The decode CUDA graphs hold device memory that no other item of the reserve counts. `graph_cache_bytes` is
+    // their byte budget (engine/graph_budget.hpp) only with INK4060_GRAPH_CACHE_CHARGE=1, and it then comes out of
+    // the KV pool; else it is 0 and the graphs use the headroom.
     res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom + graph_cache_bytes;
     res.graph_cache_bytes = graph_cache_bytes;
     res.headroom_mib_in_force = eff_headroom_mib;

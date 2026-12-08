@@ -11,9 +11,10 @@ namespace ink4060 {
 
 // Byte budget of the decode CUDA graphs (fused rounds and single-stream steps, verify and draft). Pure host code.
 //
-// Each captured graph holds device memory outside the KV pool (HTTP A/B of perf/integ5: the dedicated memory of
-// the process grew about 5.3 MiB for each capture). The budget keeps the estimated bytes of all budgeted graphs
-// below a limit; the server takes the same limit out of the KV pool, so the graphs are inside the VRAM reserve.
+// Each captured graph holds device memory outside the KV pool (about 7.3 MiB for each live graph, see below). The
+// budget keeps the estimated bytes of all budgeted graphs below a limit. The limit is NOT taken out of the KV pool:
+// the graphs use the VRAM headroom. Only with INK4060_GRAPH_CACHE_CHARGE=1 the server takes the limit out of the
+// pool, and the graphs are then inside the VRAM reserve.
 
 // Estimated device bytes of one captured graph. Measured over HTTP (perf/node-spech, 2026-12-08, depth off, no
 // budget): the dedicated memory of the server grew 314 MiB for 43 live graphs of all kinds = 7.3 MiB for each graph.
@@ -39,7 +40,14 @@ inline size_t parse_graph_node_bytes(const char* s) {
 // and 4 x 72K + 4 x 1,024 does not fit the pool of the drafter window 16384.)
 inline bool graph_cache_charged(const char* s) { return s && s[0] == '1' && s[1] == '\0'; }
 
-// Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 0..4096 sets it (0 = none). Without the variable: `default_deep_mib` when
+// Smallest byte budget that the variable can set: 4 graphs of the flat estimate, in whole MiB (30). A fused round
+// uses a draft graph and a verify graph, and so does a single-stream step; a budget that holds fewer graphs than
+// these makes every round capture its graphs again.
+constexpr size_t kGraphCacheFloorGraphs = 4;
+constexpr size_t kGraphCacheFloorMib = (kGraphCacheFloorGraphs * kGraphBytesFlatDefault + 1048575) / 1048576;
+
+// Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 0..4096 sets it (0 = none; 1..kGraphCacheFloorMib - 1 is raised to
+// kGraphCacheFloorMib and *raised is set). Without the variable: `default_deep_mib` when
 // deeper speculation is on (`spec_drafts` above `default_drafts`), else 0 = no byte budget (the count limit of
 // each cache stays, the pool is not changed).
 // Default with the depth on: 16 graphs. The budget counts all decode graphs of the runner and of the drafter: the
@@ -50,14 +58,28 @@ constexpr size_t kGraphCacheDeepMibDefault = 120;
 // `fused_graphs` = the fused rounds exist and use CUDA graphs (DSpark on, graphs on); without them there is nothing
 // to budget and the pool keeps its size. `spec_drafts` = the depth in force (after the chunk rule).
 inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, bool fused_graphs = true, int default_drafts = 3,
-                                       size_t default_deep_mib = kGraphCacheDeepMibDefault) {
+                                       size_t default_deep_mib = kGraphCacheDeepMibDefault, bool* raised = nullptr) {
+    if (raised) *raised = false;
     if (!fused_graphs) return 0;
     if (text && *text) {
         char* end = nullptr;
         const long v = std::strtol(text, &end, 10);
-        if (end != text && *end == '\0' && v >= 0 && v <= 4096) return static_cast<size_t>(v);
+        if (end != text && *end == '\0' && v >= 0 && v <= 4096) {
+            if (v == 0 || static_cast<size_t>(v) >= kGraphCacheFloorMib) return static_cast<size_t>(v);
+            if (raised) *raised = true;
+            return kGraphCacheFloorMib;
+        }
     }
     return spec_drafts > default_drafts ? default_deep_mib : 0;
+}
+
+// Start line for a value of INK4060_GRAPH_CACHE_MIB that was raised to the floor; empty when it was not raised.
+inline std::string graph_cache_floor_line(const char* text, int spec_drafts, bool fused_graphs = true) {
+    bool raised = false;
+    const size_t mib = graph_cache_mib_in_force(text, spec_drafts, fused_graphs, 3, kGraphCacheDeepMibDefault, &raised);
+    if (!raised) return std::string();
+    return "[GRAPH-CACHE] INK4060_GRAPH_CACHE_MIB=" + std::string(text) + " is below the floor of " + std::to_string(mib) +
+           " MiB (" + std::to_string(kGraphCacheFloorGraphs) + " graphs); the byte budget in force is " + std::to_string(mib) + " MiB";
 }
 
 // /metrics lines of the byte budget and of all captured graphs of the process.

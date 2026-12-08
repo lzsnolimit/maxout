@@ -876,6 +876,12 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
                                           ? static_cast<size_t>(rcfg.graph_cache_bytes)
                                           : graph_cache_limit_bytes(rcfg.max_prefill_chunk, rcfg.enable_dspark && rcfg.use_cuda_graph),
                                       parse_graph_node_bytes(std::getenv("INK4060_GRAPH_NODE_BYTES")));
+    if (rcfg.graph_cache_bytes < 0) {
+        const std::string floor_line =
+            graph_cache_floor_line(std::getenv("INK4060_GRAPH_CACHE_MIB"), spec_depth_for_chunk(spec_depth_env(), rcfg.max_prefill_chunk),
+                                   rcfg.enable_dspark && rcfg.use_cuda_graph);
+        if (!floor_line.empty()) std::fprintf(stderr, "%s\n", floor_line.c_str());
+    }
 
     if (!bind_weights(err)) return false;
     if (!alloc_scratch(err)) return false;
