@@ -436,6 +436,18 @@ int test_scratch() {
     // an ingest phase larger than the draft phase hides the growth (huge chunk)
     CHECK(dspark_ingest_phase_bytes(cfg, 1 << 20) > dspark_draft_phase_bytes(cfg, 7));
     CHECK(dspark_spec_extra_bytes(cfg, 1 << 20, 7) == 0);
+    // INK4060_SPEC_SMALL: runner rows and Markov head rows are sized apart. "1" = runner depth 4, Markov depth 3
+    // (0.19 MiB); "16" = runner depth 7, Markov depth 4 (3.86 MiB); equal counts give spec_depth_extra_bytes.
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 3, 3) == 0 && spec_depth_extra_bytes2(cfg, 1024, false, 7, 4) == 0);
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 4, 3) == runner_spec_extra_bytes(cfg, 1024, true, 4));
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 4, 3) == 3 * (spec_align_256(40ULL * 5 * KVH * 208ULL) - spec_align_256(40ULL * 4 * KVH * 208ULL)) +
+                                                               2 * (spec_align_256(20 * 4) - spec_align_256(16 * 4)));
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 7, 4) == runner_spec_extra_bytes(cfg, 1024, true, 7) + dspark_spec_extra_bytes(cfg, 1024, 4));
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 7, 4) < spec_depth_extra_bytes(cfg, 1024, true, 7) / 3);
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 5, 5) == spec_depth_extra_bytes(cfg, 1024, true, 5));
+    CHECK(spec_depth_extra_bytes2(cfg, 63, true, 7, 4) == 0);
+    std::printf("  INK4060_SPEC_SMALL scratch at chunk 1024: mode 1 = %zu B, mode 16 = %zu B\n",
+                spec_depth_extra_bytes2(cfg, 1024, true, 4, 3), spec_depth_extra_bytes2(cfg, 1024, true, 7, 4));
     return 0;
 }
 
