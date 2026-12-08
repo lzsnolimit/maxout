@@ -19,12 +19,23 @@ struct HloConfig {
     bool use_qsa_prefill_mma = true;     // QWEN4_HLO_QSA_PREFILL_MMA
     bool use_qsa_decode_mma = true;      // QWEN4_HLO_QSA_DECODE_MMA
     bool use_async_ple_prefetch = true;  // QWEN4_HLO_ASYNC_PLE
-    bool use_multi_mtp = true;           // QWEN4_HLO_MULTI_MTP (0=off, 1=default max 3 ways, 2..8=custom max ways)
-    int multi_mtp_max_ways = 3;          // Auto-gate multi-way MTP to W<=3 (plain HLO beats multi-MTP at W>=4)
+    bool use_multi_mtp = true;           // QWEN4_HLO_MULTI_MTP (0=off, 1=default max 6 ways w/ adaptive gate, 2..8=custom)
+    int multi_mtp_max_ways = 6;          // Adaptive multi-way MTP up to W=6 (server gates W>=4 on accept EMA >= 0.55)
     // Round 3 HLO switches (all gated by QWEN4_REF=1 and individually toggleable for clean ablation)
     bool use_p3_gemm_q8_v2 = true;       // QWEN4_HLO_P3_GEMM_Q8_V2 (half4 Q8 dequant + branchless full-tile + vec epilogue)
     bool use_p3_moe_pf_v2 = true;        // QWEN4_HLO_P3_MOE_PF_V2 (32x64 BK=32 <=16KiB vec epilogue + down 32x64_k64 vec epilogue)
     bool use_p3_bf16_32x32 = true;       // QWEN4_HLO_P3_BF16_32X32 (BF16 32x32_k64 MMA for moe_gate)
+    // Speculative & Decode Acceleration switches (all disabled when QWEN4_REF=1)
+    bool use_spec_suffix = true;             // QWEN4_SPEC_SUFFIX (zero-GPU-cost suffix/n-gram lookup + MTP hybrid)
+    int spec_suffix_max_k = 7;               // QWEN4_SPEC_SUFFIX_K (1..8, default 7 -> M=8 verify batch)
+    int spec_suffix_min_ngram = 3;           // QWEN4_SPEC_SUFFIX_NGRAM (2..6, default 3)
+    bool use_spec_zero_backup = true;        // QWEN4_SPEC_ZERO_BACKUP (1-way zero-backup Verify-K for GDN + PLE)
+    bool use_spec_verify_splitk_qsa = true;  // QWEN4_SPEC_VERIFY_SPLITK_QSA (Split-K QSA decode for 2<=T<=16 verify)
+    bool use_mtp_shortlist = true;           // QWEN4_MTP_SHORTLIST (self-adapting 4K-chunk lm_head for MTP draft only)
+    bool use_spec_single_cb_draft = true;    // QWEN4_SPEC_SINGLE_CB_DRAFT (single-CB GPU token-chained greedy MTP draft)
+    bool use_spec_smallm_mma = false;        // QWEN4_SPEC_SMALLM_MMA (opt-in 16x32 SRAM MMA; 16x64 stays on use_smallm_mma)
+    bool use_spec_gemv_2r = true;            // QWEN4_SPEC_GEMV_2R (2 rows/sg uint4 bit-exact Q8/Q6 GEMV for M=2..6)
+    bool use_spec_mtp_prefill = true;        // QWEN4_SPEC_MTP_PREFILL (warm MTP QSA KV cache from prompt + preserve on suffix)
 
     static bool env_flag_raw(bool ref_on, const char* name, bool default_val) {
         if (ref_on) return false;
@@ -54,16 +65,34 @@ struct HloConfig {
             c.use_p3_gemm_q8_v2 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P3_GEMM_Q8_V2", true);
             c.use_p3_moe_pf_v2 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P3_MOE_PF_V2", true);
             c.use_p3_bf16_32x32 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P3_BF16_32X32", true);
+            c.use_spec_suffix = env_flag_raw(c.ref_mode, "QWEN4_SPEC_SUFFIX", true);
+            c.use_spec_zero_backup = env_flag_raw(c.ref_mode, "QWEN4_SPEC_ZERO_BACKUP", true);
+            c.use_spec_verify_splitk_qsa = env_flag_raw(c.ref_mode, "QWEN4_SPEC_VERIFY_SPLITK_QSA", true);
+            c.use_mtp_shortlist = env_flag_raw(c.ref_mode, "QWEN4_MTP_SHORTLIST", true);
+            c.use_spec_single_cb_draft = env_flag_raw(c.ref_mode, "QWEN4_SPEC_SINGLE_CB_DRAFT", true);
+            c.use_spec_smallm_mma = env_flag_raw(c.ref_mode, "QWEN4_SPEC_SMALLM_MMA", false);
+            c.use_spec_gemv_2r = env_flag_raw(c.ref_mode, "QWEN4_SPEC_GEMV_2R", true);
+            c.use_spec_mtp_prefill = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MTP_PREFILL", true);
+            if (!c.ref_mode) {
+                if (const char* v = std::getenv("QWEN4_SPEC_SUFFIX_K"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_suffix_max_k = (iv < 1) ? 1 : (iv > 8 ? 8 : iv);
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_SUFFIX_NGRAM"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_suffix_min_ngram = (iv < 2) ? 2 : (iv > 6 ? 6 : iv);
+                }
+            }
             if (c.ref_mode) {
                 c.use_multi_mtp = false;
                 c.multi_mtp_max_ways = 0;
             } else if (const char* v = std::getenv("QWEN4_HLO_MULTI_MTP"); v && v[0] != '\0') {
                 const int iv = std::atoi(v);
                 c.use_multi_mtp = (iv > 0);
-                c.multi_mtp_max_ways = (iv <= 0) ? 0 : (iv == 1 ? 3 : (iv > 8 ? 8 : iv));
+                c.multi_mtp_max_ways = (iv <= 0) ? 0 : (iv == 1 ? 6 : (iv > 8 ? 8 : iv));
             } else {
                 c.use_multi_mtp = true;
-                c.multi_mtp_max_ways = 3;
+                c.multi_mtp_max_ways = 6;
             }
             return c;
         }();
@@ -87,6 +116,16 @@ struct HloCounters {
     std::atomic<uint64_t> p3_gemm_q8_v2_hits{0};
     std::atomic<uint64_t> p3_moe_pf_v2_hits{0};
     std::atomic<uint64_t> p3_bf16_32x32_hits{0};
+    std::atomic<uint64_t> spec_suffix_rounds{0};
+    std::atomic<uint64_t> spec_suffix_drafts{0};
+    std::atomic<uint64_t> spec_suffix_accepted{0};
+    std::atomic<uint64_t> spec_mtp_rounds{0};
+    std::atomic<uint64_t> spec_mtp_drafts{0};
+    std::atomic<uint64_t> spec_mtp_accepted{0};
+    std::atomic<uint64_t> spec_shortlist_hits{0};
+    std::atomic<uint64_t> spec_verify_splitk_hits{0};
+    std::atomic<uint64_t> spec_smallm_mma_hits{0};
+    std::atomic<uint64_t> spec_gemv_2r_hits{0};
     std::atomic<uint64_t> fallback_hits{0};
 
     static HloCounters& get() {
@@ -110,6 +149,16 @@ struct HloCounters {
         p3_gemm_q8_v2_hits.store(0, std::memory_order_relaxed);
         p3_moe_pf_v2_hits.store(0, std::memory_order_relaxed);
         p3_bf16_32x32_hits.store(0, std::memory_order_relaxed);
+        spec_suffix_rounds.store(0, std::memory_order_relaxed);
+        spec_suffix_drafts.store(0, std::memory_order_relaxed);
+        spec_suffix_accepted.store(0, std::memory_order_relaxed);
+        spec_mtp_rounds.store(0, std::memory_order_relaxed);
+        spec_mtp_drafts.store(0, std::memory_order_relaxed);
+        spec_mtp_accepted.store(0, std::memory_order_relaxed);
+        spec_shortlist_hits.store(0, std::memory_order_relaxed);
+        spec_verify_splitk_hits.store(0, std::memory_order_relaxed);
+        spec_smallm_mma_hits.store(0, std::memory_order_relaxed);
+        spec_gemv_2r_hits.store(0, std::memory_order_relaxed);
         fallback_hits.store(0, std::memory_order_relaxed);
     }
 
@@ -118,7 +167,8 @@ struct HloCounters {
             out,
             "[HLO-COUNTERS] ref=%d | moe_sort_par=%llu moe_dec_down=%llu moe_pf32x64=%llu "
             "gemm32x32=%llu smallm_mma=%llu qsa_idx_mma=%llu qsa_pf_mma=%llu qsa_dec_mma=%llu "
-            "async_ple=%llu multi_mtp=%llu(%llu/%llu) p3[q8v2=%llu mpfv2=%llu bf32=%llu] fallbacks=%llu\n",
+            "async_ple=%llu multi_mtp=%llu(%llu/%llu) p3[q8v2=%llu mpfv2=%llu bf32=%llu] "
+            "spec[suf=%llu(%llu/%llu) mtp=%llu(%llu/%llu) sl=%llu spk=%llu sm=%llu g2r=%llu] fallbacks=%llu\n",
             HloConfig::get().ref_mode ? 1 : 0,
             static_cast<unsigned long long>(moe_sort_par_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(moe_dec_down_fast_hits.load(std::memory_order_relaxed)),
@@ -135,6 +185,16 @@ struct HloCounters {
             static_cast<unsigned long long>(p3_gemm_q8_v2_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(p3_moe_pf_v2_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(p3_bf16_32x32_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_suffix_rounds.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_suffix_accepted.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_suffix_drafts.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_mtp_rounds.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_mtp_accepted.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_mtp_drafts.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_shortlist_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_verify_splitk_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_smallm_mma_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_gemv_2r_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(fallback_hits.load(std::memory_order_relaxed)));
     }
 };
