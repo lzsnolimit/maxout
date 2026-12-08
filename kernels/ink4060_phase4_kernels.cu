@@ -12521,8 +12521,9 @@ __global__ void __launch_bounds__(1024, 1) ctrl_pf_kernel(
     }
 
     // ---------------- stage B: gate down GEMM, zeta tile [16][64] ----------------
-    // 18 steps of 256 columns. Threads 256..1023 stage step s into buffer s & 1 (arena and tail: 2 x 40,960 B) while
-    // warps 0..7 run the mma of step s - 1 from the other buffer: one barrier per step.
+    // 18 steps of 256 columns. Threads 256..1023 stage step s into buffer s & 1 (arena and tail: 2 x 40,960 B); after
+    // the barrier warps 0..7 run the mma of step s from that buffer while the other threads stage step s + 1 into
+    // the other buffer: one barrier per step.
     {
         constexpr int kBuf = (16 + 64) * kCpfBK;                      // uint16 elements of one buffer: x [16][256], w [64][256]
         uint16_t* const sx = reinterpret_cast<uint16_t*>(arena);

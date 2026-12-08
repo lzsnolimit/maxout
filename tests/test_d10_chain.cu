@@ -756,7 +756,8 @@ void test_prefill_gate() {
 void test_ctrl_prefill() {
     const int C = 2304, RANK = 64;
     const int full = (1 << kD10NumBits) - 1;
-    for (int R : {17, 33, 100}) {
+    // last tile with 1, 1, 15, 16 and 4 valid rows
+    for (int R : {17, 33, 47, 48, 100}) {
         for (int stress = 0; stress < 2; ++stress) {
             const size_t RC = static_cast<size_t>(R) * C;
             std::normal_distribution<float> nd(0.0f, 1.0f);

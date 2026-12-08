@@ -1,7 +1,7 @@
 // p7a_bench: loop-controller chain of a prefill chunk (node-p7a). One translation unit with the kernels.
 //
 //   p7a_bench bits                 byte comparison of the fused controller kernel against the reference launches
-//                                  (rows 1024, 1000, 100, 33, 17; normal and stress data; 1-role and 3-role launches)
+//                                  (rows 1024, 1000, 100, 47, 44, 33, 32, 17; normal and stress data; 1-role and 3-role launches)
 //   p7a_bench split [rows] [reps]  time of each kernel of the reference chain: inside the chain (events), alone
 //                                  back to back, alone after a 64 MiB L2 sweep, and against the row count
 //   p7a_bench time [rows] [reps]   reference chain against the fused launches (A/B in turns, hot and swept)
@@ -534,7 +534,7 @@ static size_t bits_case(int rows, int stress) {
 static int run_bits() {
     const uint64_t n0 = ctrl_pf_launches();
     size_t total = 0;
-    const int rows_list[] = {1024, 1000, 100, 33, 17};
+    const int rows_list[] = {1024, 1000, 100, 47, 44, 33, 32, 17};
     for (int rows : rows_list) {
         for (int stress = 0; stress < 2; ++stress) total += bits_case(rows, stress);
     }
