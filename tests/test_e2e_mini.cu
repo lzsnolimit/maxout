@@ -1147,6 +1147,39 @@ static bool spec_same(const SpecSched& a, const SpecSched& ref, int n, const int
     return true;
 }
 
+// Diagnostic of a spec_same failure: the first token difference of each stream and the tap differences by the row
+// index of the position in the rounds of `a` (rows_per_round rows accepted for each round after the prompt token).
+static void spec_diff_report(const char* label, const SpecSched& a, const SpecSched& ref, int n, const int* ids, int rows_per_round) {
+    for (int i = 0; i < n; ++i) {
+        const std::vector<int32_t>& x = a.emitted[static_cast<size_t>(ids[i])];
+        const std::vector<int32_t>& y = ref.emitted[static_cast<size_t>(ids[i])];
+        const size_t m = std::min(x.size(), y.size());
+        size_t d = 0;
+        while (d < m && x[d] == y[d]) ++d;
+        std::fprintf(stderr, "[%s] diag stream %d: tokens %zu / %zu, first difference at %zu%s\n", label, ids[i], x.size(), y.size(), d,
+                     d == m ? " (none)" : "");
+    }
+    size_t same = 0, diff_by_row[8] = {}, bytes = 0;
+    int first_id = -1, first_pos = -1, min_pos[4] = {1 << 30, 1 << 30, 1 << 30, 1 << 30};
+    for (const auto& kv : a.taps) min_pos[kv.first.first & 3] = std::min(min_pos[kv.first.first & 3], kv.first.second);
+    for (const auto& kv : a.taps) {
+        const auto it = ref.taps.find(kv.first);
+        if (it == ref.taps.end()) continue;
+        if (kv.second == it->second) { ++same; continue; }
+        const int row = (kv.first.second - min_pos[kv.first.first & 3]) % std::max(1, rows_per_round);
+        ++diff_by_row[row & 7];
+        if (first_id < 0) {
+            first_id = kv.first.first;
+            first_pos = kv.first.second;
+            for (size_t b = 0; b < kv.second.size(); ++b) bytes += kv.second[b] != it->second[b];
+        }
+    }
+    std::fprintf(stderr, "[%s] diag taps: %zu equal; different by row index 0..7: %zu %zu %zu %zu %zu %zu %zu %zu; first (stream %d, pos %d, "
+                         "first pos of the stream %d): %zu bytes differ\n", label, same, diff_by_row[0], diff_by_row[1], diff_by_row[2],
+                 diff_by_row[3], diff_by_row[4], diff_by_row[5], diff_by_row[6], diff_by_row[7], first_id, first_pos,
+                 first_id >= 0 ? min_pos[first_id & 3] : -1, bytes);
+}
+
 // GATE 3d: fused verify rounds with 5..8 rows for each stream (RunnerConfig::multi_drafts_per_stream = 7) against the
 // 4 x 4 row rounds of today, on one KV layout and one global attention selection. Tokens and tap bytes of every
 // position must be those of the 16-row round for all shapes of 16 rows or more (one row class).
@@ -1210,11 +1243,17 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
         return 1;
     }
     CHECK(run_spec_sched(r3, pool, cfg, prompt, 4, ids4, c4, 11, &disc.emitted, 0, ref, err));
+    int pre_fail = 0;
+    // INK4060_TEST_3D_DIAG=1: a difference is reported and the gate goes on (it still fails at its end).
+    const char* diag_env = std::getenv("INK4060_TEST_3D_DIAG");
+    const bool diag_on = diag_env && diag_env[0] == '1';
     size_t n_tok = 0, n_tap = 0;
     if (!spec_same(ref, disc, 4, ids4, &n_tok, &n_tap)) {
         // not an effect of the depth: both schedules are 4 x 4 row rounds of the default runner
         std::fprintf(stderr, "[%s] FAIL (16-row rounds only): rounds with accepted drafts differ from rounds with rejected drafts\n", label);
-        return 1;
+        spec_diff_report(label, ref, disc, 4, ids4, 4);
+        if (!diag_on) return 1;
+        pre_fail = 1;
     }
     for (int s = 0; s < 4; ++s) CHECK(ref.emitted[static_cast<size_t>(s)].size() == 1 + 11 * 4);
     // The default runner holds 4 rows for each stream
@@ -1260,7 +1299,10 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
             if (!spec_same(deep, ref, sh.n, sh.ids, &d_tok, &d_tap)) {
                 std::fprintf(stderr, "[%s] FAIL: %d streams, %d rows (%d %d %d %d), wrong_mod %d: tokens or taps differ from the 16-row round\n",
                              label, sh.n, rows, sh.counts[0], sh.counts[1], sh.counts[2], sh.counts[3], wrong_mod);
-                return 1;
+                spec_diff_report(label, deep, ref, sh.n, sh.ids, 1);
+                if (!diag_on) return 1;
+                pre_fail = 1;
+                continue;
             }
             for (int i = 0; i < sh.n && wrong_mod == 0; ++i) {   // every draft accepted
                 CHECK(deep.emitted[static_cast<size_t>(sh.ids[i])].size() == static_cast<size_t>(1 + kRounds * sh.counts[i]));
@@ -1310,7 +1352,10 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
                     if (!spec_same(x, ref_n, sh.n, sh.ids, &c_tok, &c_tap)) {
                         std::fprintf(stderr, "[%s] FAIL: %d streams, %d rows (%d %d %d), wrong_mod %d: tokens or taps differ from the %d x 4 row round "
                                      "(row class %d..%d)\n", label, sh.n, rows, sh.counts[0], sh.counts[1], sh.counts[2], wrong_mod, n, lo, hi);
-                        return 1;
+                        spec_diff_report(label, x, ref_n, sh.n, sh.ids, 1);
+                        if (!diag_on) return 1;
+                        pre_fail = 1;
+                        continue;
                     }
                 }
                 ++n_shapes;
@@ -1353,7 +1398,7 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
         r7.set_cuda_graph(true);
     }
     set_attn_tc_decode_override(-1);
-    return 0;
+    return pre_fail;
 }
 
 int main() {
@@ -1746,9 +1791,14 @@ int main() {
     // GATE 3d (perf/node-spece, INK4060_SPEC_DEPTH): 5..8 verify rows for each stream in fused rounds against the
     // 4-row rounds: the layout of this test, then the production layout (k4v4-g3) with the FP32 and with the
     // tensor-core global verify attention (INK4060_ATTN_TC_DECODE=7, production).
-    if (gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, false, 0) != 0) return 1;
-    if (gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 0) != 0) return 1;
-    if (gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 7) != 0) return 1;
+    {
+        const int g1 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, false, 0);
+        const char* diag_env = std::getenv("INK4060_TEST_3D_DIAG");
+        if (g1 != 0 && !(diag_env && diag_env[0] == '1')) return 1;
+        const int g2 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 0);
+        const int g3 = gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 7);
+        if (g1 != 0 || g2 != 0 || g3 != 0) return 1;
+    }
 
     // -------------------------------------------------------------------------
     // GATE 4: Priority-B End-to-End Proofs (System Prompt Reuse, RAM Parking, Dynamic Concurrency)
