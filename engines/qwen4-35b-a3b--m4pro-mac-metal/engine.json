@@ -1,0 +1,23 @@
+{
+  "engine_id": "qwen4-35b-a3b--m4pro-mac-metal",
+  "display_name": "Qwen4-35B-A3B (Apple M4 Pro 48GB / macOS Metal 3.1+4.0)",
+  "model": "Qwen4-35B-A3B-oQ4e-mtp (35B MoE, 30 GDN + 10 QSA + MTP)",
+  "hardware_id": "apple-m4-pro-48g",
+  "os": "macos",
+  "backend": "metal",
+  "status": "verified",
+  "active_weight_gb": 5.5,
+  "build_dir": "build/qwen4-35b-a3b--m4pro-mac-metal",
+  "cli_bin": "build/qwen4-35b-a3b--m4pro-mac-metal/qwen4_cli",
+  "server_bin": "build/qwen4-35b-a3b--m4pro-mac-metal/qwen4_server",
+  "default_port": 18090,
+  "default_model_id": "Qwen4-35B-A3B",
+  "ref_env": {"QWEN4_REF": "1"},
+  "cli_modes": {
+    "pp_tg": "--model {model} --prefill-len {pp} --max-tokens {tg} --max-seq-len 70000 --kv-quant q8 --mtp 0",
+    "spec_1way": "--model {model} --bench-spec --kv-quant q8 --mtp 2 --max-tokens 128",
+    "spec_4way": "--model {model} --bench-spec-multi --kv-quant q8 --max-tokens 128",
+    "ppl": "--model {model} --prompt-file {corpus} --eval-ppl --kv-quant q8 --mtp 0"
+  },
+  "provenance": "Imported from feat/qwen4-mtp-kvq8-opt@ea29480"
+}
