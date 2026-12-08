@@ -1197,7 +1197,7 @@ static int test_ssd_startup_budget_reduction(const InklingConfig& cfg) {
             CHECK(cache.insert_checkpoint(toks, seq) == 64);
             seq.release_all(pool);
         }
-        ssd->flush();
+        cache.flush_ssd();  // completes a deferred write-through (INK4060_CKPT_ASYNC), then SsdCacheStore::flush
         seeded_bytes = dir_bin_bytes(root);
         CHECK(seeded_bytes > 12ULL * 1024 * 1024);
     }

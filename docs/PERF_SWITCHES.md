@@ -42,6 +42,36 @@ A prefill chunk launch of the rel table that starts before position `rel_extent 
 rel kernel also when bit 0 of `INK4060_D10` is on. With `INK4060_REL_INLINE` bit 0 on, the local visits launch no rel
 table; their bias time is in the local attention kernel.
 
+## Host-side paths of the prefix cache (scheduler thread, no kernel)
+
+These switches change only the host time of the scheduler thread. Each one gives the same cache decisions, the same
+SSD index (ids, access ticks, byte counters, eviction victims) and the same block bytes as its off value
+(`tests/test_prefix_evict.cpp` compares the operation traces of all variants; `tests/test_host_path.cpp`). They are
+read one time, when the prefix cache is made. The master switch `INK4060_REFERENCE_KERNELS` does not touch them (they
+change no kernel and no output bit). Counters: `/api/status` `sched.host` (`src/core/host_times.hpp`).
+
+| Path | Switch (default) | Off value gives | Counters in `sched.host` |
+|---|---|---|---|
+| Ordered eviction indexes: the order of the VRAM -> RAM and RAM -> SSD evictions comes from two ordered sets that are kept up to date, not from a scan and a sort of all cached nodes at each call; the protected SSD pack set is made only when a call writes to SSD | `INK4060_EVICT_INDEX` (on) | `0`: scan + sort at each call. `2`: index + scan, the call throws when they differ (tests) | `evict_calls`, `evict_ms_sum`, `ram_evict_calls`, `ram_evict_ms_sum`, `lru_scans` (0 with the index) |
+| Kept RAM buffers: the pinned buffer of a block copy that leaves the RAM tier is kept (at most N buffers of 106,496 B) and used for the next parked block, in place of one free and one allocation of pinned memory for each block | `INK4060_EVICT_RECYCLE=<N>` (256 = at most 26 MiB of pinned RAM outside the RAM budget) | `0`: one allocation and one free for each block | `block_allocs`, `block_frees`, `block_recycles` |
+| Queued VRAM -> RAM copies: the copies of one eviction call are queued and completed with one synchronisation (before a step that reads or frees a RAM copy, and before the return) | `INK4060_EVICT_BATCH_COPY` (on) | `0`: one synchronisation for each block | `copy_syncs` |
+| Deferred SSD write-through of a checkpoint insert: the insert makes all index decisions of the direct write at once (it reserves the packs and the checkpoint in the SSD store and binds the nodes); the scheduler thread copies the blocks from VRAM into N stage buffers of 16 MiB between its steps (`PrefixCache::persist_pump`), and a writer thread makes the checksums and the files. A cache call that needs the files or a held block completes the pending writes first | `INK4060_CKPT_ASYNC=<N>` (4 = 64 MiB of pinned RAM while a write is pending) | `0`: the insert writes the files itself (direct write) | `persist_jobs`, `persist_done`, `persist_failed`, `persist_sync` (direct writes), `persist_drains`, `persist_blocks`, `persist_pump_ms_sum`, `persist_wait_ms_sum`, `persist_orphan_ckpts`, `persist_stage_allocs`, `persist_pending`; `insert_calls`, `insert_ms_sum`, `insert_ssd_ms_sum`, `insert_d2h_ms_sum` |
+
+With the deferred write the files of a new prefix are complete some seconds after the insert. Until then the prefix
+is served from VRAM and RAM as before. If the process is stopped in that time without its normal shutdown, the
+prefix is not on SSD after the restart (the direct write had it on SSD at the insert); the store has no part-written
+file (each file is renamed into place when it is complete).
+An insert that comes while an asynchronous cache restore reads the store uses the direct write (`persist_sync`
+counts it). A file of a deferred write gets the time of its reservation as its modification time, so the order of
+the entries after a restart is the order of the direct write. A deferred write that fails (I/O error) takes its
+reservation back; a checkpoint whose RAM copy left the RAM tier during the pending write is then lost (the direct
+write found the error at the insert and kept the RAM copy).
+
+Other fields of `sched.host` (no switch): `prepare_ms_sum`, `run_ms_sum`, `tap_ms_sum`, `commit_ms_sum`, `ckpt_ms_sum`,
+`dspark_ckpt_ms_sum`, `pump_ms_sum` (scheduler thread, around the prefill steps); `embed_*`, `pair_enqueue_ms_sum`,
+`pair_sync_ms_sum`, `single_enqueue_ms_sum`, `single_sync_ms_sum` (runner calls: host time to the last launch, then the
+wait for the GPU).
+
 ## Paths that change output bits (off by default)
 
 | Path | Phase | Switch (default) | Values | Counter | Off under master switch |

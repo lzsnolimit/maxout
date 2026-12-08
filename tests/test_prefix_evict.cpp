@@ -14,6 +14,9 @@
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "cache/ssd_cache.hpp"
+#ifndef INK4060_TEST_BASE_TREE
+#include "test_backends.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -352,8 +355,20 @@ std::string stats_text(const PrefixCache& cache, const DynamicKvPool& pool) {
     return buf;
 }
 
+// How a driver run sets the host-side switches of the cache (they must not change a line of the trace).
+struct DriverOpts {
+#ifndef INK4060_TEST_BASE_TREE
+    bool set_tuning = false;       // false: the cache keeps PrefixCacheTuning::from_env()
+    PrefixCacheTuning tuning{};
+    bool deferred_copies = false;  // DeferredCopyBackend: asynchronous copies are done at the next sync
+    uint64_t pump_seed = 0;        // not 0: persist_pump after some operations (its own random sequence)
+    PrefixCacheHostStats host{};   // out: sum of the host counters of the runs
+    uint64_t backend_errors = 0;   // out
+#endif
+};
+
 // Returns 0 when all data checks pass.
-int run_driver_seed(uint64_t seed, Trace& tr, DriverTotals& tot) {
+int run_driver_seed(uint64_t seed, Trace& tr, DriverTotals& tot, DriverOpts* opts = nullptr) {
     namespace fs = std::filesystem;
     Rng rng(seed);
     const KvLayout layout = small_layout(1, 32, 48);
@@ -375,9 +390,25 @@ int run_driver_seed(uint64_t seed, Trace& tr, DriverTotals& tot) {
     const bool write_through = !rng.chance(30);
     const int ops = 120 + static_cast<int>(rng.below(160));
 
+#ifndef INK4060_TEST_BASE_TREE
+    std::shared_ptr<DeferredCopyBackend> deferred_backend;
+    std::shared_ptr<MemoryBackend> backend;
+    if (opts && opts->deferred_copies) {
+        deferred_backend = std::make_shared<DeferredCopyBackend>();
+        backend = deferred_backend;
+    } else {
+        backend = std::make_shared<HostMemoryBackend>();
+    }
+    Rng pump_rng(opts ? opts->pump_seed + seed : 0);
+#else
+    (void)opts;
     auto backend = std::make_shared<HostMemoryBackend>();
+#endif
     DynamicKvPool pool(layout, pool_blocks * gblk, slots, backend, host_blocks * gblk);
     PrefixCache cache(pool, ram_budget);
+#ifndef INK4060_TEST_BASE_TREE
+    if (opts && opts->set_tuning) cache.set_tuning(opts->tuning);
+#endif
     std::shared_ptr<SsdCacheStore> ssd;
     fs::path root;
     uint64_t ssd_budget = 0;
@@ -569,6 +600,9 @@ int run_driver_seed(uint64_t seed, Trace& tr, DriverTotals& tot) {
             std::snprintf(buf, sizeof(buf), "op %d protection p=%zu packs=%zu ck=%d", op, pi, packs.size(), ck ? 1 : 0);
             tr.line(buf);
         }
+#ifndef INK4060_TEST_BASE_TREE
+        if (opts && opts->pump_seed != 0 && pump_rng.chance(40)) (void)cache.persist_pump();
+#endif
         tr.line("  " + stats_text(cache, pool));
     }
 
@@ -579,6 +613,9 @@ int run_driver_seed(uint64_t seed, Trace& tr, DriverTotals& tot) {
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         start_request(pi, ops + static_cast<int>(pi), false);
     }
+#ifndef INK4060_TEST_BASE_TREE
+    cache.persist_drain();  // deferred SSD writes complete: the end line has the SSD state of the direct write
+#endif
     const PrefixCacheStats st = cache.stats();
     tr.line("end " + stats_text(cache, pool));
     tot.parks += st.total_vram_to_ram_parks;
@@ -586,6 +623,28 @@ int run_driver_seed(uint64_t seed, Trace& tr, DriverTotals& tot) {
     tot.ram_evictions += st.total_ram_evictions;
     tot.ssd_evictions += st.total_ssd_evictions;
     if (pool.stats().active_local_slots != 0) fail("local slot leak", ops);
+#ifndef INK4060_TEST_BASE_TREE
+    if (opts) {
+        const PrefixCacheHostStats h = cache.host_stats();
+        if (h.persist_pending != 0) fail("deferred write pending after the drain", ops);
+        opts->host.evict_calls += h.evict_calls;
+        opts->host.block_recycles += h.block_recycles;
+        opts->host.block_allocs += h.block_allocs;
+        opts->host.copy_syncs += h.copy_syncs;
+        opts->host.lru_scans += h.lru_scans;
+        opts->host.persist_jobs += h.persist_jobs;
+        opts->host.persist_done += h.persist_done;
+        opts->host.persist_failed += h.persist_failed;
+        opts->host.persist_sync += h.persist_sync;
+        opts->host.persist_drains += h.persist_drains;
+        opts->host.persist_orphan_ckpts += h.persist_orphan_ckpts;
+        opts->host.persist_blocks += h.persist_blocks;
+        if (deferred_backend) {
+            if (deferred_backend->queued() != 0) fail("queued copy at the end", ops);
+            opts->backend_errors += deferred_backend->errors;
+        }
+    }
+#endif
 
     if (ssd) {
         cache.flush_ssd();
@@ -613,6 +672,83 @@ int test_driver_self_checks() {
                 tot.ram_evictions, tot.ssd_evictions);
     return 0;
 }
+
+#ifndef INK4060_TEST_BASE_TREE
+// The host-side switches of the cache (ordered eviction index, kept RAM buffers, queued VRAM -> RAM copies,
+// deferred SSD write-through) must not change a decision: each variant gives the trace of the variant with all
+// switches off, line for line (the trace has the cache and SSD store counters after each operation).
+int test_driver_host_switch_variants() {
+    const uint64_t seeds = 60;
+    struct Variant {
+        const char* name;
+        DriverOpts opts;
+    };
+    std::vector<Variant> vs;
+    auto add = [&](const char* name, bool index, bool check, size_t recycle, bool batch, size_t persist_bufs,
+                   bool deferred_backend, uint64_t pump_seed) {
+        Variant v;
+        v.name = name;
+        v.opts.set_tuning = true;
+        v.opts.tuning.lru_index = index;
+        v.opts.tuning.lru_index_check = check;
+        v.opts.tuning.block_recycle_max = recycle;
+        v.opts.tuning.batch_copy = batch;
+        v.opts.tuning.persist_stage_bufs = persist_bufs;
+        v.opts.deferred_copies = deferred_backend;
+        v.opts.pump_seed = pump_seed;
+        vs.push_back(v);
+    };
+    add("all off", false, false, 0, false, 0, false, 0);
+    add("index", true, false, 0, false, 0, false, 0);
+    add("index + check", true, true, 0, false, 0, false, 0);
+    add("recycle", false, false, 256, false, 0, false, 0);
+    add("recycle 3", false, false, 3, false, 0, true, 0);
+    add("batch copy, queued backend", false, false, 0, true, 0, true, 0);
+    add("deferred write, no pump", false, false, 0, false, 4, false, 0);
+    add("deferred write, pumps", false, false, 0, false, 4, false, 77);
+    add("deferred write, 1 buffer, pumps, queued backend", false, false, 0, false, 1, true, 5);
+    add("all on", true, true, 256, true, 4, true, 0);
+    add("all on, pumps", true, true, 256, true, 4, true, 1234);
+    uint64_t want_digest = 0;
+    size_t want_lines = 0;
+    for (size_t i = 0; i < vs.size(); ++i) {
+        Trace tr;
+        DriverTotals tot;
+        for (uint64_t seed = 1; seed <= seeds; ++seed) {
+            CHECK(run_driver_seed(seed, tr, tot, &vs[i].opts) == 0);
+        }
+        if (i == 0) {
+            want_digest = tr.digest;
+            want_lines = tr.lines;
+        }
+        if (tr.digest != want_digest || tr.lines != want_lines) {
+            std::fprintf(stderr, "FAIL variant '%s': digest %016" PRIx64 " lines %zu, want %016" PRIx64 " lines %zu\n",
+                         vs[i].name, tr.digest, tr.lines, want_digest, want_lines);
+            return 1;
+        }
+        const PrefixCacheHostStats& h = vs[i].opts.host;
+        const PrefixCacheTuning& t = vs[i].opts.tuning;
+        CHECK(vs[i].opts.backend_errors == 0);
+        CHECK(h.evict_calls > 0);
+        // Each switch did its work in its variant (or the variant proves nothing).
+        CHECK((h.lru_scans == 0) == (t.lru_index && !t.lru_index_check));
+        CHECK((h.block_recycles > 0) == (t.block_recycle_max > 0));
+        CHECK((h.copy_syncs > 0) == t.batch_copy);
+        CHECK((h.persist_jobs > 0) == (t.persist_stage_bufs > 0));
+        CHECK(h.persist_done == h.persist_jobs && h.persist_failed == 0);
+        if (t.persist_stage_bufs > 0) {
+            CHECK(h.persist_drains > 0 && h.persist_blocks > 0 && h.persist_sync > 0);
+        }
+        std::printf("  variant %-48s digest %016" PRIx64 " recycles %" PRIu64 " syncs %" PRIu64 " deferred %" PRIu64
+                    " (drained %" PRIu64 ", orphan ckpt %" PRIu64 ", direct %" PRIu64 ")\n",
+                    vs[i].name, tr.digest, h.block_recycles, h.copy_syncs, h.persist_jobs, h.persist_drains,
+                    h.persist_orphan_ckpts, h.persist_sync);
+    }
+    std::printf("[PASS] test_driver_host_switch_variants (%zu variants x %" PRIu64 " seeds, %zu trace lines each)\n",
+                vs.size(), seeds, want_lines);
+    return 0;
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------------------
 // Cold multi-stream prefill pattern of the server loop (ContinuousScheduler::worker_loop): before each prefill
@@ -866,6 +1002,9 @@ int main(int argc, char** argv) {
 #endif
     if (test_ram_full_prefill_pattern() != 0) return 1;
     if (test_driver_self_checks() != 0) return 1;
+#ifndef INK4060_TEST_BASE_TREE
+    if (test_driver_host_switch_variants() != 0) return 1;
+#endif
     std::printf("\nALL PREFIX-CACHE EVICTION TESTS PASSED\n");
     return 0;
 }

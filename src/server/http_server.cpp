@@ -726,7 +726,8 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"finish_ms_sum\":" << p.finish_ms
       << ",\"finishes\":" << p.finishes
       << ",\"graph_captures\":" << p.graph_captures
-      << ",\"graph_capture_ms_sum\":" << p.graph_capture_ms << "}";
+      << ",\"graph_capture_ms_sum\":" << p.graph_capture_ms
+      << ",\"host\":" << host_times_json(p.host, p.runner_host, p.cache_host) << "}";
     return o.str();
 }
 
@@ -757,6 +758,14 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
                               : pool_cap;
     max_pool_blocks_ = max_context_tokens_ / kKvBlockTokens;
     runner_.set_prefix_cache(&pcache_);
+    // The SSD writer thread of the cache wakes the scheduler loop as the restore I/O thread does.
+    pcache_.set_persist_notify([this]() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            restore_wake_ = true;
+        }
+        cv_.notify_all();
+    });
     if (const char* e = std::getenv("INK4060_SCHED_LEGACY"); e && std::string(e) == "1") {
         sched_legacy_ = true;
         std::printf("[SCHED] INK4060_SCHED_LEGACY=1: legacy fused-path rules\n");
@@ -797,6 +806,7 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
 
 ContinuousScheduler::~ContinuousScheduler() {
     stop();
+    pcache_.set_persist_notify(nullptr);  // the writer thread of the cache must not call into this object again
     if (rprof_) {
         runner_.set_round_profiler(nullptr);
         if (drafter_) drafter_->set_round_profiler(nullptr);
@@ -871,6 +881,8 @@ ServerMetricsSnapshot ContinuousScheduler::metrics() const {
     }
     snap.sched.graph_captures = DecodeCudaGraph::total_captures();
     snap.sched.graph_capture_ms = DecodeCudaGraph::total_capture_ms();
+    snap.sched.runner_host = ModelRunner::host_times();
+    snap.sched.cache_host = pcache_.host_stats();
     snap.kv_stats = pool_.stats();
     snap.prefix_stats = pcache_.stats();
     query_gpu_vram_mib(snap.vram_used_mib, snap.vram_total_mib);
@@ -1293,6 +1305,7 @@ ContinuousScheduler::PrefillTarget ContinuousScheduler::prefill_target(const Act
 
 // Everything of a prefill step before the runner call. true with st.run == false: nothing to run.
 bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::string& err) {
+    ScopedMs prepare_timer(host_times_.prepare_ms);
     st = PrefillStep{};
     if (job.req->cancelled.load()) {
         err = "client_disconnected";
@@ -1439,11 +1452,15 @@ ModelRunner::TapChunkCallback ContinuousScheduler::prefill_tap_cb(ActiveJob& job
     return [this, jp, target_end](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
         // Always update f_rnn at chunk end (~0.01ms) so even mid-prefill cancel preserves DSpark checkpoint!
         const bool need_f_rnn = (pos0 + cnt == target_end);
+        ScopedMs tap_timer(host_times_.tap_ms);
+        ++host_times_.taps;
         return drafter_->ingest_context_taps(jp->dseq, d_taps, pos0, cnt, need_f_rnn, cerr);
     };
 }
 
 bool ContinuousScheduler::prefill_run(ActiveJob& job, PrefillStep& st, std::string& err) {
+    ScopedMs run_timer(host_times_.run_ms);
+    ++host_times_.prefill_calls;
     const ModelRunner::TapChunkCallback tap_cb = prefill_tap_cb(job, st);
     if (st.resume) {
         return runner_.prefill_with_taps(job.seq, st.tokens, st.chunk, false, tap_cb, nullptr, nullptr, &err, st.img);
@@ -1454,6 +1471,7 @@ bool ContinuousScheduler::prefill_run(ActiveJob& job, PrefillStep& st, std::stri
 
 // Everything of a prefill step after a successful runner call.
 bool ContinuousScheduler::prefill_commit(ActiveJob& job, PrefillStep& st, std::string& err) {
+    ScopedMs commit_timer(host_times_.commit_ms);
     const int target_end = st.target_end;
     if (st.resume) {
         job.prefill_cursor = target_end;
@@ -1465,9 +1483,15 @@ bool ContinuousScheduler::prefill_commit(ActiveJob& job, PrefillStep& st, std::s
 
     if (st.do_ckpt && job.all_cache_keys.size() >= static_cast<size_t>(target_end)) {
         std::vector<int32_t> ckpt_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + target_end);
-        pcache_.insert_checkpoint(ckpt_slice, job.seq);
+        {
+            ScopedMs ckpt_timer(host_times_.ckpt_ms);
+            ++host_times_.ckpt_inserts;
+            pcache_.insert_checkpoint(ckpt_slice, job.seq);
+        }
         if (job.use_dspark && drafter_ && job.dseq.has_f_rnn &&
             job.dseq.ctx_origin == 0 && job.dseq.abs_len() == target_end) {
+            ScopedMs dspark_timer(host_times_.dspark_ckpt_ms);
+            ++host_times_.dspark_ckpt_saves;
             std::unordered_set<uint64_t> prot_packs;
             uint64_t prot_ckpt = 0;
             pcache_.collect_prefix_ssd_protection(ckpt_slice, prot_packs, prot_ckpt);
@@ -1573,7 +1597,11 @@ void ContinuousScheduler::step_prefill_pair(ActiveJob& a, ActiveJob& b, bool& ok
     xa.seq = &a.seq; xa.tokens = sa.tokens; xa.num_tokens = sa.chunk; xa.tap_cb = prefill_tap_cb(a, sa);
     xb.seq = &b.seq; xb.tokens = sb.tokens; xb.num_tokens = sb.chunk; xb.tap_cb = prefill_tap_cb(b, sb);
     bool batched = false;
-    runner_.prefill_pair_with_taps(xa, xb, &batched);
+    {
+        ScopedMs run_timer(host_times_.run_ms);
+        ++host_times_.prefill_calls;
+        runner_.prefill_pair_with_taps(xa, xb, &batched);
+    }
     {
         std::lock_guard<std::mutex> mlk(metrics_mu_);
         if (batched) ++sched_.prefill_pair_steps;
@@ -1921,6 +1949,13 @@ void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_r
     else ++failed_requests_;
 }
 
+// One step of the deferred SSD write-through of the prefix cache: copies the next blocks of a pending write into
+// its free stage buffers (it does not wait for the disk). It changes no scheduler state.
+void ContinuousScheduler::pump_cache_writes() {
+    ScopedMs pump_timer(host_times_.pump_ms);
+    persist_busy_ = pcache_.persist_pump();
+}
+
 void ContinuousScheduler::worker_loop() {
     std::vector<std::unique_ptr<ActiveJob>> active;
     std::deque<std::unique_ptr<ActiveJob>> paused;
@@ -1950,6 +1985,7 @@ void ContinuousScheduler::worker_loop() {
         active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
         ++it_finishes;
         try_admit(active, paused);
+        pump_cache_writes();  // finish_job can insert a checkpoint: start its deferred write now
         {
             size_t tot_toks = 0;
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
@@ -1963,14 +1999,14 @@ void ContinuousScheduler::worker_loop() {
     while (running_.load()) {
         {
             std::unique_lock<std::mutex> lk(mu_);
-            if (active.empty() && restoring_job_) {
-                // Only a cache restore runs: sleep until its I/O thread has data for this thread (the 50 ms
-                // limit is for a cancel of the request).
-                cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() { return !running_.load() || restore_wake_; });
-                if (!running_.load()) break;
-            } else if (active.empty() && paused.empty() && pending_.empty()) {
+            // kRestore: only a cache restore runs: sleep until its I/O thread has data for this thread (the 50 ms
+            // limit is for a cancel of the request). kQueue: nothing to do. kPersist: nothing to do but a deferred
+            // SSD write of the cache is pending: its writer thread or a new request ends the sleep.
+            const SchedIdleWait idle = sched_idle_wait(active.empty(), restoring_job_ != nullptr, paused.empty(),
+                                                       pending_.empty(), persist_busy_);
+            if (idle != SchedIdleWait::kNone) {
                 cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
-                    return !running_.load() || !pending_.empty();
+                    return sched_idle_wake(idle, running_.load(), restore_wake_, pending_.empty());
                 });
                 if (!running_.load()) break;
             }
@@ -1989,6 +2025,7 @@ void ContinuousScheduler::worker_loop() {
         it_t0 = now_t0;
 
         try_admit(active, paused);
+        pump_cache_writes();
 
         // GPU clock warm-up: model work of this iteration starts now (the warm-up launches nothing more), or the
         // scheduler is idle. While only a cache restore runs, keep the clock up for the first chunk after it.
@@ -2047,6 +2084,7 @@ void ContinuousScheduler::worker_loop() {
                 sp.finish_ms += it_finish_ms;
                 sp.finishes += it_finishes;
             }
+            sched_.host = host_times_;
         }
         it_kind = active.empty() ? 'I' : 'R';
         it_ways = 0;
@@ -2235,6 +2273,7 @@ void ContinuousScheduler::worker_loop() {
                         step_prefill_pair(*ja, *jb, ok_a, err_a, ok_b, err_b);
                         it_prefill_steps += 2;
                         it_prefill_ms += ms_since(st0);
+                        pump_cache_writes();
                         int removed = 0;
                         // The higher index first, so that the lower index stays valid.
                         const std::pair<size_t, ActiveJob*> ends[2] = {{ib, jb}, {ia, ja}};
@@ -2291,6 +2330,7 @@ void ContinuousScheduler::worker_loop() {
                     ok = step_prefill(cur_job, err);
                     ++it_prefill_steps;
                     it_prefill_ms += ms_since(st0);
+                    pump_cache_writes();
                     if (ok && cur_job.prefill_done && !cur_job.resuming_prefill &&
                         (cur_job.next_token == cfg_.eos_token_id ||
                          cur_job.timings.completion_tokens >= cur_job.req->max_tokens)) {
