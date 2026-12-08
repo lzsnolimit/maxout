@@ -5,8 +5,8 @@
 // The loop of today (all values at their defaults): each iteration runs one decode round (a fused round of 2..4
 // streams, or one single-stream step for each stream that is not in it), and each job in prefill gets one chunk.
 // The switches below change only WHEN a chunk or a round runs. They do not change a launch of a decode round.
-// INK4060_SCHED_PF_QUANTUM also changes the chunk boundaries of a prefill (other launch shapes: the output can
-// change as it does for a prompt that continues from the prefix cache).
+// INK4060_SCHED_PF_QUANTUM and INK4060_SCHED_TAIL_MIN also change the chunk boundaries of a prefill (other launch
+// shapes: the output can change as it does for a prompt that continues from the prefix cache).
 //
 //   INK4060_SCHED_DECODE_ROUNDS=k  (1..64, default 1)  k decode rounds for each prefill pass while a stream decodes
 //   INK4060_SCHED_DECODE_PCT=p     (0..95, default 0)  the decode rounds between two prefill passes take at least
@@ -17,6 +17,10 @@
 //   INK4060_SCHED_PF_QUANTUM=n     (tokens, default 0) chunk size while a stream decodes (multiple of 128, less
 //                                                      than the chunk size of the server)
 //   INK4060_SCHED_PF_BURST=n       (1..64, default 1)  prefill passes for each decode round
+//   INK4060_SCHED_TAIL_MIN=n       (17..512, default 0) the last cache checkpoint of a prompt is put so that the
+//                                                      final chunk (the one that gives the first token) has
+//                                                      n .. n + 15 rows, not 1 .. 16. Other launch shapes for
+//                                                      the last prompt tokens: the output can change.
 // All are off (defaults) under INK4060_REFERENCE_KERNELS=1.
 #include <algorithm>
 #include <cstddef>
@@ -33,10 +37,11 @@ struct SchedPolicy {
     int short_first = 0;
     int pf_quantum = 0;
     int pf_burst = 1;
+    int tail_min = 0;
     // The decode gate can hold a prefill pass back.
     bool gated() const { return decode_rounds > 1 || decode_pct > 0; }
     // A value differs from the loop of today.
-    bool any() const { return gated() || short_first > 0 || pf_quantum > 0 || pf_burst > 1; }
+    bool any() const { return gated() || short_first > 0 || pf_quantum > 0 || pf_burst > 1 || tail_min > 0; }
 };
 
 // Integer value of a switch text: `def` for a null, empty or non-numeric text, else the value limited to lo..hi.
@@ -54,10 +59,25 @@ inline int sched_policy_quantum(int value, int chunk) {
     return (q >= 128 && q < chunk) ? q : 0;
 }
 
+// Least rows of the final chunk: 17 .. min(512, chunk / 2), else 0 (off).
+inline int sched_policy_tail_min(int value, int chunk) {
+    return (value >= 17 && value <= 512 && value * 2 <= chunk) ? value : 0;
+}
+
+// Position of the last cache checkpoint of a prompt of total_tokens (a multiple of block_tokens; the caller uses
+// it only when it is at least one block and after the present position). tail_min 0: the last block boundary
+// before the last token, as before.
+inline int sched_last_checkpoint_pos(int total_tokens, int tail_min, int block_tokens) {
+    const int back = (tail_min > 0) ? tail_min : 1;
+    if (total_tokens < back) return 0;
+    return ((total_tokens - back) / block_tokens) * block_tokens;
+}
+
 // The policy from the switch texts (nullptr = not set). `reference` = text of INK4060_REFERENCE_KERNELS: the
 // value "1" gives the defaults. `chunk` = prefill chunk size of the server.
 inline SchedPolicy sched_policy_parse(const char* rounds, const char* pct, const char* short_first,
-                                      const char* quantum, const char* burst, const char* reference, int chunk) {
+                                      const char* quantum, const char* burst, const char* reference, int chunk,
+                                      const char* tail_min = nullptr) {
     SchedPolicy p{};
     if (reference && std::string(reference) == "1") return p;
     p.decode_rounds = sched_policy_int(rounds, 1, 1, 64);
@@ -65,30 +85,32 @@ inline SchedPolicy sched_policy_parse(const char* rounds, const char* pct, const
     p.short_first = sched_policy_int(short_first, 0, 0, 1 << 20);
     p.pf_quantum = sched_policy_quantum(sched_policy_int(quantum, 0, 0, 1 << 20), chunk);
     p.pf_burst = sched_policy_int(burst, 1, 1, 64);
+    p.tail_min = sched_policy_tail_min(sched_policy_int(tail_min, 0, 0, 1 << 20), chunk);
     return p;
 }
 
-// The policy from one line "rounds=<k> pct=<p> short=<n> quantum=<n> burst=<n>" (file of INK4060_SCHED_CTL, a
+// The policy from one line "rounds=<k> pct=<p> short=<n> quantum=<n> burst=<n> tail=<n>" (file of INK4060_SCHED_CTL, a
 // measurement aid: one test server runs several policies). A key that is not in the line has its default.
 inline SchedPolicy sched_policy_from_text(const std::string& line, const char* reference, int chunk) {
-    std::string v[5];
-    static const char* const kKeys[5] = {"rounds", "pct", "short", "quantum", "burst"};
+    std::string v[6];
+    static const char* const kKeys[6] = {"rounds", "pct", "short", "quantum", "burst", "tail"};
     std::istringstream in(line);
     std::string word;
     while (in >> word) {
         const size_t eq = word.find('=');
         if (eq == std::string::npos) continue;
-        for (int k = 0; k < 5; ++k) {
+        for (int k = 0; k < 6; ++k) {
             if (word.compare(0, eq, kKeys[k]) == 0) v[k] = word.substr(eq + 1);
         }
     }
-    return sched_policy_parse(v[0].c_str(), v[1].c_str(), v[2].c_str(), v[3].c_str(), v[4].c_str(), reference, chunk);
+    return sched_policy_parse(v[0].c_str(), v[1].c_str(), v[2].c_str(), v[3].c_str(), v[4].c_str(), reference, chunk,
+                              v[5].c_str());
 }
 
 inline std::string sched_policy_text(const SchedPolicy& p) {
     std::ostringstream o;
     o << "rounds=" << p.decode_rounds << " pct=" << p.decode_pct << " short=" << p.short_first
-      << " quantum=" << p.pf_quantum << " burst=" << p.pf_burst;
+      << " quantum=" << p.pf_quantum << " burst=" << p.pf_burst << " tail=" << p.tail_min;
     return o.str();
 }
 

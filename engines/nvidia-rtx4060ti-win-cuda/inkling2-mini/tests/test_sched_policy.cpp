@@ -57,11 +57,11 @@ int main() {
         const SchedPolicy d = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1024);
         CHECK(d.decode_rounds == 1 && d.decode_pct == 0 && d.short_first == 0 && d.pf_quantum == 0 && d.pf_burst == 1);
         CHECK(!d.gated() && !d.any());
-        CHECK(sched_policy_text(d) == "rounds=1 pct=0 short=0 quantum=0 burst=1");
+        CHECK(sched_policy_text(d) == "rounds=1 pct=0 short=0 quantum=0 burst=1 tail=0");
         const SchedPolicy p = sched_policy_parse("4", "50", "2048", "256", "3", "0", 1024);
         CHECK(p.decode_rounds == 4 && p.decode_pct == 50 && p.short_first == 2048 && p.pf_quantum == 256 && p.pf_burst == 3);
         CHECK(p.gated() && p.any());
-        CHECK(sched_policy_text(p) == "rounds=4 pct=50 short=2048 quantum=256 burst=3");
+        CHECK(sched_policy_text(p) == "rounds=4 pct=50 short=2048 quantum=256 burst=3 tail=0");
         // the master switch gives the defaults
         const SchedPolicy r = sched_policy_parse("4", "50", "2048", "256", "3", "1", 1024);
         CHECK(!r.any() && r.decode_rounds == 1 && r.pf_burst == 1);
@@ -74,6 +74,9 @@ int main() {
         CHECK(!q.gated() && q.any() && q.pf_quantum == 512);
         const SchedPolicy b = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, "2", nullptr, 1024);
         CHECK(!b.gated() && b.any());
+        const SchedPolicy tm = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1024, "17");
+        CHECK(!tm.gated() && tm.any() && tm.tail_min == 17);
+        CHECK(!sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, "1", 1024, "17").any());
         // the quantum is off for a server chunk that is not larger
         CHECK(sched_policy_parse(nullptr, nullptr, nullptr, "512", nullptr, nullptr, 512).pf_quantum == 0);
     }
@@ -86,7 +89,31 @@ int main() {
         CHECK(u.decode_pct == 25 && u.pf_quantum == 384 && u.decode_rounds == 1);
         CHECK(!sched_policy_from_text("rounds=3", "1", 1024).any());
         CHECK(sched_policy_from_text(sched_policy_text(t), nullptr, 1024).short_first == 1500);
+        CHECK(sched_policy_from_text("tail=17", nullptr, 1024).tail_min == 17);
+        CHECK(sched_policy_from_text("tail=17 rounds=2", nullptr, 1024).decode_rounds == 2);
     }
+    // least rows of the final chunk and the position of the last checkpoint
+    CHECK(sched_policy_tail_min(0, 1024) == 0);
+    CHECK(sched_policy_tail_min(16, 1024) == 0);
+    CHECK(sched_policy_tail_min(17, 1024) == 17);
+    CHECK(sched_policy_tail_min(512, 1024) == 512);
+    CHECK(sched_policy_tail_min(513, 1024) == 0);
+    CHECK(sched_policy_tail_min(300, 512) == 0);
+    for (int total = 1; total <= 200; ++total) {
+        // as before: the last block boundary before the last token
+        CHECK(sched_last_checkpoint_pos(total, 0, 16) == ((total - 1) / 16) * 16);
+        const int pos = sched_last_checkpoint_pos(total, 17, 16);
+        CHECK(pos % 16 == 0 && pos >= 0);
+        if (total >= 17) {
+            CHECK(total - pos >= 17 && total - pos <= 32);
+        } else {
+            CHECK(pos == 0);
+        }
+    }
+    CHECK(sched_last_checkpoint_pos(12770, 0, 16) == 12768);
+    CHECK(sched_last_checkpoint_pos(12770, 17, 16) == 12752);
+    CHECK(sched_last_checkpoint_pos(12768, 0, 16) == 12752);
+    CHECK(sched_last_checkpoint_pos(12768, 17, 16) == 12736);
     // gate: the default policy is always open; no decoder is always open
     {
         SchedPolicy d{};

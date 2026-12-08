@@ -835,7 +835,8 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         const char* ref = std::getenv("INK4060_REFERENCE_KERNELS");
         policy_ = sched_policy_parse(std::getenv("INK4060_SCHED_DECODE_ROUNDS"), std::getenv("INK4060_SCHED_DECODE_PCT"),
                                      std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_QUANTUM"),
-                                     std::getenv("INK4060_SCHED_PF_BURST"), ref, scfg_.prefill_chunk_tokens);
+                                     std::getenv("INK4060_SCHED_PF_BURST"), ref, scfg_.prefill_chunk_tokens,
+                                     std::getenv("INK4060_SCHED_TAIL_MIN"));
         if (const char* e = std::getenv("INK4060_SCHED_CTL"); e && *e && !(ref && std::string(ref) == "1")) {
             sched_ctl_path_ = e;
         }
@@ -971,7 +972,7 @@ void ContinuousScheduler::reload_sched_ctl() {
     std::printf("[SCHED] INK4060_SCHED_CTL: %s\n", sched_policy_text(policy_).c_str());
     std::fflush(stdout);
     trace_event(0, "ctl", policy_.decode_rounds * 1000LL + policy_.decode_pct,
-                policy_.short_first * 100LL + policy_.pf_burst, static_cast<double>(policy_.pf_quantum));
+                policy_.short_first * 100LL + policy_.pf_burst, policy_.pf_quantum + policy_.tail_min / 1000.0);
     std::lock_guard<std::mutex> mlk(metrics_mu_);
     sched_.policy = policy_;
 }
@@ -1362,7 +1363,7 @@ ContinuousScheduler::PrefillTarget ContinuousScheduler::prefill_target(const Act
     const int total_p = static_cast<int>(job.req->prompt_ids.size());
     int target_end = std::min(total_p, job.prefill_cursor + pf_chunk_now_);
     bool do_ckpt = false;
-    const int prompt_aligned = ((total_p - 1) / kKvBlockTokens) * kKvBlockTokens;
+    const int prompt_aligned = sched_last_checkpoint_pos(total_p, policy_.tail_min, kKvBlockTokens);
     if (!job.sys_ckpt_saved && job.req->system_prefix_aligned >= kKvBlockTokens &&
         job.req->system_prefix_aligned < total_p &&
         job.prefill_cursor < job.req->system_prefix_aligned &&
