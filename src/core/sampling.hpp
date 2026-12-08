@@ -35,4 +35,22 @@ int32_t sample_logits_host(const float* logits, int vocab_size, const SamplingPa
                            uint64_t step_salt,
                            const std::unordered_map<int32_t, int>* token_counts = nullptr);
 
+// Exact lossless speculative rejection sampling (Leviathan et al. 2023):
+//   - Given target probabilities `p` and optional draft probabilities `q` (nullptr => deterministic
+//     delta distribution q(draft_tok)=1, e.g. Suffix Lookup), accepts `draft_tok` with probability
+//     min(1, p[draft_tok] / q[draft_tok]) and on rejection resamples from norm(max(0, p - q)).
+//   - Guarantees the emitted token has EXACT marginal distribution `p`.
+struct SpecVerifyResult {
+    bool accepted = false;
+    int32_t emitted_token = 0;
+};
+
+SpecVerifyResult speculative_verify_step_probs(const std::vector<float>& target_probs,
+                                               const std::vector<float>* draft_probs,
+                                               int32_t draft_tok,
+                                               uint64_t seed,
+                                               uint64_t step_salt);
+
+int32_t sample_from_probs_host(const std::vector<float>& probs, uint64_t seed, uint64_t step_salt);
+
 }  // namespace qwen4

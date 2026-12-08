@@ -32,6 +32,8 @@ void print_usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --model <dir> [options]\n"
         "  --prompt <text>       Input prompt (default: 'Explain Apple Silicon unified memory in two sentences.')\n"
+        "  --prompt-file <path>  Load input prompt text from file\n"
+        "  --bench-spec          Single-load 1-way speculative parity + speed suite (coding, agent, prose, long-ctx)\n"
         "  --chat                Wrap prompt with Qwen4 chat template\n"
         "  --tokens <csv>        Explicit comma-separated token IDs (bypass tokenizer)\n"
         "  --max-tokens <N>      Max decode tokens (default: 64)\n"
@@ -71,9 +73,12 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string model_dir;
     std::string prompt = "Explain Apple Silicon unified memory in two sentences.";
+    std::string prompt_file;
     std::string tokens_csv;
     std::string dump_dir;
     bool use_chat = false;
+    bool bench_spec = false;
+    bool bench_spec_multi = false;
     int max_tokens = 64;
     int max_seq_len = 8192;
     int kv_tokens = 0;
@@ -104,6 +109,9 @@ int main(int argc, char** argv) {
         };
         if (a == "--model") model_dir = need("--model");
         else if (a == "--prompt") prompt = need("--prompt");
+        else if (a == "--prompt-file") prompt_file = need("--prompt-file");
+        else if (a == "--bench-spec") bench_spec = true;
+        else if (a == "--bench-spec-multi") bench_spec_multi = true;
         else if (a == "--tokens") tokens_csv = need("--tokens");
         else if (a == "--dump-dir") dump_dir = need("--dump-dir");
         else if (a == "--chat") use_chat = true;
@@ -139,6 +147,16 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 1;
     }
+
+    if (!prompt_file.empty()) {
+        std::ifstream ifs(prompt_file, std::ios::binary);
+        if (!ifs) {
+            std::fprintf(stderr, "Failed to open --prompt-file: %s\n", prompt_file.c_str());
+            return 1;
+        }
+        prompt.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    if ((bench_spec || bench_spec_multi) && mtp_k <= 0) mtp_k = 2;
 
     std::printf("[qwen4-metal] Device: %s\n", metal_device_name().c_str());
     size_t free_b = 0, tot_b = 0;
@@ -240,6 +258,287 @@ int main(int argc, char** argv) {
         std::printf("[qwen4-metal] Paged %s KV pool: %d tokens (%d pages, %.3f GiB)\n",
                     kv_pool.quant_name(), kv_pool.capacity_tokens(), kv_pool.num_pages,
                     static_cast<double>(kv_pool.total_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    if (bench_spec) {
+        std::printf("\n=== QWEN4-METAL SPECULATIVE DECODE PARITY & SPEED SUITE (mtp_k=%d) ===\n", mtp_k);
+        const int gen_n = std::max(64, max_tokens);
+        struct SpecCase {
+            const char* name;
+            std::string prompt_text;
+        };
+        std::vector<SpecCase> cases;
+        // 1. Coding / refactoring prompt (high real-world suffix + MTP synergy)
+        cases.push_back({"coding_refactor",
+            "Refactor the following C++ function to add bounds checks and keep the exact same struct layout and helper names:\n"
+            "```cpp\n"
+            "struct PacketHeader {\n"
+            "    uint32_t magic;\n"
+            "    uint32_t payload_len;\n"
+            "    uint32_t sequence_id;\n"
+            "    uint32_t checksum;\n"
+            "};\n"
+            "bool parse_packet_header(const uint8_t* data, size_t size, PacketHeader& out) {\n"
+            "    out.magic = read_u32_le(data + 0);\n"
+            "    out.payload_len = read_u32_le(data + 4);\n"
+            "    out.sequence_id = read_u32_le(data + 8);\n"
+            "    out.checksum = read_u32_le(data + 12);\n"
+            "    return out.magic == 0x51573430u;\n"
+            "}\n"
+            "```\n"
+            "Return the updated C++ implementation with comments and a brief unit test."});
+        // 2. Agent JSON / structured extraction from tool output
+        cases.push_back({"agent_json_edit",
+            "Given this build configuration JSON, update timeout_ms to 30000 and add \"retry_count\": 3 while preserving all other fields verbatim:\n"
+            "{\"service\":\"qwen4-metal-server\",\"host\":\"127.0.0.1\",\"port\":18090,\"kv_quant\":\"q8\","
+            "\"kv_tokens\":500000,\"max_active\":8,\"chunk\":512,\"prefill_interleave_chunk\":256,"
+            "\"decode_steps_per_chunk\":4,\"mtp_draft\":2,\"timeout_ms\":10000,\"prefix_cache_entries\":64}\n"
+            "Output the updated JSON object first, then summarize the two changed fields."});
+        // 3. Realistic multi-function C++ class edit (code editing agent workload)
+        cases.push_back({"code_class_edit",
+            "Update `RateLimiter::allow()` in the following C++ header to support a configurable `burst_multiplier` "
+            "(default 2.0) while preserving all existing struct fields, comments, method signatures, and formatting verbatim:\n"
+            "```cpp\n"
+            "#pragma once\n"
+            "#include <algorithm>\n"
+            "#include <cstdint>\n"
+            "\n"
+            "namespace net {\n"
+            "\n"
+            "struct RateLimitConfig {\n"
+            "    double tokens_per_second = 100.0;\n"
+            "    double max_tokens = 200.0;\n"
+            "    uint64_t min_interval_us = 1000;\n"
+            "    bool strict_monotonic = true;\n"
+            "};\n"
+            "\n"
+            "class RateLimiter {\n"
+            "public:\n"
+            "    explicit RateLimiter(const RateLimitConfig& cfg)\n"
+            "        : cfg_(cfg), available_(cfg.max_tokens), last_refill_us_(0) {}\n"
+            "\n"
+            "    void reset(uint64_t now_us) {\n"
+            "        available_ = cfg_.max_tokens;\n"
+            "        last_refill_us_ = now_us;\n"
+            "    }\n"
+            "\n"
+            "    bool allow(uint64_t now_us, double cost = 1.0) {\n"
+            "        if (last_refill_us_ == 0) {\n"
+            "            last_refill_us_ = now_us;\n"
+            "        } else if (now_us > last_refill_us_) {\n"
+            "            const double dt_sec = static_cast<double>(now_us - last_refill_us_) * 1e-6;\n"
+            "            available_ = std::min(cfg_.max_tokens, available_ + dt_sec * cfg_.tokens_per_second);\n"
+            "            last_refill_us_ = now_us;\n"
+            "        }\n"
+            "        if (available_ < cost) return false;\n"
+            "        available_ -= cost;\n"
+            "        return true;\n"
+            "    }\n"
+            "\n"
+            "    double available() const { return available_; }\n"
+            "\n"
+            "private:\n"
+            "    RateLimitConfig cfg_;\n"
+            "    double available_;\n"
+            "    uint64_t last_refill_us_;\n"
+            "};\n"
+            "\n"
+            "}  // namespace net\n"
+            "```\n"
+            "Output the complete updated header in a single ```cpp block."});
+        // 4. Pure novel prose (zero/low prompt repetition -> stresses pure MTP speed!)
+        cases.push_back({"novel_prose",
+            "Explain how unified memory architecture on Apple Silicon differs from discrete PCIe GPUs for mixture-of-experts LLM inference, covering bandwidth, KV cache capacity, and speculative decoding."});
+
+        // Warmup once
+        {
+            Qwen4StreamState wst;
+            if (!wst.init_paged(weights.cfg, &kv_pool, 8192, true, &err)) return 1;
+            auto wids = tok.encode_chat_prompt("You are a helpful assistant.", "Hello", false);
+            int32_t wtok = 0;
+            if (!runner.prefill(wst, wids.data(), static_cast<int>(wids.size()), true, &wtok, nullptr, &err)) return 1;
+            std::vector<int32_t> em;
+            if (!runner.mtp_decode_step(wst, wtok, mtp_k, sp, em, &err)) return 1;
+            wst.reset(weights.cfg);
+        }
+
+        int parity_failures = 0;
+        for (const auto& sc : cases) {
+            auto pids = tok.encode_chat_prompt("You are a helpful assistant.", sc.prompt_text, false);
+            // A. Plain reference decode (--mtp 0)
+            std::vector<int32_t> ref_toks;
+            double ref_ms = 0.0;
+            {
+                Qwen4StreamState st;
+                if (!st.init_paged(weights.cfg, &kv_pool, 8192, false, &err)) return 1;
+                int32_t cur = 0;
+                if (!runner.prefill(st, pids.data(), static_cast<int>(pids.size()), true, &cur, nullptr, &err)) return 1;
+                ref_toks.push_back(cur);
+                double t0 = now_ms();
+                while (static_cast<int>(ref_toks.size()) < gen_n) {
+                    if (cur == weights.cfg.eos_token_id || cur == weights.cfg.im_end_token_id) break;
+                    if (!runner.decode_step(st, cur, sp, &cur, nullptr, &err)) return 1;
+                    ref_toks.push_back(cur);
+                }
+                ref_ms = now_ms() - t0;
+                st.reset(weights.cfg);
+            }
+            // B. Speculative decode (Hybrid Suffix + Active-Chunk MTP)
+            std::vector<int32_t> spec_toks;
+            double spec_ms = 0.0;
+            int rounds = 0;
+            HloCounters::get().reset();
+            {
+                Qwen4StreamState st;
+                if (!st.init_paged(weights.cfg, &kv_pool, 8192, true, &err)) return 1;
+                int32_t cur = 0;
+                if (!runner.prefill(st, pids.data(), static_cast<int>(pids.size()), true, &cur, nullptr, &err)) return 1;
+                spec_toks.push_back(cur);
+                double t0 = now_ms();
+                while (static_cast<int>(spec_toks.size()) < gen_n) {
+                    if (cur == weights.cfg.eos_token_id || cur == weights.cfg.im_end_token_id) break;
+                    std::vector<int32_t> em;
+                    const int rem = gen_n - static_cast<int>(spec_toks.size());
+                    if (!runner.mtp_decode_step(st, cur, mtp_k, sp, em, &err, nullptr, rem)) return 1;
+                    ++rounds;
+                    for (int32_t t : em) {
+                        spec_toks.push_back(t);
+                        cur = t;
+                        if (t == weights.cfg.eos_token_id || t == weights.cfg.im_end_token_id ||
+                            static_cast<int>(spec_toks.size()) >= gen_n) {
+                            break;
+                        }
+                    }
+                }
+                spec_ms = now_ms() - t0;
+                st.reset(weights.cfg);
+            }
+            int first_diff = -1;
+            const size_t min_n = std::min(ref_toks.size(), spec_toks.size());
+            for (size_t i = 0; i < min_n; ++i) {
+                if (ref_toks[i] != spec_toks[i]) { first_diff = static_cast<int>(i); break; }
+            }
+            if (first_diff < 0 && ref_toks.size() != spec_toks.size()) first_diff = static_cast<int>(min_n);
+            const bool exact = (first_diff < 0);
+            if (!exact) ++parity_failures;
+            const int n_ref = std::max(1, static_cast<int>(ref_toks.size()) - 1);
+            const int n_spec = std::max(1, static_cast<int>(spec_toks.size()) - 1);
+            const double ref_tps = 1000.0 * n_ref / std::max(0.001, ref_ms);
+            const double spec_tps = 1000.0 * n_spec / std::max(0.001, spec_ms);
+            std::printf("[SPEC %-16s] prompt=%4zu gen=%3d | plain=%6.2f tok/s | spec=%6.2f tok/s (%.2fx) | "
+                        "rounds=%2d avg_emit=%.2f | parity=%s (first_diff=%d)\n",
+                        sc.name, pids.size(), n_spec, ref_tps, spec_tps, spec_tps / ref_tps,
+                        rounds, rounds > 0 ? static_cast<double>(n_spec) / rounds : 0.0,
+                        exact ? "EXACT" : "DIFF", first_diff);
+            if (!exact && first_diff >= 0 &&
+                static_cast<size_t>(first_diff) < ref_toks.size() &&
+                static_cast<size_t>(first_diff) < spec_toks.size()) {
+                std::printf("  [DIFF-DETAIL] idx=%d ref=%d(%s) spec=%d(%s)\n",
+                            first_diff,
+                            ref_toks[static_cast<size_t>(first_diff)],
+                            tok.decode_token(ref_toks[static_cast<size_t>(first_diff)]).c_str(),
+                            spec_toks[static_cast<size_t>(first_diff)],
+                            tok.decode_token(spec_toks[static_cast<size_t>(first_diff)]).c_str());
+            }
+            HloCounters::get().dump(stdout);
+        }
+        return parity_failures == 0 ? 0 : 2;
+    }
+
+    if (bench_spec_multi) {
+        const int W = 4;
+        const int gen_n = std::max(64, max_tokens);
+        std::printf("\n=== QWEN4-METAL MULTI-WAY SPECULATIVE BENCHMARK (W=%d | max_tokens=%d/stream) ===\n", W, gen_n);
+        const char* multi_prompts[4] = {
+            "Update the following C++ header to add a `const std::string& name() const` getter to `RateLimiter` and add a `double burst_ratio` field to `RateLimitConfig`, keeping all existing methods unchanged:\n```cpp\n#pragma once\n#include <algorithm>\n#include <cstdint>\n#include <string>\nnamespace net {\nstruct RateLimitConfig {\n    double tokens_per_second = 100.0;\n    double max_tokens = 200.0;\n    bool allow_burst = true;\n};\nclass RateLimiter {\npublic:\n    explicit RateLimiter(const RateLimitConfig& cfg) : cfg_(cfg), available_(cfg.max_tokens), last_refill_us_(0) {}\n    void reset(uint64_t now_us) { available_ = cfg_.max_tokens; last_refill_us_ = now_us; }\n    bool allow(uint64_t now_us, double cost = 1.0) {\n        if (last_refill_us_ == 0) last_refill_us_ = now_us;\n        else if (now_us > last_refill_us_) {\n            const double dt_sec = static_cast<double>(now_us - last_refill_us_) * 1e-6;\n            available_ = std::min(cfg_.max_tokens, available_ + dt_sec * cfg_.tokens_per_second);\n            last_refill_us_ = now_us;\n        }\n        if (available_ < cost) return false;\n        available_ -= cost;\n        return true;\n    }\n    double available() const { return available_; }\nprivate:\n    RateLimitConfig cfg_;\n    double available_;\n    uint64_t last_refill_us_;\n};\n} // namespace net\n```\nOutput the complete updated header in a single ```cpp block.",
+            "Update the JSON config below by setting `\"retries\"` to 5 and adding `\"timeout_ms\": 15000` inside `\"http\"`, keeping all other fields identical:\n```json\n{\n  \"service\": \"qwen4-metal-server\",\n  \"version\": \"2.4.1\",\n  \"http\": {\n    \"host\": \"127.0.0.1\",\n    \"port\": 8080,\n    \"retries\": 2,\n    \"keep_alive\": true,\n    \"max_body_bytes\": 10485760\n  },\n  \"scheduler\": {\n    \"max_ways\": 6,\n    \"kv_quant\": \"q8\",\n    \"enable_mtp\": true,\n    \"prefix_cache_slots\": 16\n  }\n}\n```\nOutput ONLY the updated JSON block.",
+            "Refactor the following C++ function to rename `buf` to `buffer` and add a bounds check for `offset + len > cap`, keeping all other logic identical:\n```cpp\n#include <cstddef>\n#include <cstdint>\n#include <cstring>\nstruct RingBuffer {\n    uint8_t* buf;\n    size_t cap;\n    size_t head;\n    size_t tail;\n    bool write_block(size_t offset, const uint8_t* src, size_t len) {\n        if (!buf || !src || len == 0) return false;\n        std::memcpy(buf + offset, src, len);\n        tail = (offset + len) % cap;\n        return true;\n    }\n};\n```\nOutput the complete refactored struct in a ```cpp block.",
+            "Update the following C++ struct to add a `uint64_t max_entries = 1024;` field and a `void clear()` method, keeping all existing methods unchanged:\n```cpp\n#pragma once\n#include <cstdint>\n#include <vector>\nnamespace cache {\nstruct LruConfig {\n    uint64_t ttl_ms = 60000;\n    bool enable_stats = true;\n};\nclass LruCache {\npublic:\n    explicit LruCache(const LruConfig& cfg) : cfg_(cfg), hits_(0), misses_(0) {}\n    uint64_t hits() const { return hits_; }\n    uint64_t misses() const { return misses_; }\nprivate:\n    LruConfig cfg_;\n    uint64_t hits_;\n    uint64_t misses_;\n};\n} // namespace cache\n```\nOutput the complete updated header in a single ```cpp block."
+        };
+        std::vector<std::vector<int32_t>> pids(W);
+        for (int s = 0; s < W; ++s) {
+            pids[s] = tok.encode_chat_prompt("You are a helpful assistant.", multi_prompts[s], false);
+        }
+
+        // A. Plain W=4 baseline
+        std::vector<std::vector<int32_t>> ref_toks(W);
+        double plain_ms = 0.0;
+        {
+            std::vector<Qwen4StreamState> states(W);
+            std::vector<int32_t> cur(W, 0);
+            for (int s = 0; s < W; ++s) {
+                if (!states[s].init_paged(weights.cfg, &kv_pool, 8192, false, &err)) return 1;
+                if (!runner.prefill(states[s], pids[s].data(), static_cast<int>(pids[s].size()), true, &cur[s], nullptr, &err)) return 1;
+                ref_toks[s].push_back(cur[s]);
+            }
+            std::vector<PlainDecodeItem> pitems(W);
+            double t0 = now_ms();
+            for (int step = 1; step < gen_n; ++step) {
+                for (int s = 0; s < W; ++s) pitems[s] = PlainDecodeItem{&states[s], cur[s], sp, &cur[s]};
+                if (!runner.decode_step_multi(pitems.data(), W, &err)) return 1;
+                for (int s = 0; s < W; ++s) ref_toks[s].push_back(cur[s]);
+            }
+            plain_ms = now_ms() - t0;
+            for (int s = 0; s < W; ++s) states[s].reset(weights.cfg);
+        }
+
+        // B. Multi-Way Hybrid Suffix-K + MTP W=4
+        std::vector<std::vector<int32_t>> spec_toks(W);
+        double spec_ms = 0.0;
+        int rounds = 0;
+        int tot_spec_gen = 0;
+        HloCounters::get().reset();
+        {
+            std::vector<Qwen4StreamState> states(W);
+            std::vector<int32_t> cur(W, 0);
+            for (int s = 0; s < W; ++s) {
+                if (!states[s].init_paged(weights.cfg, &kv_pool, 8192, true, &err)) return 1;
+                if (!runner.prefill(states[s], pids[s].data(), static_cast<int>(pids[s].size()), true, &cur[s], nullptr, &err)) return 1;
+                spec_toks[s].push_back(cur[s]);
+            }
+            std::vector<std::vector<int32_t>> emitted(W);
+            std::vector<MultiMtpDecodeItem> mitems(W);
+            double t0 = now_ms();
+            while (true) {
+                bool all_done = true;
+                for (int s = 0; s < W; ++s) {
+                    if (static_cast<int>(spec_toks[s].size()) < gen_n) all_done = false;
+                }
+                if (all_done) break;
+                for (int s = 0; s < W; ++s) {
+                    emitted[s].clear();
+                    mitems[s] = MultiMtpDecodeItem{&states[s], cur[s], sp, &emitted[s], nullptr};
+                }
+                if (!runner.mtp_decode_step_multi(mitems.data(), W, &err)) return 1;
+                ++rounds;
+                for (int s = 0; s < W; ++s) {
+                    for (int32_t t : emitted[s]) {
+                        cur[s] = t;
+                        if (static_cast<int>(spec_toks[s].size()) < gen_n) {
+                            spec_toks[s].push_back(t);
+                            ++tot_spec_gen;
+                        }
+                    }
+                }
+            }
+            spec_ms = now_ms() - t0;
+            for (int s = 0; s < W; ++s) states[s].reset(weights.cfg);
+        }
+
+        const int tot_plain_gen = W * (gen_n - 1);
+        const double plain_tps = 1000.0 * tot_plain_gen / std::max(0.001, plain_ms);
+        const double spec_tps = 1000.0 * tot_spec_gen / std::max(0.001, spec_ms);
+        int exact_streams = 0;
+        for (int s = 0; s < W; ++s) {
+            if (ref_toks[s] == spec_toks[s]) ++exact_streams;
+        }
+        std::printf("[SPEC-MULTI W=%d] plain=%.2f tok/s (%.2f/stream) | spec=%.2f tok/s (%.2f/stream, %.2fx) | "
+                    "rounds=%d avg_emit=%.2f/stream | exact=%d/%d\n",
+                    W, plain_tps, plain_tps / W, spec_tps, spec_tps / W, spec_tps / plain_tps,
+                    rounds, rounds > 0 ? static_cast<double>(tot_spec_gen) / (rounds * W) : 0.0,
+                    exact_streams, W);
+        HloCounters::get().dump(stdout);
+        return 0;
     }
 
     if (bench_hlo) {
@@ -1310,6 +1609,9 @@ int main(int argc, char** argv) {
 
     if (tok.vocab_size() > 0) {
         std::printf("[OUTPUT]\n%s\n", tok.decode(generated, false).c_str());
+    }
+    if (HloConfig::get().log_counters) {
+        HloCounters::get().dump(stdout);
     }
     return 0;
 }

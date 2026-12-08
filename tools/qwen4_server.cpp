@@ -1714,22 +1714,29 @@ private:
                 if (W == 1) {
                     ActiveSlot& sl = slots_[dec_idx[0]];
                     int draft_k = 0;
+                    int max_spec_budget = 0;
                     if (runner_.mtp_enabled() && scfg_.mtp_draft > 0 && sl.mtp_ready &&
                         !sl.force_think_end && sl.state.mtp_k_cache != nullptr) {
-                        draft_k = std::min(scfg_.mtp_draft, sl.req->max_tokens - sl.generated_tokens - 1);
+                        const int rem_tok = sl.req->max_tokens - sl.generated_tokens - 1;
+                        int rem_cap = rem_tok;
                         if (sl.thinking_budget_open && sl.req->max_thinking_tokens > 0) {
-                            draft_k = std::min(draft_k, std::max(0, sl.req->max_thinking_tokens - sl.thinking_tokens - 1));
+                            rem_cap = std::min(rem_cap, std::max(0, sl.req->max_thinking_tokens - sl.thinking_tokens - 1));
                         }
+                        draft_k = std::min(scfg_.mtp_draft, rem_cap);
+                        max_spec_budget = std::min(Qwen4Runner::kMaxMtpDraft, std::max(draft_k, rem_cap));
                         if (sl.state.seq_len + draft_k + 1 >= sl.state.max_seq_len ||
-                            sl.state.mtp_seq_len + draft_k + 1 >= sl.state.mtp_max_seq_len) {
+                            sl.state.mtp_seq_len + draft_k + 2 >= sl.state.mtp_max_seq_len) {
                             draft_k = 0;
                         }
                         if (draft_k >= 1) {
+                            const int max_need = std::min(max_spec_budget, sl.state.max_seq_len - sl.state.seq_len - 1);
                             std::string perr;
-                            if (!sl.state.ensure_pages_for(sl.state.seq_len + draft_k + 1, &perr)) {
+                            if (!sl.state.ensure_pages_for(sl.state.seq_len + max_need + 1, &perr)) {
                                 prefix_cache_.evict_until_free_tokens(64);
                                 if (!sl.state.ensure_pages_for(sl.state.seq_len + draft_k + 1, &perr)) {
                                     draft_k = 0;
+                                } else {
+                                    max_spec_budget = draft_k;
                                 }
                             }
                         }
@@ -1737,11 +1744,12 @@ private:
 
                     if (draft_k >= 1) {
                         std::vector<int32_t> emitted;
-                        if (!runner_.mtp_decode_step(sl.state, sl.pending_tok, draft_k, sl.req->sp, emitted, &err)) {
+                        if (!runner_.mtp_decode_step(sl.state, sl.pending_tok, draft_k, sl.req->sp,
+                                                     emitted, &err, nullptr, max_spec_budget)) {
                             finish_slot(sl, false, err, 500);
                         } else {
                             sl.mtp_steps += 1;
-                            sl.mtp_drafts += draft_k;
+                            sl.mtp_drafts += std::max(draft_k, static_cast<int>(emitted.size()) - 1);
                             sl.mtp_accepted += std::max(0, static_cast<int>(emitted.size()) - 1);
                             for (int32_t tok : emitted) {
                                 if (!emit_token_to_slot(sl, tok)) {
@@ -1773,10 +1781,19 @@ private:
                     }
                 } else {
                     // Multi-way (W = 2..multi_mtp_max_ways): use batched zero-backup MTP (draft_k = 1) when eligible!
+                    // For W >= 4, adaptively gate on rolling acceptance EMA >= 0.55 (probe every 32 plain steps)
+                    // so high-acceptance coding/agent traffic gains +20..30% while hard random traffic has 0 regression!
                     bool can_multi_mtp = HloConfig::get().use_multi_mtp &&
                                          runner_.mtp_enabled() && scfg_.mtp_draft > 0 &&
                                          W <= HloConfig::get().multi_mtp_max_ways &&
                                          W <= Qwen4Runner::kMaxMultiWays;
+                    if (can_multi_mtp && W >= 4 && multi_mtp_accept_ema_ < 0.55) {
+                        if (++multi_mtp_plain_cooldown_ < 32) {
+                            can_multi_mtp = false;
+                        } else {
+                            multi_mtp_plain_cooldown_ = 0;  // re-probe once every 32 plain steps
+                        }
+                    }
                     if (can_multi_mtp) {
                         for (int k = 0; k < W; ++k) {
                             ActiveSlot& sl = slots_[dec_idx[k]];
@@ -1806,24 +1823,32 @@ private:
                         std::vector<std::vector<int32_t>> emitted_batch(W);
                         for (int k = 0; k < W; ++k) {
                             ActiveSlot& sl = slots_[dec_idx[k]];
-                            mitems[k] = MultiMtpDecodeItem{&sl.state, sl.pending_tok, sl.req->sp, &emitted_batch[k]};
+                            mitems[k] = MultiMtpDecodeItem{&sl.state, sl.pending_tok, sl.req->sp,
+                                                           &emitted_batch[k], nullptr};
                         }
                         if (!runner_.mtp_decode_step_multi(mitems.data(), W, &err)) {
                             for (int k = 0; k < W; ++k) {
                                 finish_slot(slots_[dec_idx[k]], false, err, 500);
                             }
                         } else {
+                            int batch_acc = 0;
                             for (int k = 0; k < W; ++k) {
                                 ActiveSlot& sl = slots_[dec_idx[k]];
                                 sl.mtp_steps += 1;
                                 sl.mtp_drafts += 1;
-                                sl.mtp_accepted += std::max(0, static_cast<int>(emitted_batch[k].size()) - 1);
+                                const int acc_k = std::max(0, static_cast<int>(emitted_batch[k].size()) - 1);
+                                sl.mtp_accepted += acc_k;
+                                batch_acc += acc_k;
                                 for (int32_t tok : emitted_batch[k]) {
                                     if (!emit_token_to_slot(sl, tok)) {
                                         finish_slot(sl, true, {});
                                         break;
                                     }
                                 }
+                            }
+                            if (W >= 4) {
+                                const double step_rate = static_cast<double>(batch_acc) / static_cast<double>(W);
+                                multi_mtp_accept_ema_ = 0.75 * multi_mtp_accept_ema_ + 0.25 * step_rate;
                             }
                         }
                     } else {
@@ -1877,6 +1902,8 @@ private:
     std::deque<std::shared_ptr<PendingRequest>> queue_;
     bool stop_worker_ = false;
     std::thread worker_;
+    double multi_mtp_accept_ema_ = 0.70;
+    int multi_mtp_plain_cooldown_ = 0;
 
     std::atomic<uint64_t> req_seq_{0};
     std::atomic<int> active_streams_{0};

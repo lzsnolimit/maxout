@@ -366,6 +366,56 @@ kernel void qwen4_ple_dilated_conv_add_kernel(
     }
 }
 
+// Zero-Backup 1-Way Speculative Verify-K PLE Dilated Conv1D + Residual Add (T = K + 1 >= 2):
+// Row 0 (anchor) commits conv_state IN-PLACE; draft rows 1..T-1 execute in registers read-only!
+// Grid: ((C + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_ple_dilated_conv_add_verify_k_kernel(
+    device bfloat* hidden_states [[buffer(0)]],       // [T, C]
+    device bfloat* conv_state [[buffer(1)]],          // [state_len, C] updated for row 0 only
+    const device bfloat* gated_val [[buffer(2)]],     // [T, C]
+    const device bfloat* normed_conv [[buffer(3)]],   // [T, C]
+    const device bfloat* conv_w [[buffer(4)]],        // [C, K]
+    constant PleConvArgs& args [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+    const int c = int(gid);
+    if (c >= args.C) return;
+
+    const int S = args.state_len;  // 9
+    const int K = args.K;          // 4
+    const int D = args.dilation;   // 3
+    const int T = args.T;
+
+    float w[4];
+    for (int k = 0; k < K; ++k) w[k] = float(conv_w[size_t(c) * size_t(K) + size_t(k)]);
+
+    float ring[12];
+    for (int i = 0; i < S; ++i) {
+        ring[i] = float(conv_state[size_t(i) * size_t(args.C) + size_t(c)]);
+    }
+
+    for (int t = 0; t < T; ++t) {
+        const size_t idx = size_t(t) * size_t(args.C) + size_t(c);
+        const float cur = float(normed_conv[idx]);
+        float acc = 0.0f;
+        for (int k = 0; k < K - 1; ++k) {
+            acc += ring[k * D] * w[k];
+        }
+        acc += cur * w[K - 1];
+        const float conv_out = fast_silu(float(bfloat(acc)));
+        const float ple_out = float(gated_val[idx]) + conv_out;
+        hidden_states[idx] = bfloat(float(hidden_states[idx]) + ple_out);
+
+        for (int i = 0; i < S - 1; ++i) ring[i] = ring[i + 1];
+        ring[S - 1] = cur;
+
+        if (t == 0) {
+            for (int i = 0; i < S; ++i) {
+                conv_state[size_t(i) * size_t(args.C) + size_t(c)] = bfloat(ring[i]);
+            }
+        }
+    }
+}
+
 // =============================================================================
 // General RMSNorm & MTP Input Fusion Kernels
 // =============================================================================
@@ -543,6 +593,8 @@ kernel void qwen4_ple_dilated_conv_add_multi_verify2_kernel(
     hidden_states[idx1] = bfloat(float(hidden_states[idx1]) + float(gated_val[idx1]) + fast_silu(float(bfloat(acc1))));
 }
 
+
+
 // =============================================================================
 // Pass 5 HLO Vectorized (bfloat4 / float4) Hyper-Connection Kernels
 // =============================================================================
@@ -636,4 +688,133 @@ kernel void qwen4_hc_mix_streams_vec4_kernel(
         sum += g * float4(n4[idx4]);
     }
     out4[size_t(m) * size_t(D4) + size_t(d4)] = bfloat4(sum / float(args.hc_count));
+}
+
+
+// =============================================================================
+// Round 2: Zero-Backup Tree-Verify PLE & Multi-Stream Verify-K PLE Kernels!
+// =============================================================================
+
+struct PleConvTreeArgs {
+    int T;            // number of tree nodes (1..8)
+    int C;
+    int K;
+    int dilation;
+    int state_len;
+    int parent[8];    // parent[0] = -1, 0 <= parent[t] < t
+};
+
+// Zero-backup Tree-Verify PLE dilated Conv1D + residual add (T = 1..8 tree nodes).
+// Node 0 (anchor) commits conv_state in-place; nodes 1..T-1 read exact ancestor taps (ZERO mutation!).
+// Grid: ((C + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_ple_dilated_conv_add_tree_kernel(
+    device bfloat* hidden_states [[buffer(0)]],  // [T, C] updated in-place
+    device bfloat* conv_state [[buffer(1)]],     // [state_len, C] updated for node 0 ONLY
+    const device bfloat* gated_val [[buffer(2)]],
+    const device bfloat* normed_conv [[buffer(3)]],
+    const device bfloat* conv_w [[buffer(4)]],
+    constant PleConvTreeArgs& args [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+    const int c = int(gid);
+    if (c >= args.C) return;
+
+    const int K = args.K;
+    const int D = args.dilation;
+    const int S = args.state_len;
+    const size_t C = size_t(args.C);
+
+    float w[4];
+    for (int k = 0; k < K; ++k) w[k] = float(conv_w[size_t(c) * size_t(K) + size_t(k)]);
+    float ring_pre[12];
+    for (int i = 0; i < S; ++i) ring_pre[i] = float(conv_state[size_t(i) * C + size_t(c)]);
+
+    float nval[8];
+    for (int t = 0; t < args.T; ++t) nval[t] = float(normed_conv[size_t(t) * C + size_t(c)]);
+
+    for (int t = 0; t < args.T; ++t) {
+        float acc = nval[t] * w[K - 1];
+        for (int k = 0; k < K - 1; ++k) {
+            const int lag = (K - 1 - k) * D;
+            int node = t;
+            int rem = lag;
+            while (rem > 0 && node >= 0) {
+                node = args.parent[node];
+                --rem;
+            }
+            float tap = 0.0f;
+            if (node >= 0) {
+                tap = nval[node];
+            } else {
+                // rem == 0 means 1 step before node 0 -> ring_pre[S - 1]; rem == r -> ring_pre[S - 1 - r]
+                const int r_idx = S - 1 - rem;
+                tap = (r_idx >= 0 && r_idx < S) ? ring_pre[r_idx] : 0.0f;
+            }
+            acc += tap * w[k];
+        }
+        const size_t idx = size_t(t) * C + size_t(c);
+        hidden_states[idx] = bfloat(float(hidden_states[idx]) + float(gated_val[idx]) + fast_silu(float(bfloat(acc))));
+    }
+
+    // Commit ONLY node 0 (anchor) into conv_state!
+    for (int i = 0; i < S - 1; ++i) conv_state[size_t(i) * C + size_t(c)] = bfloat(ring_pre[i + 1]);
+    conv_state[size_t(S - 1) * C + size_t(c)] = bfloat(nval[0]);
+}
+
+struct PleConvMultiKArgs {
+    int W;
+    int T_per;        // K + 1 tokens per stream (2..8), contiguous row layout r = s * T_per + t
+    int C;
+    int K;
+    int dilation;
+    int state_len;
+};
+
+// Zero-backup Multi-Stream Verify-K PLE dilated Conv1D (W streams x T_per rows <= 16).
+// Row layout: [W, T_per, C]. t=0 per stream commits conv_state in-place; t=1..T_per-1 run read-only!
+// Grid: ((C + 255) / 256, W, 1), TG: (256, 1, 1)
+kernel void qwen4_ple_dilated_conv_add_multi_verify_k_kernel(
+    device bfloat* hidden_states [[buffer(0)]],
+    const device bfloat* gated_val [[buffer(1)]],
+    const device bfloat* normed_conv [[buffer(2)]],
+    const device bfloat* conv_w [[buffer(3)]],
+    device bfloat* st0 [[buffer(4)]],
+    device bfloat* st1 [[buffer(5)]],
+    device bfloat* st2 [[buffer(6)]],
+    device bfloat* st3 [[buffer(7)]],
+    device bfloat* st4 [[buffer(8)]],
+    device bfloat* st5 [[buffer(9)]],
+    device bfloat* st6 [[buffer(10)]],
+    device bfloat* st7 [[buffer(11)]],
+    constant PleConvMultiKArgs& args [[buffer(12)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int s = int(gid.y);
+    if (c >= args.C || s >= args.W) return;
+
+    device bfloat* conv_state = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                              : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+    const int K = args.K;
+    const int D = args.dilation;
+    const int S = args.state_len;
+    const size_t C = size_t(args.C);
+
+    float w[4];
+    for (int k = 0; k < K; ++k) w[k] = float(conv_w[size_t(c) * size_t(K) + size_t(k)]);
+    float ring[12];
+    for (int i = 0; i < S; ++i) ring[i] = float(conv_state[size_t(i) * C + size_t(c)]);
+
+    for (int t = 0; t < args.T_per; ++t) {
+        const size_t idx = size_t(s * args.T_per + t) * C + size_t(c);
+        const float cur = float(normed_conv[idx]);
+        float acc = 0.0f;
+        for (int k = 0; k < K - 1; ++k) acc += ring[k * D] * w[k];
+        acc += cur * w[K - 1];
+        hidden_states[idx] = bfloat(float(hidden_states[idx]) + float(gated_val[idx]) + fast_silu(float(bfloat(acc))));
+
+        for (int i = 0; i < S - 1; ++i) ring[i] = ring[i + 1];
+        ring[S - 1] = cur;
+        if (t == 0) {
+            for (int i = 0; i < S; ++i) conv_state[size_t(i) * C + size_t(c)] = bfloat(ring[i]);
+        }
+    }
 }
