@@ -1,12 +1,15 @@
 #include "ink4060_kernels.cuh"
 #include "format/ik4060_format.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <type_traits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 namespace ink4060 {
 
@@ -3244,6 +3247,14 @@ __device__ __noinline__ void relb_tile_call(const float* __restrict__ rel_r, con
 //      - one staging thread per key, at the end of the tile.
 //      80,960 B of dynamic shared memory per CTA (one CTA per SM, as before). Tile boundaries, mma k-step order,
 //      online-softmax rescale points, exp2f inputs and accumulation order are those of attn_g3_prefill_tc_kernel.
+//
+//      Tail split (attn_g3_prefill_tail_kernel, PH >= 0): with one CTA per SM, a grid of w * S + r CTAs on S SMs
+//      runs as w + 1 waves and S - r SMs are idle in the last wave. A whole CTA cannot be made shorter, but its
+//      key tiles are a serial chain that can stop and continue: a prefix launch (PH = 1, S CTAs) runs the first
+//      tiles of the last S CTAs of the grid and keeps the state of each thread (acc, m, l) in a scratch buffer;
+//      in the main launch (PH = 0) these CTAs load the state and run only their last tiles; the plan is that
+//      several of them run on each SM that has no full CTA in the last wave (the device decides the order). Each row sees the same tiles in the same order with the
+//      same register values, so the output bits do not change.
 // =============================================================================
 // Selector bits of the high code bits of one piece (8 dims, hi byte h): bit j of h goes to bit 2 of the selector
 // nibble that holds the low code bits of dim j (nibble order d0, d2, d1, d3 in each 16-bit half).
@@ -3256,11 +3267,18 @@ constexpr int kG3IlSmemBytes = 2 * 32768 + 2 * 64 * kG3StageStride + 1024 + 64;
 constexpr int kG3IlRbSmemBytes = kG3IlSmemBytes + 128 * kRelbLd * 2;   // + the bias values of one tile (RB = 1)
 static_assert(kG3IlSmemBytes % 16 == 0, "the bias rows start on a 16 B boundary");
 
+constexpr int kG3CarryFloats = 68;   // carried state of one thread: acc[16][4], m[2], l[2]
+
 // RB = 0: the bias comes from rel_tab (the materialised table). RB = 1: rel_tab is not used; the bias values of
 // each tile that has a distance < rel_extent are made in shared memory from rel_r and rel_proj (relb_tile), after
 // one more barrier in these tiles (less than 4% of the tiles at 36K). The score arithmetic is the same text.
-template <int G, int RB>
-__global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
+// PH = -1: the whole kernel (attn_g3_prefill_il_kernel; carry, split_first and split_tiles are not used).
+// PH = 0: main launch of the tail split: a CTA with linear index >= split_first (and carry != nullptr) loads its
+// state from carry and starts at tile t_split = its tile count - split_tiles. PH = 1: prefix launch, grid
+// (number of split CTAs, 1): block x is the CTA split_first + x of the main grid; it runs the tiles before t_split
+// and stores its state. carry: [split CTA][kG3CarryFloats][256 threads] floats.
+template <int G, int RB, int PH>
+__device__ __forceinline__ void attn_g3_prefill_il_body(
     const __nv_bfloat16* __restrict__ q_raw,
     const __nv_bfloat16* __restrict__ q_scale,
     const __nv_bfloat16* __restrict__ rel_tab,
@@ -3276,7 +3294,9 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
     int pos0, int rows,
     int visit_sub_idx, int num_global_visits,
     int heads, int kv_heads, int rel_extent,
-    float qk_clip, float floor_pos, float alpha_log, int k4v4) {
+    float qk_clip, float floor_pos, float alpha_log, int k4v4,
+    float* __restrict__ carry, int split_first, int split_tiles) {
+    static_assert(PH < 0 || RB == 0, "the tail split has no in-kernel bias form");
     constexpr bool IS_GLOBAL = true;
     constexpr int window = 0;  // not used by the global path
     constexpr int kDim = 128;
@@ -3294,9 +3314,12 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
     const bool rel_on = RB ? (rel_r != nullptr) : (rel_tab != nullptr);
 
     const int total = rows * G;
-    const int m0 = static_cast<int>(blockIdx.x) * kPairs;
+    const int gx = (total + kPairs - 1) / kPairs;   // CTAs per KV head: the linear CTA index is kvh * gx + x
+    const int lin = PH > 0 ? (split_first + static_cast<int>(blockIdx.x))
+                           : (static_cast<int>(blockIdx.y) * gx + static_cast<int>(blockIdx.x));
+    const int kvh = PH > 0 ? (lin / gx) : static_cast<int>(blockIdx.y);
+    const int m0 = (PH > 0 ? (lin - kvh * gx) : static_cast<int>(blockIdx.x)) * kPairs;
     if (m0 >= total) return;
-    const int kvh = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -3450,16 +3473,20 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
                        __byte_perm(l1, h1, 0x6240), __byte_perm(l1, h1, 0x7351));
     };
 
-    stage_bt(0);
-    stage_bt(1);
-    stage_bt(2);
+    // Tail split: the first tile of this CTA in this launch (t_begin) and the tile at which its two parts meet.
+    const bool split = PH > 0 || (PH == 0 && carry != nullptr && lin >= split_first);
+    const int t_split = PH >= 0 ? max(blk_hi / kKeys + 1 - split_tiles, 0) : 0;
+    const int t_begin = (PH == 0 && split) ? t_split : 0;
+    stage_bt(t_begin);
+    stage_bt(t_begin + 1);
+    stage_bt(t_begin + 2);
     cp_async_wait_all();
     __syncthreads();
-    stage_tile(0);
-    stage_tile(1);
+    stage_tile(t_begin);
+    stage_tile(t_begin + 1);
     cp_async_wait_all();
     __syncthreads();
-    dq_begin(0);
+    dq_begin(t_begin);
 #pragma unroll
     for (int q = 0; q < 8; ++q) {
         if ((q & 3) == 0) dq_group(q >> 2);
@@ -3474,6 +3501,18 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
     for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
     float m[2] = {-INFINITY, -INFINITY};
     float l[2] = {0.0f, 0.0f};
+    if (PH == 0 && split) {
+        const float* cst = carry + static_cast<size_t>(lin - split_first) * (kG3CarryFloats * 256) + tid;
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[n][e] = cst[(n * 4 + e) * 256];
+        }
+        m[0] = cst[64 * 256];
+        m[1] = cst[65 * 256];
+        l[0] = cst[66 * 256];
+        l[1] = cst[67 * 256];
+    }
 
     const float attn_scale = rsqrtf(128.0f);
     const float scale_log2e = attn_scale * kLog2e;
@@ -3630,6 +3669,22 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
         stage_tile(tile + 2);
         stage_bt(tile + 3);
     };
+    if (PH > 0) {
+        // Prefix launch: the tiles before t_split, then keep the state; the main launch continues with it.
+        for (int kt = 0; kt < t_split * kKeys; kt += kKeys) tile_step(kt, 0);
+        float* cst = carry + static_cast<size_t>(lin - split_first) * (kG3CarryFloats * 256) + tid;
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) cst[(n * 4 + e) * 256] = acc[n][e];
+        }
+        cst[64 * 256] = m[0];
+        cst[65 * 256] = m[1];
+        cst[66 * 256] = l[0];
+        cst[67 * 256] = l[1];
+        cp_async_wait_all();   // the copies staged for the next tiles are not used; do not leave them pending
+        return;
+    }
     if (RB && rel_on) {
         // Tiles before kb0: every distance of every pair of the CTA is >= rel_extent (pos0 + m0 / G is the first row).
         const int x = pos0 + m0 / G - rel_extent - (kKeys - 1);
@@ -3638,7 +3693,7 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
         for (; kt <= blk_hi && kt < kb0; kt += kKeys) tile_step(kt, 1);
         for (; kt <= blk_hi; kt += kKeys) tile_step(kt, 2);
     } else {
-        for (int kt = 0; kt <= blk_hi; kt += kKeys) tile_step(kt, RB ? 1 : 0);
+        for (int kt = t_begin * kKeys; kt <= blk_hi; kt += kKeys) tile_step(kt, RB ? 1 : 0);
     }
 
     // Epilogue: fold sink logit + apply sigmoid(gate) + write BF16 pairs
@@ -3669,6 +3724,52 @@ __global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
             }
         }
     }
+}
+
+template <int G, int RB>
+__global__ void __launch_bounds__(256, 1) attn_g3_prefill_il_kernel(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ rel_tab,
+    const float* __restrict__ rel_r,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    const __nv_bfloat16* __restrict__ sink,
+    const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ kv_base,
+    const uint8_t* __restrict__ host_kv_slab,
+    int32_t vram_blocks,
+    const int32_t* __restrict__ block_table,
+    __nv_bfloat16* __restrict__ out,
+    int pos0, int rows,
+    int visit_sub_idx, int num_global_visits,
+    int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha_log, int k4v4) {
+    attn_g3_prefill_il_body<G, RB, -1>(q_raw, q_scale, rel_tab, rel_r, rel_proj, sink, gate, kv_base, host_kv_slab, vram_blocks,
+                                       block_table, out, pos0, rows, visit_sub_idx, num_global_visits, heads, kv_heads,
+                                       rel_extent, qk_clip, floor_pos, alpha_log, k4v4, nullptr, 0, 0);
+}
+
+// The two launches of the tail split (bias from rel_tab): PH = 1 prefix launch, PH = 0 main launch.
+template <int G, int PH>
+__global__ void __launch_bounds__(256, 1) attn_g3_prefill_tail_kernel(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ rel_tab,
+    const __nv_bfloat16* __restrict__ sink,
+    const __nv_bfloat16* __restrict__ gate,
+    const uint8_t* __restrict__ kv_base,
+    const uint8_t* __restrict__ host_kv_slab,
+    int32_t vram_blocks,
+    const int32_t* __restrict__ block_table,
+    __nv_bfloat16* __restrict__ out,
+    int pos0, int rows,
+    int visit_sub_idx, int num_global_visits,
+    int heads, int kv_heads, int rel_extent,
+    float qk_clip, float floor_pos, float alpha_log, int k4v4,
+    float* __restrict__ carry, int split_first, int split_tiles) {
+    attn_g3_prefill_il_body<G, 0, PH>(q_raw, q_scale, rel_tab, nullptr, nullptr, sink, gate, kv_base, host_kv_slab, vram_blocks,
+                                      block_table, out, pos0, rows, visit_sub_idx, num_global_visits, heads, kv_heads,
+                                      rel_extent, qk_clip, floor_pos, alpha_log, k4v4, carry, split_first, split_tiles);
 }
 
 // Split-K FlashDecoding Global Paged Attention for 1 <= rows <= 8 (saturates all 34 SMs at 2K..128K!)
@@ -9898,6 +9999,136 @@ static bool g3_il_rb_smem_ready() {
     }();
     return ok;
 }
+
+// Tail split of the interleaved global k3v3 prefill attention (attn_g3_prefill_tail_kernel): two launches, planned
+// so that the SMs without a full CTA in the last wave of the main launch run short CTAs. On by default on compute
+// capability 8.9; off with
+// INK4060_PREFILL_ATTN_TAIL=0, with set_prefill_attn_tail_split(0), with the interleaved kernel off or with the
+// reference selections. Same output bits for each selection.
+// The plan assumes one CTA per SM (80,960 B of shared memory per CTA). n_cta = w * S + r CTAs (0 < r < S): the last
+// S CTAs are split; each runs its last split_tiles tiles in the main launch, 1 / den of its tiles with
+// den = ceil(S / (S - r)), so that den short CTAs fit in the time of one full CTA. The factor 85 / 100 pays for
+// the start of a short CTA and for its tiles near the diagonal (measured at 1024 and 512 rows). Below
+// kG3TailMinTiles short tiles the second launch costs more than the idle SMs (measured at 1024 rows: no gain at 8K
+// positions, a gain at 16K; the limit starts the split at about 13.9K positions for 1024 rows and at about 28.4K
+// for 512 rows). Other row counts use the same rule without a measurement.
+constexpr int kG3TailMinTiles = 64;
+static std::atomic<int> g_prefill_attn_tail{-1};
+static std::atomic<int> g_prefill_attn_tail_sms{0};
+static std::atomic<int> g_prefill_attn_tail_min_tiles{kG3TailMinTiles};
+static std::atomic<uint64_t> g_prefill_tail_attn_launches{0};
+uint64_t prefill_tail_attn_launches() { return g_prefill_tail_attn_launches.load(); }
+
+static bool prefill_attn_tail_split() {
+    static const bool env_on = [] { const char* e = std::getenv("INK4060_PREFILL_ATTN_TAIL"); return !(e && e[0] == '0'); }();
+    const int ov = g_prefill_attn_tail.load(std::memory_order_relaxed);
+    return (ov < 0 ? env_on : ov != 0) && attn_fast_arch_ok();
+}
+
+int set_prefill_attn_tail_split(int mode) { return g_prefill_attn_tail.exchange(mode < 0 ? -1 : (mode != 0 ? 1 : 0)); }
+
+static int g3_device_sms() {
+    static const int n = [] {
+        int dev = 0, v = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        return v;
+    }();
+    return n;
+}
+
+void set_prefill_attn_tail_plan(int sms, int min_tiles) {
+    g_prefill_attn_tail_sms.store(sms > 0 ? std::min(sms, g3_device_sms()) : 0);
+    g_prefill_attn_tail_min_tiles.store(min_tiles > 0 ? min_tiles : kG3TailMinTiles);
+}
+
+// False: no split (the grid fits in one wave, has no partial wave, or the short part is too small).
+static bool g3_tail_plan(int n_cta, int pos0, int rows, int* sms, int* split_first, int* split_tiles) {
+    const int ov = g_prefill_attn_tail_sms.load(std::memory_order_relaxed);
+    const int S = ov > 0 ? ov : g3_device_sms();
+    if (S <= 0 || n_cta <= S || n_cta % S == 0) return false;
+    const int idle = S - n_cta % S;
+    const int den = (S + idle - 1) / idle;
+    const int tiles = (pos0 + rows / 2) / 64 + 1;
+    *sms = S;
+    *split_first = n_cta - S;
+    *split_tiles = static_cast<int>(static_cast<int64_t>(tiles) * 85 / (100 * den));
+    return *split_tiles >= g_prefill_attn_tail_min_tiles.load(std::memory_order_relaxed);
+}
+
+// The carried state of the split CTAs: one buffer per CUDA stream, made at the first split launch of the stream:
+// SMs * 256 * kG3CarryFloats floats (2.26 MiB for 34 SMs). The two launches of a split are enqueued under
+// g_g3_tail_mu, so they are adjacent on their stream also when two host threads use it. nullptr when the
+// allocation fails (the launcher then does not split on this stream; it does not try again). Not for a CUDA graph
+// capture: a replay on another stream, or two replays at a time, would share the buffer (the launcher takes this
+// route only without d_meta, and the engine captures no prefill launch). The caller holds g_g3_tail_mu.
+static std::mutex g_g3_tail_mu;
+static std::unordered_map<cudaStream_t, float*> g_g3_tail_carry;
+static float* g3_tail_carry(cudaStream_t stream) {
+    auto it = g_g3_tail_carry.find(stream);
+    if (it != g_g3_tail_carry.end()) return it->second;
+    float* p = nullptr;
+    if (cudaMalloc(&p, static_cast<size_t>(g3_device_sms()) * 256 * kG3CarryFloats * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        p = nullptr;
+    }
+    g_g3_tail_carry.emplace(stream, p);
+    return p;
+}
+
+size_t release_prefill_attn_tail_buffers() {
+    std::lock_guard<std::mutex> lock(g_g3_tail_mu);
+    size_t n = 0;
+    for (auto& kv : g_g3_tail_carry) {
+        if (kv.second) {
+            cudaFree(kv.second);
+            ++n;
+        }
+    }
+    g_g3_tail_carry.clear();
+    return n;
+}
+
+template <int G>
+static bool g3_tail_smem_ready() {
+    static const bool ok = [] {
+        const bool r = cudaFuncSetAttribute(attn_g3_prefill_tail_kernel<G, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            kG3IlSmemBytes) == cudaSuccess &&
+                       cudaFuncSetAttribute(attn_g3_prefill_tail_kernel<G, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            kG3IlSmemBytes) == cudaSuccess;
+        if (!r) (void)cudaGetLastError();
+        return r;
+    }();
+    return ok;
+}
+
+// The two launches of the tail split. False: not launched (the caller launches the whole kernel).
+template <int G>
+static bool launch_g3_tail_split(dim3 grid, cudaStream_t stream, const __nv_bfloat16* q_raw, const __nv_bfloat16* q_scale,
+                                 const __nv_bfloat16* rel_tab, const __nv_bfloat16* sink, const __nv_bfloat16* gate,
+                                 const uint8_t* kv_base, const uint8_t* host_kv_slab, int32_t vram_blocks,
+                                 const int32_t* block_table, __nv_bfloat16* out, int pos0, int rows, int visit_sub_idx,
+                                 int num_global_visits, int heads, int kv_heads, int rel_extent, float qk_clip, float floor_pos,
+                                 float alpha, int k4v4) {
+    int sms = 0, first = 0, tiles = 0;
+    if (!prefill_attn_tail_split() || !g3_tail_plan(static_cast<int>(grid.x * grid.y), pos0, rows, &sms, &first, &tiles) ||
+        !g3_tail_smem_ready<G>())
+        return false;
+    std::lock_guard<std::mutex> lock(g_g3_tail_mu);
+    float* carry = g3_tail_carry(stream);
+    if (!carry) return false;
+    g_prefill_tail_attn_launches.fetch_add(1);
+    attn_g3_prefill_tail_kernel<G, 1><<<dim3(sms, 1), 256, kG3IlSmemBytes, stream>>>(
+        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows, visit_sub_idx,
+        num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, k4v4, carry, first, tiles);
+    attn_g3_prefill_tail_kernel<G, 0><<<grid, 256, kG3IlSmemBytes, stream>>>(
+        q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out, pos0, rows, visit_sub_idx,
+        num_global_visits, heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, k4v4, carry, first, tiles);
+    return true;
+}
+
 uint64_t prefill_lut_moe_launches() { return g_prefill_lut_moe_launches.load(); }
 static std::atomic<uint64_t> g_prefill_tr_moe_launches{0};
 uint64_t prefill_tr_moe_launches() { return g_prefill_tr_moe_launches.load(); }
@@ -10108,6 +10339,17 @@ void launch_attn_k8v4_prefill(
             if (prefill_attn_interleaved() &&
                 (G == 3 ? g3_il_smem_ready<3>() : G == 2 ? g3_il_smem_ready<2>() : g3_il_smem_ready<1>())) {
                 g_prefill_il_attn_launches.fetch_add(1);
+                const bool tail =
+                    G == 3 ? launch_g3_tail_split<3>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab,
+                                                     vram_blocks, block_table, out, pos0, rows, visit_sub_idx, num_global_visits,
+                                                     heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4)
+                    : G == 2 ? launch_g3_tail_split<2>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab,
+                                                       vram_blocks, block_table, out, pos0, rows, visit_sub_idx, num_global_visits,
+                                                       heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4)
+                             : launch_g3_tail_split<1>(tc_grid, stream, q_raw, q_scale, rel_tab, sink, gate, kv_base, host_kv_slab,
+                                                       vram_blocks, block_table, out, pos0, rows, visit_sub_idx, num_global_visits,
+                                                       heads, kv_heads, rel_extent, qk_clip, floor_pos, alpha, kv_is_k4v4);
+                if (tail) return;
                 if (G == 3) {
                     attn_g3_prefill_il_kernel<3, 0><<<tc_grid, 256, kG3IlSmemBytes, stream>>>(
                         q_raw, q_scale, rel_tab, nullptr, nullptr, sink, gate, kv_base, host_kv_slab, vram_blocks, block_table, out,

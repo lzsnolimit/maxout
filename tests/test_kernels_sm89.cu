@@ -2105,6 +2105,163 @@ static int test_global_k3v3_staged_prefill_bit_identity(cudaStream_t stream) {
     return 0;
 }
 
+// Tail split of the global k3v3 prefill attention (attn_g3_prefill_tail_kernel: a prefix launch that keeps the
+// state of the last CTAs, then the main launch) against the reference kernel, bit for bit. The plan is set to
+// 2..23 SMs and a smallest short part of 1 tile, so that small grids split: G = 3 / 2 / 1, partial CTAs and warps,
+// short parts of 1 tile and more, a CTA with no tile before its short part, even and odd first tiles, positions
+// around the tile and block boundaries, the bias window in the short part and in both parts, shuffled block
+// tables, the two-tier slab, three scale ranges, a second CUDA stream. Also: the switches (override 0, interleaved
+// kernel off, master switch), plans that do not split (one wave, no partial wave, short part below the limit), the
+// default plan at a production shape, and the buffers.
+static int test_global_k3v3_prefill_tail_split_bit_identity(cudaStream_t stream) {
+    Rng rng;
+    const int REXT = 256, WIN = 1024, CODE = 3;
+    cudaStream_t stream2;
+    CUDA_CHECK(cudaStreamCreate(&stream2));
+    int dev = 0, dev_sms = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&dev_sms, cudaDevAttrMultiProcessorCount, dev));
+    int cc_major = 0, cc_minor = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev));
+    const bool arch_ok = (cc_major == 8 && cc_minor == 9);   // the split is used on compute capability 8.9 only
+    const bool prev_il = set_prefill_attn_interleaved(true);
+    const int prev_tail = set_prefill_attn_tail_split(1);
+    CHECK(set_prefill_attn_tail_split(1) == 1);
+    // {heads, kv_heads, rows, pos0, plan SMs, smallest short part (0 = default 64)}
+    const int cfg[][6] = {
+        {24, 8, 43, 0, 3, 1},      {24, 8, 43, 65, 7, 1},     {24, 8, 171, 1023, 5, 1},   {24, 8, 171, 4100, 7, 1},
+        {24, 8, 300, 250, 5, 1},   {24, 8, 300, 9000, 7, 1},  {24, 8, 512, 0, 7, 1},      {24, 8, 512, 4100, 5, 1},
+        {24, 8, 1024, 63, 7, 1},   {24, 8, 1024, 1024, 5, 1}, {24, 8, 1024, 9000, 7, 1},  {24, 8, 1024, 4100, 3, 1},
+        {16, 8, 300, 4100, 3, 1},  {16, 8, 512, 65, 7, 1},    {8, 8, 512, 4100, 3, 1},    {8, 8, 1024, 1023, 5, 1},
+        {12, 4, 512, 9000, 7, 1},  {6, 2, 1024, 4100, 5, 1},  {24, 8, 9, 4100, 3, 1},     {24, 8, 128, 4100, 2, 1},
+        {24, 8, 512, 4100, 3, 1},  {24, 8, 1024, 4100, 7, 0}, {24, 8, 1024, 16384, 0, 0}, {24, 8, 512, 9000, 7, 40},
+        {6, 2, 100, 4100, 7, 1},   {24, 8, 1024, 0, 23, 1},   {8, 8, 512, 4164, 3, 1},
+    };
+    int cases = 0, split_cases = 0;
+    for (const auto& c : cfg) {
+        const int idx = cases++;
+        const int H = c[0], KVH = c[1], rows = c[2], pos0 = c[3], plan_sms = c[4], plan_min = c[5];
+        const int G = H / KVH;
+        const int NV = 1 + (idx % 3), visit = idx % NV;
+        const int scale_mode = idx % 3;
+        const bool use_rel = (idx % 5) != 0, host_split = (idx % 4) == 1;
+        cudaStream_t st = (idx % 6) == 2 ? stream2 : stream;
+        const size_t tok = static_cast<size_t>(KVH) * 104;
+        const size_t blocks = (static_cast<size_t>(pos0) + rows + 15) / 16;
+        const size_t blk_bytes = static_cast<size_t>(NV) * 16 * tok;
+        std::vector<uint8_t> kv(blocks * blk_bytes);
+        for (auto& b : kv) b = static_cast<uint8_t>(rng.next_u32() >> 9);
+        for (size_t t = 0; t < blocks * NV * 16; ++t) {
+            uint8_t* sc = &kv[t * tok + static_cast<size_t>(KVH) * 96];
+            for (int i = 0; i < KVH * 8; ++i) {
+                if (scale_mode == 0) sc[i] = static_cast<uint8_t>(((3 + (sc[i] >> 6)) << 3) | (sc[i] & 7));
+                else if (scale_mode == 2) sc[i] = static_cast<uint8_t>(sc[i] & ((sc[i] & 0x80) ? 0x0f : 0x07));
+            }
+        }
+        std::vector<int32_t> bt(blocks);
+        for (size_t i = 0; i < blocks; ++i) bt[i] = static_cast<int32_t>(i);
+        for (size_t i = blocks; i > 1; --i) std::swap(bt[i - 1], bt[rng.next_u32() % i]);
+        const size_t vram_blocks = host_split ? blocks / 2 : blocks;
+        std::vector<uint8_t> kv_vram(vram_blocks * blk_bytes + 16), kv_host(kv.size() - vram_blocks * blk_bytes + 16);
+        std::memcpy(kv_vram.data(), kv.data(), vram_blocks * blk_bytes);
+        std::memcpy(kv_host.data(), kv.data() + vram_blocks * blk_bytes, kv.size() - vram_blocks * blk_bytes);
+        auto rand_bf = [&](size_t count, float lo, float hi) {
+            std::vector<__nv_bfloat16> v(count);
+            for (auto& x : v) x = h_f32_to_bf16(rng.next_f32(lo, hi));
+            return v;
+        };
+        const size_t Qw = static_cast<size_t>(H) * 128, on = static_cast<size_t>(rows) * Qw;
+        auto q = rand_bf(on, -1.5f, 1.5f);
+        auto qs = rand_bf(Qw, -0.6f, 0.6f);
+        auto rel = rand_bf(static_cast<size_t>(rows) * H * REXT, -1.0f, 1.0f);
+        auto sink = rand_bf(static_cast<size_t>(rows) * H, -2.0f, 2.0f);
+        auto gate = rand_bf(on, -2.0f, 2.0f);
+        __nv_bfloat16 *d_q, *d_qs, *d_rel, *d_sink, *d_gate, *d_ref, *d_new;
+        uint8_t *d_kv, *d_host = nullptr;
+        int32_t* d_bt;
+        if (upload(&d_q, q) || upload(&d_qs, qs) || upload(&d_rel, rel) || upload(&d_sink, sink) || upload(&d_gate, gate) ||
+            upload(&d_kv, kv_vram) || upload(&d_bt, bt))
+            return 1;
+        if (host_split && upload(&d_host, kv_host)) return 1;
+        CUDA_CHECK(cudaMalloc(&d_ref, on * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_new, on * sizeof(__nv_bfloat16)));
+        auto launch = [&](__nv_bfloat16* o) {
+            launch_attn_k8v4_prefill(d_q, d_qs, use_rel ? d_rel : nullptr, d_sink, d_gate, d_kv, d_bt, nullptr, o, pos0, rows, 1,
+                                     visit, NV, WIN, H, KVH, REXT, 22.627417f, 8192.0f, 0.1f, st, d_host,
+                                     static_cast<int32_t>(vram_blocks), CODE, nullptr);
+        };
+        std::vector<__nv_bfloat16> a(on), b(on);
+        auto same_as_ref = [&](const char* what) {
+            if (cudaStreamSynchronize(st) != cudaSuccess || download(b, d_new)) return false;
+            if (bits_equal(a, b, on)) return true;
+            std::fprintf(stderr, "tail split mismatch (%s): H=%d KVH=%d rows=%d pos0=%d sms=%d NV=%d visit=%d scale=%d rel=%d host=%d\n",
+                         what, H, KVH, rows, pos0, plan_sms, NV, visit, scale_mode, use_rel ? 1 : 0, host_split ? 1 : 0);
+            return false;
+        };
+        CUDA_CHECK(cudaMemset(d_ref, 0x5a, on * sizeof(__nv_bfloat16)));
+        set_prefill_attn_tail_plan(plan_sms, plan_min);
+        const uint64_t r0 = prefill_tail_attn_launches(), ri0 = prefill_il_attn_launches();
+        set_prefill_reference_kernels(true);
+        launch(d_ref);
+        set_prefill_reference_kernels(false);
+        CHECK(prefill_tail_attn_launches() == r0 && prefill_il_attn_launches() == ri0);   // the reference is the old kernel
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        if (download(a, d_ref)) return 1;
+
+        // the plan of the launcher, computed again here
+        const int S = plan_sms > 0 ? std::min(plan_sms, dev_sms) : dev_sms;
+        const int n_cta = ((rows * G + 127) / 128) * KVH;
+        bool want = false;
+        int short_tiles = 0;
+        if (arch_ok && n_cta > S && n_cta % S != 0) {
+            const int idle = S - n_cta % S, den = (S + idle - 1) / idle;
+            short_tiles = static_cast<int>(static_cast<long long>((pos0 + rows / 2) / 64 + 1) * 85 / (100 * den));
+            want = short_tiles >= (plan_min > 0 ? plan_min : 64);
+        }
+        CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+        const uint64_t t0 = prefill_tail_attn_launches(), i0 = prefill_il_attn_launches(), s0 = prefill_staged_attn_launches();
+        launch(d_new);
+        CHECK(prefill_tail_attn_launches() - t0 == (want ? 1u : 0u));
+        CHECK(prefill_il_attn_launches() - i0 == 1u && prefill_staged_attn_launches() - s0 == 1u);
+        if (!same_as_ref("split")) return 1;
+        split_cases += want ? 1 : 0;
+
+        // the switches: no split launch, same bits
+        for (int sw = 0; sw < 3; ++sw) {
+            if (sw == 0) CHECK(set_prefill_attn_tail_split(0) == 1);
+            if (sw == 1) CHECK(set_prefill_attn_interleaved(false));
+            if (sw == 2) set_reference_kernels_override(1);
+            CUDA_CHECK(cudaMemset(d_new, 0xa5, on * sizeof(__nv_bfloat16)));
+            const uint64_t t1 = prefill_tail_attn_launches();
+            launch(d_new);
+            CHECK(prefill_tail_attn_launches() == t1);
+            if (sw == 0) CHECK(set_prefill_attn_tail_split(1) == 0);
+            if (sw == 1) CHECK(!set_prefill_attn_interleaved(true));
+            if (sw == 2) set_reference_kernels_override(-1);
+            if (!same_as_ref(sw == 0 ? "tail off" : sw == 1 ? "interleaved off" : "master switch")) return 1;
+        }
+        cudaFree(d_q); cudaFree(d_qs); cudaFree(d_rel); cudaFree(d_sink); cudaFree(d_gate);
+        cudaFree(d_kv); cudaFree(d_bt); cudaFree(d_ref); cudaFree(d_new);
+        if (d_host) cudaFree(d_host);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream2));
+    set_prefill_attn_tail_plan(0, 0);
+    CHECK(set_prefill_attn_tail_split(-1) == 1);
+    set_prefill_attn_tail_split(prev_tail);
+    set_prefill_attn_interleaved(prev_il);
+    if (arch_ok) {
+        CHECK(split_cases >= 17 && cases - split_cases >= 5);
+        CHECK(release_prefill_attn_tail_buffers() == 2);   // one buffer for each of the two streams
+    }
+    CHECK(release_prefill_attn_tail_buffers() == 0);
+    CUDA_CHECK(cudaStreamDestroy(stream2));
+    std::printf("[PASS] global k3v3 prefill attention tail split bit-identical to the reference kernel (%d split cases of %d, %d SMs)\n",
+                split_cases, cases, dev_sms);
+    return 0;
+}
+
 // Relative bias made in the prefill attention kernels (launch_attn_k8v4_prefill with rel_src: rel_r_prefill_kernel
 // + the RB = 1 instantiations of the staged local kernel and of the interleaved global kernel) against the
 // materialised table (launch_rel_table_prefill, then the same attention launch with the table), bit for bit, and
@@ -2787,6 +2944,7 @@ int main() {
     if (test_q6_m16_group(stream) != 0) return 1;
     if (test_multi_stream_fusion_bit_identity(stream) != 0) return 1;
     if (test_global_k3v3_staged_prefill_bit_identity(stream) != 0) return 1;
+    if (test_global_k3v3_prefill_tail_split_bit_identity(stream) != 0) return 1;
     if (test_local_staged_prefill_bit_identity(stream) != 0) return 1;
     if (test_prefill_rel_inline_bit_identity(stream) != 0) return 1;
     if (test_moe_prefill_lut_bit_identity(stream) != 0) return 1;
