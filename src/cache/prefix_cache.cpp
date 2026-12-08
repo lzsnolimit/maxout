@@ -433,9 +433,9 @@ bool PrefixCache::persist_pump_locked(size_t max_bufs) {
     return true;
 }
 
-bool PrefixCache::persist_pump() {
+bool PrefixCache::persist_pump(bool limited) {
     std::lock_guard<std::mutex> lk(mu_);
-    return persist_pump_locked(tuning_.persist_pump_bufs);
+    return persist_pump_locked(limited ? tuning_.persist_pump_bufs : 0);
 }
 
 void PrefixCache::persist_drain_locked() {

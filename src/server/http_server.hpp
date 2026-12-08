@@ -427,7 +427,7 @@ private:
     // blocks between its steps; the writer thread of the cache sets restore_wake_ when a copy can go on.
     bool persist_busy_ = false;                  // scheduler thread only: the last persist_pump had pending work
     SchedHostTimes host_times_{};                // scheduler thread only; published with the loop profile
-    void pump_cache_writes();
+    void pump_cache_writes(bool limited);
     std::unique_ptr<ActiveJob> restoring_job_;   // scheduler thread only
     std::vector<std::unique_ptr<ActiveJob>> admit_batch_;  // scheduler thread only: admitted in the pass in progress
     PrefixRestoreRunner restore_runner_;

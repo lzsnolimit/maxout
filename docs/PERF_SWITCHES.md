@@ -61,8 +61,9 @@ With the deferred write the files of a new prefix are complete some seconds afte
 is served from VRAM and RAM as before. If the process is stopped in that time without its normal shutdown, the
 prefix is not on SSD after the restart (the direct write had it on SSD at the insert); the store has no part-written
 file (each file is renamed into place when it is complete).
-`INK4060_CKPT_PUMP_BUFS=<N>` (default 0 = no limit) limits the stage buffers that one pump call of the scheduler
-fills (N x 16 MiB of VRAM -> RAM copy between two steps); a call that completes the pending writes has no limit.
+`INK4060_CKPT_PUMP_BUFS=<N>` (default 1; 0 = no limit) limits the stage buffers that one pump call of the scheduler
+fills between decode rounds (N x 16 MiB of VRAM -> RAM copy, about 3 ms for each buffer). The pump calls between
+prefill steps and a call that completes the pending writes have no limit.
 A hard stop during a pending write leaves at most temporary files (`*.tmp`), which the next start removes; the
 prefix in work is then not in the cache and is stored again at its next use (`test_deferred_write_hard_stop`).
 An insert that comes while an asynchronous cache restore reads the store uses the direct write (`persist_sync`

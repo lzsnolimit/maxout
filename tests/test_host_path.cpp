@@ -215,6 +215,7 @@ struct Env {
 
 PrefixCacheTuning tuning(size_t persist_bufs, bool index = true, size_t recycle = 256, bool batch = true) {
     PrefixCacheTuning t;
+    t.persist_pump_bufs = 0;
     t.lru_index = index;
     t.lru_index_check = index;
     t.block_recycle_max = recycle;
@@ -944,8 +945,12 @@ int test_deferred_write_pump_limit() {
         CHECK(e.cache->insert_checkpoint(t1, s1) > 0 && e.cache->insert_checkpoint(t2, s2) > 0 &&
               e.cache->insert_checkpoint(t3, s3) > 0);
         CHECK(e.cache->host_stats().persist_pending == 3 && e.cache->host_stats().persist_blocks == 0);
-        CHECK(e.cache->persist_pump());
+        CHECK(e.cache->persist_pump(true));
         CHECK(e.cache->host_stats().persist_blocks == (limit ? 7u : 21u));  // one buffer holds one of these jobs
+        if (limit) {
+            CHECK(e.cache->persist_pump(false));  // a call with no limit stages the other jobs (or completes one)
+            CHECK(e.cache->host_stats().persist_blocks == 21u);
+        }
         e.cache->persist_drain();
         const PrefixCacheHostStats h = e.cache->host_stats();
         CHECK(h.persist_blocks == 21 && h.persist_done == 3 && h.persist_failed == 0 && h.persist_pending == 0);
@@ -1250,7 +1255,7 @@ int test_tuning_from_env() {
     for (const char* n : names) set_env(n, nullptr);
     PrefixCacheTuning t = PrefixCacheTuning::from_env();
     CHECK(t.lru_index && !t.lru_index_check && t.block_recycle_max == 256 && t.batch_copy && t.persist_stage_bufs == 4);
-    CHECK(t.persist_pump_bufs == 0);
+    CHECK(t.persist_pump_bufs == 1);
     set_env("INK4060_CKPT_PUMP_BUFS", "99");
     CHECK(PrefixCacheTuning::from_env().persist_pump_bufs == 16);
     set_env("INK4060_CKPT_PUMP_BUFS", "-1");
@@ -1379,6 +1384,7 @@ int test_host_times() {
     CHECK(!sched_idle_wake(W::kPersist, true, false, true));
     CHECK(sched_idle_wake(W::kPersist, true, true, true) && sched_idle_wake(W::kPersist, true, false, false));
     CHECK(sched_idle_wake(W::kNone, true, false, true));
+    CHECK(!sched_pump_limited(0, 0) && !sched_pump_limited(4, 1) && !sched_pump_limited(4, 4) && sched_pump_limited(4, 0));
     std::printf("[PASS] test_host_times\n");
     return 0;
 }

@@ -131,4 +131,10 @@ inline bool sched_idle_wake(SchedIdleWait w, bool running, bool wake, bool pendi
     return true;
 }
 
+// The pump call of the cache writes is limited (INK4060_CKPT_PUMP_BUFS) when the next model work is a decode
+// round: streams are active and none of them is in its prefill.
+inline bool sched_pump_limited(size_t active, size_t prefilling) {
+    return active > 0 && prefilling == 0;
+}
+
 }  // namespace ink4060

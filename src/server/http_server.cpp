@@ -1951,9 +1951,10 @@ void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_r
 
 // One step of the deferred SSD write-through of the prefix cache: copies the next blocks of a pending write into
 // its free stage buffers (it does not wait for the disk). It changes no scheduler state.
-void ContinuousScheduler::pump_cache_writes() {
+// `limited`: the call is between decode rounds (INK4060_CKPT_PUMP_BUFS limits its copy work).
+void ContinuousScheduler::pump_cache_writes(bool limited) {
     ScopedMs pump_timer(host_times_.pump_ms);
-    persist_busy_ = pcache_.persist_pump();
+    persist_busy_ = pcache_.persist_pump(limited);
 }
 
 void ContinuousScheduler::worker_loop() {
@@ -1980,13 +1981,18 @@ void ContinuousScheduler::worker_loop() {
     int it_rr_reason = 0;  // 0 none, 1 prefill, 2 ineligible, 3 blocks, 4 width
     bool it_interleaved = false;
 
+    auto pump_limited = [&]() {
+        size_t prefilling = 0;
+        for (const auto& j : active) prefilling += is_prefilling(*j) ? 1 : 0;
+        return sched_pump_limited(active.size(), prefilling);
+    };
     auto finish_and_readmit = [&](size_t idx, const std::string& reason, const std::string& err_msg) {
         const Clk::time_point f0 = Clk::now();
         finish_job(*active[idx], reason, err_msg);
         active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
         ++it_finishes;
         try_admit(active, paused);
-        pump_cache_writes();  // finish_job can insert a checkpoint: start its deferred write now
+        pump_cache_writes(pump_limited());  // finish_job can insert a checkpoint: start its deferred write now
         {
             size_t tot_toks = 0;
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
@@ -2028,7 +2034,7 @@ void ContinuousScheduler::worker_loop() {
         it_t0 = now_t0;
 
         try_admit(active, paused);
-        pump_cache_writes();
+        pump_cache_writes(pump_limited());
 
         // GPU clock warm-up: model work of this iteration starts now (the warm-up launches nothing more), or the
         // scheduler is idle. While only a cache restore runs, keep the clock up for the first chunk after it.
@@ -2276,7 +2282,7 @@ void ContinuousScheduler::worker_loop() {
                         step_prefill_pair(*ja, *jb, ok_a, err_a, ok_b, err_b);
                         it_prefill_steps += 2;
                         it_prefill_ms += ms_since(st0);
-                        pump_cache_writes();
+                        pump_cache_writes(false);
                         int removed = 0;
                         // The higher index first, so that the lower index stays valid.
                         const std::pair<size_t, ActiveJob*> ends[2] = {{ib, jb}, {ia, ja}};
@@ -2333,7 +2339,7 @@ void ContinuousScheduler::worker_loop() {
                     ok = step_prefill(cur_job, err);
                     ++it_prefill_steps;
                     it_prefill_ms += ms_since(st0);
-                    pump_cache_writes();
+                    pump_cache_writes(false);
                     if (ok && cur_job.prefill_done && !cur_job.resuming_prefill &&
                         (cur_job.next_token == cfg_.eos_token_id ||
                          cur_job.timings.completion_tokens >= cur_job.req->max_tokens)) {

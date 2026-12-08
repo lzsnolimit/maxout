@@ -155,10 +155,10 @@ struct PrefixCacheTuning {
     // checkpoint file itself: the owner thread copies the blocks from VRAM into the stage buffers in later
     // persist_pump calls and a writer thread makes the checksums and the files. See PrefixCache::persist_pump.
     size_t persist_stage_bufs = 4;
-    // INK4060_CKPT_PUMP_BUFS=<N> (default 0 = no limit): the largest count of stage buffers that one persist_pump
-    // call fills (N x 16 MiB of VRAM -> RAM copy in the call). A call that completes the pending writes (drain)
-    // has no limit.
-    size_t persist_pump_bufs = 0;
+    // INK4060_CKPT_PUMP_BUFS=<N> (default 1; 0 = no limit): the largest count of stage buffers that one
+    // persist_pump(true) call fills (N x 16 MiB of VRAM -> RAM copy in the call). The scheduler uses the limit
+    // between decode rounds. persist_pump(false) and a call that completes the pending writes have no limit.
+    size_t persist_pump_bufs = 1;
 
     static PrefixCacheTuning from_env();
 };
@@ -336,7 +336,7 @@ public:
     // left such a block idle), flush_ssd, attach_ssd_store, set_tuning and the destructor. persist_drain
     // completes all pending writes now. A write that fails takes its reservation back (the nodes lose the
     // pack, the checkpoint loses its SSD mark), which is the state after a failed direct write.
-    bool persist_pump();
+    bool persist_pump(bool limited = false);
     void persist_drain();
     void set_persist_notify(std::function<void()> notify);
 
