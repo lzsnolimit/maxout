@@ -1290,35 +1290,56 @@ void ModelRunner::enqueue_48_visits(int rows,
             const auto* nk_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
             const auto* nv_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
 
-            // Role 0 (attn/q) -> d_uq_
-            launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
-                                      d_msg_single_, rows, C, EPS, stream);
-            launch_loop_gate(hq_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr),
-                             d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
-            launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream);
+            // The three roles in one fused launch (prefill chunk of more than 16 rows; node-p7a); else, or when the
+            // path is off, the reference launches. d_msg_single_, d_gated_tmp_, d_zeta_ and d_ctrl_in_ are not
+            // written by the fused launch.
+            CtrlPfArgs pa{};
+            const float* const pf_h[3] = {hq_in, hk_in, hv_in};
+            const float* const pf_q[3] = {qm + static_cast<size_t>(2 * j) * C, qkv + static_cast<size_t>(2 * j) * C,
+                                          qkv + static_cast<size_t>(2 * j + 1) * C};
+            const ControllerWeights* const pf_c[3] = {&lw.ctrl_attn, &lw.ctrl_k, &lw.ctrl_v};
+            const __nv_bfloat16* const pf_n[3] = {nq_w, nk_w, nv_w};
+            __nv_bfloat16* const pf_u[3] = {d_uq_, d_uk_, d_uv_};
+            for (int r = 0; r < 3; ++r) {
+                pa.query[r] = pf_q[r];
+                pa.h[r] = pf_h[r];
+                pa.down[r] = reinterpret_cast<const __nv_bfloat16*>(pf_c[r]->down->ptr);
+                pa.forget[r] = reinterpret_cast<const __nv_bfloat16*>(pf_c[r]->forget->ptr);
+                pa.gain[r] = reinterpret_cast<const __nv_bfloat16*>(pf_c[r]->gain->ptr);
+                pa.norm_w[r] = pf_n[r];
+                pa.u[r] = pf_u[r];
+            }
+            if (!launch_loop_ctrl_prefill(d_msg_bank0_, d_msg_bank1_, pa, 3, rows, C, RANK, EPS, stream)) {
+                // Role 0 (attn/q) -> d_uq_
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate(hq_in, d_msg_single_,
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr),
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr),
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr),
+                                 d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream);
 
-            // Role 1 (k) -> d_uk_
-            launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C,
-                                      d_msg_single_, rows, C, EPS, stream);
-            launch_loop_gate(hk_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr),
-                             d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
-            launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream);
+                // Role 1 (k) -> d_uk_
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate(hk_in, d_msg_single_,
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr),
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr),
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr),
+                                 d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream);
 
-            // Role 2 (v) -> d_uv_
-            launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C,
-                                      d_msg_single_, rows, C, EPS, stream);
-            launch_loop_gate(hv_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr),
-                             d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
-            launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream);
+                // Role 2 (v) -> d_uv_
+                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C,
+                                          d_msg_single_, rows, C, EPS, stream);
+                launch_loop_gate(hv_in, d_msg_single_,
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr),
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr),
+                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr),
+                                 d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream);
+            }
         } else if (vs.is_global) {
             launch_rms_norm_bf16(nullptr, d_ar_out_,
                                  reinterpret_cast<const __nv_bfloat16*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream);
@@ -1699,26 +1720,43 @@ void ModelRunner::enqueue_post_attn(int v, int rows, ActiveLocalSlot* slot, cuda
                        reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
                        d_ar_out_, 1, rows, C, EPS, stream);
 
+    // MLP role: message, gate and RMSNorm in one fused launch for a prefill chunk of more than 16 rows (node-p7a).
+    // The gate output is then not written to d_ar_out_; its only reader is the RMSNorm below, and the next AttnRes
+    // launch writes d_ar_out_ again. Else, or when the path is off, the reference launches.
+    bool ctrl_fused = false;
     if (vs.uses_controller) {
         const int j = vs.physical_layer - cfg_.loop.core_start;
         const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
         pair2_point(pair, kPair2PostCtrl, stream);
-        // Scratch of this role: message, zeta, norm-concat input (other places for stream A on two CUDA streams).
-        const bool alt = pair2_ctrl_alt(pair);
-        float* const msg = alt ? reinterpret_cast<float*>(d_uq_) : d_msg_single_;
-        __nv_bfloat16* const zeta = alt ? d_uv_ : d_zeta_;
-        __nv_bfloat16* const ctrl_in = alt ? d_gate_buf_ : d_ctrl_in_;
-        launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
-                                  msg, rows, C, EPS, stream);
-        launch_loop_gate(d_ar_out_, msg,
-                         reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
-                         reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
-                         reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
-                         zeta, d_ar_out_, rows, C, RANK, EPS, stream, ctrl_in);
+        CtrlPfArgs pm{};
+        pm.query[0] = qm + static_cast<size_t>(2 * j + 1) * C;
+        pm.h[0] = d_ar_out_;
+        pm.down[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr);
+        pm.forget[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr);
+        pm.gain[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr);
+        pm.norm_w[0] = reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr);
+        pm.u[0] = moe_x;
+        ctrl_fused = launch_loop_ctrl_prefill(d_msg_bank0_, d_msg_bank1_, pm, 1, rows, C, RANK, EPS, stream);
+        if (!ctrl_fused) {
+            // Scratch of this role: message, zeta, norm-concat input (other places for stream A on two CUDA streams).
+            const bool alt = pair2_ctrl_alt(pair);
+            float* const msg = alt ? reinterpret_cast<float*>(d_uq_) : d_msg_single_;
+            __nv_bfloat16* const zeta = alt ? d_uv_ : d_zeta_;
+            __nv_bfloat16* const ctrl_in = alt ? d_gate_buf_ : d_ctrl_in_;
+            launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
+                                      msg, rows, C, EPS, stream);
+            launch_loop_gate(d_ar_out_, msg,
+                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
+                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
+                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
+                             zeta, d_ar_out_, rows, C, RANK, EPS, stream, ctrl_in);
+        }
     }
-    launch_rms_norm_bf16(nullptr, d_ar_out_,
-                         reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
-                         moe_x, rows, C, EPS, stream);
+    if (!ctrl_fused) {
+        launch_rms_norm_bf16(nullptr, d_ar_out_,
+                             reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
+                             moe_x, rows, C, EPS, stream);
+    }
 
     // MoE Router + Top-K + Experts
     launch_rowdot_bf16(moe_x, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
@@ -4028,17 +4066,41 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
             const auto* nk_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.k_input_norm->ptr : lw.attn_norm->ptr);
             const auto* nv_w = reinterpret_cast<const __nv_bfloat16*>(vs.is_global ? lw.v_input_norm->ptr : lw.attn_norm->ptr);
 
-            measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C, d_msg_single_, rows, C, EPS, stream_); });
-            measure(t_ctrl, [&] { launch_loop_gate(hq_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
-            measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream_); });
+            // As enqueue_48_visits: the three roles in one fused launch when the path is on. Its time (message,
+            // gate and RMSNorm of the three roles) is in t_ctrl.
+            CtrlPfArgs pa{};
+            const float* const pf_h[3] = {hq_in, hk_in, hv_in};
+            const float* const pf_q[3] = {qm + static_cast<size_t>(2 * j) * C, qkv + static_cast<size_t>(2 * j) * C,
+                                          qkv + static_cast<size_t>(2 * j + 1) * C};
+            const ControllerWeights* const pf_c[3] = {&lw.ctrl_attn, &lw.ctrl_k, &lw.ctrl_v};
+            const __nv_bfloat16* const pf_n[3] = {nq_w, nk_w, nv_w};
+            __nv_bfloat16* const pf_u[3] = {d_uq_, d_uk_, d_uv_};
+            for (int r = 0; r < 3; ++r) {
+                pa.query[r] = pf_q[r];
+                pa.h[r] = pf_h[r];
+                pa.down[r] = reinterpret_cast<const __nv_bfloat16*>(pf_c[r]->down->ptr);
+                pa.forget[r] = reinterpret_cast<const __nv_bfloat16*>(pf_c[r]->forget->ptr);
+                pa.gain[r] = reinterpret_cast<const __nv_bfloat16*>(pf_c[r]->gain->ptr);
+                pa.norm_w[r] = pf_n[r];
+                pa.u[r] = pf_u[r];
+            }
+            bool ctrl3_fused = false;
+            measure(t_ctrl, [&] {
+                ctrl3_fused = launch_loop_ctrl_prefill(d_msg_bank0_, d_msg_bank1_, pa, 3, rows, C, RANK, EPS, stream_);
+            });
+            if (!ctrl3_fused) {
+                measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C, d_msg_single_, rows, C, EPS, stream_); });
+                measure(t_ctrl, [&] { launch_loop_gate(hq_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
+                measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream_); });
 
-            measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C, d_msg_single_, rows, C, EPS, stream_); });
-            measure(t_ctrl, [&] { launch_loop_gate(hk_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
-            measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream_); });
+                measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C, d_msg_single_, rows, C, EPS, stream_); });
+                measure(t_ctrl, [&] { launch_loop_gate(hk_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
+                measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream_); });
 
-            measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C, d_msg_single_, rows, C, EPS, stream_); });
-            measure(t_ctrl, [&] { launch_loop_gate(hv_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
-            measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream_); });
+                measure(t_msg, [&] { launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C, d_msg_single_, rows, C, EPS, stream_); });
+                measure(t_ctrl, [&] { launch_loop_gate(hv_in, d_msg_single_, reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr), reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr), d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream_, d_ctrl_in_); });
+                measure(t_norm, [&] { launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream_); });
+            }
         } else if (vs.is_global) {
             measure(t_norm, [&] {
                 launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(lw.q_input_norm->ptr), d_uq_, rows, C, EPS, stream_);
@@ -4171,25 +4233,41 @@ bool ModelRunner::profile_forward(SequenceKvState& seq,
                                reinterpret_cast<const float*>(t_mlp_queries_[vs.physical_layer]->ptr),
                                d_ar_out_, 1, rows, C, EPS, stream_);
         });
+        bool ctrl_fused = false;
         if (vs.uses_controller) {
             const int j = vs.physical_layer - cfg_.loop.core_start;
             const float* qm = reinterpret_cast<const float*>(t_cross_pass_q_->ptr);
-            measure(t_msg, [&] {
-                launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
-                                          d_msg_single_, rows, C, EPS, stream_);
-            });
+            CtrlPfArgs pm{};
+            pm.query[0] = qm + static_cast<size_t>(2 * j + 1) * C;
+            pm.h[0] = d_ar_out_;
+            pm.down[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr);
+            pm.forget[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr);
+            pm.gain[0] = reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr);
+            pm.norm_w[0] = reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr);
+            pm.u[0] = d_uq_;
             measure(t_ctrl, [&] {
-                launch_loop_gate(d_ar_out_, d_msg_single_,
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
-                                 reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
-                                 d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream_, d_ctrl_in_);
+                ctrl_fused = launch_loop_ctrl_prefill(d_msg_bank0_, d_msg_bank1_, pm, 1, rows, C, RANK, EPS, stream_);
+            });
+            if (!ctrl_fused) {
+                measure(t_msg, [&] {
+                    launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
+                                              d_msg_single_, rows, C, EPS, stream_);
+                });
+                measure(t_ctrl, [&] {
+                    launch_loop_gate(d_ar_out_, d_msg_single_,
+                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
+                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
+                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
+                                     d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream_, d_ctrl_in_);
+                });
+            }
+        }
+        if (!ctrl_fused) {
+            measure(t_norm, [&] {
+                launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
+                                     d_uq_, rows, C, EPS, stream_);
             });
         }
-        measure(t_norm, [&] {
-            launch_rms_norm_bf16(nullptr, d_ar_out_, reinterpret_cast<const __nv_bfloat16*>(lw.mlp_norm->ptr),
-                                 d_uq_, rows, C, EPS, stream_);
-        });
         measure(t_router, [&] {
             launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
                                nullptr, d_router_scores_, rows, E, C, 1, stream_);
