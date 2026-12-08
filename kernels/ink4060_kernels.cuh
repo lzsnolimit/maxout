@@ -1310,7 +1310,7 @@ bool launch_loop_ctrl_multi(
     const __nv_bfloat16* bank0, const __nv_bfloat16* bank1, const CtrlMultiArgs& a, int roles,
     int rows, int C, int rank, float eps, cudaStream_t stream);
 
-// ======================================================================
+// =============================================================================
 // perf/node-speck: fused verify rounds of 17..32 rows (4 streams x 5..8 rows)
 // =============================================================================
 // Row class: while a VerifyRows32Scope is open on the calling thread, each launch of 17..kVerifyClassMaxRows rows
@@ -1335,7 +1335,7 @@ struct VerifyRows32Scope {
     VerifyRows32Scope& operator=(const VerifyRows32Scope&) = delete;
 };
 bool verify_rows32_active();
-=======
+
 // perf/node-p7a: loop controller of 1..3 roles of a prefill chunk (rows > 16, C = 2304, rank = 64) in one launch:
 // one block per role and 16-row tile makes the message, the gate (down and up GEMM on tensor cores) and the RMSNorm
 // of the gate output. Replaces, per role, launch_loop_messages_role + launch_loop_gate + launch_rms_norm_bf16
