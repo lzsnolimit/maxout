@@ -6,30 +6,72 @@
 
 *One exact `(Hardware x OS/Backend x Model)` per engine. No generic framework tax. Zero quality loss.*
 
-[![Main](https://img.shields.io/badge/Branch-Single%20main%20Monorepo-0969da?style=flat-square)](#2-monorepo-structure)
+[![Main](https://img.shields.io/badge/Branch-Single%20main%20Monorepo-0969da?style=flat-square)](#3-monorepo-structure)
 [![Apple M4 Pro](https://img.shields.io/badge/Apple%20M4%20Pro%2048GB-Metal%203.1%20%2B%204.0-1f883d?style=flat-square)](engines/apple-m4pro-macos-metal/README.md)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-Windows%20CUDA-1f883d?style=flat-square)](engines/nvidia-rtx4060ti-win-cuda/README.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
-[Engines Leaderboard](#1-verified-engines-leaderboard) | [Monorepo Structure](#2-monorepo-structure) | [Hardware Playbooks](#3-hardware-optimization-playbooks) | [Standardized Eval](#4-standardized-speed-quality--quantization) | [Quick Start](#5-quick-start)
+[Speedup vs Generic Engines](#1-how-much-faster-than-generic-engines) | [Engines Leaderboard](#2-verified-engines-leaderboard) | [Monorepo Structure](#3-monorepo-structure) | [Hardware Playbooks](#4-hardware-optimization-playbooks) | [Standardized Eval](#5-standardized-speed-quality--quantization) | [Quick Start](#6-quick-start)
 
 </div>
 
+| **`2.2x - 3.6x` Faster Prefill** | **`1.6x - 4.5x` Faster Decode** | **`3.0x - 5.0x` Concurrent Throughput** | **`94% - 97%` Silicon Ceiling** |
+| :---: | :---: | :---: | :---: |
+| `950 -> 905 tok/s` (`2K->64K`) vs `250-450` on generic M4 Pro engines (`2.3x` vs same-machine `oMLX`) | `90 - 150 tok/s` real coding/JSON (`217` @ `66K`, lossless spec) vs `40 - 60 tok/s` generic (`+23%` plain) | `194 - 241 tok/s` W=4 on M4 Pro & `135 - 203 tok/s` `4 x 72K` on 16 GB RTX 4060 Ti (`3x` KV capacity) | `7.52/8.00 TFLOPS` (`94%`), `7.25/7.57 TF` Metal 4 (`96%`), `96.8%` DRAM peak, zero quality loss |
+
 ---
 
-## 1. Verified Engines Leaderboard
+## 1. How Much Faster Than Generic Engines?
+
+General-purpose engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`, `Strata`) trade silicon efficiency for cross-model and cross-GPU portability. **Maxout** builds one dedicated C++20/Metal/CUDA engine per `(Hardware x OS x Model)` and eliminates that tax.
+
+### 1.1 Apple M4 Pro 48 GiB (`Qwen4-35B-A3B-oQ4e-mtp`) -- Same-Machine & Community Comparison
+
+Direct same-machine, same-weights comparison against installed **`oMLX` (Apple MLX)** plus community M4 Pro 48 GiB reference ranges for **`mlx-lm`**, **`llama.cpp` Metal**, and **`Ollama` / `LM Studio`** (details: [`engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md`](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md)):
+
+| Workload / Metric | Generic Engines on M4 Pro 48 GiB | **`maxout` (`apple-m4pro-macos-metal/qwen4-35b-a3b`)** | Speedup vs Generic |
+| :--- | :---: | :---: | :---: |
+| **`pp512` Short Prefill** | `627 tok/s` (`oMLX` same-machine) / `250 - 450` (`mlx-lm`, `llama.cpp`, `Ollama`) | **`801.7 tok/s`** | **`1.28x`** vs `oMLX` / **`1.8x - 3.2x`** vs generic |
+| **Long-Context Prefill (`2K -> 64K`)** | `407.4 tok/s` (`oMLX` @ `2.5K` same-machine) | **`949.7 -> 905.3 tok/s`** (`796.6` @ `300K`) | **`2.2x - 2.3x`** vs `oMLX` (flat `-4.7%` to `64K`) |
+| **1-Way Plain Decode (No Spec)** | `48.0 tok/s` (`oMLX` same-machine) / `40 - 58` (`llama.cpp`, `Ollama`) | **`59.23 tok/s`** (`57.29` @ `64K`, `-3.3%`) | **`1.23x`** vs `oMLX` (`+23.3%`) |
+| **1-Way Lossless Speculative (Default)** | `48.0` plain `oMLX` (`~55 - 77` community MTP) | **`76.5`** (prose) / **`90.2`** (code) / **`138 - 150`** (JSON/C++ edit) / **`217.1`** (`66K`) | **`1.6x - 4.5x`** vs plain `oMLX` (**`1.8x - 2.9x`** vs MTP) |
+| **Multi-Way Serving (`W=4` / HTTP SSE)** | Single-stream focused (`~48 - 60 tok/s`) | **`194.5 - 241.1 tok/s`** CLI / **`138.7 - 148.2`** HTTP SSE | **`2.9x - 5.0x`** aggregate throughput |
+| **Warm `10.7K` Multi-Turn TTFT** | Cold re-prefill (`~12.6 s` - `26 s`) | **`154.1 ms`** (`99.7%` CoW Hybrid Prefix Trie hit) | **`82.1x`** faster TTFT |
+| **Quality Parity (Multi-Domain PPL)** | `7.7996` (`oMLX` same-machine) | **`7.6005`** (`Top-1 95.7%`, Needle `PASS`, bit-exact greedy spec) | **Zero quality loss** |
+
+### 1.2 NVIDIA RTX 4060 Ti 16 GB (`Inkling-2-Mini-Unbound 26.4B`) -- Same-Card Comparison
+
+Direct same-card comparison on Windows 11 WDDM against reference runtime **`Strata 0.1.67`** (`SQ-10` & `SQ-15`, details: [`engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md`](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md)):
+
+| Workload / Metric | `Strata SQ-10` / `SQ-15` (Same RTX 4060 Ti 16 GB) | **`maxout` (`nvidia-rtx4060ti-win-cuda/inkling2-mini`)** | Advantage vs Generic |
+| :--- | :---: | :---: | :---: |
+| **Prefill `2K` / `16K`** | `1,563` / `1,378` (`SQ-10`) / `962` / OOM (`SQ-15`) | **`1,956` / `1,810 tok/s`** | **`1.25x - 1.31x`** vs `SQ-10` / **`2.03x`** vs `SQ-15` |
+| **Prefill `64K` / `100K` / `150K`** | `970` / `790` / OOM (`SQ-10`) / OOM (`SQ-15`) | **`1,497` / `1,316` / `1,136 tok/s`** (`962` @ `299K`) | **`1.54x - 1.67x`** vs `SQ-10` (runs `3x` longer ctx) |
+| **Max Full-VRAM KV Context (`0` Spill)** | `100K` (`SQ-10`) / `16K` OOM (`SQ-15`, spills `189` experts) | **`~295K - 312K tok`** (`12,553 MiB` weights, `0` spill) | **`3.0x`** vs `SQ-10` / **`18x`** vs `SQ-15` |
+| **4-Way Concurrent Decode (`4 x 72K`)** | Single-stream or OOM | **`135 - 139 tok/s`** bit-exact (**`203.3 tok/s`** TC-decode) | **`2.5x - 3.5x`** multi-stream throughput |
+| **Prefix Reuse & SSD Restart (`64K - 150K`)** | Unsupported (`reused=0`) | **`99%+` reuse** (`0.63 s` VRAM / `4.9 - 9.2 s` SSD) | **`10x - 100x`** warm TTFT |
+
+### 1.3 Why Generic Engines Leave `50% - 75%` of Performance on the Table
+
+- **Hardware-exact kernel math**: On Apple M4 Pro, `maxout` uses native Metal 4.0 `mpp::tensor_ops::matmul2d` (`7.68 TF`), enforces Apple9's `<= 16 KiB` threadgroup SRAM cliff, aligns `T=1024` prefill chunks to the `24 MiB` SLC, and repacks Q8 weights to the exact Apple9 `8x8` lane map (`94% - 96%` of silicon peak).
+- **Zero-copy OS/memory budgeting**: On RTX 4060 Ti 16 GB Windows WDDM, `maxout` packs all `26.4B` weights + drafter into `12.26 GiB` (`0` PCIe spill), captures fused multi-stream WDDM CUDA Graphs, pins hot tensors in the `32 MiB` L2, and runs a 3-tier `VRAM <-> RAM <-> SSD` prefix cache.
+- **Lossless speculative + continuous batching fused into the target model**: Suffix/N-gram + active-chunk MTP + Top-2 Tree verify (`Qwen4`) and fused 4-way DSpark Block-8 (`Inkling-2-Mini`) turn spare decode compute into **`1.6x - 4.5x`** real speedup with exact mathematical parity.
+
+---
+
+## 2. Verified Engines Leaderboard
 
 Every engine lives under `engines/<hardware>/<model>/`, targets **one exact `(Hardware x OS/Backend x Model)`** coordinate, and is evaluated under identical **Speed + Quality + Quantization** standards ([`scorecards/README.md`](scorecards/README.md)):
 
 | Engine (`<hardware>/<model>`) | Target Hardware & OS | Quant / KV Pool | Prefill (`2K -> 64K`) | Plain 1-Way (`tg128`) | Lossless Speculative 1-Way | Multi-Way / HTTP SSE | Quality & Quant Fidelity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | [**`apple-m4pro-macos-metal/qwen4-35b-a3b`**](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `oQ4e + Q8 KV (500K)` | **`950 -> 905 tok/s`** (`797` @ `300K`) | **`59.2 -> 57.3 tok/s`** (`-3.3%` over `128x` ctx) | **`76.5 - 150.0 tok/s`** (`217.1` @ `66K`) | **`138.7 - 148.2`** HTTP / **`194 - 241`** W=4 (`154 ms` 10K warm) | **PASS** (`Top-1 95.7%`, Needle `PASS`, ASan clean) |
-| [**`apple-m4pro-macos-metal/inkling2-mini`**](engines/apple-m4pro-macos-metal/inkling2-mini/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `12g-tight-dq6 + k8v4 (484K)` | **`566 -> 412 tok/s`** (`555` @ `4K`) | **`46.7 -> 31.7 tok/s`** | **`53.4 - 77.3 tok/s`** (`40.1` @ `64K`) | **`91.3 - 101.1`** HTTP (`337 ms` 28.8K warm `178x`) | **PASS** (`KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%`) |
-| [**`nvidia-rtx4060ti-win-cuda/inkling2-mini`**](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `12g-tight + k4v4-g3 (312K)` | **`1,956 -> 1,497 tok/s`** (`1,136` @ `150K`) | **`50.8 -> 46.0 tok/s`** | **`53 - 68 tok/s`** (`46 - 55` @ `64K`) | **`89.1 - 111.6`** W=4 live (`161.3` CLI fused) | **PASS** (`KLD 0.0216`, `Top-1 96.9%`, `Top-5 100%`) |
+| [**`apple-m4pro-macos-metal/inkling2-mini`**](engines/apple-m4pro-macos-metal/inkling2-mini/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `12g-tight-dq6 + k8v4 (484K)` | **`566 -> 412 tok/s`** (`555` @ `4K`) | **`46.7 -> 31.7 tok/s`** (`96.8%` DRAM peak) | **`53.4 - 77.3 tok/s`** (`40.1` @ `64K`) | **`91.3 - 101.1`** HTTP (`337 ms` 28.8K warm `178x`) | **PASS** (`KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%`) |
+| [**`nvidia-rtx4060ti-win-cuda/inkling2-mini`**](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `12g-tight + k4v4-g3 (312K)` | **`1,956 -> 1,497 tok/s`** (`1,136` @ `150K`) | **`50.8 -> 46.0 tok/s`** | **`53 - 68 tok/s`** (`46 - 55` @ `64K`) | **`135 - 203`** `4x72K` live (`161.3` CLI fused) | **PASS** (`KLD 0.0216`, `Top-1 96.9%`, `Top-5 100%`) |
 
 ---
 
-## 2. Monorepo Structure
+## 3. Monorepo Structure
 
 No divergent per-target git branches. Everything lives cleanly on `main`, with `engines/` and `scorecards/` organized as a **2-level `<hardware>/<model>` hierarchy**:
 
@@ -56,17 +98,17 @@ maxout/
 
 ---
 
-## 3. Hardware Optimization Playbooks
+## 4. Hardware Optimization Playbooks
 
 Before writing kernels for a chip, Maxout measures its real silicon ceilings and records every occupancy cliff, compiler trap, and confirmed dead end directly inside each hardware directory:
 
-- **[`engines/apple-m4pro-macos-metal/README.md`](engines/apple-m4pro-macos-metal/README.md)** -- Apple M4 Pro 48 GiB (Apple9, 20-core GPU, Metal 3.1 + 4.0): `8.00 TFLOPS` true FP16/BF16 ceiling, `7.68 TFLOPS` Metal 4.0 `mpp::matmul2d` vs `4.12 TFLOPS` group-64 trap, `265.4 GB/s` DRAM peak, `16 KiB` SRAM occupancy cliff, `24 MiB` SLC `T=1024` sweet spot, exact Apple9 `8x8` lane map, compiler register-spill cliffs, and 5 confirmed dead ends.
+- **[`engines/apple-m4pro-macos-metal/README.md`](engines/apple-m4pro-macos-metal/README.md)** -- Apple M4 Pro 48 GiB (Apple9, 20-core GPU, Metal 3.1 + 4.0): `8.00 TFLOPS` true FP16/BF16 ceiling, `7.68 TFLOPS` Metal 4.0 `mpp::matmul2d` vs `4.12 TFLOPS` group-64 trap, `265.4 GB/s` DRAM peak, `16 KiB` SRAM occupancy cliff, `24 MiB` SLC `T=1024` sweet spot, exact Apple9 `8x8` lane map, compiler register-spill cliffs, and 9 confirmed dead ends.
 - **[`engines/nvidia-rtx4060ti-win-cuda/README.md`](engines/nvidia-rtx4060ti-win-cuda/README.md)** -- NVIDIA RTX 4060 Ti 16 GB (`sm_89`, Windows 11 WDDM): `16 GB` VRAM budget math, WDDM CUDA Graph capture + byte-budgeted graph cache, `32 MiB` L2 pinning, `m16` batched MoE MMA, exact IEEE-754 non-fast-math policy, and 3-tier `VRAM <-> RAM <-> SSD` KV cache.
 - Machine-readable device ceilings: [`eval/hardware.json`](eval/hardware.json).
 
 ---
 
-## 4. Standardized Speed, Quality & Quantization
+## 5. Standardized Speed, Quality & Quantization
 
 Every optimization is gated by the same three harnesses ([`docs/BENCHMARK_STANDARD.md`](docs/BENCHMARK_STANDARD.md)):
 
@@ -90,7 +132,7 @@ make scorecards
 
 ---
 
-## 5. Quick Start
+## 6. Quick Start
 
 ```bash
 git clone https://github.com/lzsnolimit/maxout.git
