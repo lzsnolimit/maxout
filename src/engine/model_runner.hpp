@@ -4,6 +4,7 @@
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "core/config.hpp"
+#include "core/host_times.hpp"
 #include "core/sampling.hpp"
 #include "engine/cuda_graph.hpp"
 #include "engine/draft_policy.hpp"
@@ -277,6 +278,9 @@ public:
     static uint64_t embed_prestage_hits();
     // Row rule of a pair: each chunk uses the 64-row-tile MoE prefill kernels in its own call (more than 12 rows)
     // and fits in one chunk.
+    // Host-time counters of the prefill calls of this process (src/core/host_times.hpp).
+    static RunnerHostTimes host_times();
+
     static bool prefill_pair_rows_ok(int rows_a, int rows_b, int max_prefill_chunk) {
         return rows_a > 12 && rows_b > 12 && rows_a <= max_prefill_chunk && rows_b <= max_prefill_chunk;
     }

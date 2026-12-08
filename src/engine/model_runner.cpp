@@ -5,6 +5,7 @@
 #include <optional>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1036,6 +1037,31 @@ void ModelRunner::upload_block_table(const SequenceKvState& seq, cudaStream_t st
                     cudaMemcpyHostToDevice, stream);
 }
 
+namespace {
+// Host-time counters of the prefill calls (ModelRunner::host_times); one scheduler thread writes them.
+std::atomic<uint64_t> g_host_embed_calls{0}, g_host_embed_rows{0}, g_host_embed_ns{0};
+std::atomic<uint64_t> g_host_pair_calls{0}, g_host_pair_enqueue_ns{0}, g_host_pair_sync_ns{0};
+std::atomic<uint64_t> g_host_single_calls{0}, g_host_single_enqueue_ns{0}, g_host_single_sync_ns{0};
+inline uint64_t host_ns_since(std::chrono::steady_clock::time_point t0) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+}
+}  // namespace
+
+RunnerHostTimes ModelRunner::host_times() {
+    RunnerHostTimes t;
+    t.embed_calls = g_host_embed_calls.load();
+    t.embed_rows = g_host_embed_rows.load();
+    t.embed_ns = g_host_embed_ns.load();
+    t.pair_calls = g_host_pair_calls.load();
+    t.pair_enqueue_ns = g_host_pair_enqueue_ns.load();
+    t.pair_sync_ns = g_host_pair_sync_ns.load();
+    t.single_calls = g_host_single_calls.load();
+    t.single_enqueue_ns = g_host_single_enqueue_ns.load();
+    t.single_sync_ns = g_host_single_sync_ns.load();
+    return t;
+}
+
 void ModelRunner::copy_embed_rows(__nv_bfloat16* dst, const int32_t* tokens, int rows) const {
     const size_t C = static_cast<size_t>(cfg_.hidden_size);
     const size_t vocab_rows = static_cast<size_t>(t_embed_->meta.shape[0]);
@@ -1053,6 +1079,8 @@ void ModelRunner::copy_embed_rows(__nv_bfloat16* dst, const int32_t* tokens, int
 // stage buffer and no row is copied. The buffer that it replaces is not in use: its H2D copy ended before the last
 // synchronisation of the call that enqueued it.
 void ModelRunner::lookup_embed_to_device(const int32_t* tokens, int rows, cudaStream_t stream, int slot) {
+    const bool timed = rows > 1;  // not the 1-row decode step
+    const auto embed_t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const size_t C = static_cast<size_t>(cfg_.hidden_size);
     bool ready = false;
     if (slot >= 0 && slot < 2) {
@@ -1069,6 +1097,11 @@ void ModelRunner::lookup_embed_to_device(const int32_t* tokens, int rows, cudaSt
     cudaMemcpyAsync(d_embed_in_, h_embed_stage_,
                     static_cast<size_t>(rows) * C * sizeof(__nv_bfloat16),
                     cudaMemcpyHostToDevice, stream);
+    if (timed) {
+        g_host_embed_calls.fetch_add(1);
+        g_host_embed_rows.fetch_add(static_cast<uint64_t>(rows));
+        g_host_embed_ns.fetch_add(host_ns_since(embed_t0));
+    }
 }
 
 void ModelRunner::prestage_embed(int slot, const int32_t* tokens, int rows) {
@@ -1809,6 +1842,7 @@ void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& 
         return;
     }
 
+    const auto pair_t0 = std::chrono::steady_clock::now();
     const int C = cfg_.hidden_size;
     const int KTOP = cfg_.num_experts_per_tok;
     const int num_visits = cfg_.num_visits();
@@ -1926,12 +1960,17 @@ void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& 
     // Embed double buffer: the rows of the next chunks while the GPU has the work of this call.
     for (int s = 0; s < 2; ++s) prestage_embed(s, hint[s].data(), static_cast<int>(hint[s].size()));
     std::string sync_err;
+    const auto pair_t1 = std::chrono::steady_clock::now();
     bool synced = check_cuda(cudaStreamSynchronize(stream_), "prefill pair sync", &sync_err);
     if (two) {
         synced = check_cuda(cudaStreamSynchronize(pair2_stream_), "prefill pair sync (second stream)", &sync_err) && synced;
         // A failed event call means that an ordering was not in force: the chunk is not valid.
         synced = check_cuda(pair2_err_, "prefill pair event", &sync_err) && synced;
     }
+    g_host_pair_calls.fetch_add(1);
+    g_host_pair_enqueue_ns.fetch_add(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(pair_t1 - pair_t0).count()));
+    g_host_pair_sync_ns.fetch_add(host_ns_since(pair_t1));
     if (!synced) {
         for (int s = 0; s < 2; ++s) {
             sl[s]->ok = false;
@@ -1995,6 +2034,21 @@ bool ModelRunner::prefill_with_taps(SequenceKvState& seq,
         return false;
     }
 
+    const auto single_t0 = std::chrono::steady_clock::now();
+    uint64_t single_sync_ns = 0;
+    // The syncs of this call are timed; the rest of the call is host time beside the GPU work.
+    auto timed_sync = [&](const char* what) {
+        const auto s0 = std::chrono::steady_clock::now();
+        const bool ok = check_cuda(cudaStreamSynchronize(stream_), what, err);
+        single_sync_ns += host_ns_since(s0);
+        return ok;
+    };
+    auto publish_single = [&]() {
+        const uint64_t total = host_ns_since(single_t0);
+        g_host_single_calls.fetch_add(1);
+        g_host_single_sync_ns.fetch_add(single_sync_ns);
+        g_host_single_enqueue_ns.fetch_add(total > single_sync_ns ? total - single_sync_ns : 0);
+    };
     upload_block_table(seq, stream_);
 
     const bool want_taps = static_cast<bool>(tap_cb) && (d_tap_buf_ != nullptr);
@@ -2043,7 +2097,7 @@ bool ModelRunner::prefill_with_taps(SequenceKvState& seq,
         // work of this chunk: the embed rows of the next chunk into the spare host buffer.
         if (!is_last) {
             prestage_embed(0, tokens + done + chunk, std::min(max_chunk, num_tokens - done - chunk));
-            if (!check_cuda(cudaStreamSynchronize(stream_), "prefill chunk sync", err)) return false;
+            if (!timed_sync("prefill chunk sync")) return false;
         }
         done += chunk;
     }
@@ -2060,12 +2114,13 @@ bool ModelRunner::prefill_with_taps(SequenceKvState& seq,
                             static_cast<size_t>(cfg_.unpadded_vocab_size) * sizeof(float),
                             cudaMemcpyDeviceToHost, stream_);
         }
-        if (!check_cuda(cudaStreamSynchronize(stream_), "prefill final sync", err)) return false;
+        if (!timed_sync("prefill final sync")) return false;
         if (out_next_token) *out_next_token = *h_top1_id_stage_;
     } else {
-        if (!check_cuda(cudaStreamSynchronize(stream_), "prefill sync", err)) return false;
+        if (!timed_sync("prefill sync")) return false;
         if (out_next_token) *out_next_token = -1;
     }
+    publish_single();
     return true;
 }
 

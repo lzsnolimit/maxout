@@ -11,6 +11,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -130,7 +132,92 @@ AutoRamCacheBudget compute_auto_ram_cache_budget(bool has_explicit_mib,
                                                  size_t explicit_ram_cache_mib,
                                                  double fraction_of_total_ram = 0.25);
 
+// Host-side cost switches of the prefix cache. Each one gives the same cache decisions and the same block bytes
+// as its "off" value; they change only the host time of the eviction calls. The server reads them from the
+// environment (from_env); a test sets them with PrefixCache::set_tuning.
+struct PrefixCacheTuning {
+    // INK4060_EVICT_INDEX (default on; 0 = off): the eviction order (oldest access tick first, deepest block first)
+    // comes from two ordered indexes that are kept up to date, not from a scan and a sort of all cached nodes at
+    // each eviction call; the set of protected SSD packs is made only when an SSD write needs it.
+    bool lru_index = true;
+    // INK4060_EVICT_INDEX=2: each eviction call also makes the order with the scan and the sort and throws
+    // std::logic_error when the two orders differ (tests).
+    bool lru_index_check = false;
+    // INK4060_EVICT_RECYCLE (default 256; 0 = off): pinned RAM buffers of freed block copies are kept (at most
+    // this number) and used again for the next parked blocks, in place of one free and one allocation per block.
+    size_t block_recycle_max = 256;
+    // INK4060_EVICT_BATCH_COPY (default on; 0 = off): the VRAM -> RAM copies of one eviction call are queued and
+    // completed with one synchronisation (before any step that reads or frees a RAM copy, and before the return),
+    // in place of one synchronisation per block.
+    bool batch_copy = true;
+    // INK4060_CKPT_ASYNC (default 4; 0 = off): number of 16 MiB stage buffers of the deferred SSD write-through of
+    // insert_checkpoint. With a value above 0, insert_checkpoint does not write the block packs and the
+    // checkpoint file itself: the owner thread copies the blocks from VRAM into the stage buffers in later
+    // persist_pump calls and a writer thread makes the checksums and the files. See PrefixCache::persist_pump.
+    size_t persist_stage_bufs = 4;
+    // INK4060_CKPT_PUMP_BUFS=<N> (default 1; 0 = no limit): the largest count of stage buffers that one
+    // persist_pump(true) call fills (N x 16 MiB of VRAM -> RAM copy in the call). The scheduler uses the limit
+    // between decode rounds. persist_pump(false) and a call that completes the pending writes have no limit.
+    size_t persist_pump_bufs = 1;
+
+    static PrefixCacheTuning from_env();
+};
+
+// Host time and work counters of the eviction calls (PrefixCache::host_stats).
+struct PrefixCacheHostStats {
+    uint64_t evict_calls = 0;            // evict_vram_to_ram_locked calls that had work
+    uint64_t evict_ns = 0;               //   their wall time
+    uint64_t ram_evict_calls = 0;        // evict_ram_lru_locked calls
+    uint64_t ram_evict_ns = 0;           //   their wall time (part of evict_ns when called from an eviction)
+    uint64_t insert_calls = 0;           // insert_checkpoint calls that stored a checkpoint
+    uint64_t insert_ns = 0;              //   their wall time
+    uint64_t insert_ssd_ns = 0;          //   part: SSD write-through (block packs + checkpoint file)
+    uint64_t insert_d2h_ns = 0;          //   part: checkpoint copy from the slot (with the buffer allocation)
+    uint64_t block_allocs = 0;           // pinned RAM buffers of block size taken from the backend
+    uint64_t block_frees = 0;            //   ... given back to the backend
+    uint64_t block_recycles = 0;         //   ... taken from the kept buffers
+    uint64_t copy_syncs = 0;             // synchronisations of queued VRAM -> RAM copies
+    uint64_t lru_scans = 0;              // eviction orders made by scan + sort (index off, or check mode)
+    // Deferred SSD write-through (tuning.persist_stage_bufs > 0).
+    uint64_t persist_jobs = 0;           // insert_checkpoint calls that deferred their SSD write
+    uint64_t persist_done = 0;           //   ... completed (bound to the nodes)
+    uint64_t persist_failed = 0;         //   ... completed with a failed pack or checkpoint write
+    uint64_t persist_blocks = 0;         // blocks copied to the stage buffers
+    uint64_t persist_sync = 0;           // insert_checkpoint calls with write-through that used the direct write
+    uint64_t persist_drains = 0;         // deferred writes that a cache call had to complete before its own work
+    uint64_t persist_orphan_ckpts = 0;   // checkpoints whose RAM copy was freed while their write was pending
+    uint64_t persist_pump_ns = 0;        // owner thread: copies into the stage buffers and completion
+    uint64_t persist_wait_ns = 0;        // owner thread: wait for the writer thread inside a drain
+    uint64_t persist_stage_allocs = 0;   // stage buffers taken from the backend
+    size_t persist_pending = 0;          // deferred writes not complete now
+};
+
 namespace detail {
+
+// Eviction order of the cached nodes: oldest access tick first; at an equal tick the deepest block first (so that
+// shared roots stay); the hash makes the order total.
+struct LruKey {
+    uint64_t tick = 0;
+    int depth = 0;
+    uint64_t hash = 0;
+};
+struct LruLess {
+    bool operator()(const LruKey& a, const LruKey& b) const {
+        if (a.tick != b.tick) return a.tick < b.tick;
+        if (a.depth != b.depth) return a.depth > b.depth;
+        return a.hash < b.hash;
+    }
+};
+using LruSet = std::set<LruKey, LruLess>;
+
+// true: the two candidate sequences are the same keys in the same order (check mode of the eviction index).
+inline bool lru_keys_equal(const std::vector<LruKey>& a, const std::vector<LruKey>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].tick != b[i].tick || a[i].depth != b[i].depth || a[i].hash != b[i].hash) return false;
+    }
+    return true;
+}
 
 // Adds to `out_packs` the SSD pack id of each hash in `start_hashes` and of each of its ancestors.
 // `lookup(hash, parent_hash, pack_id)` returns false when the hash has no node; pack id 0 means "not on SSD".
@@ -229,6 +316,34 @@ public:
 
     PrefixCacheStats stats() const;
 
+    // Host-side switches (default: PrefixCacheTuning::from_env at construction). Not for use beside another
+    // thread that calls the cache.
+    // Deferred SSD write-through of insert_checkpoint (tuning.persist_stage_bufs > 0).
+    // insert_checkpoint then makes all decisions of the direct write at once: it reserves each block pack and the
+    // checkpoint in the SSD store (budget eviction, ids, access ticks and byte counters as the direct write gives
+    // them), binds the nodes to the reserved packs and marks the checkpoint as stored. Only the files are not
+    // written: the call holds one more reference of each block to write and returns. persist_pump (owner
+    // thread, never waits for the disk) copies the next blocks into the free stage buffers, gives them to the
+    // writer thread and releases the references of a complete write. It returns true while a write is pending.
+    // The writer thread makes no backend call, takes no cache mutex and makes no SSD index decision. `notify`
+    // is called by the writer thread when persist_pump has new work; set_persist_notify returns only when no
+    // call of the callback that it replaces runs (the callback must not call set_persist_notify).
+    // An insert while an acquire_prefix_async restore is in work uses the direct write (the restore reads the
+    // store on another thread with no cache lock).
+    // So the cache state and the SSD index are those of the direct write at each moment. A cache call that needs
+    // more than that completes the pending writes first, in the call: an acquire that reads from SSD (the
+    // files must exist), an eviction of VRAM blocks when a held block has no other owner (the direct write
+    // left such a block idle), flush_ssd, attach_ssd_store, set_tuning and the destructor. persist_drain
+    // completes all pending writes now. A write that fails takes its reservation back (the nodes lose the
+    // pack, the checkpoint loses its SSD mark), which is the state after a failed direct write.
+    bool persist_pump(bool limited = false);
+    void persist_drain();
+    void set_persist_notify(std::function<void()> notify);
+
+    void set_tuning(const PrefixCacheTuning& t);
+    PrefixCacheTuning tuning() const;
+    PrefixCacheHostStats host_stats() const;
+
 private:
     struct CachedNode {
         uint64_t hash = 0;
@@ -250,9 +365,68 @@ private:
 
         uint64_t last_access_tick = 0;
         std::unordered_set<uint64_t> children;
+
+        // Entry of this node in vram_lru_ / ram_lru_ (key: lru_tick, block_index, hash).
+        bool in_vram_lru = false;
+        bool in_ram_lru = false;
+        uint64_t lru_tick = 0;
     };
 
-    void update_node_index_sets_locked(const CachedNode& node);
+    void update_node_index_sets_locked(CachedNode& node);
+    void sync_node_lru_locked(CachedNode& node);
+    void drop_node_lru_locked(CachedNode& node);
+    void rebuild_lru_locked();
+    bool vram_evictable_locked(const CachedNode& n, const std::unordered_set<uint64_t>* protected_hashes,
+                               bool vram_tier_only) const;
+    std::vector<detail::LruKey> sorted_vram_cands_locked(const std::unordered_set<uint64_t>* protected_hashes,
+                                                         bool vram_tier_only) const;
+    std::vector<detail::LruKey> sorted_ram_cands_locked(const std::unordered_set<uint64_t>* protected_hashes) const;
+    void check_lru_order_locked(const detail::LruSet& index, const std::vector<detail::LruKey>& sorted,
+                                const std::unordered_set<uint64_t>* protected_hashes, bool vram,
+                                bool vram_tier_only) const;
+    void* alloc_block_ram_locked();
+    void free_block_ram_locked(void* ptr);
+
+    // One deferred write-through.
+    struct PersistJob {
+        // --- owner thread, under mu_ ---
+        uint64_t term_hash = 0;
+        std::vector<BlockId> held;                          // one held reference per block to write, in pack order
+        size_t fill_pack = 0;                               // next batch that the owner thread copies
+        size_t fill_base = 0;
+        void* orphan_swa = nullptr;                         // checkpoint buffers of a node that is gone: freed at the end
+        void* orphan_conv = nullptr;
+        // --- written before the job is given to the writer thread, then read by it ---
+        std::shared_ptr<SsdCacheStore> store;
+        std::vector<std::vector<SsdWriteBlockInput>> packs;
+        std::vector<SsdCacheStore::SsdPackReservation> pack_resv;
+        std::vector<size_t> pack_first;                     // index in `held` of the first block of each pack
+        bool want_ckpt = false;
+        SsdCacheStore::SsdCkptReservation ckpt_resv;
+        const void* swa_ram = nullptr;
+        const void* conv_ram = nullptr;
+        // --- guarded by persist_mu_ ---
+        struct Batch {
+            uint8_t* buf = nullptr;
+            size_t pack = 0;
+            size_t base = 0;
+        };
+        std::deque<Batch> filled;                           // owner thread -> writer thread
+        size_t packs_written = 0;                           // result: the first packs_written packs are complete
+        bool ckpt_written = false;
+        bool io_done = false;
+    };
+    void persist_thread_main();
+    void persist_notify_owner();
+    void persist_thread_start_locked();
+    void persist_start_locked(std::shared_ptr<PersistJob> job);
+    bool persist_fill_locked(PersistJob& job, size_t& bufs_left);
+    void persist_finish_locked(std::shared_ptr<PersistJob> job);
+    bool persist_pump_locked(size_t max_bufs);
+    void persist_drain_locked();
+    void persist_drain_idle_locked();
+    int32_t block_owners_locked(BlockId id) const;
+    void persist_release_stage_locked();
     void bind_node_pack_locked(CachedNode& node, uint64_t pack_id, uint32_t slot_index);
     void unbind_node_pack_locked(CachedNode& node);
     void free_node_checkpoint_ram_locked(CachedNode& node, bool clear_ssd_flag);
@@ -293,6 +467,31 @@ private:
     std::unordered_set<uint64_t> vram_node_hashes_;
     std::unordered_set<uint64_t> ram_node_hashes_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> pack_to_nodes_;
+
+    PrefixCacheTuning tuning_;
+    detail::LruSet vram_lru_;            // the nodes of vram_node_hashes_ in eviction order (tuning_.lru_index)
+    detail::LruSet ram_lru_;             // the nodes of ram_node_hashes_ in eviction order
+    std::vector<void*> ram_block_free_;  // kept pinned buffers of block size (tuning_.block_recycle_max)
+
+    // Deferred write-through. persist_jobs_ / persist_terms_ / persist_stage_ are owner-thread state under mu_. The writer thread reads persist_queue_ and the shared part of each job
+    // under persist_mu_ (lock order: mu_ before persist_mu_; the writer thread never takes mu_).
+    std::deque<std::shared_ptr<PersistJob>> persist_jobs_;
+    std::unordered_map<uint64_t, PersistJob*> persist_terms_;
+    std::unordered_map<BlockId, uint32_t> persist_held_;    // references that the pending jobs hold, per block
+    bool persist_drain_wanted_ = false;
+    bool persist_keep_stage_ = false;
+    size_t restores_active_ = 0;                            // acquire_prefix_async results not yet finished
+    std::vector<uint8_t*> persist_stage_;                   // all stage buffers (pinned RAM)
+    std::mutex persist_mu_;
+    std::condition_variable persist_cv_writer_;             // a job or a filled batch for the writer thread
+    std::condition_variable persist_cv_owner_;              // a free buffer or a finished job for a drain
+    std::deque<std::shared_ptr<PersistJob>> persist_queue_;
+    std::vector<uint8_t*> persist_free_bufs_;
+    bool persist_stop_ = false;
+    std::thread persist_thread_;
+    std::mutex persist_notify_mu_;                          // guards persist_notify_ and each call of it
+    std::function<void()> persist_notify_;
+    mutable PrefixCacheHostStats host_;
 
     // Counters
     uint64_t total_acquires_ = 0;

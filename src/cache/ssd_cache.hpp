@@ -145,6 +145,42 @@ public:
                           uint64_t& out_pack_id,
                           uint64_t* out_bytes_written = nullptr);
 
+    // The same pack write with no pool and no backend call, so that a thread other than the GPU thread can run it.
+    // The payload is taken in batches of at most stage_buffer_bytes() / global_block_bytes() blocks, in order:
+    //   data = next_batch(base, count)   the blocks inputs[base .. base + count) one after the other
+    //                                    (count * global_block_bytes() bytes); nullptr stops the write
+    //                                    (returns false, no pack). The buffer is read before the next call.
+    // write_block_pack is this function with a batch source that copies from the pool into its own buffer; the
+    // file bytes of the two are the same for the same block data. `vram_block_id` and `ram_ptr` of the inputs
+    // are not read here.
+    using PackBatchFn = std::function<const uint8_t*(size_t base, size_t count)>;
+    bool write_block_pack_staged(const std::vector<SsdWriteBlockInput>& inputs,
+                                 const std::unordered_set<uint64_t>* protected_pack_ids,
+                                 uint64_t& out_pack_id,
+                                 const PackBatchFn& next_batch,
+                                 uint64_t* out_bytes_written = nullptr);
+
+    // A pack write in two steps, for a file write that runs later on another thread.
+    //   reserve_block_pack          all index steps of write_block_pack_staged, in its order: budget eviction,
+    //                               pack id, entry, access tick, byte counters. The store then has the state that
+    //                               the complete write gives; only the file is not there yet.
+    //   write_reserved_block_pack   the file (any thread, no index decision). false: the write failed.
+    //   cancel_reserved_block_pack  after a failed write: the entry goes away.
+    // A reserved pack must not be read before write_reserved_block_pack has returned true.
+    struct SsdPackReservation {
+        uint64_t pack_id = 0;
+        uint64_t entry_id = 0;
+        std::string path;
+        int64_t reserved_at = 0;  // file clock ticks; the file gets this time: open() orders the files by it
+    };
+    bool reserve_block_pack(const std::vector<SsdWriteBlockInput>& inputs,
+                            const std::unordered_set<uint64_t>* protected_pack_ids,
+                            SsdPackReservation& out);
+    bool write_reserved_block_pack(const SsdPackReservation& r,
+                                   const std::vector<SsdWriteBlockInput>& inputs,
+                                   const PackBatchFn& next_batch);
+    void cancel_reserved_block_pack(const SsdPackReservation& r);
+
     bool read_blocks_to_pool(DynamicKvPool& pool,
                              const std::vector<SsdReadBlockReq>& reqs,
                              uint64_t* out_bytes_read = nullptr);
@@ -175,6 +211,31 @@ public:
                                  size_t conv_state_bytes,
                                  const std::unordered_set<uint64_t>* protected_pack_ids,
                                  uint64_t* out_bytes_written = nullptr);
+
+    // write_hybrid_checkpoint in two steps, as the pack write above. kAlreadyStored: the same checkpoint is on
+    // SSD (write_hybrid_checkpoint returns true without a write in this case); there is nothing to write.
+    struct SsdCkptReservation {
+        uint64_t node_hash = 0;
+        uint64_t entry_id = 0;
+        std::string path;
+        int32_t pos = 0;
+        int32_t swa_tail_len = 0;
+        size_t swa_tail_bytes = 0;
+        size_t conv_state_bytes = 0;
+        int64_t reserved_at = 0;
+    };
+    enum class ReserveResult { kFailed, kAlreadyStored, kReserved };
+    ReserveResult reserve_hybrid_checkpoint(uint64_t node_hash,
+                                            int32_t pos,
+                                            int32_t swa_tail_len,
+                                            size_t swa_tail_bytes,
+                                            size_t conv_state_bytes,
+                                            const std::unordered_set<uint64_t>* protected_pack_ids,
+                                            SsdCkptReservation& out);
+    bool write_reserved_hybrid_checkpoint(const SsdCkptReservation& r,
+                                          const void* swa_tail_ram,
+                                          const void* conv_state_ram);
+    void cancel_reserved_hybrid_checkpoint(const SsdCkptReservation& r);
 
     bool read_hybrid_checkpoint(uint64_t node_hash,
                                 int32_t expected_pos,
@@ -274,6 +335,45 @@ private:
     void remove_dspark_locked(uint64_t prefix_hash, bool count_eviction);
 
     uint64_t alloc_pack_id_locked();
+
+    // Parts of the pack and checkpoint writes that the direct and the reserved forms share (ssd_cache.cpp).
+    bool write_pack_file(const std::string& dst_path,
+                         uint64_t pack_id,
+                         const std::vector<SsdWriteBlockInput>& inputs,
+                         const PackBatchFn& next_batch,
+                         std::vector<uint64_t>& checksums);
+    uint64_t pack_payload_offset(uint32_t num_blks) const;
+    uint64_t pack_file_bytes(uint32_t num_blks) const;
+    uint64_t commit_pack_locked(uint64_t pack_id,
+                                const std::string& dst_path,
+                                const std::vector<SsdWriteBlockInput>& inputs,
+                                const std::vector<uint64_t>* checksums,
+                                const std::unordered_set<uint64_t>* protected_pack_ids);
+    bool write_ckpt_file(const std::string& dst_path,
+                         uint64_t node_hash,
+                         int32_t pos,
+                         int32_t swa_tail_len,
+                         const void* swa_tail_ram,
+                         size_t swa_tail_bytes,
+                         const void* conv_state_ram,
+                         size_t conv_state_bytes,
+                         uint64_t& out_checksum,
+                         std::string* out_tmp_path = nullptr);
+    int begin_ckpt_locked(uint64_t node_hash,
+                          int32_t pos,
+                          size_t swa_tail_bytes,
+                          size_t conv_state_bytes,
+                          const std::unordered_set<uint64_t>* protected_pack_ids,
+                          std::string& dst_path);
+    uint64_t commit_ckpt_locked(uint64_t node_hash,
+                                int32_t pos,
+                                int32_t swa_tail_len,
+                                size_t swa_tail_bytes,
+                                size_t conv_state_bytes,
+                                const std::string& dst_path,
+                                uint64_t checksum,
+                                const std::unordered_set<uint64_t>* protected_pack_ids,
+                                bool remove_file_on_fail);
 
     std::string pack_path_locked(uint64_t pack_id) const;
     std::string ckpt_path_locked(uint64_t node_hash) const;

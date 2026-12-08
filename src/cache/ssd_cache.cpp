@@ -290,6 +290,17 @@ uint64_t file_mtime_tick(const fs::path& p) {
     return static_cast<uint64_t>(ft.time_since_epoch().count());
 }
 
+// The time of a reservation in the units of file_mtime_tick, and its use as the time of the file that is
+// written later: the order of the files at the next open() is then the order of the direct write.
+int64_t file_clock_now_ticks() {
+    return static_cast<int64_t>(fs::file_time_type::clock::now().time_since_epoch().count());
+}
+
+void set_file_time_quiet(const std::string& path, int64_t ticks) {
+    std::error_code ec;
+    fs::last_write_time(str_to_path(path), fs::file_time_type(fs::file_time_type::duration(ticks)), ec);
+}
+
 }  // namespace
 
 std::string default_ssd_cache_dir() {
@@ -904,28 +915,45 @@ bool SsdCacheStore::write_block_pack(DynamicKvPool& pool,
                                      const std::unordered_set<uint64_t>* protected_pack_ids,
                                      uint64_t& out_pack_id,
                                      uint64_t* out_bytes_written) {
-    out_pack_id = 0;
-    if (out_bytes_written) *out_bytes_written = 0;
-    if (!open_ || inputs.empty()) return false;
+    // 16 MiB batches of payload from the pool, so that the write never allocates more than 16 MiB of RAM.
+    const size_t blk_bytes = layout_.global_block_bytes();
+    uint8_t* stage = nullptr;
+    const bool ok = write_block_pack_staged(
+        inputs, protected_pack_ids, out_pack_id,
+        [&](size_t base, size_t count) -> const uint8_t* {
+            if (!stage) stage = static_cast<uint8_t*>(pool.backend().alloc_pinned_ram(stage_buffer_bytes()));
+            if (!stage) return nullptr;
+            bool any_d2h = false;
+            for (size_t j = 0; j < count; ++j) {
+                const auto& in = inputs[base + j];
+                uint8_t* slot_ptr = stage + j * blk_bytes;
+                if (in.ram_ptr != nullptr) {
+                    std::memcpy(slot_ptr, in.ram_ptr, blk_bytes);
+                } else {
+                    pool.copy_block_to_ram_async(slot_ptr, in.vram_block_id);
+                    any_d2h = true;
+                }
+            }
+            if (any_d2h) pool.backend().sync();
+            return stage;
+        },
+        out_bytes_written);
+    if (stage) pool.backend().free_pinned_ram(stage);
+    return ok;
+}
 
+// The file of one pack: header, block table, payload in batches, footer; then the atomic rename to `dst_path`.
+// `entries` gets the checksum of each block. No index access.
+bool SsdCacheStore::write_pack_file(const std::string& dst_path,
+                                    uint64_t pack_id,
+                                    const std::vector<SsdWriteBlockInput>& inputs,
+                                    const PackBatchFn& next_batch,
+                                    std::vector<uint64_t>& checksums) {
     const size_t blk_bytes = layout_.global_block_bytes();
     const uint32_t num_blks = static_cast<uint32_t>(inputs.size());
     const uint64_t meta_off = sizeof(SsdPackHeader);
-    const uint64_t payload_off = align_up_4k(meta_off + static_cast<uint64_t>(num_blks) * sizeof(SsdPackBlockEntry));
-    const uint64_t payload_bytes = static_cast<uint64_t>(num_blks) * blk_bytes;
-    const uint64_t total_file_bytes = payload_off + payload_bytes + sizeof(SsdFileFooter);
-
-    uint64_t pack_id = 0;
-    std::string dst_path;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!open_) return false;
-        if (!evict_for_space_locked(total_file_bytes, protected_pack_ids)) {
-            return false;
-        }
-        pack_id = alloc_pack_id_locked();
-        dst_path = pack_path_locked(pack_id);
-    }
+    const uint64_t payload_off = pack_payload_offset(num_blks);
+    const uint64_t total_file_bytes = pack_file_bytes(num_blks);
 
     const std::string tmp_path = make_unique_tmp_path(dst_path);
     FILE* fp = fopen_path(tmp_path, "wb");
@@ -959,31 +987,19 @@ bool SsdCacheStore::write_block_pack(DynamicKvPool& pool,
               write_zero_pad(fp, meta_off + entries.size() * sizeof(SsdPackBlockEntry), payload_off);
 
     const size_t stage_blocks = std::max<size_t>(1, kStageBufferBytes / blk_bytes);
-    const size_t stage_bytes = stage_blocks * blk_bytes;
-    auto* stage = static_cast<uint8_t*>(pool.backend().alloc_pinned_ram(stage_bytes));
-    if (!stage) ok = false;
 
     for (size_t base = 0; ok && base < inputs.size(); base += stage_blocks) {
         const size_t batch = std::min<size_t>(stage_blocks, inputs.size() - base);
-        bool any_d2h = false;
-        for (size_t j = 0; j < batch; ++j) {
-            const auto& in = inputs[base + j];
-            uint8_t* slot_ptr = stage + j * blk_bytes;
-            if (in.ram_ptr != nullptr) {
-                std::memcpy(slot_ptr, in.ram_ptr, blk_bytes);
-            } else {
-                pool.copy_block_to_ram_async(slot_ptr, in.vram_block_id);
-                any_d2h = true;
-            }
+        const uint8_t* stage = next_batch(base, batch);
+        if (!stage) {
+            ok = false;
+            break;
         }
-        if (any_d2h) pool.backend().sync();
         for (size_t j = 0; j < batch; ++j) {
             entries[base + j].payload_checksum = fast_checksum64(stage + j * blk_bytes, blk_bytes);
         }
         if (!write_all(fp, stage, batch * blk_bytes)) ok = false;
     }
-
-    if (stage) pool.backend().free_pinned_ram(stage);
 
     if (ok) {
         SsdFileFooter ftr{};
@@ -1005,59 +1021,165 @@ bool SsdCacheStore::write_block_pack(DynamicKvPool& pool,
         remove_file_quiet(tmp_path);
         return false;
     }
+    checksums.resize(num_blks);
+    for (uint32_t i = 0; i < num_blks; ++i) checksums[i] = entries[i].payload_checksum;
+    return true;
+}
+
+uint64_t SsdCacheStore::pack_payload_offset(uint32_t num_blks) const {
+    return align_up_4k(sizeof(SsdPackHeader) + static_cast<uint64_t>(num_blks) * sizeof(SsdPackBlockEntry));
+}
+
+uint64_t SsdCacheStore::pack_file_bytes(uint32_t num_blks) const {
+    return pack_payload_offset(num_blks) + static_cast<uint64_t>(num_blks) * layout_.global_block_bytes() +
+           sizeof(SsdFileFooter);
+}
+
+// The index entry of a pack: budget check, entry id, access tick, block list, byte counters. `checksums` is null
+// for a reserved pack (its file is not written yet). 0: the pack has no place in the budget.
+uint64_t SsdCacheStore::commit_pack_locked(uint64_t pack_id,
+                                           const std::string& dst_path,
+                                           const std::vector<SsdWriteBlockInput>& inputs,
+                                           const std::vector<uint64_t>* checksums,
+                                           const std::unordered_set<uint64_t>* protected_pack_ids) {
+    const uint32_t num_blks = static_cast<uint32_t>(inputs.size());
+    const uint64_t total_file_bytes = pack_file_bytes(num_blks);
+    // Re-check budget under lock (concurrent DSpark write may have arrived)
+    if (!evict_for_space_locked(total_file_bytes, protected_pack_ids)) return 0;
+    const uint64_t eid = next_entry_id_++;
+    const uint64_t t = ++tick_;
+    PackIndex pi{};
+    pi.pack_id = pack_id;
+    pi.entry_id = eid;
+    pi.path = dst_path;
+    pi.payload_offset = pack_payload_offset(num_blks);
+    pi.file_bytes = total_file_bytes;
+    pi.last_access_tick = t;
+    pi.blocks.reserve(num_blks);
+    int32_t max_bi = 0;
+    for (uint32_t i = 0; i < num_blks; ++i) {
+        SsdBlockMeta bm{};
+        bm.hash = inputs[i].hash;
+        bm.parent_hash = inputs[i].parent_hash;
+        bm.block_index = inputs[i].block_index;
+        std::memcpy(bm.tokens, inputs[i].tokens, sizeof(bm.tokens));
+        bm.pack_id = pack_id;
+        bm.slot_index = i;
+        bm.payload_checksum = checksums ? (*checksums)[i] : 0;
+        bm.last_access_tick = t;
+        if (bm.block_index > max_bi) max_bi = bm.block_index;
+        pi.blocks.push_back(bm);
+    }
+
+    DiskEntry de{};
+    de.entry_id = eid;
+    de.kind = EntryKind::PACK;
+    de.key = pack_id;
+    de.path = dst_path;
+    de.file_bytes = total_file_bytes;
+    de.last_access_tick = t;
+    de.max_block_index = max_bi;
+
+    used_bytes_ += total_file_bytes;
+    namespace_used_bytes_ += total_file_bytes;
+    total_bytes_written_ += total_file_bytes;
+    disk_entries_.emplace(eid, std::move(de));
+    packs_.emplace(pack_id, std::move(pi));
+    return eid;
+}
+
+bool SsdCacheStore::write_block_pack_staged(const std::vector<SsdWriteBlockInput>& inputs,
+                                            const std::unordered_set<uint64_t>* protected_pack_ids,
+                                            uint64_t& out_pack_id,
+                                            const PackBatchFn& next_batch,
+                                            uint64_t* out_bytes_written) {
+    out_pack_id = 0;
+    if (out_bytes_written) *out_bytes_written = 0;
+    if (!open_ || inputs.empty()) return false;
+
+    const uint64_t total_file_bytes = pack_file_bytes(static_cast<uint32_t>(inputs.size()));
+
+    uint64_t pack_id = 0;
+    std::string dst_path;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!open_) return false;
+        if (!evict_for_space_locked(total_file_bytes, protected_pack_ids)) {
+            return false;
+        }
+        pack_id = alloc_pack_id_locked();
+        dst_path = pack_path_locked(pack_id);
+    }
+
+    std::vector<uint64_t> entries;
+    if (!write_pack_file(dst_path, pack_id, inputs, next_batch, entries)) return false;
 
     // Commit into index under lock
     {
         std::lock_guard<std::mutex> lk(mu_);
-        // Re-check budget under lock (concurrent DSpark write may have arrived)
-        if (!evict_for_space_locked(total_file_bytes, protected_pack_ids)) {
+        if (commit_pack_locked(pack_id, dst_path, inputs, &entries, protected_pack_ids) == 0) {
             remove_file_quiet(dst_path);
             return false;
         }
-        const uint64_t eid = next_entry_id_++;
-        const uint64_t t = ++tick_;
-        PackIndex pi{};
-        pi.pack_id = pack_id;
-        pi.entry_id = eid;
-        pi.path = dst_path;
-        pi.payload_offset = payload_off;
-        pi.file_bytes = total_file_bytes;
-        pi.last_access_tick = t;
-        pi.blocks.reserve(num_blks);
-        int32_t max_bi = 0;
-        for (uint32_t i = 0; i < num_blks; ++i) {
-            SsdBlockMeta bm{};
-            bm.hash = entries[i].hash;
-            bm.parent_hash = entries[i].parent_hash;
-            bm.block_index = entries[i].block_index;
-            std::memcpy(bm.tokens, entries[i].tokens, sizeof(bm.tokens));
-            bm.pack_id = pack_id;
-            bm.slot_index = i;
-            bm.payload_checksum = entries[i].payload_checksum;
-            bm.last_access_tick = t;
-            if (bm.block_index > max_bi) max_bi = bm.block_index;
-            pi.blocks.push_back(bm);
-        }
-
-        DiskEntry de{};
-        de.entry_id = eid;
-        de.kind = EntryKind::PACK;
-        de.key = pack_id;
-        de.path = dst_path;
-        de.file_bytes = total_file_bytes;
-        de.last_access_tick = t;
-        de.max_block_index = max_bi;
-
-        used_bytes_ += total_file_bytes;
-        namespace_used_bytes_ += total_file_bytes;
-        total_bytes_written_ += total_file_bytes;
-        disk_entries_.emplace(eid, std::move(de));
-        packs_.emplace(pack_id, std::move(pi));
     }
 
     out_pack_id = pack_id;
     if (out_bytes_written) *out_bytes_written = total_file_bytes;
     return true;
+}
+
+// The index steps of write_block_pack_staged, in the same order, with no file write between them: the pack has
+// its id, its entry, its access tick and its bytes in the budget now, and the files that had to go for it are
+// gone. Its file is written later by write_reserved_block_pack.
+bool SsdCacheStore::reserve_block_pack(const std::vector<SsdWriteBlockInput>& inputs,
+                                       const std::unordered_set<uint64_t>* protected_pack_ids,
+                                       SsdPackReservation& out) {
+    out = SsdPackReservation{};
+    if (!open_ || inputs.empty()) return false;
+    const uint64_t total_file_bytes = pack_file_bytes(static_cast<uint32_t>(inputs.size()));
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_) return false;
+    if (!evict_for_space_locked(total_file_bytes, protected_pack_ids)) return false;
+    const uint64_t pack_id = alloc_pack_id_locked();
+    const std::string dst_path = pack_path_locked(pack_id);
+    const uint64_t eid = commit_pack_locked(pack_id, dst_path, inputs, nullptr, protected_pack_ids);
+    if (eid == 0) return false;
+    out.pack_id = pack_id;
+    out.entry_id = eid;
+    out.path = dst_path;
+    out.reserved_at = file_clock_now_ticks();
+    return true;
+}
+
+bool SsdCacheStore::write_reserved_block_pack(const SsdPackReservation& r,
+                                              const std::vector<SsdWriteBlockInput>& inputs,
+                                              const PackBatchFn& next_batch) {
+    std::vector<uint64_t> entries;
+    if (!write_pack_file(r.path, r.pack_id, inputs, next_batch, entries)) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = packs_.find(r.pack_id);
+    if (it == packs_.end() || it->second.entry_id != r.entry_id) {
+        // The budget eviction took the pack during the write (as it can take a complete pack): no file stays.
+        remove_file_quiet(r.path);
+        return true;
+    }
+    set_file_time_quiet(r.path, r.reserved_at);
+    for (size_t i = 0; i < entries.size() && i < it->second.blocks.size(); ++i) {
+        it->second.blocks[i].payload_checksum = entries[i];
+    }
+    return true;
+}
+
+// A reserved pack whose file write failed: the entry goes away as if the pack had not been written (no
+// eviction is counted and the cache gets no eviction notice for it).
+void SsdCacheStore::cancel_reserved_block_pack(const SsdPackReservation& r) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = packs_.find(r.pack_id);
+    if (it == packs_.end() || it->second.entry_id != r.entry_id) return;
+    const uint64_t bytes = it->second.file_bytes;
+    packs_.erase(it);
+    remove_disk_entry_locked(r.entry_id, false);
+    total_bytes_written_ = (total_bytes_written_ >= bytes) ? (total_bytes_written_ - bytes) : 0ULL;
 }
 
 void SsdCacheStore::pin_entry_locked(uint64_t entry_id) {
@@ -1233,53 +1355,26 @@ bool SsdCacheStore::read_blocks_staged(const std::vector<SsdReadBlockReq>& reqs,
         out_bytes_read);
 }
 
-bool SsdCacheStore::write_hybrid_checkpoint(uint64_t node_hash,
-                                            int32_t pos,
-                                            int32_t swa_tail_len,
-                                            const void* swa_tail_ram,
-                                            size_t swa_tail_bytes,
-                                            const void* conv_state_ram,
-                                            size_t conv_state_bytes,
-                                            const std::unordered_set<uint64_t>* protected_pack_ids,
-                                            uint64_t* out_bytes_written) {
-    if (out_bytes_written) *out_bytes_written = 0;
-    if (!open_) return false;
-    if (swa_tail_bytes > 0 && !swa_tail_ram) return false;
-    if (conv_state_bytes > 0 && !conv_state_ram) return false;
-
+// The file of one checkpoint, then the atomic rename to `dst_path`. No index access. With `out_tmp_path` the
+// rename is left to the caller: the complete file has the returned temporary name.
+bool SsdCacheStore::write_ckpt_file(const std::string& dst_path,
+                                    uint64_t node_hash,
+                                    int32_t pos,
+                                    int32_t swa_tail_len,
+                                    const void* swa_tail_ram,
+                                    size_t swa_tail_bytes,
+                                    const void* conv_state_ram,
+                                    size_t conv_state_bytes,
+                                    uint64_t& out_checksum,
+                                    std::string* out_tmp_path) {
     const uint64_t payload_off = align_up_4k(sizeof(SsdCkptHeader));
     const uint64_t total_file_bytes = payload_off + swa_tail_bytes + conv_state_bytes + sizeof(SsdFileFooter);
-
-    std::string dst_path;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!open_) return false;
-        // Already stored on SSD with matching pos? Just touch LRU tick and skip rewrite!
-        auto it = ckpts_.find(node_hash);
-        uint64_t existing_sz = 0;
-        if (it != ckpts_.end()) {
-            if (it->second.meta.pos == pos &&
-                it->second.meta.swa_tail_bytes == swa_tail_bytes &&
-                it->second.meta.conv_state_bytes == conv_state_bytes) {
-                const uint64_t t = ++tick_;
-                it->second.meta.last_access_tick = t;
-                auto dit = disk_entries_.find(it->second.entry_id);
-                if (dit != disk_entries_.end()) dit->second.last_access_tick = t;
-                return true;
-            }
-            existing_sz = it->second.file_bytes;
-        }
-        const uint64_t needed_delta = (total_file_bytes > existing_sz) ? (total_file_bytes - existing_sz) : 0ULL;
-        if (!evict_for_space_locked(needed_delta, protected_pack_ids, node_hash)) {
-            return false;
-        }
-        dst_path = ckpt_path_locked(node_hash);
-    }
 
     // Compute combined checksum over SWA tail + ShortConv
     uint64_t csum = 0x434b505453554d31ULL;
     if (swa_tail_bytes > 0) csum = fast_checksum64(swa_tail_ram, swa_tail_bytes, csum);
     if (conv_state_bytes > 0) csum = fast_checksum64(conv_state_ram, conv_state_bytes, csum);
+    out_checksum = csum;
 
     SsdCkptHeader hdr{};
     hdr.magic = kSsdCkptMagic;
@@ -1317,63 +1412,218 @@ bool SsdCacheStore::write_hybrid_checkpoint(uint64_t node_hash,
               (std::fflush(fp) == 0);
     std::fclose(fp);
 
+    if (ok && out_tmp_path) {
+        *out_tmp_path = tmp_path;
+        return true;
+    }
     if (!ok || !atomic_replace_file(tmp_path, dst_path)) {
         remove_file_quiet(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+// First index step of a checkpoint write. 1: the same checkpoint is stored (its access tick is new); 2: go on
+// (`dst_path` is set); 0: no place in the budget.
+int SsdCacheStore::begin_ckpt_locked(uint64_t node_hash,
+                                     int32_t pos,
+                                     size_t swa_tail_bytes,
+                                     size_t conv_state_bytes,
+                                     const std::unordered_set<uint64_t>* protected_pack_ids,
+                                     std::string& dst_path) {
+    const uint64_t payload_off = align_up_4k(sizeof(SsdCkptHeader));
+    const uint64_t total_file_bytes = payload_off + swa_tail_bytes + conv_state_bytes + sizeof(SsdFileFooter);
+    // Already stored on SSD with matching pos? Just touch LRU tick and skip rewrite!
+    auto it = ckpts_.find(node_hash);
+    uint64_t existing_sz = 0;
+    if (it != ckpts_.end()) {
+        if (it->second.meta.pos == pos &&
+            it->second.meta.swa_tail_bytes == swa_tail_bytes &&
+            it->second.meta.conv_state_bytes == conv_state_bytes) {
+            const uint64_t t = ++tick_;
+            it->second.meta.last_access_tick = t;
+            auto dit = disk_entries_.find(it->second.entry_id);
+            if (dit != disk_entries_.end()) dit->second.last_access_tick = t;
+            return 1;
+        }
+        existing_sz = it->second.file_bytes;
+    }
+    const uint64_t needed_delta = (total_file_bytes > existing_sz) ? (total_file_bytes - existing_sz) : 0ULL;
+    if (!evict_for_space_locked(needed_delta, protected_pack_ids, node_hash)) {
+        return 0;
+    }
+    dst_path = ckpt_path_locked(node_hash);
+    return 2;
+}
+
+// The index entry of a checkpoint (the entry of an older checkpoint of the same node goes away). 0: no place
+// in the budget.
+uint64_t SsdCacheStore::commit_ckpt_locked(uint64_t node_hash,
+                                           int32_t pos,
+                                           int32_t swa_tail_len,
+                                           size_t swa_tail_bytes,
+                                           size_t conv_state_bytes,
+                                           const std::string& dst_path,
+                                           uint64_t checksum,
+                                           const std::unordered_set<uint64_t>* protected_pack_ids,
+                                           bool remove_file_on_fail) {
+    const uint64_t payload_off = align_up_4k(sizeof(SsdCkptHeader));
+    const uint64_t total_file_bytes = payload_off + swa_tail_bytes + conv_state_bytes + sizeof(SsdFileFooter);
+    // Replace old metadata entry if overwriting same hash
+    bool had_old = false;
+    auto old_it = ckpts_.find(node_hash);
+    if (old_it != ckpts_.end()) {
+        had_old = true;
+        const uint64_t old_eid = old_it->second.entry_id;
+        const uint64_t old_sz = old_it->second.file_bytes;
+        disk_entries_.erase(old_eid);
+        used_bytes_ = (used_bytes_ >= old_sz) ? (used_bytes_ - old_sz) : 0ULL;
+        namespace_used_bytes_ = (namespace_used_bytes_ >= old_sz) ? (namespace_used_bytes_ - old_sz) : 0ULL;
+        ckpts_.erase(old_it);
+    }
+    if (!evict_for_space_locked(total_file_bytes, protected_pack_ids, node_hash)) {
+        if (remove_file_on_fail || had_old) remove_file_quiet(dst_path);
+        if (had_old) evicted_ckpts_queue_.push_back(node_hash);
+        return 0;
+    }
+    const uint64_t eid = next_entry_id_++;
+    const uint64_t t = ++tick_;
+    CkptIndex ci{};
+    ci.meta.node_hash = node_hash;
+    ci.meta.pos = pos;
+    ci.meta.swa_tail_len = swa_tail_len;
+    ci.meta.swa_tail_bytes = swa_tail_bytes;
+    ci.meta.conv_state_bytes = conv_state_bytes;
+    ci.meta.last_access_tick = t;
+    ci.entry_id = eid;
+    ci.path = dst_path;
+    ci.payload_offset = payload_off;
+    ci.file_bytes = total_file_bytes;
+    ci.payload_checksum = checksum;
+
+    DiskEntry de{};
+    de.entry_id = eid;
+    de.kind = EntryKind::CKPT;
+    de.key = node_hash;
+    de.path = dst_path;
+    de.file_bytes = total_file_bytes;
+    de.last_access_tick = t;
+    de.max_block_index = pos / kKvBlockTokens;
+
+    used_bytes_ += total_file_bytes;
+    namespace_used_bytes_ += total_file_bytes;
+    total_bytes_written_ += total_file_bytes;
+    disk_entries_.emplace(eid, std::move(de));
+    ckpts_.emplace(node_hash, std::move(ci));
+    return eid;
+}
+
+bool SsdCacheStore::write_hybrid_checkpoint(uint64_t node_hash,
+                                            int32_t pos,
+                                            int32_t swa_tail_len,
+                                            const void* swa_tail_ram,
+                                            size_t swa_tail_bytes,
+                                            const void* conv_state_ram,
+                                            size_t conv_state_bytes,
+                                            const std::unordered_set<uint64_t>* protected_pack_ids,
+                                            uint64_t* out_bytes_written) {
+    if (out_bytes_written) *out_bytes_written = 0;
+    if (!open_) return false;
+    if (swa_tail_bytes > 0 && !swa_tail_ram) return false;
+    if (conv_state_bytes > 0 && !conv_state_ram) return false;
+
+    const uint64_t payload_off = align_up_4k(sizeof(SsdCkptHeader));
+    const uint64_t total_file_bytes = payload_off + swa_tail_bytes + conv_state_bytes + sizeof(SsdFileFooter);
+
+    std::string dst_path;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!open_) return false;
+        const int st = begin_ckpt_locked(node_hash, pos, swa_tail_bytes, conv_state_bytes, protected_pack_ids, dst_path);
+        if (st != 2) return st == 1;
+    }
+
+    uint64_t csum = 0;
+    if (!write_ckpt_file(dst_path, node_hash, pos, swa_tail_len, swa_tail_ram, swa_tail_bytes, conv_state_ram,
+                         conv_state_bytes, csum)) {
         return false;
     }
 
     {
         std::lock_guard<std::mutex> lk(mu_);
-        // Replace old metadata entry if overwriting same hash
-        bool had_old = false;
-        auto old_it = ckpts_.find(node_hash);
-        if (old_it != ckpts_.end()) {
-            had_old = true;
-            const uint64_t old_eid = old_it->second.entry_id;
-            const uint64_t old_sz = old_it->second.file_bytes;
-            disk_entries_.erase(old_eid);
-            used_bytes_ = (used_bytes_ >= old_sz) ? (used_bytes_ - old_sz) : 0ULL;
-            namespace_used_bytes_ = (namespace_used_bytes_ >= old_sz) ? (namespace_used_bytes_ - old_sz) : 0ULL;
-            ckpts_.erase(old_it);
-        }
-        if (!evict_for_space_locked(total_file_bytes, protected_pack_ids, node_hash)) {
-            remove_file_quiet(dst_path);
-            if (had_old) evicted_ckpts_queue_.push_back(node_hash);
+        if (commit_ckpt_locked(node_hash, pos, swa_tail_len, swa_tail_bytes, conv_state_bytes, dst_path, csum,
+                               protected_pack_ids, /*remove_file_on_fail=*/true) == 0) {
             return false;
         }
-        const uint64_t eid = next_entry_id_++;
-        const uint64_t t = ++tick_;
-        CkptIndex ci{};
-        ci.meta.node_hash = node_hash;
-        ci.meta.pos = pos;
-        ci.meta.swa_tail_len = swa_tail_len;
-        ci.meta.swa_tail_bytes = swa_tail_bytes;
-        ci.meta.conv_state_bytes = conv_state_bytes;
-        ci.meta.last_access_tick = t;
-        ci.entry_id = eid;
-        ci.path = dst_path;
-        ci.payload_offset = payload_off;
-        ci.file_bytes = total_file_bytes;
-        ci.payload_checksum = csum;
-
-        DiskEntry de{};
-        de.entry_id = eid;
-        de.kind = EntryKind::CKPT;
-        de.key = node_hash;
-        de.path = dst_path;
-        de.file_bytes = total_file_bytes;
-        de.last_access_tick = t;
-        de.max_block_index = pos / kKvBlockTokens;
-
-        used_bytes_ += total_file_bytes;
-        namespace_used_bytes_ += total_file_bytes;
-        total_bytes_written_ += total_file_bytes;
-        disk_entries_.emplace(eid, std::move(de));
-        ckpts_.emplace(node_hash, std::move(ci));
     }
 
     if (out_bytes_written) *out_bytes_written = total_file_bytes;
     return true;
+}
+
+// The index steps of write_hybrid_checkpoint, in the same order, with no file write between them. kReserved:
+// the checkpoint has its entry, its access tick and its bytes in the budget; write_reserved_hybrid_checkpoint
+// writes the file later.
+SsdCacheStore::ReserveResult SsdCacheStore::reserve_hybrid_checkpoint(
+    uint64_t node_hash, int32_t pos, int32_t swa_tail_len, size_t swa_tail_bytes, size_t conv_state_bytes,
+    const std::unordered_set<uint64_t>* protected_pack_ids, SsdCkptReservation& out) {
+    out = SsdCkptReservation{};
+    if (!open_) return ReserveResult::kFailed;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_) return ReserveResult::kFailed;
+    std::string dst_path;
+    const int st = begin_ckpt_locked(node_hash, pos, swa_tail_bytes, conv_state_bytes, protected_pack_ids, dst_path);
+    if (st == 1) return ReserveResult::kAlreadyStored;
+    if (st == 0) return ReserveResult::kFailed;
+    const uint64_t eid = commit_ckpt_locked(node_hash, pos, swa_tail_len, swa_tail_bytes, conv_state_bytes, dst_path, 0,
+                                            protected_pack_ids, /*remove_file_on_fail=*/false);
+    out.node_hash = node_hash;
+    out.entry_id = eid;
+    out.path = dst_path;
+    out.pos = pos;
+    out.swa_tail_len = swa_tail_len;
+    out.swa_tail_bytes = swa_tail_bytes;
+    out.conv_state_bytes = conv_state_bytes;
+    out.reserved_at = file_clock_now_ticks();
+    return (eid != 0) ? ReserveResult::kReserved : ReserveResult::kFailed;  // 0: no place at the second check
+}
+
+bool SsdCacheStore::write_reserved_hybrid_checkpoint(const SsdCkptReservation& r,
+                                                     const void* swa_tail_ram,
+                                                     const void* conv_state_ram) {
+    if (r.swa_tail_bytes > 0 && !swa_tail_ram) return false;
+    if (r.conv_state_bytes > 0 && !conv_state_ram) return false;
+    uint64_t csum = 0;
+    std::string tmp_path;
+    if (!write_ckpt_file(r.path, r.node_hash, r.pos, r.swa_tail_len, swa_tail_ram, r.swa_tail_bytes, conv_state_ram,
+                         r.conv_state_bytes, csum, &tmp_path)) {
+        return false;
+    }
+    // The file name comes from the node hash, so a later write of the same node uses the same name: the file
+    // gets its name under the index lock and only while this reservation is the entry of the node.
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = ckpts_.find(r.node_hash);
+    if (it == ckpts_.end() || it->second.entry_id != r.entry_id) {
+        remove_file_quiet(tmp_path);  // the budget eviction took the checkpoint during the write
+        return true;
+    }
+    if (!atomic_replace_file(tmp_path, r.path)) {
+        remove_file_quiet(tmp_path);
+        return false;
+    }
+    set_file_time_quiet(r.path, r.reserved_at);
+    it->second.payload_checksum = csum;
+    return true;
+}
+
+void SsdCacheStore::cancel_reserved_hybrid_checkpoint(const SsdCkptReservation& r) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = ckpts_.find(r.node_hash);
+    if (it == ckpts_.end() || it->second.entry_id != r.entry_id) return;
+    const uint64_t bytes = it->second.file_bytes;
+    ckpts_.erase(it);
+    remove_disk_entry_locked(r.entry_id, false);
+    total_bytes_written_ = (total_bytes_written_ >= bytes) ? (total_bytes_written_ - bytes) : 0ULL;
 }
 
 bool SsdCacheStore::read_hybrid_checkpoint(uint64_t node_hash,

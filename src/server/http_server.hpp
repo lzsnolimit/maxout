@@ -3,6 +3,7 @@
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "core/config.hpp"
+#include "core/host_times.hpp"
 #include "engine/dspark.hpp"
 #include "engine/gpu_warmup.hpp"
 #include "engine/model_runner.hpp"
@@ -161,6 +162,10 @@ struct SchedProfileStats {
     uint64_t finishes = 0;
     uint64_t graph_captures = 0;       // process-wide CUDA Graph captures (DecodeCudaGraph)
     double graph_capture_ms = 0.0;
+    // Host-side time of the prefill path (`sched.host` in /api/status; src/core/host_times.hpp).
+    SchedHostTimes host{};
+    RunnerHostTimes runner_host{};
+    PrefixCacheHostStats cache_host{};
 };
 
 struct ServerMetricsSnapshot {
@@ -418,6 +423,11 @@ private:
     // scheduler thread keeps its rounds and moves the data into VRAM between them. One restore at a time; the
     // next admission waits for it (admission order does not change).
     bool restore_wake_ = false;                  // guarded by mu_: the I/O thread has work for the scheduler thread
+    // Deferred SSD write-through of the prefix cache (PrefixCache::persist_pump): the scheduler thread copies the
+    // blocks between its steps; the writer thread of the cache sets restore_wake_ when a copy can go on.
+    bool persist_busy_ = false;                  // scheduler thread only: the last persist_pump had pending work
+    SchedHostTimes host_times_{};                // scheduler thread only; published with the loop profile
+    void pump_cache_writes(bool limited);
     std::unique_ptr<ActiveJob> restoring_job_;   // scheduler thread only
     std::vector<std::unique_ptr<ActiveJob>> admit_batch_;  // scheduler thread only: admitted in the pass in progress
     PrefixRestoreRunner restore_runner_;
