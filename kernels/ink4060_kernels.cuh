@@ -488,6 +488,21 @@ uint64_t prefill_staged_attn_launches();
 // selection. prefill_il_attn_launches() counts its launches; prefill_staged_attn_launches() counts them too.
 bool set_prefill_attn_interleaved(bool on);
 uint64_t prefill_il_attn_launches();
+// Tail split of the interleaved global k3v3 prefill attention: a prefix launch runs the first key tiles of the last
+// CTAs of the grid and keeps their state, so that the last wave of the main launch has no idle SM (same output
+// bits). Default: on (compute capability 8.9, bias from the rel table), or off when INK4060_PREFILL_ATTN_TAIL=0 is
+// set; off when the interleaved kernel is off; the reference selections win. set_prefill_attn_tail_split: -1 =
+// environment, 0 = off, 1 = on; returns the previous value. prefill_tail_attn_launches() counts the split launches
+// (prefill_il_attn_launches() counts them too). Scratch: 2.26 MiB of device memory per CUDA stream that runs a
+// split launch (34 SMs), made at the first split launch; release_prefill_attn_tail_buffers() frees them (no launch
+// may be in flight) and returns their count. The scratch is per stream: do not capture a split launch in a CUDA
+// graph that is replayed on another stream or more than once at a time.
+// set_prefill_attn_tail_plan (tests): number of SMs the plan uses (0 = the device; never more than the device)
+// and the smallest short part in 64-key tiles (0 = default 64).
+int set_prefill_attn_tail_split(int mode);
+void set_prefill_attn_tail_plan(int sms, int min_tiles);
+uint64_t prefill_tail_attn_launches();
+size_t release_prefill_attn_tail_buffers();
 uint64_t prefill_lut_moe_launches();
 // Local (SWA) prefill attention with cp.async-staged raw KV and relative bias (bit-identical to the previous TC
 // kernel). On by default; off with INK4060_LOCAL_PF_STAGED=0, the prefill reference selection or
