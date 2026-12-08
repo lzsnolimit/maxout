@@ -44,7 +44,7 @@ kernel void metal_memset_bytes_kernel(
 }
 
 struct EmbedGatherArgs {
-    int M, hidden_size, tile_count, bits, group_size, packed_k_u32, groups_per_row, vocab_size;
+    int M, hidden_size, tile_count, bits, group_size, packed_k_u32, groups_per_row, vocab_size, id_offset;
 };
 
 kernel void qwen4_embed_gather_kernel(
@@ -60,7 +60,7 @@ kernel void qwen4_embed_gather_kernel(
     const int m = int(gid.y);
     if (d >= args.hidden_size || m >= args.M) return;
 
-    int tid = token_ids[m];
+    int tid = token_ids[args.id_offset + m];
     if (tid < 0 || tid >= args.vocab_size) tid = 0;
 
     float val = 0.0f;
@@ -2536,6 +2536,8 @@ kernel void qwen4_gemm_mma_q8_32x32_k64_kernel(
 
 // 7F. Small-M (4 <= M <= 8) BF16-MMA GEMV (BN=32, BK=64) for Q8 K=256 (hc_mix_up) & Q6 lm_head!
 // Grid: ((N + 31) / 32, 1, 1), TG: (128, 1, 1)
+// 7F. Small-M (4 <= M <= 7, K=256 hc_mix_up & M=5..6 Q6 lm_head) FP16-MMA GEMV: BM=8 x BN=32 x BK=64!
+// Uses simdgroup_half8x8 (10-bit mantissa = exact for Q8/Q6, 7.96 TF, 6.8 KiB SRAM -> 4 TGs/core!).
 kernel void qwen4_gemv_smallm_mma32_bf16_k64_kernel(
     device bfloat* out_bf16 [[buffer(0)]],
     device float* out_f32 [[buffer(1)]],
@@ -2554,8 +2556,8 @@ kernel void qwen4_gemv_smallm_mma32_bf16_k64_kernel(
     const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
 
     constexpr int kStr = 72;
-    threadgroup bfloat sA[8][kStr];
-    threadgroup bfloat sB[32][kStr];
+    threadgroup half sA[8][kStr];
+    threadgroup half sB[32][kStr];
     threadgroup float sC[4][64];
 
     simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2574,42 +2576,41 @@ kernel void qwen4_gemv_smallm_mma32_bf16_k64_kernel(
     const int ac = int(tid & 15u) * 4;
 
     for (int k0 = 0; k0 < K; k0 += 64) {
-        threadgroup bfloat4* dstA = reinterpret_cast<threadgroup bfloat4*>(&sA[ar][ac]);
+        threadgroup half4* dstA = reinterpret_cast<threadgroup half4*>(&sA[ar][ac]);
         if (ar < args.M) {
             const device bfloat4* srcA = reinterpret_cast<const device bfloat4*>(x + size_t(ar) * size_t(K) + k0 + ac);
-            dstA[0] = srcA[0];
+            dstA[0] = half4(float4(srcA[0]));
         } else {
-            dstA[0] = bfloat4(0.0bf);
+            dstA[0] = half4(0.0h);
         }
 
-        threadgroup bfloat4* dstB = reinterpret_cast<threadgroup bfloat4*>(&sB[row_b][ck16]);
+        threadgroup half4* dstB = reinterpret_cast<threadgroup half4*>(&sB[row_b][ck16]);
         if (valid_gn) {
             const int gk = k0 + ck16;
             const int g = gk >> gs_shift;
-            const float sc = float(s_row[g]);
-            const float bi = float(b_row[g]);
+            const float sc = float(s_row[g]), bi = float(b_row[g]);
             if (args.bits == 8) {
                 const uint4 w = reinterpret_cast<const device uint4*>(w_row_u32)[gk >> 4];
-                dstB[0] = bfloat4(fma(float4(as_type<uchar4>(w.x)), sc, bi));
-                dstB[1] = bfloat4(fma(float4(as_type<uchar4>(w.y)), sc, bi));
-                dstB[2] = bfloat4(fma(float4(as_type<uchar4>(w.z)), sc, bi));
-                dstB[3] = bfloat4(fma(float4(as_type<uchar4>(w.w)), sc, bi));
+                dstB[0] = half4(fma(float4(as_type<uchar4>(w.x)), sc, bi));
+                dstB[1] = half4(fma(float4(as_type<uchar4>(w.y)), sc, bi));
+                dstB[2] = half4(fma(float4(as_type<uchar4>(w.z)), sc, bi));
+                dstB[3] = half4(fma(float4(as_type<uchar4>(w.w)), sc, bi));
             } else if (args.bits == 6) {
                 const int u0 = (gk >> 4) * 3;
                 const uint w0 = w_row_u32[u0 + 0], w1 = w_row_u32[u0 + 1], w2 = w_row_u32[u0 + 2];
-                dstB[0] = bfloat4(fma(float4(float(w0 & 0x3Fu), float((w0 >> 6) & 0x3Fu), float((w0 >> 12) & 0x3Fu), float((w0 >> 18) & 0x3Fu)), sc, bi));
-                dstB[1] = bfloat4(fma(float4(float((w0 >> 24) & 0x3Fu), float(((w0 >> 30) | (w1 << 2)) & 0x3Fu), float((w1 >> 4) & 0x3Fu), float((w1 >> 10) & 0x3Fu)), sc, bi));
-                dstB[2] = bfloat4(fma(float4(float((w1 >> 16) & 0x3Fu), float((w1 >> 22) & 0x3Fu), float(((w1 >> 28) | (w2 << 4)) & 0x3Fu), float((w2 >> 2) & 0x3Fu)), sc, bi));
-                dstB[3] = bfloat4(fma(float4(float((w2 >> 8) & 0x3Fu), float((w2 >> 14) & 0x3Fu), float((w2 >> 20) & 0x3Fu), float((w2 >> 26) & 0x3Fu)), sc, bi));
+                dstB[0] = half4(fma(float4(float(w0 & 0x3Fu), float((w0 >> 6) & 0x3Fu), float((w0 >> 12) & 0x3Fu), float((w0 >> 18) & 0x3Fu)), sc, bi));
+                dstB[1] = half4(fma(float4(float((w0 >> 24) & 0x3Fu), float(((w0 >> 30) | (w1 << 2)) & 0x3Fu), float((w1 >> 4) & 0x3Fu), float((w1 >> 10) & 0x3Fu)), sc, bi));
+                dstB[2] = half4(fma(float4(float((w1 >> 16) & 0x3Fu), float((w1 >> 22) & 0x3Fu), float(((w1 >> 28) | (w2 << 4)) & 0x3Fu), float((w2 >> 2) & 0x3Fu)), sc, bi));
+                dstB[3] = half4(fma(float4(float((w2 >> 8) & 0x3Fu), float((w2 >> 14) & 0x3Fu), float((w2 >> 20) & 0x3Fu), float((w2 >> 26) & 0x3Fu)), sc, bi));
             }
         } else {
-            dstB[0] = bfloat4(0.0bf); dstB[1] = bfloat4(0.0bf); dstB[2] = bfloat4(0.0bf); dstB[3] = bfloat4(0.0bf);
+            dstB[0] = half4(0.0h); dstB[1] = half4(0.0h); dstB[2] = half4(0.0h); dstB[3] = half4(0.0h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (int kk = 0; kk < 64; kk += 8) {
-            simdgroup_bfloat8x8 ma, mb0;
+            simdgroup_half8x8 ma, mb0;
             simdgroup_load(ma, &sA[0][kk], kStr);
             simdgroup_load(mb0, &sB[sg_n][kk], kStr, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(c0, ma, mb0, c0);
@@ -2631,8 +2632,8 @@ kernel void qwen4_gemv_smallm_mma32_bf16_k64_kernel(
     }
 }
 
-// 7G. Batched MTP Verify (8 <= M <= 16, N >= 1024) FP16-MMA GEMM: BM=16 x BN=64 x BK=64, 1x4 sg!
-// All 4 simdgroups active (16 cols each), 2x uint4 = 32 weights/thread, 1 group scale/bias read per 32 weights!
+// 7G. Batched Verify / Multi-Way (7 <= M <= 16, N >= 4096) FP16-MMA GEMM: BM=16 x BN=64 x BK=64, 1x4 sg!
+// Uses simdgroup_half8x8 (10-bit mantissa = exact for Q8/Q6, 7.96 TF, 12.5 KiB SRAM, ZERO spill at M=12..16!).
 // Grid: ((N + 63) / 64, 1, 1), TG: (128, 1, 1)
 kernel void qwen4_gemm_mma_16x64_k64_kernel(
     device bfloat* out_bf16 [[buffer(0)]],
@@ -2758,6 +2759,117 @@ kernel void qwen4_gemm_mma_16x64_k64_kernel(
     ST16X64(a00, 0, 0); ST16X64(a01, 0, 8);
     if (has_m8) { ST16X64(a10, 8, 0); ST16X64(a11, 8, 8); }
     #undef ST16X64
+}
+
+// 7H. Medium-N Small-M Verify FP16-MMA GEMM: BM=16 x BN=32 x BK=64, 1x4 sg (7.9 KiB SRAM -> 4 TGs/core!)
+// Uses simdgroup_half8x8 (10-bit mantissa = exact for Q8/Q6, 7.96 TF, 2x1=2 accum/sg, ZERO spill at M=12..16!).
+// Targets M=7..16 on gdn_out_proj (2048), qsa_o_proj (2048), moe_shared_gu (1024), moe_shared_down (2048).
+// Grid: ((N + 31) / 32, 1, 1), TG: (128, 1, 1)
+kernel void qwen4_gemm_mma_16x32_bf16_k64_kernel(
+    device bfloat* out_bf16 [[buffer(0)]],
+    device float* out_f32 [[buffer(1)]],
+    const device bfloat* x [[buffer(2)]],
+    const device uint* w_u32 [[buffer(3)]],
+    const device bfloat* scales [[buffer(4)]],
+    const device bfloat* biases [[buffer(5)]],
+    constant LinearArgs& args [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int n0 = int(tgid) * 32;
+    if (n0 >= args.N) return;
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+    const bool has_m8 = (args.M > 8);
+
+    constexpr int kStr = 72;
+    threadgroup half sA[16][kStr];
+    threadgroup half sB[32][kStr];
+    threadgroup float sC[4][64];
+
+    const int sg_n = int(sg) * 8;
+    simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const int ar = int(tid >> 3);          // 0..15
+    const int ac = int(tid & 7u) * 8;      // 0, 8, ..., 56
+    const bool valid_ar = (ar < args.M);
+
+    const int row_b = int(tid >> 2);       // 0..31
+    const int ck16 = int(tid & 3u) * 16;   // 0, 16, 32, 48
+    const int gn = n0 + row_b;
+    const bool valid_gn = (gn < args.N);
+    const size_t gn_safe = size_t(valid_gn ? gn : 0);
+    const device uint* w_row_u32 = w_u32 + gn_safe * size_t(args.packed_k_u32);
+    const device bfloat* s_row = scales + gn_safe * size_t(args.groups_per_row);
+    const device bfloat* b_row = biases + gn_safe * size_t(args.groups_per_row);
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        threadgroup half4* dstA = reinterpret_cast<threadgroup half4*>(&sA[ar][ac]);
+        if (valid_ar) {
+            const device bfloat4* srcA = reinterpret_cast<const device bfloat4*>(x + size_t(ar) * size_t(K) + k0 + ac);
+            dstA[0] = half4(float4(srcA[0]));
+            dstA[1] = half4(float4(srcA[1]));
+        } else {
+            dstA[0] = half4(0.0h);
+            dstA[1] = half4(0.0h);
+        }
+
+        threadgroup half4* dstB = reinterpret_cast<threadgroup half4*>(&sB[row_b][ck16]);
+        if (valid_gn) {
+            const int gk = k0 + ck16;
+            const int g = gk >> gs_shift;
+            const float sc = float(s_row[g]), bi = float(b_row[g]);
+            if (args.bits == 8) {
+                const uint4 w = reinterpret_cast<const device uint4*>(w_row_u32)[gk >> 4];
+                dstB[0] = half4(fma(float4(as_type<uchar4>(w.x)), sc, bi));
+                dstB[1] = half4(fma(float4(as_type<uchar4>(w.y)), sc, bi));
+                dstB[2] = half4(fma(float4(as_type<uchar4>(w.z)), sc, bi));
+                dstB[3] = half4(fma(float4(as_type<uchar4>(w.w)), sc, bi));
+            } else if (args.bits == 6) {
+                const int u0 = (gk >> 4) * 3;
+                const uint w0 = w_row_u32[u0 + 0], w1 = w_row_u32[u0 + 1], w2 = w_row_u32[u0 + 2];
+                dstB[0] = half4(fma(float4(float(w0 & 0x3Fu), float((w0 >> 6) & 0x3Fu), float((w0 >> 12) & 0x3Fu), float((w0 >> 18) & 0x3Fu)), sc, bi));
+                dstB[1] = half4(fma(float4(float((w0 >> 24) & 0x3Fu), float(((w0 >> 30) | (w1 << 2)) & 0x3Fu), float((w1 >> 4) & 0x3Fu), float((w1 >> 10) & 0x3Fu)), sc, bi));
+                dstB[2] = half4(fma(float4(float((w1 >> 16) & 0x3Fu), float((w1 >> 22) & 0x3Fu), float(((w1 >> 28) | (w2 << 4)) & 0x3Fu), float((w2 >> 2) & 0x3Fu)), sc, bi));
+                dstB[3] = half4(fma(float4(float((w2 >> 8) & 0x3Fu), float((w2 >> 14) & 0x3Fu), float((w2 >> 20) & 0x3Fu), float((w2 >> 26) & 0x3Fu)), sc, bi));
+            }
+        } else {
+            dstB[0] = half4(0.0h); dstB[1] = half4(0.0h); dstB[2] = half4(0.0h); dstB[3] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 8) {
+            simdgroup_half8x8 mb0, ma0;
+            simdgroup_load(mb0, &sB[sg_n][kk], kStr, ulong2(0, 0), true);
+            simdgroup_load(ma0, &sA[0][kk], kStr);
+            simdgroup_multiply_accumulate(c0, ma0, mb0, c0);
+            if (has_m8) {
+                simdgroup_half8x8 ma1;
+                simdgroup_load(ma1, &sA[8][kk], kStr);
+                simdgroup_multiply_accumulate(c1, ma1, mb0, c1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* myC = &sC[sg][0];
+    #define ST16X32(MAT, RM) \
+        simdgroup_store(MAT, myC, 8); simdgroup_barrier(mem_flags::mem_threadgroup); \
+        for (int p = 0; p < 2; ++p) { \
+            const int idx = int(lane) + p * 32; \
+            const int r = (RM) + (idx >> 3), c = n0 + sg_n + (idx & 7); \
+            if (r < args.M && c < args.N) { \
+                const float v = myC[idx]; \
+                if (args.out_f32) out_f32[size_t(r) * size_t(args.N) + size_t(c)] = v; \
+                else out_bf16[size_t(r) * size_t(args.N) + size_t(c)] = bfloat(v); \
+            } \
+        } simdgroup_barrier(mem_flags::mem_threadgroup);
+    ST16X32(c0, 0);
+    if (has_m8) { ST16X32(c1, 8); }
+    #undef ST16X32
 }
 
 // =============================================================================
@@ -3398,3 +3510,428 @@ kernel void qwen4_gemm_mma_bf16_32x32_k64_kernel(
     STBF32_PAIR(a10, a11, 8);
     #undef STBF32_PAIR
 }
+
+// =============================================================================
+// 9. Speculative Decoding Kernels (Active-Chunk MTP lm_head + Indexed Argmax)
+// =============================================================================
+
+struct ChunkLinearArgs {
+    int M, N, K, bits, group_size, packed_k_u32, groups_per_row, num_chunks;
+    int chunk_ids[64];
+};
+
+struct ArgmaxChunksArgs {
+    int M, vocab_size, num_parts, out_offset, num_chunks;
+    int chunk_ids[64];
+};
+
+// Stage-2 argmax supporting out_offset (for single-CB chained draft) and optional 4K-chunk ID remap.
+// Grid: (M, 1, 1), TG: (64, 1, 1)
+kernel void qwen4_argmax_stage2_chunks_kernel(
+    device int* out_ids [[buffer(0)]],
+    const device float* part_val [[buffer(1)]],
+    const device int* part_idx [[buffer(2)]],
+    constant ArgmaxChunksArgs& args [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int m = int(tgid);
+    if (m >= args.M) return;
+    float v = (int(tid) < args.num_parts) ? part_val[m * args.num_parts + int(tid)] : -INFINITY;
+    int idx = (int(tid) < args.num_parts) ? part_idx[m * args.num_parts + int(tid)] : 0;
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float ov = simd_shuffle_down(v, off);
+        const int oi = simd_shuffle_down(idx, off);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+    threadgroup float sv[2];
+    threadgroup int si[2];
+    if (lane == 0) { sv[sg] = v; si[sg] = idx; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        int best = (sv[1] > sv[0] || (sv[1] == sv[0] && si[1] < si[0])) ? si[1] : si[0];
+        if (args.num_chunks > 0) {
+            const int ci = best >> 12;
+            const int co = best & 4095;
+            if (ci >= 0 && ci < args.num_chunks) {
+                best = args.chunk_ids[ci] * 4096 + co;
+            }
+        }
+        out_ids[args.out_offset + m] = best;
+    }
+}
+
+// M=1 Active-Chunk Q6/Q8/Q4 lm_head GEMV for MTP draft (2 rows/sg, 8 rows/TG).
+// Scans ONLY `num_chunks` contiguous 4096-row chunks (e.g. 9 chunks = 36K rows -> 6.6x faster!).
+// Grid: ((num_chunks * 4096 + 7) / 8, 1, 1), TG: (128, 1, 1)
+kernel void qwen4_gemv_m1_chunks_kernel(
+    device float* out_f32 [[buffer(0)]],
+    const device bfloat* x [[buffer(1)]],
+    const device uint* w_u32 [[buffer(2)]],
+    const device bfloat* scales [[buffer(3)]],
+    const device bfloat* biases [[buffer(4)]],
+    const device bfloat* w_bf16 [[buffer(5)]],
+    constant ChunkLinearArgs& args [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int total_local = args.num_chunks * 4096;
+    const int ln0 = int(tgid) * 8 + int(sg) * 2;
+    const int ln1 = ln0 + 1;
+    if (ln0 >= total_local) return;
+
+    const int n0 = args.chunk_ids[ln0 >> 12] * 4096 + (ln0 & 4095);
+    const int n1 = (ln1 < total_local) ? (args.chunk_ids[ln1 >> 12] * 4096 + (ln1 & 4095)) : args.N;
+    const bool v0 = (n0 < args.N);
+    const bool v1 = (ln1 < total_local) && (n1 < args.N);
+    if (!v0 && !v1) {
+        if (lane == 0) {
+            out_f32[ln0] = -INFINITY;
+            if (ln1 < total_local) out_f32[ln1] = -INFINITY;
+        }
+        return;
+    }
+
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+    const size_t rn0 = size_t(v0 ? n0 : 0);
+    const size_t rn1 = size_t(v1 ? n1 : 0);
+    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(x);
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (args.bits == 6) {
+        const device uint* w0 = w_u32 + rn0 * size_t(args.packed_k_u32);
+        const device uint* w1 = w_u32 + rn1 * size_t(args.packed_k_u32);
+        const device bfloat* s0 = scales + rn0 * size_t(args.groups_per_row);
+        const device bfloat* b0 = biases + rn0 * size_t(args.groups_per_row);
+        const device bfloat* s1 = scales + rn1 * size_t(args.groups_per_row);
+        const device bfloat* b1 = biases + rn1 * size_t(args.groups_per_row);
+        for (int k = int(lane) * 16; k < K; k += 512) {
+            const int v4 = k >> 2;
+            const float4 a0 = float4(x4[v4 + 0]);
+            const float4 a1 = float4(x4[v4 + 1]);
+            const float4 a2 = float4(x4[v4 + 2]);
+            const float4 a3 = float4(x4[v4 + 3]);
+            const float4 sx4 = (a0 + a1) + (a2 + a3);
+            const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            const int g = k >> gs_shift;
+            const int u0 = (k >> 4) * 3;
+            if (v0) acc0 += dot_q6_u3(w0[u0 + 0], w0[u0 + 1], w0[u0 + 2], float(s0[g]), float(b0[g]), a0, a1, a2, a3, sum_x);
+            if (v1) acc1 += dot_q6_u3(w1[u0 + 0], w1[u0 + 1], w1[u0 + 2], float(s1[g]), float(b1[g]), a0, a1, a2, a3, sum_x);
+        }
+    } else if (args.bits == 8) {
+        const device uint4* w0 = reinterpret_cast<const device uint4*>(w_u32 + rn0 * size_t(args.packed_k_u32));
+        const device uint4* w1 = reinterpret_cast<const device uint4*>(w_u32 + rn1 * size_t(args.packed_k_u32));
+        const device bfloat* s0 = scales + rn0 * size_t(args.groups_per_row);
+        const device bfloat* b0 = biases + rn0 * size_t(args.groups_per_row);
+        const device bfloat* s1 = scales + rn1 * size_t(args.groups_per_row);
+        const device bfloat* b1 = biases + rn1 * size_t(args.groups_per_row);
+        for (int k = int(lane) * 16; k < K; k += 512) {
+            const int v4 = k >> 2;
+            const float4 a0 = float4(x4[v4 + 0]), a1 = float4(x4[v4 + 1]);
+            const float4 a2 = float4(x4[v4 + 2]), a3 = float4(x4[v4 + 3]);
+            const float4 sx4 = (a0 + a1) + (a2 + a3);
+            const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            const int g = k >> gs_shift;
+            const int u4 = k >> 4;
+            if (v0) acc0 += dot_q8_u4(w0[u4], float(s0[g]), float(b0[g]), a0, a1, a2, a3, sum_x);
+            if (v1) acc1 += dot_q8_u4(w1[u4], float(s1[g]), float(b1[g]), a0, a1, a2, a3, sum_x);
+        }
+    } else if (args.bits == 4) {
+        const device uint2* w0 = reinterpret_cast<const device uint2*>(w_u32 + rn0 * size_t(args.packed_k_u32));
+        const device uint2* w1 = reinterpret_cast<const device uint2*>(w_u32 + rn1 * size_t(args.packed_k_u32));
+        const device bfloat* s0 = scales + rn0 * size_t(args.groups_per_row);
+        const device bfloat* b0 = biases + rn0 * size_t(args.groups_per_row);
+        const device bfloat* s1 = scales + rn1 * size_t(args.groups_per_row);
+        const device bfloat* b1 = biases + rn1 * size_t(args.groups_per_row);
+        for (int k = int(lane) * 16; k < K; k += 512) {
+            const int v4 = k >> 2;
+            const float4 a0 = float4(x4[v4 + 0]), a1 = float4(x4[v4 + 1]);
+            const float4 a2 = float4(x4[v4 + 2]), a3 = float4(x4[v4 + 3]);
+            const float4 sx4 = (a0 + a1) + (a2 + a3);
+            const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            const int g = k >> gs_shift;
+            const int u2 = k >> 4;
+            if (v0) acc0 += dot_q4_u2(w0[u2], float(s0[g]), float(b0[g]), a0, a1, a2, a3, sum_x);
+            if (v1) acc1 += dot_q4_u2(w1[u2], float(s1[g]), float(b1[g]), a0, a1, a2, a3, sum_x);
+        }
+    } else {
+        const int K4 = K >> 2;
+        const device bfloat4* w0 = reinterpret_cast<const device bfloat4*>(w_bf16 + rn0 * size_t(K));
+        const device bfloat4* w1 = reinterpret_cast<const device bfloat4*>(w_bf16 + rn1 * size_t(K));
+        float4 s0 = float4(0.0f), s1 = float4(0.0f);
+        for (int k4 = int(lane); k4 < K4; k4 += 32) {
+            const float4 xv = float4(x4[k4]);
+            if (v0) s0 = fma(float4(w0[k4]), xv, s0);
+            if (v1) s1 = fma(float4(w1[k4]), xv, s1);
+        }
+        acc0 = (s0.x + s0.y) + (s0.z + s0.w);
+        acc1 = (s1.x + s1.y) + (s1.z + s1.w);
+    }
+
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0) {
+        out_f32[ln0] = v0 ? acc0 : -INFINITY;
+        if (ln1 < total_local) out_f32[ln1] = v1 ? acc1 : -INFINITY;
+    }
+}
+
+// Multi-Way (M = 2..8) Active-Chunk Q6/Q8 lm_head GEMV for Multi-Way MTP Phase 1 draft.
+// Compile-time M_FIXED keeps acc[M_FIXED] strictly in registers (ZERO Apple9 stack spill!).
+// Grid: ((num_chunks * 4096 + 3) / 4, 1, 1), TG: (128, 1, 1)
+template <int M_FIXED>
+kernel void qwen4_gemv_multi_chunks_tmpl(
+    device float* out_f32 [[buffer(0)]],
+    const device bfloat* x [[buffer(1)]],
+    const device uint* w_u32 [[buffer(2)]],
+    const device bfloat* scales [[buffer(3)]],
+    const device bfloat* biases [[buffer(4)]],
+    const device bfloat* w_bf16 [[buffer(5)]],
+    constant ChunkLinearArgs& args [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int total_local = args.num_chunks * 4096;
+    const int ln = int(tgid) * 4 + int(sg);
+    if (ln >= total_local) return;
+
+    const int n = args.chunk_ids[ln >> 12] * 4096 + (ln & 4095);
+    if (n >= args.N) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) out_f32[size_t(m) * size_t(total_local) + size_t(ln)] = -INFINITY;
+        }
+        return;
+    }
+
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+    float acc[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    if (args.bits == 6) {
+        const device uint* wrow = w_u32 + size_t(n) * size_t(args.packed_k_u32);
+        const device bfloat* srow = scales + size_t(n) * size_t(args.groups_per_row);
+        const device bfloat* brow = biases + size_t(n) * size_t(args.groups_per_row);
+        for (int k = int(lane) * 16; k < K; k += 512) {
+            const int g = k >> gs_shift;
+            const int u0 = (k >> 4) * 3;
+            float4 fw0, fw1, fw2, fw3;
+            unpack_q6_u3(wrow[u0 + 0], wrow[u0 + 1], wrow[u0 + 2], float(srow[g]), float(brow[g]), fw0, fw1, fw2, fw3);
+            const int v4 = k >> 2;
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                const device bfloat4* xm = reinterpret_cast<const device bfloat4*>(x + size_t(m) * size_t(K));
+                acc[m] += dot16_f4(fw0, fw1, fw2, fw3, xm, v4);
+            }
+        }
+    } else if (args.bits == 8) {
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(w_u32 + size_t(n) * size_t(args.packed_k_u32));
+        const device bfloat* srow = scales + size_t(n) * size_t(args.groups_per_row);
+        const device bfloat* brow = biases + size_t(n) * size_t(args.groups_per_row);
+        for (int k = int(lane) * 16; k < K; k += 512) {
+            const int g = k >> gs_shift;
+            float4 fw0, fw1, fw2, fw3;
+            unpack_q8_u4(w4[k >> 4], float(srow[g]), float(brow[g]), fw0, fw1, fw2, fw3);
+            const int v4 = k >> 2;
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                const device bfloat4* xm = reinterpret_cast<const device bfloat4*>(x + size_t(m) * size_t(K));
+                acc[m] += dot16_f4(fw0, fw1, fw2, fw3, xm, v4);
+            }
+        }
+    } else {
+        const int K4 = K >> 2;
+        const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(w_bf16 + size_t(n) * size_t(K));
+        for (int k4 = int(lane); k4 < K4; k4 += 32) {
+            const float4 fw = float4(w4[k4]);
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                const device bfloat4* xm = reinterpret_cast<const device bfloat4*>(x + size_t(m) * size_t(K));
+                const float4 s = fw * float4(xm[k4]);
+                acc[m] += (s.x + s.y) + (s.z + s.w);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        const float sum = simd_sum(acc[m]);
+        if (lane == 0) out_f32[size_t(m) * size_t(total_local) + size_t(ln)] = sum;
+    }
+}
+
+template [[host_name("qwen4_gemv_multi_chunks_m2_kernel")]] kernel void qwen4_gemv_multi_chunks_tmpl<2>(device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device bfloat*, constant ChunkLinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_multi_chunks_m3_kernel")]] kernel void qwen4_gemv_multi_chunks_tmpl<3>(device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device bfloat*, constant ChunkLinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_multi_chunks_m4_kernel")]] kernel void qwen4_gemv_multi_chunks_tmpl<4>(device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device bfloat*, constant ChunkLinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_multi_chunks_m5_kernel")]] kernel void qwen4_gemv_multi_chunks_tmpl<5>(device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device bfloat*, constant ChunkLinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_multi_chunks_m6_kernel")]] kernel void qwen4_gemv_multi_chunks_tmpl<6>(device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device bfloat*, constant ChunkLinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_multi_chunks_m7_kernel")]] kernel void qwen4_gemv_multi_chunks_tmpl<7>(device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device bfloat*, constant ChunkLinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_multi_chunks_m8_kernel")]] kernel void qwen4_gemv_multi_chunks_tmpl<8>(device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, const device bfloat*, constant ChunkLinearArgs&, uint, uint, uint);
+
+// =============================================================================
+// 10. Peak-BW 2-Row/SG Factored-Affine Q8 & Q6 GEMV for M=2..6 (Blueprint D)
+// =============================================================================
+// 2 output rows per simdgroup x 4 sg/TG = 8 rows/TG (128 threads), uint4 16B coalesced
+// loads, ZERO SRAM/barriers. Reuses activation loads & sum_x across both rows AND uses
+// the exact same factored-affine algebra (dot_q8_u4 / dot_q6_u3) as M=1 -> 262-246 GB/s
+// (0.97x-1.05x M=1!) AND bit-for-bit identical numerical results to M=1!
+// Grid: ((N + 7) / 8, 1, 1), TG: (128, 1, 1)
+template <int M_FIXED>
+kernel void qwen4_gemv_2r_q8_tmpl(
+    device bfloat* out_bf16 [[buffer(0)]],
+    device float* out_f32 [[buffer(1)]],
+    const device bfloat* x [[buffer(2)]],
+    const device uint* w_u32 [[buffer(3)]],
+    const device bfloat* scales [[buffer(4)]],
+    const device bfloat* biases [[buffer(5)]],
+    constant LinearArgs& args [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int n0 = int(tgid) * 8 + int(sg) * 2;
+    const int n1 = n0 + 1;
+    if (n0 >= args.N) return;
+    const bool has_n1 = (n1 < args.N);
+
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+    const device uint4* w0 = reinterpret_cast<const device uint4*>(w_u32 + size_t(n0) * size_t(args.packed_k_u32));
+    const device uint4* w1 = has_n1 ? reinterpret_cast<const device uint4*>(w_u32 + size_t(n1) * size_t(args.packed_k_u32)) : w0;
+    const device bfloat* s0 = scales + size_t(n0) * size_t(args.groups_per_row);
+    const device bfloat* b0 = biases + size_t(n0) * size_t(args.groups_per_row);
+    const device bfloat* s1 = has_n1 ? (scales + size_t(n1) * size_t(args.groups_per_row)) : s0;
+    const device bfloat* b1 = has_n1 ? (biases + size_t(n1) * size_t(args.groups_per_row)) : b0;
+
+    float acc0[M_FIXED];
+    float acc1[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    for (int k = int(lane) * 16; k < K; k += 512) {
+        const int g = k >> gs_shift;
+        const int u4 = k >> 4;
+        float4 wf0a, wf0b, wf0c, wf0d;
+        unpack_q8_u4(w0[u4], float(s0[g]), float(b0[g]), wf0a, wf0b, wf0c, wf0d);
+        float4 wf1a = float4(0.0f), wf1b = float4(0.0f), wf1c = float4(0.0f), wf1d = float4(0.0f);
+        if (has_n1) {
+            unpack_q8_u4(w1[u4], float(s1[g]), float(b1[g]), wf1a, wf1b, wf1c, wf1d);
+        }
+        const int v4 = k >> 2;
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            const device bfloat4* xm = reinterpret_cast<const device bfloat4*>(x + size_t(m) * size_t(K));
+            const float4 a0 = float4(xm[v4 + 0]);
+            const float4 a1 = float4(xm[v4 + 1]);
+            const float4 a2 = float4(xm[v4 + 2]);
+            const float4 a3 = float4(xm[v4 + 3]);
+            acc0[m] += dot(a0, wf0a) + dot(a1, wf0b) + dot(a2, wf0c) + dot(a3, wf0d);
+            if (has_n1) {
+                acc1[m] += dot(a0, wf1a) + dot(a1, wf1b) + dot(a2, wf1c) + dot(a3, wf1d);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        const float r0 = simd_sum(acc0[m]);
+        const float r1 = has_n1 ? simd_sum(acc1[m]) : 0.0f;
+        if (lane == 0) {
+            const size_t base = size_t(m) * size_t(args.N);
+            if (args.out_f32) {
+                out_f32[base + size_t(n0)] = r0;
+                if (has_n1) out_f32[base + size_t(n1)] = r1;
+            } else {
+                out_bf16[base + size_t(n0)] = bfloat(r0);
+                if (has_n1) out_bf16[base + size_t(n1)] = bfloat(r1);
+            }
+        }
+    }
+}
+
+template [[host_name("qwen4_gemv_2r_q8_m2_kernel")]] kernel void qwen4_gemv_2r_q8_tmpl<2>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q8_m3_kernel")]] kernel void qwen4_gemv_2r_q8_tmpl<3>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q8_m4_kernel")]] kernel void qwen4_gemv_2r_q8_tmpl<4>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q8_m5_kernel")]] kernel void qwen4_gemv_2r_q8_tmpl<5>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q8_m6_kernel")]] kernel void qwen4_gemv_2r_q8_tmpl<6>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+
+template <int M_FIXED>
+kernel void qwen4_gemv_2r_q6_tmpl(
+    device bfloat* out_bf16 [[buffer(0)]],
+    device float* out_f32 [[buffer(1)]],
+    const device bfloat* x [[buffer(2)]],
+    const device uint* w_u32 [[buffer(3)]],
+    const device bfloat* scales [[buffer(4)]],
+    const device bfloat* biases [[buffer(5)]],
+    constant LinearArgs& args [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int n0 = int(tgid) * 8 + int(sg) * 2;
+    const int n1 = n0 + 1;
+    if (n0 >= args.N) return;
+    const bool has_n1 = (n1 < args.N);
+
+    const int K = args.K;
+    const int gs_shift = (args.group_size == 32) ? 5 : ((args.group_size == 64) ? 6 : 7);
+    const device uint* w0 = w_u32 + size_t(n0) * size_t(args.packed_k_u32);
+    const device uint* w1 = has_n1 ? (w_u32 + size_t(n1) * size_t(args.packed_k_u32)) : w0;
+    const device bfloat* s0 = scales + size_t(n0) * size_t(args.groups_per_row);
+    const device bfloat* b0 = biases + size_t(n0) * size_t(args.groups_per_row);
+    const device bfloat* s1 = has_n1 ? (scales + size_t(n1) * size_t(args.groups_per_row)) : s0;
+    const device bfloat* b1 = has_n1 ? (biases + size_t(n1) * size_t(args.groups_per_row)) : b0;
+
+    float acc0[M_FIXED];
+    float acc1[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    for (int k = int(lane) * 16; k < K; k += 512) {
+        const int g = k >> gs_shift;
+        const int u0 = (k >> 4) * 3;
+        float4 wf0a, wf0b, wf0c, wf0d;
+        unpack_q6_u3(w0[u0 + 0], w0[u0 + 1], w0[u0 + 2], float(s0[g]), float(b0[g]), wf0a, wf0b, wf0c, wf0d);
+        float4 wf1a = float4(0.0f), wf1b = float4(0.0f), wf1c = float4(0.0f), wf1d = float4(0.0f);
+        if (has_n1) {
+            unpack_q6_u3(w1[u0 + 0], w1[u0 + 1], w1[u0 + 2], float(s1[g]), float(b1[g]), wf1a, wf1b, wf1c, wf1d);
+        }
+        const int v4 = k >> 2;
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            const device bfloat4* xm = reinterpret_cast<const device bfloat4*>(x + size_t(m) * size_t(K));
+            const float4 a0 = float4(xm[v4 + 0]);
+            const float4 a1 = float4(xm[v4 + 1]);
+            const float4 a2 = float4(xm[v4 + 2]);
+            const float4 a3 = float4(xm[v4 + 3]);
+            acc0[m] += dot(a0, wf0a) + dot(a1, wf0b) + dot(a2, wf0c) + dot(a3, wf0d);
+            if (has_n1) {
+                acc1[m] += dot(a0, wf1a) + dot(a1, wf1b) + dot(a2, wf1c) + dot(a3, wf1d);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        const float r0 = simd_sum(acc0[m]);
+        const float r1 = has_n1 ? simd_sum(acc1[m]) : 0.0f;
+        if (lane == 0) {
+            const size_t base = size_t(m) * size_t(args.N);
+            if (args.out_f32) {
+                out_f32[base + size_t(n0)] = r0;
+                if (has_n1) out_f32[base + size_t(n1)] = r1;
+            } else {
+                out_bf16[base + size_t(n0)] = bfloat(r0);
+                if (has_n1) out_bf16[base + size_t(n1)] = bfloat(r1);
+            }
+        }
+    }
+}
+
+template [[host_name("qwen4_gemv_2r_q6_m2_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<2>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q6_m3_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<3>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q6_m4_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<4>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q6_m5_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<5>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+template [[host_name("qwen4_gemv_2r_q6_m6_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<6>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);

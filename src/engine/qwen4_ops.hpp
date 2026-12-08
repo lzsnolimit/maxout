@@ -12,13 +12,20 @@ namespace qwen4 {
 // MTLDispatchTypeConcurrent + exact [lo, hi) RAW/WAR/WAW memory barrier tracking.
 
 void op_embed_gather(bf16_t* out, const int32_t* d_token_ids, const QuantLinear& emb,
-                     int M, int tile_count);
+                     int M, int tile_count, int id_offset = 0);
 
 void op_linear(bf16_t* out_bf16, float* out_f32, const bf16_t* x, const QuantLinear& w,
                int M, bool write_f32 = false);
 
+void op_linear_chunks_f32(float* out_f32, const bf16_t* x, const QuantLinear& w,
+                          int M, const int32_t* chunk_ids, int num_chunks);
+
 void op_argmax(int32_t* d_out_ids, float* d_part_val, int32_t* d_part_idx,
                const float* d_logits, int M, int vocab_size);
+
+void op_argmax_indexed(int32_t* d_out_ids, int out_offset, float* d_part_val, int32_t* d_part_idx,
+                       const float* d_logits, int M, int vocab_size,
+                       const int32_t* chunk_ids = nullptr, int num_chunks = 0);
 
 void op_split4_rows(bf16_t* o0, bf16_t* o1, bf16_t* o2, bf16_t* o3,
                     const bf16_t* src, int M, int n0, int n1, int n2, int n3);
@@ -51,6 +58,10 @@ void op_ple_dilated_conv_add(bf16_t* hidden_io, bf16_t* conv_state_io,
                              const bf16_t* gated_val, const bf16_t* normed_conv,
                              const bf16_t* conv_w, int T, int C, int K, int dilation);
 
+void op_ple_dilated_conv_add_verify_k(bf16_t* hidden_io, bf16_t* conv_state_io,
+                                      const bf16_t* gated_val, const bf16_t* normed_conv,
+                                      const bf16_t* conv_w, int T, int C, int K, int dilation);
+
 // General RMSNorm & MTP input fusion
 void op_rmsnorm(bf16_t* out, const bf16_t* in, const float* scale, int M, int D, float eps);
 void op_mtp_fuse_add(bf16_t* out, const bf16_t* proj_emb, const bf16_t* proj_hid,
@@ -61,6 +72,10 @@ void op_gdn_conv_silu(bf16_t* conv_out, bf16_t* conv_state_io,
                       const bf16_t* mixed_qkv, const bf16_t* conv_w,
                       int T, int C, int K);
 
+void op_gdn_conv_silu_verify_k(bf16_t* conv_out, bf16_t* conv_state_io,
+                               const bf16_t* mixed_qkv, const bf16_t* conv_w,
+                               int T, int C, int K);
+
 void op_gdn_qk_norm_gates(bf16_t* conv_io, float* g_out, float* beta_out,
                           const bf16_t* a_in, const bf16_t* b_in,
                           const float* A_log, const float* dt_bias,
@@ -69,6 +84,10 @@ void op_gdn_qk_norm_gates(bf16_t* conv_io, float* g_out, float* beta_out,
 void op_gdn_recurrence(bf16_t* y_out, float* state_io,
                        const bf16_t* conv_out, const float* g_in, const float* beta_in,
                        int T, int Hk, int Dk, int Hv, int Dv);
+
+void op_gdn_recurrence_verify_k(bf16_t* y_out, float* state_io,
+                                const bf16_t* conv_out, const float* g_in, const float* beta_in,
+                                int T, int Hk, int Dk, int Hv, int Dv);
 
 void op_gdn_gated_rmsnorm(bf16_t* y_io, const bf16_t* z_in, const float* norm_w,
                           int M, int Hv, int Dv, bool use_sigmoid, float eps);

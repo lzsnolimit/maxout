@@ -366,6 +366,56 @@ kernel void qwen4_ple_dilated_conv_add_kernel(
     }
 }
 
+// Zero-Backup 1-Way Speculative Verify-K PLE Dilated Conv1D + Residual Add (T = K + 1 >= 2):
+// Row 0 (anchor) commits conv_state IN-PLACE; draft rows 1..T-1 execute in registers read-only!
+// Grid: ((C + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_ple_dilated_conv_add_verify_k_kernel(
+    device bfloat* hidden_states [[buffer(0)]],       // [T, C]
+    device bfloat* conv_state [[buffer(1)]],          // [state_len, C] updated for row 0 only
+    const device bfloat* gated_val [[buffer(2)]],     // [T, C]
+    const device bfloat* normed_conv [[buffer(3)]],   // [T, C]
+    const device bfloat* conv_w [[buffer(4)]],        // [C, K]
+    constant PleConvArgs& args [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+    const int c = int(gid);
+    if (c >= args.C) return;
+
+    const int S = args.state_len;  // 9
+    const int K = args.K;          // 4
+    const int D = args.dilation;   // 3
+    const int T = args.T;
+
+    float w[4];
+    for (int k = 0; k < K; ++k) w[k] = float(conv_w[size_t(c) * size_t(K) + size_t(k)]);
+
+    float ring[12];
+    for (int i = 0; i < S; ++i) {
+        ring[i] = float(conv_state[size_t(i) * size_t(args.C) + size_t(c)]);
+    }
+
+    for (int t = 0; t < T; ++t) {
+        const size_t idx = size_t(t) * size_t(args.C) + size_t(c);
+        const float cur = float(normed_conv[idx]);
+        float acc = 0.0f;
+        for (int k = 0; k < K - 1; ++k) {
+            acc += ring[k * D] * w[k];
+        }
+        acc += cur * w[K - 1];
+        const float conv_out = fast_silu(float(bfloat(acc)));
+        const float ple_out = float(gated_val[idx]) + conv_out;
+        hidden_states[idx] = bfloat(float(hidden_states[idx]) + ple_out);
+
+        for (int i = 0; i < S - 1; ++i) ring[i] = ring[i + 1];
+        ring[S - 1] = cur;
+
+        if (t == 0) {
+            for (int i = 0; i < S; ++i) {
+                conv_state[size_t(i) * size_t(args.C) + size_t(c)] = bfloat(ring[i]);
+            }
+        }
+    }
+}
+
 // =============================================================================
 // General RMSNorm & MTP Input Fusion Kernels
 // =============================================================================

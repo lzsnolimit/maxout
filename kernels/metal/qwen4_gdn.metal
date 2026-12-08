@@ -54,6 +54,49 @@ kernel void qwen4_gdn_conv_silu_kernel(
     }
 }
 
+// Zero-Backup 1-Way Speculative Verify-K Conv1D + SiLU (T = K + 1 >= 2):
+// Row 0 (anchor) updates conv_state IN-PLACE; draft rows 1..T-1 execute in registers
+// read-only without mutating conv_state. Eliminates 1-way backup/restore copies!
+// Grid: ((C + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_gdn_conv_silu_verify_k_kernel(
+    device bfloat* conv_out [[buffer(0)]],        // [T, C]
+    device bfloat* conv_state [[buffer(1)]],      // [K-1, C] updated in-place for row 0 only
+    const device bfloat* mixed_qkv [[buffer(2)]], // [T, C]
+    const device bfloat* conv_w [[buffer(3)]],    // [C, K]
+    constant GdnConvArgs& args [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    const int c = int(gid);
+    if (c >= args.C) return;
+
+    const int S = args.K - 1;  // 3
+    const int C = args.C;
+    const int T = args.T;
+
+    const float w0 = float(conv_w[size_t(c) * 4 + 0]);
+    const float w1 = float(conv_w[size_t(c) * 4 + 1]);
+    const float w2 = float(conv_w[size_t(c) * 4 + 2]);
+    const float w3 = float(conv_w[size_t(c) * 4 + 3]);
+
+    float s0 = float(conv_state[0 * size_t(C) + size_t(c)]);
+    float s1 = float(conv_state[1 * size_t(C) + size_t(c)]);
+    float s2 = float(conv_state[2 * size_t(C) + size_t(c)]);
+
+    for (int t = 0; t < T; ++t) {
+        const size_t idx = size_t(t) * size_t(C) + size_t(c);
+        const float cur = float(mixed_qkv[idx]);
+        const float acc = s0 * w0 + s1 * w1 + s2 * w2 + cur * w3;
+        conv_out[idx] = bfloat(fast_silu(float(bfloat(acc))));
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+        if (t == 0 && S == 3) {
+            conv_state[0 * size_t(C) + size_t(c)] = bfloat(s0);
+            conv_state[1 * size_t(C) + size_t(c)] = bfloat(s1);
+            conv_state[2 * size_t(C) + size_t(c)] = bfloat(s2);
+        }
+    }
+}
+
 struct GdnPrepArgs {
     int M;       // total token rows (T for single stream, ways for multi-stream)
     int Hk;      // 16
@@ -205,6 +248,84 @@ kernel void qwen4_gdn_recurrence_kernel(
     }
 
     for (int i = 0; i < 32; ++i) st_ptr[i] = st[i];
+}
+
+// Zero-Backup 1-Way Speculative Verify-K GDN Recurrence (T = K + 1 >= 2):
+// Row 0 (anchor) commits state_io IN-PLACE; draft rows 1..T-1 evolve in registers only!
+// Eliminates 62.9 MiB pre-verify backup AND 62.9 MiB post-verify restore D2D copies!
+// Grid: (1, (Dv + 31) / 32, Hv), TG: (128, 1, 1)
+kernel void qwen4_gdn_recurrence_verify_k_kernel(
+    device bfloat* y_out [[buffer(0)]],          // [T, Hv * Dv]
+    device float* state_io [[buffer(1)]],        // [Hv, Dv, Dk] FP32 updated for row 0 only
+    const device bfloat* conv_out [[buffer(2)]], // [T, C]
+    const device float* g_in [[buffer(3)]],      // [T, Hv]
+    const device float* beta_in [[buffer(4)]],   // [T, Hv]
+    constant GdnRecurArgs& args [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int hv = int(tgid.z);
+    if (hv >= args.Hv) return;
+
+    const int hk = hv / (args.Hv / args.Hk);
+    const int row_in_sg = int(lane >> 2);
+    const int lane_in_row = int(lane & 3);
+    const int dv = (int(tgid.y) * 4 + int(sg)) * 8 + row_in_sg;
+    if (dv >= args.Dv) return;
+
+    const int key_dim = args.Hk * args.Dk;
+    const int val_off = 2 * key_dim;
+    const int dk_base = lane_in_row * 32;
+
+    device float* st_ptr = state_io + (size_t(hv) * size_t(args.Dv) + size_t(dv)) * size_t(args.Dk) + dk_base;
+    float st[32];
+    for (int i = 0; i < 32; ++i) st[i] = st_ptr[i];
+
+    for (int t = 0; t < args.T; ++t) {
+        const device bfloat* row = conv_out + size_t(t) * size_t(args.C);
+        const device bfloat* q_ptr = row + hk * args.Dk + dk_base;
+        const device bfloat* k_ptr = row + key_dim + hk * args.Dk + dk_base;
+        const float v_val = float(row[val_off + hv * args.Dv + dv]);
+
+        const float gt = g_in[size_t(t) * size_t(args.Hv) + size_t(hv)];
+        const float bt = beta_in[size_t(t) * size_t(args.Hv) + size_t(hv)];
+
+        float part[8];
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] *= gt;
+                acc += st[e] * float(k_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) +
+                       ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+        const float delta = (v_val - kv_mem) * bt;
+
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] = fma(float(k_ptr[e]), delta, st[e]);
+                if (t == 0) st_ptr[e] = st[e];
+                acc += st[e] * float(q_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float out = ((part[0] + part[1]) + (part[2] + part[3])) +
+                    ((part[4] + part[5]) + (part[6] + part[7]));
+        out += simd_shuffle_xor(out, 1);
+        out += simd_shuffle_xor(out, 2);
+
+        if (lane_in_row == 0) {
+            y_out[size_t(t) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out);
+        }
+    }
 }
 
 struct GdnGatedNormArgs {
