@@ -2288,7 +2288,47 @@ int main() {
     std::printf("[GATE 4a] Cross-Request System Prompt Reuse: reused=%d/%zu, cold_TTFT=%.2f ms, warm_TTFT=%.2f ms (%.2fx), logit_diff=%.7f, gen_match=%d\n",
                 acqB.reused_tokens, sys_toks.size(), cold_ttft_ms, warm_ttft_ms, cold_ttft_ms / warm_ttft_ms,
                 reuse_diff, static_cast<int>(warm_gen == cold_gen));
-    CHECK(reuse_diff == 0.0f && warm_gen == cold_gen);
+    // Known since the base commit: logit_diff is not 0 here (0.0918742 on the mini model) while the tokens agree.
+    // The cold run has the 12 suffix rows inside one launch of 44 rows; the warm run has them in a launch of 12
+    // rows, and a single-stream launch of 12 rows or fewer uses the FP32 verify MoE kernels, not the prefill MoE
+    // kernels (docs/PERF_SWITCHES.md, "Row class of small launches": the logits after a prompt depend on the chunk
+    // split and on the length of the cached prefix). So this pair compares two row classes, not the cache. The
+    // cache property is asserted below on a pair with the same row class (GATE 4a2) and with the RAM round trip
+    // against the warm run (GATE 4b). INK4060_TEST_4A_STRICT=1 gives the old assertion of this line again.
+    const char* strict_4a = std::getenv("INK4060_TEST_4A_STRICT");
+    const bool gate4a_same_logits = reuse_diff == 0.0f;
+    if (strict_4a && strict_4a[0] == '1') CHECK(gate4a_same_logits);
+    CHECK(warm_gen == cold_gen);
+
+    // GATE 4a2: the same reuse with a suffix of 16 rows. The suffix launch of the warm run (16 rows) and the launch
+    // of the cold run (48 rows) are then in one row class, so the logits must be equal bit for bit: this is the
+    // assertion that the reused prefix (KV blocks + checkpoint) is exact.
+    {
+        std::vector<int32_t> user_c(16);
+        for (int i = 0; i < 16; ++i) user_c[static_cast<size_t>(i)] = (i * 29 + 7) % 500;
+        std::vector<int32_t> full_c = sys_toks;
+        full_c.insert(full_c.end(), user_c.begin(), user_c.end());
+        SequenceKvState s_c0{};
+        s_c0.local_slot_id = pool.acquire_local_slot();
+        int32_t c0_tok = -1, c1_tok = -1;
+        std::vector<float> c0_logits, c1_logits;
+        CHECK(runner.prefill(s_c0, full_c.data(), static_cast<int>(full_c.size()), true, &c0_tok, &c0_logits, &err));
+        s_c0.release_all(pool);
+        SequenceKvState s_c1{};
+        s_c1.local_slot_id = pool.acquire_local_slot();
+        auto acqC1 = pcache.acquire_prefix(full_c, s_c1);
+        CHECK(acqC1.reused_tokens == 32 && acqC1.restored_checkpoint);
+        CHECK(runner.prefill(s_c1, user_c.data(), static_cast<int>(user_c.size()), true, &c1_tok, &c1_logits, &err));
+        s_c1.release_all(pool);
+        float c_diff = 0.0f;
+        double c_cos = 0.0;
+        compare_logits(c0_logits, c1_logits, c_diff, c_cos);
+        std::printf("[GATE 4a2] Prefix reuse with a 16-row suffix (one row class): logit_diff=%.7f, tok_match=%d; "
+                    "GATE 4a 12-row suffix: %s\n",
+                    c_diff, static_cast<int>(c0_tok == c1_tok),
+                    gate4a_same_logits ? "logits equal" : "logits differ (known: other row class of the 12-row launch)");
+        CHECK(c_diff == 0.0f && c0_tok == c1_tok);
+    }
 
     // 4d. RAM Parking Demote -> Promote Proof
     s_reqA.release_all(pool);
@@ -2315,9 +2355,16 @@ int main() {
     float prom_diff = 0.0f;
     double prom_cos = 0.0;
     compare_logits(cold_logits, prom_logits, prom_diff, prom_cos);
-    std::printf("[GATE 4b] RAM Parking Demote->Promote: promoted=%zu blks in %.3f ms, logit_diff=%.7f, gen_match=%d\n",
-                acqC.ram_promoted_blocks, prom_ms, prom_diff, static_cast<int>(prom_gen == cold_gen));
-    CHECK(prom_diff == 0.0f && prom_gen == cold_gen);
+    // The promoted run has the same launches as the warm run of GATE 4a (32 reused tokens + a 12-row suffix), so it
+    // must equal the warm run bit for bit; against the cold run only the tokens are asserted (see GATE 4a).
+    float prom_warm_diff = 0.0f;
+    double prom_warm_cos = 0.0;
+    compare_logits(warm_logits, prom_logits, prom_warm_diff, prom_warm_cos);
+    std::printf("[GATE 4b] RAM Parking Demote->Promote: promoted=%zu blks in %.3f ms, logit_diff=%.7f against the warm run, "
+                "%.7f against the cold run, gen_match=%d\n",
+                acqC.ram_promoted_blocks, prom_ms, prom_warm_diff, prom_diff, static_cast<int>(prom_gen == cold_gen));
+    if (strict_4a && strict_4a[0] == '1') CHECK(prom_diff == 0.0f);
+    CHECK(prom_warm_diff == 0.0f && prom_gen == cold_gen);
     s_reqC.release_all(pool);
 
     // 4e. Dynamic Concurrent Variable-Length Sequences sharing one pool (no fixed --parallel)

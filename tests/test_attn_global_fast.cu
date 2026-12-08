@@ -1812,6 +1812,24 @@ int run_tc_ntile(bool full, const std::vector<int>& Ps_in) {
                     static_cast<double>(attn_tc_ntile_selfcheck_ms()), static_cast<unsigned long long>(attn_tc_ntile_selfcheck_fallbacks()));
         if (!(attn_tc_ntile_selfcheck_ms() > 0.0f)) fail("the self-check did not run");
         if (attn_tc_ntile_selfcheck_fallbacks() != 0) fail("the self-check failed on this device");
+        // Start-up form (the call at model load): 0 when the tensor-core path or the mask is off, 1 when the check of
+        // the selection in force passed, -1 when it failed; the state function gives the last result.
+        set_attn_tc_decode_override(0);
+        set_attn_tc_ntile_override(7);
+        if (attn_tc_ntile_startup_check() != 0 || attn_tc_ntile_selfcheck_state() != 0) fail("start-up check with the tensor-core path off");
+        for (int v : {1, 3, 5, 7}) {
+            set_attn_tc_decode_override(v);
+            set_attn_tc_ntile_override(0);
+            if (attn_tc_ntile_startup_check() != 0 || attn_tc_ntile_selfcheck_state() != 0) fail("start-up check with the mask off", v);
+            set_attn_tc_ntile_override(3);
+            if (attn_tc_ntile_startup_check() != 1 || attn_tc_ntile_selfcheck_state() != 1) fail("start-up check, passed", v);
+            set_attn_tc_ntile_selfcheck_override(0);
+            if (attn_tc_ntile_startup_check() != -1 || attn_tc_ntile_selfcheck_state() != -1) fail("start-up check, failed", v);
+            set_attn_tc_ntile_selfcheck_override(-1);
+        }
+        set_attn_tc_decode_override(-1);
+        set_attn_tc_ntile_override(-1);
+        if (kAttnTcNtileDefault != 3) fail("default mask of the n-tile kernel");
         for (int v : {1, 3, 5, 7}) {   // the check itself: equal inputs pass, perturbed inputs are found
             if (!attn_tc_ntile_selfcheck_probe(v, false)) fail("self-check probe", v);
             if (attn_tc_ntile_selfcheck_probe(v, true)) fail("the self-check did not find a perturbed n-tile launch", v);

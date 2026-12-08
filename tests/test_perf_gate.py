@@ -141,9 +141,10 @@ class GateTest(unittest.TestCase):
                   "kv_host_blocks_total": 0.0, "rr_reason_blocks": 0, "victim_pauses": 0, "jobs_no_fused": 0,
                   "status": {"prefill_chunk": 1024, "kv_quant": "k4v4-g3"}}
 
-        def runs(gate, fast, tc):
+        def runs(gate, fast, tc, fuse16=97.0, fuse32=0.0):
             m = {n: 48.0 for n in base["counters_gt0"]}
-            m.update({"ink4060_attn_global_fast_launches_total": fast, "ink4060_attn_tc_decode_launches_total": tc})
+            m.update({"ink4060_attn_global_fast_launches_total": fast, "ink4060_attn_tc_decode_launches_total": tc,
+                      "ink4060_d10_fuse_launches_total": fuse16, "ink4060_speck_fuse_launches_total": fuse32})
             out = []
             for name, (dec, pf, rnd) in gate.items():
                 r = dict(common, name=name, decode_tps=dec, prefill_s=pf, metrics=m)
@@ -156,6 +157,14 @@ class GateTest(unittest.TestCase):
         a = {"short4": (198.34, 3.22, 57.01), "short1": (48.09, 1.36, None), "long72": (137.92, 128.70, 93.82)}
         lines, failed = perf_gate.check(runs(b, 0.0, 192.0), base)
         self.assertFalse(failed, "\n".join(lines))
+        # Proof that the fused round ran its fast small-kernel path: d10_fuse (rounds of 16 rows or fewer) or
+        # speck_fuse (17..32 rows). decfix_local_attn is not such a proof (single-stream verify raises it too).
+        self.assertNotIn("ink4060_decfix_local_attn_launches_total", base["counters_gt0"])
+        lines, failed = perf_gate.check(runs(b, 0.0, 192.0, 0.0, 432.0), base)
+        self.assertFalse(failed, "\n".join(lines))
+        lines, failed = perf_gate.check(runs(b, 0.0, 192.0, 0.0, 0.0), base)
+        self.assertEqual([l.split()[2] for l in lines if l.startswith("FAIL")], ["ink4060_d10_fuse_launches_total"],
+                         "\n".join(lines))
         lines, failed = perf_gate.check(runs(a, 120.0, 0.0), base)
         self.assertEqual(sorted(l.split()[2] + " " + l.split()[3] for l in lines if l.startswith("FAIL")),
                          ["decode tok/s", "fused4 round"], "\n".join(lines))

@@ -3078,6 +3078,8 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_spec_depth " << ModelRunner::spec_depth_env() << "\n"
         << "ink4060_spec_deep_rounds_total " << ModelRunner::spec_deep_rounds() << "\n"
         << "ink4060_spec_split_launches_total " << ModelRunner::spec_split_launches() << "\n"
+        << "ink4060_attn_tc_ntile_mask " << attn_tc_ntile_mask() << "\n"
+        << "ink4060_attn_tc_ntile_selfcheck " << attn_tc_ntile_selfcheck_state() << "\n"
         << "ink4060_last_total_decode_tps " << m.last_decode_tps << "\n"
         << "ink4060_last_stream_decode_tps " << m.last_stream_decode_tps << "\n"
         << "ink4060_last_decode_ways " << m.last_decode_ways << "\n"

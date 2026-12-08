@@ -435,7 +435,7 @@ uint64_t attn_tc_decode_launches();
 // inputs; on a difference the row-tile kernels stay in use and attn_tc_ntile_selfcheck_fallbacks() counts the
 // launches that the mask gave to the n-tile kernel. set_attn_tc_ntile_selfcheck_override(0) acts as a failed check
 // (tests); a negative value gives the real result. attn_tc_ntile_selfcheck_ms(): wall time of the last check.
-constexpr int kAttnTcNtileDefault = 0;   // off: the integration decides the default (measured best value: 3)
+constexpr int kAttnTcNtileDefault = 3;   // 6..8 rows and 1..2 rows (the 3..5-row class has no gain at long contexts)
 void set_attn_tc_ntile_override(int mask);
 int attn_tc_ntile_mask();
 uint64_t attn_tc_ntile_launches();
@@ -445,6 +445,13 @@ float attn_tc_ntile_selfcheck_ms();
 // The self-check of a selection (1, 3, 5, 7) now, not cached (a call at model load; tests). perturb = true gives
 // different inputs to the two kernels: the result must be false.
 bool attn_tc_ntile_selfcheck_probe(int selection, bool perturb = false);
+// Start-up form of the self-check, for a call at model load: when the tensor-core path is on and the mask is not 0,
+// the self-check of the selection in force runs now (not in the first request) and its result is the one that the
+// launcher uses for the life of the process. Returns 1 = passed, 0 = not necessary (path or mask off), -1 = failed
+// (the row-tile kernels stay in use; each launch that the mask gave to the n-tile kernel raises
+// attn_tc_ntile_selfcheck_fallbacks()). attn_tc_ntile_selfcheck_state(): the last result of this call (0 before it).
+int attn_tc_ntile_startup_check();
+int attn_tc_ntile_selfcheck_state();
 struct AttnTcVerifyStream {
     const __nv_bfloat16* q_raw;       // [rows, heads * 128]
     const __nv_bfloat16* rel_tab;     // [rows, heads, rel_extent] or nullptr

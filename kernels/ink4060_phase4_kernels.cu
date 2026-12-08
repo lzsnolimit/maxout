@@ -9637,6 +9637,15 @@ bool attn_tc_ntile_selfcheck_probe(int selection, bool perturb) {
         default: return attn_tcn_selfcheck_threaded<3>(perturb);
     }
 }
+static std::atomic<int> g_attn_tc_ntile_startup_state{0};
+int attn_tc_ntile_selfcheck_state() { return g_attn_tc_ntile_startup_state.load(); }
+int attn_tc_ntile_startup_check() {
+    const int mode = attn_tc_decode_mode();
+    int state = 0;
+    if (mode != 0 && (attn_tc_ntile_mask() & 7) != 0) state = attn_tcn_selfcheck_ok(mode) ? 1 : -1;
+    g_attn_tc_ntile_startup_state.store(state);
+    return state;
+}
 // Launches the n-tile kernel with nt n-tiles (8 nt q vectors per KV head). False: the device refuses its shared
 // memory and nothing was launched (the caller then takes the row-tile kernel, which gives the same bits).
 static bool attn_tcn_launch(const AttnTcVerifyArgs& a, const dim3& grid, int mode, int nt, const __nv_bfloat16* q_scale,

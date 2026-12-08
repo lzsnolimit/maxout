@@ -54,6 +54,9 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"pf_embed_pre", "chunks", ModelRunner::embed_prestage_hits()},
         {"prefill_ctrl_fused", "launches", ctrl_pf_launches()},
         {"rel_nostack", "launches", rel_nostack_launches()},
+        {"attn_tc_ntile", "launches", attn_tc_ntile_launches()},
+        {"attn_tc_ntile_fallback", "launches", attn_tc_ntile_selfcheck_fallbacks()},
+        {"prefill_tail_attn", "launches", prefill_tail_attn_launches()},
     };
 }
 

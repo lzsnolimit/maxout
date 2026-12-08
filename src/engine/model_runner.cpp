@@ -885,6 +885,14 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
 
     if (!set_l2_pinning(rcfg_.use_l2_pinning, err)) return false;
     cuda_backend_->sync();
+    // n-tile tensor-core verify kernel (INK4060_ATTN_TC_NTILE): its self-check runs here, at model load, and not in
+    // the first request. A failed check is not an error: the row-tile kernels (same output bits) stay in use.
+    const int ntile = attn_tc_ntile_startup_check();
+    if (ntile != 0) {
+        std::fprintf(stderr, "[ATTN-TC] n-tile kernel self-check at model load: %s (mask %d, %.2f ms)\n",
+                     ntile > 0 ? "passed" : "FAILED, the row-tile kernels stay in use", attn_tc_ntile_mask(),
+                     static_cast<double>(attn_tc_ntile_selfcheck_ms()));
+    }
     return true;
 }
 

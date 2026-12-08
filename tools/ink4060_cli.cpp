@@ -36,6 +36,10 @@ namespace {
 void print_launch_counts() {
     std::printf("    [LAUNCH-COUNT]");
     for (const LaunchCounter& c : launch_counters()) std::printf(" %s=%llu", c.name, static_cast<unsigned long long>(c.value));
+    std::printf(" spec_deep_rounds=%llu spec_split=%llu ntile_mask=%d ntile_selfcheck=%d",
+                static_cast<unsigned long long>(ModelRunner::spec_deep_rounds()),
+                static_cast<unsigned long long>(ModelRunner::spec_split_launches()), attn_tc_ntile_mask(),
+                attn_tc_ntile_selfcheck_state());
     std::printf(" (a graph capture counts once, a replay does not count)\n");
 }
 
