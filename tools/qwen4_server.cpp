@@ -2,6 +2,7 @@
 #include "cache/qwen4_kv_pool.hpp"
 #include "core/json_lite.hpp"
 #include "core/qwen4_config.hpp"
+#include "core/qwen4_hlo_config.hpp"
 #include "core/sampling.hpp"
 #include "engine/qwen4_runner.hpp"
 #include "format/mlx_safetensors_loader.hpp"
@@ -1564,6 +1565,20 @@ private:
             }
 
             int32_t first_tok = 0;
+            const int32_t* la_toks = nullptr;
+            int la_T = 0;
+            if (!is_final) {
+                const int next_budget = (budget < scfg_.chunk) ? budget : scfg_.chunk;
+                int next_end = std::min(plen, target_end + next_budget);
+                const size_t next_ckpt = hit_ckpt ? (sl.ckpt_idx + 1) : sl.ckpt_idx;
+                if (next_ckpt < sl.ckpt_targets.size() && sl.ckpt_targets[next_ckpt] <= next_end) {
+                    next_end = sl.ckpt_targets[next_ckpt];
+                }
+                if (next_end > target_end) {
+                    la_toks = req.prompt_ids.data() + target_end;
+                    la_T = next_end - target_end;
+                }
+            }
             const bool ok = runner_.prefill(sl.state,
                                             req.prompt_ids.data() + sl.prefill_cursor,
                                             piece,
@@ -1571,7 +1586,9 @@ private:
                                             is_final ? &first_tok : nullptr,
                                             nullptr,
                                             &err,
-                                            is_final ? &req.sp : nullptr);
+                                            is_final ? &req.sp : nullptr,
+                                            la_toks,
+                                            la_T);
             if (!ok) {
                 finish_slot(sl, false, err, 500);
                 return consumed;
@@ -1755,27 +1772,89 @@ private:
                         }
                     }
                 } else {
-                    items.resize(W);
-                    next_toks.assign(W, 0);
-                    for (int k = 0; k < W; ++k) {
-                        ActiveSlot& sl = slots_[dec_idx[k]];
-                        sl.mtp_ready = false;
-                        items[k] = PlainDecodeItem{&sl.state, sl.pending_tok, sl.req->sp, &next_toks[k]};
-                    }
-                    if (!runner_.decode_step_multi(items.data(), W, &err)) {
-                        for (int k = 0; k < W; ++k) {
-                            finish_slot(slots_[dec_idx[k]], false, err, 500);
-                        }
-                    } else {
+                    // Multi-way (W = 2..multi_mtp_max_ways): use batched zero-backup MTP (draft_k = 1) when eligible!
+                    bool can_multi_mtp = HloConfig::get().use_multi_mtp &&
+                                         runner_.mtp_enabled() && scfg_.mtp_draft > 0 &&
+                                         W <= HloConfig::get().multi_mtp_max_ways &&
+                                         W <= Qwen4Runner::kMaxMultiWays;
+                    if (can_multi_mtp) {
                         for (int k = 0; k < W; ++k) {
                             ActiveSlot& sl = slots_[dec_idx[k]];
-                            int32_t out_tok = next_toks[k];
-                            if (sl.force_think_end && think_end_id_ >= 0) {
-                                out_tok = think_end_id_;
-                                sl.force_think_end = false;
+                            if (!sl.mtp_ready || sl.force_think_end ||
+                                sl.state.mtp_k_cache == nullptr || !sl.state.is_paged() ||
+                                (sl.req->max_tokens - sl.generated_tokens) < 2 ||
+                                (sl.thinking_budget_open && sl.req->max_thinking_tokens > 0 &&
+                                 (sl.req->max_thinking_tokens - sl.thinking_tokens) < 2) ||
+                                (sl.state.seq_len + 2 >= sl.state.max_seq_len) ||
+                                (sl.state.mtp_seq_len + 2 >= sl.state.mtp_max_seq_len)) {
+                                can_multi_mtp = false;
+                                break;
                             }
-                            if (!emit_token_to_slot(sl, out_tok)) {
-                                finish_slot(sl, true, {});
+                            std::string perr;
+                            if (!sl.state.ensure_pages_for(sl.state.seq_len + 2, &perr)) {
+                                prefix_cache_.evict_until_free_tokens(64);
+                                if (!sl.state.ensure_pages_for(sl.state.seq_len + 2, &perr)) {
+                                    can_multi_mtp = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (can_multi_mtp) {
+                        std::vector<MultiMtpDecodeItem> mitems(W);
+                        std::vector<std::vector<int32_t>> emitted_batch(W);
+                        for (int k = 0; k < W; ++k) {
+                            ActiveSlot& sl = slots_[dec_idx[k]];
+                            mitems[k] = MultiMtpDecodeItem{&sl.state, sl.pending_tok, sl.req->sp, &emitted_batch[k]};
+                        }
+                        if (!runner_.mtp_decode_step_multi(mitems.data(), W, &err)) {
+                            for (int k = 0; k < W; ++k) {
+                                finish_slot(slots_[dec_idx[k]], false, err, 500);
+                            }
+                        } else {
+                            for (int k = 0; k < W; ++k) {
+                                ActiveSlot& sl = slots_[dec_idx[k]];
+                                sl.mtp_steps += 1;
+                                sl.mtp_drafts += 1;
+                                sl.mtp_accepted += std::max(0, static_cast<int>(emitted_batch[k].size()) - 1);
+                                for (int32_t tok : emitted_batch[k]) {
+                                    if (!emit_token_to_slot(sl, tok)) {
+                                        finish_slot(sl, true, {});
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        items.resize(W);
+                        next_toks.assign(W, 0);
+                        for (int k = 0; k < W; ++k) {
+                            ActiveSlot& sl = slots_[dec_idx[k]];
+                            sl.mtp_ready = false;
+                            items[k] = PlainDecodeItem{&sl.state, sl.pending_tok, sl.req->sp, &next_toks[k]};
+                        }
+                        if (!runner_.decode_step_multi(items.data(), W, &err)) {
+                            for (int k = 0; k < W; ++k) {
+                                finish_slot(slots_[dec_idx[k]], false, err, 500);
+                            }
+                        } else {
+                            for (int k = 0; k < W; ++k) {
+                                ActiveSlot& sl = slots_[dec_idx[k]];
+                                int32_t out_tok = next_toks[k];
+                                if (sl.force_think_end && think_end_id_ >= 0) {
+                                    out_tok = think_end_id_;
+                                    sl.force_think_end = false;
+                                }
+                                if (!emit_token_to_slot(sl, out_tok)) {
+                                    finish_slot(sl, true, {});
+                                } else if (runner_.mtp_enabled() && scfg_.mtp_draft > 0 &&
+                                           sl.state.mtp_k_cache != nullptr) {
+                                    // Re-arm MTP cleanly: decode_step_multi captured fresh last_backbone_hidden.
+                                    sl.state.mtp_seq_len = 0;
+                                    sl.state.mtp_pooled_blocks = 0;
+                                    sl.mtp_ready = true;
+                                }
                             }
                         }
                     }

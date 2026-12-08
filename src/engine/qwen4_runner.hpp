@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -93,6 +94,14 @@ struct PlainDecodeItem {
     const std::unordered_map<int32_t, int>* token_counts = nullptr;
 };
 
+struct MultiMtpDecodeItem {
+    Qwen4StreamState* state = nullptr;
+    int32_t anchor_token = 0;
+    SamplingParams sp{};
+    std::vector<int32_t>* out_emitted_tokens = nullptr;  // receives 1 (reject) or 2 (accept) tokens
+    const std::unordered_map<int32_t, int>* token_counts = nullptr;
+};
+
 // Optional diagnostic hook: called synchronously with (tag, data_bf16, num_elems) when set.
 using LayerTapFn = std::function<void(const std::string&, const bf16_t*, size_t)>;
 
@@ -114,6 +123,8 @@ public:
 
     // Prefill tokens[0..num_tokens-1] into state.
     // If `sp != nullptr && sp->needs_host_sampling()`, samples `*out_next_token` via `sample_logits_host`.
+    // Optional `lookahead_tokens[0..lookahead_T-1]` prefetches the next chunk's PLE embeddings on CPU+NVMe
+    // in parallel while the GPU executes the current chunk!
     bool prefill(Qwen4StreamState& state,
                  const int32_t* tokens,
                  int num_tokens,
@@ -121,7 +132,13 @@ public:
                  int32_t* out_next_token,
                  std::vector<float>* out_last_logits = nullptr,
                  std::string* err = nullptr,
-                 const SamplingParams* sp = nullptr);
+                 const SamplingParams* sp = nullptr,
+                 const int32_t* lookahead_tokens = nullptr,
+                 int lookahead_T = 0);
+
+    // Explicitly launch async PLE prefetch into the inactive double-buffer slot.
+    void prefetch_ple_async(const int64_t prev_hist[2], const int32_t* tokens, int T);
+    void wait_ple_prefetch();
 
     // Single-token plain decode (1-way).
     bool decode_step(Qwen4StreamState& state,
@@ -134,7 +151,13 @@ public:
 
     // Multi-way (2..8) batched plain decode sharing all weight sweeps.
     static constexpr int kMaxMultiWays = 8;
+    static constexpr int kMaxMultiVerifyRows = kMaxMultiWays * 2;
     bool decode_step_multi(PlainDecodeItem* items, int num_streams, std::string* err = nullptr);
+
+    // Multi-way (2..8) batched Lightning MTP speculative decode (draft_k = 1, zero-backup read-only draft).
+    // Shares all MTP layer-0, backbone verify (M = 2*W), and lm_head weight sweeps across all W streams.
+    // Emits 1 token (reject, zero rollback) or 2 tokens (accept, tiny recurrent commit) per stream.
+    bool mtp_decode_step_multi(MultiMtpDecodeItem* items, int num_streams, std::string* err = nullptr);
 
     // Native Lightning MTP speculative step (1-way, draft_k in 1..4).
     // Uses embedded mtp.layers.0 to draft K tokens, verifies K+1 tokens in one batched backbone sweep,
@@ -198,8 +221,14 @@ private:
     bf16_t* d_mixed_ = nullptr;           // [M_max, 2048]
     bf16_t* d_branch_ = nullptr;          // [M_max, 2048]
 
-    // PLE scratch
-    bf16_t* d_ple_emb_ = nullptr;         // [M_max, 2048]
+    // PLE scratch (double-buffered d_ple_emb_ for async CPU+NVMe prefetch overlap!)
+    bf16_t* d_ple_emb_[2] = {nullptr, nullptr}; // each [M_max, 2048]
+    int active_ple_slot_ = 0;
+    std::future<void> ple_prefetch_fut_;
+    int ple_prefetch_slot_ = -1;
+    int64_t ple_prefetch_hist_in_[2] = {0, 0};
+    int64_t ple_prefetch_hist_out_[2] = {0, 0};
+    std::vector<int32_t> ple_prefetch_tokens_;
     bf16_t* d_ple_keys_ = nullptr;        // [M_max, 8192]
     bf16_t* d_ple_vals_ = nullptr;        // [M_max, 2048]
     bf16_t* d_ple_gated_ = nullptr;       // [M_max, 8192]
@@ -263,6 +292,15 @@ private:
     bf16_t* d_mtp_stash_ple_gated_ = nullptr; // [4, 8192]
     bf16_t* d_mtp_stash_ple_nconv_ = nullptr; // [4, 8192]
     bf16_t* d_mtp_stash_qsa_ik_ = nullptr;    // [10, 8, 128]
+    // Multi-way batched MTP (W <= 8, draft_k = 1) tiny draft-only commit stashes (~8.3 MiB total, ZERO GDN backup!)
+    bf16_t* d_multi_mtp_gdn_qkv_ = nullptr;   // [30, 8, 8192]
+    bf16_t* d_multi_mtp_gdn_conv_ = nullptr;  // [30, 8, 8192]
+    float* d_multi_mtp_gdn_g_ = nullptr;      // [30, 8, 32]
+    float* d_multi_mtp_gdn_beta_ = nullptr;   // [30, 8, 32]
+    bf16_t* d_multi_mtp_ple_gated_ = nullptr; // [8, 8192]
+    bf16_t* d_multi_mtp_ple_nconv_ = nullptr; // [8, 8192]
+    bf16_t* d_multi_mtp_qsa_tail_ = nullptr;  // [10, 8, 4, 128]
+    bf16_t* d_multi_mtp_hyper_ = nullptr;     // [8, 8192]
 };
 
 }  // namespace qwen4

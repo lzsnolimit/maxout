@@ -1,6 +1,7 @@
 #include "cache/metal_backend.hpp"
 #include "cache/qwen4_kv_pool.hpp"
 #include "core/qwen4_config.hpp"
+#include "core/qwen4_hlo_config.hpp"
 #include "core/sampling.hpp"
 #include "engine/qwen4_runner.hpp"
 #include "format/mlx_safetensors_loader.hpp"
@@ -35,14 +36,16 @@ void print_usage(const char* prog) {
         "  --tokens <csv>        Explicit comma-separated token IDs (bypass tokenizer)\n"
         "  --max-tokens <N>      Max decode tokens (default: 64)\n"
         "  --max-seq-len <N>     Max sequence length per stream (default: 8192)\n"
-        "  --kv-tokens <N>       Paged BF16 KV pool capacity in tokens (0=auto, default: auto)\n"
+        "  --kv-tokens <N>       Paged KV pool capacity in tokens (0=auto, default: auto)\n"
+        "  --kv-quant <bf16|q8>  Paged KV cache format (default: bf16)\n"
         "  --contiguous          Use legacy contiguous KV buffers instead of paged pool\n"
         "  --chunk <N>           Prefill chunk size (default: 512)\n"
         "  --ple-mode <mode>     mmap (default) or resident\n"
         "  --ways <W>            Multi-way plain decode benchmark (1..8, default: 1)\n"
         "  --shared-prefix       Multi-way: prefill once and fork CoW prefix pages across all ways\n"
         "  --bench-suite         Load once and run warm 1/4/8-way decode + 512/2048 prefill suite\n"
-        "  --bench-fullpool      Allocate real 500K BF16 KV pool and bench 4x125K & 8x62.5K full-pool decode\n"
+        "  --bench-fullpool      Allocate real 500K KV pool and bench 4x125K & 8x62.5K full-pool decode\n"
+        "  --bench-hlo           Run HLO 500K Q8 large-context (64K) prefill + 4-way/6-way decode + profiler\n"
         "  --eval-ppl            Compute exact teacher-forced NLL & PPL on prompt tokens\n"
         "  --mtp <K>             Enable Lightning MTP drafting with depth K (0=off, 1..4)\n"
         "  --prefill-len <N>     Synthetic prefill length benchmark (0=off)\n"
@@ -74,10 +77,13 @@ int main(int argc, char** argv) {
     int max_tokens = 64;
     int max_seq_len = 8192;
     int kv_tokens = 0;
+    KvQuantMode kv_quant = KvQuantMode::kBf16;
     bool use_contiguous = false;
     bool shared_prefix = false;
     bool bench_suite = false;
     bool bench_fullpool = false;
+    bool bench_hlo = false;
+    bool bench_hlo_300k = false;
     bool eval_ppl = false;
     int chunk = 512;
     PleMode ple_mode = PleMode::kMmap;
@@ -103,10 +109,16 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") max_tokens = std::atoi(need("--max-tokens"));
         else if (a == "--max-seq-len") max_seq_len = std::atoi(need("--max-seq-len"));
         else if (a == "--kv-tokens") kv_tokens = std::atoi(need("--kv-tokens"));
+        else if (a == "--kv-quant") {
+            std::string qm = need("--kv-quant");
+            kv_quant = (qm == "q8" || qm == "Q8") ? KvQuantMode::kQ8 : KvQuantMode::kBf16;
+        }
         else if (a == "--contiguous") use_contiguous = true;
         else if (a == "--shared-prefix") shared_prefix = true;
         else if (a == "--bench-suite") bench_suite = true;
         else if (a == "--bench-fullpool") bench_fullpool = true;
+        else if (a == "--bench-hlo") bench_hlo = true;
+        else if (a == "--bench-hlo-300k") bench_hlo_300k = true;
         else if (a == "--eval-ppl") eval_ppl = true;
         else if (a == "--chunk") chunk = std::atoi(need("--chunk"));
         else if (a == "--ple-mode") {
@@ -159,7 +171,9 @@ int main(int argc, char** argv) {
 
     Qwen4RunnerConfig rcfg;
     rcfg.max_prefill_chunk = chunk;
-    rcfg.max_seq_len = std::max(max_seq_len, bench_fullpool ? 131072 : (prefill_len + max_tokens + 64));
+    rcfg.max_seq_len = std::max(max_seq_len,
+                                bench_hlo_300k ? 327680
+                                               : ((bench_fullpool || bench_hlo) ? 131072 : (prefill_len + max_tokens + 64)));
     rcfg.enable_mtp = (mtp_k > 0);
 
     Qwen4Runner runner;
@@ -206,7 +220,7 @@ int main(int argc, char** argv) {
 
     Qwen4KvPool kv_pool;
     if (!use_contiguous) {
-        const int auto_toks = bench_fullpool
+        const int auto_toks = (bench_fullpool || bench_hlo || bench_hlo_300k)
             ? 500000
             : (bench_suite
                    ? 8192
@@ -214,13 +228,639 @@ int main(int argc, char** argv) {
                          4096,
                          ways * std::min(rcfg.max_seq_len, static_cast<int>(prompt_ids.size()) + max_tokens + 256)));
         const int pool_toks = (kv_tokens > 0) ? kv_tokens : auto_toks;
-        if (!kv_pool.init(weights.cfg, pool_toks, &err)) {
+        if ((bench_hlo || bench_hlo_300k) && kv_quant == KvQuantMode::kBf16) kv_quant = KvQuantMode::kQ8;
+        if (!kv_pool.init(weights.cfg, pool_toks, kv_quant, &err)) {
             std::fprintf(stderr, "KV pool init failed: %s\n", err.c_str());
             return 1;
         }
-        std::printf("[qwen4-metal] Paged BF16 KV pool: %d tokens (%d pages, %.3f GiB)\n",
-                    kv_pool.capacity_tokens(), kv_pool.num_pages,
+        std::printf("[qwen4-metal] Paged %s KV pool: %d tokens (%d pages, %.3f GiB)\n",
+                    kv_pool.quant_name(), kv_pool.capacity_tokens(), kv_pool.num_pages,
                     static_cast<double>(kv_pool.total_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    if (bench_hlo) {
+        std::printf("\n=== QWEN4-METAL HLO BENCHMARK (500K %s POOL | 64K PREFILL + 4-WAY & 6-WAY DECODE) ===\n",
+                    kv_pool.quant_name());
+        // Print exact weight geometry & byte footprints for Step 4 floor math
+        auto ql_bytes = [](const QuantLinear& q) -> size_t {
+            if (!q.valid()) return 0;
+            const size_t rows = static_cast<size_t>(q.N);
+            if (q.bits == 0) return rows * static_cast<size_t>(q.K) * sizeof(bf16_t);
+            return rows * (static_cast<size_t>(q.packed_k_u32) * 4ULL + static_cast<size_t>(q.groups_per_row) * 4ULL);
+        };
+        auto pr_ql = [&](const char* name, const QuantLinear& q, int mult) {
+            if (!q.valid()) return;
+            std::printf("[WEIGHT] %-20s : bits=%d gs=%d N=%6d K=%5d x%2d | single=%.2f MB | total=%.2f MB\n",
+                        name, q.bits, q.group_size, q.N, q.K, mult,
+                        static_cast<double>(ql_bytes(q)) / 1e6,
+                        static_cast<double>(ql_bytes(q)) * mult / 1e6);
+        };
+        pr_ql("hc_down_inj", weights.layers[0].attn_hc.down_and_inject, 80);
+        pr_ql("hc_mix_up", weights.layers[0].attn_hc.mix_up, 81);
+        pr_ql("gdn_in_proj_all", weights.layers[0].gdn.in_proj_all, 30);
+        pr_ql("gdn_out_proj", weights.layers[0].gdn.out_proj, 30);
+        const int first_qsa = [&]() { for (int i = 0; i < weights.cfg.num_hidden_layers; ++i) if (!weights.layers[i].is_linear) return i; return 3; }();
+        pr_ql("qsa_qkv_idx_proj", weights.layers[first_qsa].qsa.qkv_idx_proj, 10);
+        pr_ql("qsa_o_proj", weights.layers[first_qsa].qsa.o_proj, 10);
+        pr_ql("moe_gate", weights.layers[0].moe.gate, 40);
+        pr_ql("moe_shared_gu", weights.layers[0].moe.shared_gate_up, 40);
+        pr_ql("moe_shared_down", weights.layers[0].moe.shared_down_proj, 40);
+        pr_ql("moe_switch_gate", weights.layers[0].moe.switch_gate, 40);
+        pr_ql("moe_switch_up", weights.layers[0].moe.switch_up, 40);
+        pr_ql("moe_switch_down", weights.layers[0].moe.switch_down, 40);
+        pr_ql("lm_head", weights.lm_head, 1);
+
+        const bool do_prof = (std::getenv("QWEN4_HLO_NOPROF") == nullptr || std::atoi(std::getenv("QWEN4_HLO_NOPROF")) == 0);
+        const bool quick_prof = (std::getenv("QWEN4_HLO_QUICK_PROF") != nullptr && std::atoi(std::getenv("QWEN4_HLO_QUICK_PROF")) != 0);
+        const int n_ctx = quick_prof ? 4096 : 65536;
+        const int n_chunks = n_ctx / 512;
+        std::vector<int32_t> long_prompt(n_ctx + 2048);
+        for (size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = 1000 + static_cast<int32_t>((i * 131 + 17) % 40000);
+        }
+
+        // 0. Warmup 1 chunk to compile pipelines & wire slabs
+        {
+            Qwen4StreamState warm_st;
+            if (!warm_st.init_paged(weights.cfg, &kv_pool, 131072, mtp_k > 0, &err)) return 1;
+            int32_t tok = 0;
+            if (!runner.prefill(warm_st, long_prompt.data(), 512, true, &tok, nullptr, &err)) return 1;
+            for (int w = 0; w < 2; ++w) {
+                if (!runner.decode_step(warm_st, tok, sp, &tok, nullptr, &err)) return 1;
+            }
+            warm_st.reset(weights.cfg);
+        }
+
+        // 1. Real cold prefill 0K -> 64K (128 x 512 chunks) on Stream 0
+        std::vector<Qwen4StreamState> states(6);
+        for (int w = 0; w < 6; ++w) {
+            if (!states[w].init_paged(weights.cfg, &kv_pool, 131072, runner.mtp_enabled(), &err)) {
+                std::fprintf(stderr, "HLO stream %d init failed: %s\n", w, err.c_str());
+                return 1;
+            }
+        }
+
+        metal_set_collect_step_stats(true);
+        double total_pf_ms = 0.0;
+        int32_t s0_tok = 0;
+        std::printf("\n--- [PHASE B: REAL PREFILL 0K -> 64K (T=512 chunks)] ---\n");
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            const int pos = ci * 512;
+            const bool is_last = (ci + 1 == n_chunks);
+            const int32_t* la_toks = (!is_last) ? (long_prompt.data() + pos + 512) : nullptr;
+            const int la_T = (!is_last) ? 512 : 0;
+            double t0 = now_ms();
+            if (!runner.prefill(states[0], long_prompt.data() + pos, 512, is_last,
+                                is_last ? &s0_tok : nullptr, nullptr, &err, nullptr, la_toks, la_T)) {
+                std::fprintf(stderr, "HLO prefill chunk %d failed: %s\n", ci, err.c_str());
+                return 1;
+            }
+            double dt = now_ms() - t0;
+            total_pf_ms += dt;
+            double gpu_ms = 0, enc_ms = 0, wait_ms = 0;
+            uint64_t disps = 0, bars = 0, coms = 0;
+            metal_get_last_step_stats(gpu_ms, enc_ms, wait_ms, disps, bars, coms);
+            if (ci == 0 || ci == 1 || ci == 2 || ci == 4 || ci == 8 ||
+                ci == 32 || ci == 63 || ci == 64 || ci == 65 ||
+                ci == 96 || ci == 125 || ci == 126 || ci == 127) {
+                std::printf("[PF T=512 pos=%5d] wall=%7.2f ms (%.1f tok/s) | gpu=%7.2f ms | enc=%5.2f ms | disps=%llu bars=%llu commits=%llu\n",
+                            pos, dt, 512000.0 / dt, gpu_ms, enc_ms,
+                            static_cast<unsigned long long>(disps),
+                            static_cast<unsigned long long>(bars),
+                            static_cast<unsigned long long>(coms));
+            }
+        }
+        std::printf("[PF 64K TOTAL] %d tok in %.2f s => %.2f tok/s | first_tok=%d | used_pages=%d\n",
+                    n_ctx, total_pf_ms / 1000.0, (1000.0 * n_ctx) / total_pf_ms, s0_tok, kv_pool.used_page_count());
+
+        if (quick_prof) {
+            // Replicate real 4K KV/PK pages across 64K distinct pages for fast sub-kernel profiling!
+            const int src_p = static_cast<int>(states[0].pages.size());  // 256 pages
+            if (!states[0].ensure_pages_for(65536 + 1024, &err)) return 1;
+            const size_t kv_pg_bytes = kv_pool.kv_page_bytes();
+            const size_t pk_pg_bytes = kv_pool.pk_page_elems() * sizeof(bf16_t);
+            const int dst_p = 65536 / Qwen4KvPool::kPageTokens;
+            for (int q = 0; q < kv_pool.num_qsa_layers; ++q) {
+                uint8_t* kp = reinterpret_cast<uint8_t*>(kv_pool.k_layers[q]);
+                uint8_t* vp = reinterpret_cast<uint8_t*>(kv_pool.v_layers[q]);
+                uint8_t* pkp = reinterpret_cast<uint8_t*>(kv_pool.pk_layers[q]);
+                for (int pi = src_p; pi < dst_p; ++pi) {
+                    const size_t spid = static_cast<size_t>(states[0].pages[pi % src_p]);
+                    const size_t dpid = static_cast<size_t>(states[0].pages[pi]);
+                    std::memcpy(kp + dpid * kv_pg_bytes, kp + spid * kv_pg_bytes, kv_pg_bytes);
+                    std::memcpy(vp + dpid * kv_pg_bytes, vp + spid * kv_pg_bytes, kv_pg_bytes);
+                    std::memcpy(pkp + dpid * pk_pg_bytes, pkp + spid * pk_pg_bytes, pk_pg_bytes);
+                }
+            }
+            states[0].seq_len = 65536;
+            std::fill(states[0].qsa_pooled_blocks.begin(), states[0].qsa_pooled_blocks.end(), 65536 / 4);
+        }
+
+        // Measure 3x T=256 interleaved prefill chunks at 64K on Stream 0
+        for (int k = 0; k < 3; ++k) {
+            const int pos = n_ctx + k * 256;
+            const int32_t* la_toks = (k + 1 < 3) ? (long_prompt.data() + pos + 256) : nullptr;
+            const int la_T = (k + 1 < 3) ? 256 : 0;
+            double t0 = now_ms();
+            if (!runner.prefill(states[0], long_prompt.data() + pos, 256, false, nullptr, nullptr, &err, nullptr, la_toks, la_T)) return 1;
+            double dt = now_ms() - t0;
+            double gpu_ms = 0, enc_ms = 0, wait_ms = 0;
+            uint64_t disps = 0, bars = 0, coms = 0;
+            metal_get_last_step_stats(gpu_ms, enc_ms, wait_ms, disps, bars, coms);
+            std::printf("[PF T=256 pos=%5d] wall=%7.2f ms (%.1f tok/s) | gpu=%7.2f ms | enc=%5.2f ms | disps=%llu bars=%llu\n",
+                        pos, dt, 256000.0 / dt, gpu_ms, enc_ms,
+                        static_cast<unsigned long long>(disps),
+                        static_cast<unsigned long long>(bars));
+        }
+
+        // Profiled prefill chunks at 64K (T=512 and T=256) and at 0K (T=512)
+        if (do_prof) {
+            std::fprintf(stderr, "\n>>> PROFILING PREFILL T=512 @ pos=%d (64K sparse) <<<\n", states[0].seq_len);
+            metal_prof_arm_next_step();
+            if (!runner.prefill(states[0], long_prompt.data() + states[0].seq_len, 512, false, nullptr, nullptr, &err)) return 1;
+
+            std::fprintf(stderr, "\n>>> PROFILING PREFILL T=256 @ pos=%d (64K sparse) <<<\n", states[0].seq_len);
+            metal_prof_arm_next_step();
+            if (!runner.prefill(states[0], long_prompt.data() + states[0].seq_len, 256, false, nullptr, nullptr, &err)) return 1;
+
+            // Also profile T=512 at 0K (dense QSA) on a temporary state
+            Qwen4StreamState pf0_st;
+            if (!pf0_st.init_paged(weights.cfg, &kv_pool, 4096, false, &err)) return 1;
+            std::fprintf(stderr, "\n>>> PROFILING PREFILL T=512 @ pos=0 (0K dense) <<<\n");
+            metal_prof_arm_next_step();
+            if (!runner.prefill(pf0_st, long_prompt.data(), 512, false, nullptr, nullptr, &err)) return 1;
+            pf0_st.reset(weights.cfg);
+        }
+
+        // 2. Clone Stream 0's REAL 64K pages into Streams 1..5 on 100% DISTINCT physical pages!
+        double t_clone0 = now_ms();
+        const int src_seq = states[0].seq_len;
+        const int src_pages = static_cast<int>(states[0].pages.size());
+        const size_t kv_pg_bytes = kv_pool.kv_page_bytes();
+        const size_t pk_pg_bytes = kv_pool.pk_page_elems() * sizeof(bf16_t);
+        const int n_lin = weights.cfg.num_linear_layers();
+        const size_t gdn_conv_bytes = static_cast<size_t>(weights.cfg.linear_conv_kernel_dim - 1) * weights.cfg.gdn_conv_dim() * sizeof(bf16_t);
+        const size_t gdn_ssm_bytes = static_cast<size_t>(weights.cfg.linear_num_value_heads) *
+                                     weights.cfg.linear_value_head_dim * weights.cfg.linear_key_head_dim * sizeof(float);
+        const size_t ple_conv_bytes = static_cast<size_t>(weights.cfg.ple_conv_state_len()) * weights.cfg.hc_hidden_size() * sizeof(bf16_t);
+        const size_t tail_bytes = 4ULL * static_cast<size_t>(weights.cfg.indexer_head_dim) * sizeof(bf16_t);
+
+        for (int w = 1; w < 6; ++w) {
+            if (!states[w].ensure_pages_for(src_seq + 256, &err)) {
+                std::fprintf(stderr, "HLO stream %d ensure_pages failed: %s\n", w, err.c_str());
+                return 1;
+            }
+            for (int q = 0; q < kv_pool.num_qsa_layers; ++q) {
+                uint8_t* kp = reinterpret_cast<uint8_t*>(kv_pool.k_layers[q]);
+                uint8_t* vp = reinterpret_cast<uint8_t*>(kv_pool.v_layers[q]);
+                uint8_t* pkp = reinterpret_cast<uint8_t*>(kv_pool.pk_layers[q]);
+                for (int pi = 0; pi < src_pages; ++pi) {
+                    const size_t spid = static_cast<size_t>(states[0].pages[pi]);
+                    const size_t dpid = static_cast<size_t>(states[w].pages[pi]);
+                    std::memcpy(kp + dpid * kv_pg_bytes, kp + spid * kv_pg_bytes, kv_pg_bytes);
+                    std::memcpy(vp + dpid * kv_pg_bytes, vp + spid * kv_pg_bytes, kv_pg_bytes);
+                    std::memcpy(pkp + dpid * pk_pg_bytes, pkp + spid * pk_pg_bytes, pk_pg_bytes);
+                }
+                std::memcpy(states[w].qsa_idx_tail[q], states[0].qsa_idx_tail[q], tail_bytes);
+            }
+            for (int g = 0; g < n_lin; ++g) {
+                std::memcpy(states[w].gdn_conv_state[g], states[0].gdn_conv_state[g], gdn_conv_bytes);
+                std::memcpy(states[w].gdn_ssm_state[g], states[0].gdn_ssm_state[g], gdn_ssm_bytes);
+            }
+            std::memcpy(states[w].ple_conv_state, states[0].ple_conv_state, ple_conv_bytes);
+            states[w].ple_token_history[0] = states[0].ple_token_history[0];
+            states[w].ple_token_history[1] = states[0].ple_token_history[1];
+            states[w].seq_len = src_seq;
+            states[w].qsa_pooled_blocks = states[0].qsa_pooled_blocks;
+        }
+        std::printf("\n[CLONE 6x%d REAL PAGES] done in %.1f ms | pool used=%d/%d pages (%d/%d tokens)\n",
+                    src_seq, now_ms() - t_clone0, kv_pool.used_page_count(), kv_pool.num_pages,
+                    kv_pool.used_page_count() * Qwen4KvPool::kPageTokens, kv_pool.capacity_tokens());
+
+        // Diverge the 6 streams with distinct tokens for 4 warmup steps
+        std::vector<int32_t> cur_toks(6);
+        for (int w = 0; w < 6; ++w) cur_toks[w] = 1000 + w * 997 + (s0_tok % 100);
+        {
+            std::vector<PlainDecodeItem> items(6);
+            for (int warm = 0; warm < 4; ++warm) {
+                for (int w = 0; w < 6; ++w) items[w] = PlainDecodeItem{&states[w], cur_toks[w], sp, &cur_toks[w]};
+                if (!runner.decode_step_multi(items.data(), 6, &err)) return 1;
+            }
+        }
+
+        // 3. Measure W=4 and W=6 at 64K (3 runs x 24 steps each, unprofiled, then 1 profiled step!)
+        std::printf("\n--- [PHASE A: MULTI-WAY DECODE @ ~64K CONTEXT (3 runs x 24 steps)] ---\n");
+        for (int W : {4, 6}) {
+            std::vector<PlainDecodeItem> items(W);
+            const int n_runs = 3;
+            const int n_steps = 24;
+            std::vector<double> run_ms_step;
+            std::vector<double> run_gpu_step;
+            for (int r = 0; r < n_runs; ++r) {
+                double sum_gpu = 0.0, sum_enc = 0.0, sum_wait = 0.0;
+                uint64_t last_disps = 0, last_bars = 0, last_coms = 0;
+                double t0 = now_ms();
+                for (int s = 0; s < n_steps; ++s) {
+                    for (int w = 0; w < W; ++w) items[w] = PlainDecodeItem{&states[w], cur_toks[w], sp, &cur_toks[w]};
+                    if (!runner.decode_step_multi(items.data(), W, &err)) {
+                        std::fprintf(stderr, "HLO %d-way decode failed: %s\n", W, err.c_str());
+                        return 1;
+                    }
+                    double g = 0, e = 0, wt = 0;
+                    metal_get_last_step_stats(g, e, wt, last_disps, last_bars, last_coms);
+                    sum_gpu += g;
+                    sum_enc += e;
+                    sum_wait += wt;
+                }
+                double dt = now_ms() - t0;
+                double ms_step = dt / n_steps;
+                double gpu_step = sum_gpu / n_steps;
+                run_ms_step.push_back(ms_step);
+                run_gpu_step.push_back(gpu_step);
+                std::printf("[DEC W=%d @ %d run=%d] wall=%.2f ms/step (agg=%.2f tok/s, %.2f/stream) | gpu=%.2f ms | enc=%.2f ms | wait=%.2f ms | disps=%llu bars=%llu commits=%llu\n",
+                            W, states[0].seq_len, r + 1, ms_step, (1000.0 * W) / ms_step, 1000.0 / ms_step,
+                            gpu_step, sum_enc / n_steps, sum_wait / n_steps,
+                            static_cast<unsigned long long>(last_disps),
+                            static_cast<unsigned long long>(last_bars),
+                            static_cast<unsigned long long>(last_coms));
+            }
+            std::sort(run_ms_step.begin(), run_ms_step.end());
+            std::sort(run_gpu_step.begin(), run_gpu_step.end());
+            const double spread_pct = 100.0 * (run_ms_step.back() - run_ms_step.front()) / run_ms_step[1];
+            std::printf("[DEC W=%d SUMMARY] wall med=%.2f ms/step (min=%.2f, max=%.2f, spread=%.2f%%) => agg=%.2f tok/s | gpu med=%.2f ms/step\n",
+                        W, run_ms_step[1], run_ms_step.front(), run_ms_step.back(), spread_pct,
+                        (1000.0 * W) / run_ms_step[1], run_gpu_step[1]);
+
+            if (do_prof) {
+                std::fprintf(stderr, "\n>>> PROFILING DECODE W=%d @ pos=%d <<<\n", W, states[0].seq_len);
+                metal_prof_arm_next_step();
+                for (int w = 0; w < W; ++w) items[w] = PlainDecodeItem{&states[w], cur_toks[w], sp, &cur_toks[w]};
+                if (!runner.decode_step_multi(items.data(), W, &err)) return 1;
+            }
+        }
+
+        // 3B. Multi-Way Batched MTP @ 64K (W=4 and W=6, draft_k=1, zero-backup!) when enabled
+        if (mtp_k > 0 && runner.mtp_enabled() && HloConfig::get().use_multi_mtp) {
+            std::printf("\n--- [PHASE A-MTP: MULTI-WAY BATCHED MTP @ ~64K CONTEXT (3 runs x 24 steps)] ---\n");
+            for (int W : {4, 6}) {
+                for (int w = 0; w < W; ++w) {
+                    states[w].mtp_seq_len = 0;
+                    states[w].mtp_pooled_blocks = 0;
+                }
+                // Warmup 1 plain decode step to guarantee fresh last_backbone_hidden across all W streams
+                {
+                    std::vector<PlainDecodeItem> pitems(W);
+                    for (int w = 0; w < W; ++w) pitems[w] = PlainDecodeItem{&states[w], cur_toks[w], sp, &cur_toks[w]};
+                    if (!runner.decode_step_multi(pitems.data(), W, &err)) return 1;
+                }
+                // Warmup 2 MTP steps to compile verify2 pipelines
+                for (int warm = 0; warm < 2; ++warm) {
+                    std::vector<MultiMtpDecodeItem> mitems(W);
+                    std::vector<std::vector<int32_t>> em(W);
+                    for (int w = 0; w < W; ++w) mitems[w] = MultiMtpDecodeItem{&states[w], cur_toks[w], sp, &em[w]};
+                    if (!runner.mtp_decode_step_multi(mitems.data(), W, &err)) return 1;
+                    for (int w = 0; w < W; ++w) cur_toks[w] = em[w].back();
+                }
+
+                const int n_runs = 3;
+                const int n_steps = 24;
+                std::vector<double> run_toks_s;
+                std::vector<double> run_ms_step;
+                for (int r = 0; r < n_runs; ++r) {
+                    int tot_emitted = 0, tot_drafts = 0, tot_acc = 0;
+                    double t0 = now_ms();
+                    for (int s = 0; s < n_steps; ++s) {
+                        std::vector<MultiMtpDecodeItem> mitems(W);
+                        std::vector<std::vector<int32_t>> em(W);
+                        for (int w = 0; w < W; ++w) mitems[w] = MultiMtpDecodeItem{&states[w], cur_toks[w], sp, &em[w]};
+                        if (!runner.mtp_decode_step_multi(mitems.data(), W, &err)) {
+                            std::fprintf(stderr, "HLO %d-way MTP decode failed: %s\n", W, err.c_str());
+                            return 1;
+                        }
+                        for (int w = 0; w < W; ++w) {
+                            tot_emitted += static_cast<int>(em[w].size());
+                            tot_drafts += 1;
+                            tot_acc += std::max(0, static_cast<int>(em[w].size()) - 1);
+                            cur_toks[w] = em[w].back();
+                        }
+                    }
+                    double dt = now_ms() - t0;
+                    double tps = (1000.0 * tot_emitted) / dt;
+                    double ms_s = dt / n_steps;
+                    run_toks_s.push_back(tps);
+                    run_ms_step.push_back(ms_s);
+                    std::printf("[DEC-MTP W=%d @ %d run=%d] %d tok in %.1f ms => agg=%.2f tok/s (%.2f/stream) | %.2f ms/step | accept=%.1f%%\n",
+                                W, states[0].seq_len, r + 1, tot_emitted, dt, tps, tps / W, ms_s,
+                                100.0 * static_cast<double>(tot_acc) / std::max(1, tot_drafts));
+                }
+                std::sort(run_toks_s.begin(), run_toks_s.end());
+                std::sort(run_ms_step.begin(), run_ms_step.end());
+                const double spread_pct = 100.0 * (run_toks_s.back() - run_toks_s.front()) / run_toks_s[1];
+                std::printf("[DEC-MTP W=%d SUMMARY] agg med=%.2f tok/s (min=%.2f, max=%.2f, spread=%.2f%%) | wall med=%.2f ms/step\n",
+                            W, run_toks_s[1], run_toks_s.front(), run_toks_s.back(), spread_pct, run_ms_step[1]);
+                if (do_prof) {
+                    std::fprintf(stderr, "\n>>> PROFILING DEC-MTP W=%d (Phase 1 Draft + Phase 2 Verify + Phase 3 Commit) <<<\n", W);
+                    std::vector<MultiMtpDecodeItem> mitems(W);
+                    std::vector<std::vector<int32_t>> em(W);
+                    for (int w = 0; w < W; ++w) mitems[w] = MultiMtpDecodeItem{&states[w], cur_toks[w], sp, &em[w]};
+                    metal_prof_arm_next_step();
+                    if (!runner.mtp_decode_step_multi(mitems.data(), W, &err)) return 1;
+                    for (int w = 0; w < W; ++w) cur_toks[w] = em[w].back();
+                }
+            }
+        }
+
+        // Cleanup 6 streams before MTP guard
+        for (int w = 0; w < 6; ++w) states[w].reset(weights.cfg);
+
+        // 4. Neighbouring guard: W=1 @ 1K MTP=2 (if enabled)
+        if (mtp_k > 0 && runner.mtp_enabled()) {
+            Qwen4StreamState m_st;
+            if (!m_st.init_paged(weights.cfg, &kv_pool, 8192, true, &err)) return 1;
+            int32_t tok = 0;
+            if (!runner.prefill(m_st, long_prompt.data(), 1024, true, &tok, nullptr, &err)) return 1;
+            for (int r = 0; r < 3; ++r) {
+                int emitted_tot = 0, drafts_tot = 0, acc_tot = 0;
+                double t0 = now_ms();
+                for (int s = 0; s < 20; ++s) {
+                    std::vector<int32_t> em;
+                    if (!runner.mtp_decode_step(m_st, tok, mtp_k, sp, em, &err)) return 1;
+                    emitted_tot += static_cast<int>(em.size());
+                    drafts_tot += mtp_k;
+                    acc_tot += std::max(0, static_cast<int>(em.size()) - 1);
+                    tok = em.back();
+                }
+                double dt = now_ms() - t0;
+                std::printf("[GUARD W=1 MTP=%d run=%d] %d tok in %.1f ms => %.2f tok/s | accept=%.1f%%\n",
+                            mtp_k, r + 1, emitted_tot, dt, 1000.0 * emitted_tot / dt,
+                            drafts_tot > 0 ? 100.0 * acc_tot / drafts_tot : 0.0);
+            }
+            m_st.reset(weights.cfg);
+        }
+        HloCounters::get().dump(stdout);
+        return 0;
+    }
+
+    if (bench_hlo_300k) {
+        // Heterogeneous extreme-context benchmark in 500K Q8 KV pool:
+        //   Stream 0 = 300,000 tokens (18,750 pages), other streams split remaining usable pool!
+        //   - Prefill T=512 & T=256 at pos=300,000
+        //   - 4-way: 300,000 + 3 x 65,536 = 496,608 / 500,000 tokens (99.3% pool, 100% distinct pages)
+        //   - 6-way: 300,000 + 5 x 39,168 = 495,840 / 500,000 tokens (99.2% pool, 100% distinct pages)
+        std::printf("\n=== QWEN4-METAL HLO 300K + REMAINDER SPLIT BENCHMARK (500K %s POOL) ===\n",
+                    kv_pool.quant_name());
+        const bool do_prof = (std::getenv("QWEN4_HLO_NOPROF") == nullptr || std::atoi(std::getenv("QWEN4_HLO_NOPROF")) == 0);
+        const int kBaseCtx = 300000;
+        const int kBasePages = kBaseCtx / Qwen4KvPool::kPageTokens;  // 18,750
+        const int kSeedCtx = 8192;
+        const int kSeedChunks = kSeedCtx / 512;  // 16 real chunks = 512 real distinct pages
+
+        std::vector<int32_t> long_prompt(16384);
+        for (size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = 1000 + static_cast<int32_t>((i * 131 + 17) % 40000);
+        }
+
+        // 0. Warmup pipelines & slabs
+        {
+            Qwen4StreamState warm_st;
+            if (!warm_st.init_paged(weights.cfg, &kv_pool, rcfg.max_seq_len, false, &err)) return 1;
+            int32_t tok = 0;
+            if (!runner.prefill(warm_st, long_prompt.data(), 512, true, &tok, nullptr, &err)) return 1;
+            for (int w = 0; w < 2; ++w) {
+                if (!runner.decode_step(warm_st, tok, sp, &tok, nullptr, &err)) return 1;
+            }
+            warm_st.reset(weights.cfg);
+        }
+
+        std::vector<Qwen4StreamState> states(6);
+        for (int w = 0; w < 6; ++w) {
+            if (!states[w].init_paged(weights.cfg, &kv_pool, rcfg.max_seq_len, false, &err)) {
+                std::fprintf(stderr, "300K stream %d init failed: %s\n", w, err.c_str());
+                return 1;
+            }
+        }
+
+        // 1. Seed Stream 0 with 8K real prefill, then expand to 300,000 tokens (18,750 distinct physical pages)
+        int32_t s0_tok = 0;
+        for (int ci = 0; ci < kSeedChunks; ++ci) {
+            const bool is_last = (ci + 1 == kSeedChunks);
+            const int32_t* la_toks = (!is_last) ? (long_prompt.data() + (ci + 1) * 512) : nullptr;
+            if (!runner.prefill(states[0], long_prompt.data() + ci * 512, 512, is_last,
+                                is_last ? &s0_tok : nullptr, nullptr, &err, nullptr, la_toks, is_last ? 0 : 512)) {
+                std::fprintf(stderr, "300K seed prefill chunk %d failed: %s\n", ci, err.c_str());
+                return 1;
+            }
+        }
+
+        const int seed_pages = static_cast<int>(states[0].pages.size());  // 512
+        const size_t kv_pg_bytes = kv_pool.kv_page_bytes();
+        const size_t pk_pg_bytes = kv_pool.pk_page_elems() * sizeof(bf16_t);
+        const int n_lin = weights.cfg.num_linear_layers();
+        const int n_qsa = kv_pool.num_qsa_layers;
+        const size_t gdn_conv_bytes = static_cast<size_t>(weights.cfg.linear_conv_kernel_dim - 1) * weights.cfg.gdn_conv_dim() * sizeof(bf16_t);
+        const size_t gdn_ssm_bytes = static_cast<size_t>(weights.cfg.linear_num_value_heads) *
+                                     weights.cfg.linear_value_head_dim * weights.cfg.linear_key_head_dim * sizeof(float);
+        const size_t ple_conv_bytes = static_cast<size_t>(weights.cfg.ple_conv_state_len()) * weights.cfg.hc_hidden_size() * sizeof(bf16_t);
+        const size_t tail_bytes = 4ULL * static_cast<size_t>(weights.cfg.indexer_head_dim) * sizeof(bf16_t);
+
+        double t_exp0 = now_ms();
+        if (!states[0].ensure_pages_for(kBaseCtx, &err)) {
+            std::fprintf(stderr, "300K ensure_pages failed: %s\n", err.c_str());
+            return 1;
+        }
+        for (int q = 0; q < n_qsa; ++q) {
+            uint8_t* kp = reinterpret_cast<uint8_t*>(kv_pool.k_layers[q]);
+            uint8_t* vp = reinterpret_cast<uint8_t*>(kv_pool.v_layers[q]);
+            uint8_t* pkp = reinterpret_cast<uint8_t*>(kv_pool.pk_layers[q]);
+            for (int pi = seed_pages; pi < kBasePages; ++pi) {
+                const size_t spid = static_cast<size_t>(states[0].pages[(pi * 17 + 3) % seed_pages]);
+                const size_t dpid = static_cast<size_t>(states[0].pages[pi]);
+                std::memcpy(kp + dpid * kv_pg_bytes, kp + spid * kv_pg_bytes, kv_pg_bytes);
+                std::memcpy(vp + dpid * kv_pg_bytes, vp + spid * kv_pg_bytes, kv_pg_bytes);
+                std::memcpy(pkp + dpid * pk_pg_bytes, pkp + spid * pk_pg_bytes, pk_pg_bytes);
+            }
+        }
+        states[0].seq_len = kBaseCtx;
+        std::fill(states[0].qsa_pooled_blocks.begin(), states[0].qsa_pooled_blocks.end(), kBaseCtx / 4);
+        std::printf("[EXPAND S0 -> 300K] %d tokens (%d distinct pages) in %.1f ms | pool=%d/%d pages\n",
+                    kBaseCtx, kBasePages, now_ms() - t_exp0, kv_pool.used_page_count(), kv_pool.num_pages);
+
+        // Save Stream 0 recurrent snapshot at exact 300K so we can restore cleanly between phases
+        std::vector<std::vector<uint8_t>> snap_gconv(n_lin, std::vector<uint8_t>(gdn_conv_bytes));
+        std::vector<std::vector<uint8_t>> snap_gssm(n_lin, std::vector<uint8_t>(gdn_ssm_bytes));
+        std::vector<uint8_t> snap_pconv(ple_conv_bytes);
+        std::vector<std::vector<uint8_t>> snap_tail(n_qsa, std::vector<uint8_t>(tail_bytes));
+        const int64_t snap_hist[2] = {states[0].ple_token_history[0], states[0].ple_token_history[1]};
+        for (int g = 0; g < n_lin; ++g) {
+            std::memcpy(snap_gconv[g].data(), states[0].gdn_conv_state[g], gdn_conv_bytes);
+            std::memcpy(snap_gssm[g].data(), states[0].gdn_ssm_state[g], gdn_ssm_bytes);
+        }
+        std::memcpy(snap_pconv.data(), states[0].ple_conv_state, ple_conv_bytes);
+        for (int q = 0; q < n_qsa; ++q) std::memcpy(snap_tail[q].data(), states[0].qsa_idx_tail[q], tail_bytes);
+
+        auto restore_s0_300k = [&]() {
+            if (static_cast<int>(states[0].pages.size()) > kBasePages) {
+                std::vector<int32_t> extra(states[0].pages.begin() + kBasePages, states[0].pages.end());
+                kv_pool.release_pages(extra);
+                states[0].pages.resize(kBasePages);
+            }
+            for (int g = 0; g < n_lin; ++g) {
+                std::memcpy(states[0].gdn_conv_state[g], snap_gconv[g].data(), gdn_conv_bytes);
+                std::memcpy(states[0].gdn_ssm_state[g], snap_gssm[g].data(), gdn_ssm_bytes);
+            }
+            std::memcpy(states[0].ple_conv_state, snap_pconv.data(), ple_conv_bytes);
+            states[0].ple_token_history[0] = snap_hist[0];
+            states[0].ple_token_history[1] = snap_hist[1];
+            for (int q = 0; q < n_qsa; ++q) std::memcpy(states[0].qsa_idx_tail[q], snap_tail[q].data(), tail_bytes);
+            states[0].seq_len = kBaseCtx;
+            std::fill(states[0].qsa_pooled_blocks.begin(), states[0].qsa_pooled_blocks.end(), kBaseCtx / 4);
+        };
+
+        metal_set_collect_step_stats(true);
+
+        // 2. Prefill at 300K: T=512 (3 runs) & T=256 (3 runs) with PLE lookahead prefetch!
+        std::printf("\n--- [300K PREFILL CHUNKS @ pos=300,000] ---\n");
+        for (int T_pf : {512, 256}) {
+            std::vector<double> wall_v, gpu_v;
+            // 1 warmup chunk (to populate caches & pipelines for T_pf at 300K)
+            if (!runner.prefill(states[0], long_prompt.data(), T_pf, false, nullptr, nullptr, &err,
+                                nullptr, long_prompt.data() + T_pf, T_pf)) return 1;
+            for (int r = 0; r < 3; ++r) {
+                const int off = (r + 1) * T_pf;
+                const int32_t* la = (r + 1 < 3) ? (long_prompt.data() + off + T_pf) : nullptr;
+                double t0 = now_ms();
+                if (!runner.prefill(states[0], long_prompt.data() + off, T_pf, false, nullptr, nullptr, &err,
+                                    nullptr, la, la ? T_pf : 0)) {
+                    std::fprintf(stderr, "300K prefill T=%d run=%d failed: %s\n", T_pf, r, err.c_str());
+                    return 1;
+                }
+                double dt = now_ms() - t0;
+                double gpu_ms = 0, enc_ms = 0, wait_ms = 0;
+                uint64_t disps = 0, bars = 0, coms = 0;
+                metal_get_last_step_stats(gpu_ms, enc_ms, wait_ms, disps, bars, coms);
+                wall_v.push_back(dt);
+                gpu_v.push_back(gpu_ms);
+                std::printf("[PF300K T=%3d run=%d pos=%d] wall=%7.2f ms (%.1f tok/s) | gpu=%7.2f ms | enc=%5.2f ms | disps=%llu bars=%llu\n",
+                            T_pf, r + 1, states[0].seq_len - T_pf, dt, (1000.0 * T_pf) / dt, gpu_ms, enc_ms,
+                            static_cast<unsigned long long>(disps), static_cast<unsigned long long>(bars));
+            }
+            std::sort(wall_v.begin(), wall_v.end());
+            std::sort(gpu_v.begin(), gpu_v.end());
+            std::printf("[PF300K T=%3d SUMMARY] wall med=%7.2f ms (%.1f tok/s, spread=%.2f%%) | gpu med=%7.2f ms\n",
+                        T_pf, wall_v[1], (1000.0 * T_pf) / wall_v[1],
+                        100.0 * (wall_v.back() - wall_v.front()) / wall_v[1], gpu_v[1]);
+            if (do_prof) {
+                std::fprintf(stderr, "\n>>> PROFILING 300K PREFILL T=%d @ pos=%d <<<\n", T_pf, states[0].seq_len);
+                metal_prof_arm_next_step();
+                if (!runner.prefill(states[0], long_prompt.data() + 4096, T_pf, false, nullptr, nullptr, &err)) return 1;
+            }
+            restore_s0_300k();
+        }
+
+        // 3. Heterogeneous Multi-Way Decode splitting remaining 500K Q8 pool:
+        //    W=4: Stream 0 = 300,000 + Streams 1..3 = 65,536 each -> 496,608 / 500,000 tok (99.3% pool)
+        //    W=6: Stream 0 = 300,000 + Streams 1..5 = 39,168 each -> 495,840 / 500,000 tok (99.2% pool)
+        struct HeteroCfg { int W; int other_ctx; };
+        const HeteroCfg cfgs[2] = {{4, 65536}, {6, 39168}};
+        for (const auto& hc : cfgs) {
+            restore_s0_300k();
+            for (int w = 1; w < 6; ++w) states[w].reset(weights.cfg);
+
+            const int other_pages = hc.other_ctx / Qwen4KvPool::kPageTokens;
+            double t_cl0 = now_ms();
+            for (int w = 1; w < hc.W; ++w) {
+                if (!states[w].ensure_pages_for(hc.other_ctx + 128, &err)) {
+                    std::fprintf(stderr, "300K hetero W=%d stream %d ensure_pages failed: %s\n", hc.W, w, err.c_str());
+                    return 1;
+                }
+                for (int q = 0; q < n_qsa; ++q) {
+                    uint8_t* kp = reinterpret_cast<uint8_t*>(kv_pool.k_layers[q]);
+                    uint8_t* vp = reinterpret_cast<uint8_t*>(kv_pool.v_layers[q]);
+                    uint8_t* pkp = reinterpret_cast<uint8_t*>(kv_pool.pk_layers[q]);
+                    for (int pi = 0; pi < other_pages; ++pi) {
+                        const size_t spid = static_cast<size_t>(states[0].pages[(pi + w * 257) % kBasePages]);
+                        const size_t dpid = static_cast<size_t>(states[w].pages[pi]);
+                        std::memcpy(kp + dpid * kv_pg_bytes, kp + spid * kv_pg_bytes, kv_pg_bytes);
+                        std::memcpy(vp + dpid * kv_pg_bytes, vp + spid * kv_pg_bytes, kv_pg_bytes);
+                        std::memcpy(pkp + dpid * pk_pg_bytes, pkp + spid * pk_pg_bytes, pk_pg_bytes);
+                    }
+                    std::memcpy(states[w].qsa_idx_tail[q], states[0].qsa_idx_tail[q], tail_bytes);
+                }
+                for (int g = 0; g < n_lin; ++g) {
+                    std::memcpy(states[w].gdn_conv_state[g], states[0].gdn_conv_state[g], gdn_conv_bytes);
+                    std::memcpy(states[w].gdn_ssm_state[g], states[0].gdn_ssm_state[g], gdn_ssm_bytes);
+                }
+                std::memcpy(states[w].ple_conv_state, states[0].ple_conv_state, ple_conv_bytes);
+                states[w].ple_token_history[0] = states[0].ple_token_history[0];
+                states[w].ple_token_history[1] = states[0].ple_token_history[1];
+                states[w].seq_len = hc.other_ctx;
+                std::fill(states[w].qsa_pooled_blocks.begin(), states[w].qsa_pooled_blocks.end(), hc.other_ctx / 4);
+            }
+            const int tot_ctx = kBaseCtx + (hc.W - 1) * hc.other_ctx;
+            std::printf("\n--- [HETERO W=%d: 1x%d + %dx%d = %d tok | pool=%d/%d pages (%.1f%%) cloned in %.1f ms] ---\n",
+                        hc.W, kBaseCtx, hc.W - 1, hc.other_ctx, tot_ctx,
+                        kv_pool.used_page_count(), kv_pool.num_pages,
+                        100.0 * kv_pool.used_page_count() / kv_pool.num_pages, now_ms() - t_cl0);
+
+            std::vector<int32_t> cur_toks(hc.W);
+            for (int w = 0; w < hc.W; ++w) cur_toks[w] = 1000 + w * 997 + (s0_tok % 100);
+            std::vector<PlainDecodeItem> items(hc.W);
+            for (int warm = 0; warm < 4; ++warm) {
+                for (int w = 0; w < hc.W; ++w) items[w] = PlainDecodeItem{&states[w], cur_toks[w], sp, &cur_toks[w]};
+                if (!runner.decode_step_multi(items.data(), hc.W, &err)) {
+                    std::fprintf(stderr, "300K hetero W=%d warm failed: %s\n", hc.W, err.c_str());
+                    return 1;
+                }
+            }
+
+            const int n_runs = 3;
+            const int n_steps = 24;
+            std::vector<double> run_ms_step, run_gpu_step;
+            for (int r = 0; r < n_runs; ++r) {
+                double sum_gpu = 0.0, sum_enc = 0.0, sum_wait = 0.0;
+                uint64_t last_disps = 0, last_bars = 0, last_coms = 0;
+                double t0 = now_ms();
+                for (int s = 0; s < n_steps; ++s) {
+                    for (int w = 0; w < hc.W; ++w) items[w] = PlainDecodeItem{&states[w], cur_toks[w], sp, &cur_toks[w]};
+                    if (!runner.decode_step_multi(items.data(), hc.W, &err)) {
+                        std::fprintf(stderr, "300K hetero W=%d run=%d step=%d failed: %s\n", hc.W, r, s, err.c_str());
+                        return 1;
+                    }
+                    double g = 0, e = 0, wt = 0;
+                    metal_get_last_step_stats(g, e, wt, last_disps, last_bars, last_coms);
+                    sum_gpu += g;
+                    sum_enc += e;
+                    sum_wait += wt;
+                }
+                double ms_step = (now_ms() - t0) / n_steps;
+                double gpu_step = sum_gpu / n_steps;
+                run_ms_step.push_back(ms_step);
+                run_gpu_step.push_back(gpu_step);
+                std::printf("[DEC300K W=%d run=%d] wall=%.2f ms/step (agg=%.2f tok/s, %.2f/stream) | gpu=%.2f ms | enc=%.2f ms | wait=%.2f ms | used=%d/%d\n",
+                            hc.W, r + 1, ms_step, (1000.0 * hc.W) / ms_step, 1000.0 / ms_step,
+                            gpu_step, sum_enc / n_steps, sum_wait / n_steps,
+                            kv_pool.used_page_count(), kv_pool.num_pages);
+            }
+            std::sort(run_ms_step.begin(), run_ms_step.end());
+            std::sort(run_gpu_step.begin(), run_gpu_step.end());
+            const double spread_pct = 100.0 * (run_ms_step.back() - run_ms_step.front()) / run_ms_step[1];
+            std::printf("[DEC300K W=%d SUMMARY] wall med=%.2f ms/step (min=%.2f, max=%.2f, spread=%.2f%%) => agg=%.2f tok/s | gpu med=%.2f ms/step\n",
+                        hc.W, run_ms_step[1], run_ms_step.front(), run_ms_step.back(), spread_pct,
+                        (1000.0 * hc.W) / run_ms_step[1], run_gpu_step[1]);
+
+            if (do_prof) {
+                std::fprintf(stderr, "\n>>> PROFILING 300K HETERO DECODE W=%d (300K + %dx%d) <<<\n",
+                             hc.W, hc.W - 1, hc.other_ctx);
+                metal_prof_arm_next_step();
+                for (int w = 0; w < hc.W; ++w) items[w] = PlainDecodeItem{&states[w], cur_toks[w], sp, &cur_toks[w]};
+                if (!runner.decode_step_multi(items.data(), hc.W, &err)) return 1;
+            }
+        }
+
+        for (int w = 0; w < 6; ++w) states[w].reset(weights.cfg);
+        std::printf("\n[300K CLEANUP] used_pages=%d/%d (expected 0)\n", kv_pool.used_page_count(), kv_pool.num_pages);
+        HloCounters::get().dump(stdout);
+        return 0;
     }
 
     if (bench_fullpool) {

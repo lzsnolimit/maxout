@@ -1,6 +1,7 @@
 #include "engine/qwen4_runner.hpp"
 
 #include "cache/metal_backend.hpp"
+#include "core/qwen4_hlo_config.hpp"
 #include "engine/qwen4_ops.hpp"
 
 #include <algorithm>
@@ -403,12 +404,45 @@ Qwen4Runner::~Qwen4Runner() {
     shutdown();
 }
 
+void Qwen4Runner::wait_ple_prefetch() {
+    if (ple_prefetch_fut_.valid()) {
+        ple_prefetch_fut_.wait();
+    }
+}
+
+void Qwen4Runner::prefetch_ple_async(const int64_t prev_hist[2], const int32_t* tokens, int T) {
+    if (!w_ || !w_->ple.present || !tokens || T <= 0 || T > rcfg_.max_prefill_chunk) return;
+    if (!HloConfig::get().use_async_ple_prefetch) return;
+    wait_ple_prefetch();
+
+    const int next_slot = 1 - active_ple_slot_;
+    ple_prefetch_slot_ = next_slot;
+    ple_prefetch_hist_in_[0] = prev_hist[0];
+    ple_prefetch_hist_in_[1] = prev_hist[1];
+    ple_prefetch_tokens_.assign(tokens, tokens + T);
+
+    const auto& cfg = w_->cfg;
+    auto ngram_ids = std::make_shared<std::vector<int64_t>>(static_cast<size_t>(T) * cfg.ple_ngram_heads());
+    compute_ple_ngram_ids(prev_hist, tokens, T, ngram_ids->data(), ple_prefetch_hist_out_);
+
+    const Qwen4Weights* w_ptr = w_;
+    bf16_t* dst = d_ple_emb_[next_slot];
+    ple_prefetch_fut_ = std::async(std::launch::async, [w_ptr, ngram_ids, T, dst]() {
+        w_ptr->gather_ple_embeddings_cpu(ngram_ids->data(), T, dst);
+    });
+}
+
 void Qwen4Runner::shutdown() {
+    wait_ple_prefetch();
+    ple_prefetch_slot_ = -1;
+    ple_prefetch_tokens_.clear();
     if (scratch_slab_) {
         metal_free_shared(scratch_slab_);
         scratch_slab_ = nullptr;
         scratch_bytes_ = 0;
     }
+    d_ple_emb_[0] = nullptr;
+    d_ple_emb_[1] = nullptr;
     w_ = nullptr;
 }
 
@@ -431,7 +465,7 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
         else layer_to_qsa_[i] = qsa_i++;
     }
 
-    const size_t M = static_cast<size_t>(std::max(rcfg.max_prefill_chunk, kMaxMultiWays));
+    const size_t M = static_cast<size_t>(std::max(rcfg.max_prefill_chunk, kMaxMultiVerifyRows));
     const size_t H = static_cast<size_t>(cfg.hidden_size);         // 2048
     const size_t HC = static_cast<size_t>(cfg.hc_hidden_size());   // 8192
     const size_t max_blocks = static_cast<size_t>(rcfg.max_seq_len / cfg.indexer_compress_ratio + 1);
@@ -442,13 +476,13 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
     size_t total = 0;
     auto add = [&](size_t elems, size_t esz) { total += align256(elems * esz); };
 
-    const size_t max_moe_tiles = static_cast<size_t>(cfg.num_experts) + (M * cfg.num_experts_per_tok + 15) / 16;
+    const size_t max_moe_tiles = static_cast<size_t>(cfg.num_experts) + (M * cfg.num_experts_per_tok + 7) / 8;
     const size_t fused_proj_cols = static_cast<size_t>(cfg.gdn_conv_dim() + cfg.gdn_value_dim() + 2 * cfg.linear_num_value_heads);
 
     add(M, sizeof(int32_t));                                  // d_tokens_
-    add(kMaxMultiWays, sizeof(int32_t));                      // d_argmax_
-    add(kMaxMultiWays * 64, sizeof(float));                   // d_argmax_pv_
-    add(kMaxMultiWays * 64, sizeof(int32_t));                 // d_argmax_pi_
+    add(kMaxMultiVerifyRows, sizeof(int32_t));                // d_argmax_
+    add(kMaxMultiVerifyRows * 64, sizeof(float));             // d_argmax_pv_
+    add(kMaxMultiVerifyRows * 64, sizeof(int32_t));           // d_argmax_pi_
     add(M * HC, sizeof(bf16_t));                              // d_hyper_
     add(M * HC, sizeof(bf16_t));                              // d_normed_
     add(M * (cfg.hc_lowrank + cfg.hc_count), sizeof(bf16_t)); // d_hc_fused_
@@ -459,7 +493,8 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
     add(M * H, sizeof(bf16_t));                               // d_mixed_
     add(M * H, sizeof(bf16_t));                               // d_branch_
 
-    add(M * cfg.ple_embed_dim, sizeof(bf16_t));               // d_ple_emb_
+    add(M * cfg.ple_embed_dim, sizeof(bf16_t));               // d_ple_emb_[0]
+    add(M * cfg.ple_embed_dim, sizeof(bf16_t));               // d_ple_emb_[1]
     add(M * HC, sizeof(bf16_t));                              // d_ple_keys_
     add(M * H, sizeof(bf16_t));                               // d_ple_vals_
     add(M * HC, sizeof(bf16_t));                              // d_ple_gated_
@@ -481,9 +516,9 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
     add((M + 4) * cfg.indexer_head_dim, sizeof(bf16_t));                       // d_idx_k_chunk_
     add(M * max_blocks, sizeof(float));                       // d_idx_scores_
     add(M * cfg.indexer_block_topk(), sizeof(int32_t));       // d_sel_blocks_
-    add(static_cast<size_t>(kMaxMultiWays) * bt_stride_, sizeof(int32_t));     // d_bt_multi_
-    add(static_cast<size_t>(kMaxMultiWays) * cfg.num_attention_heads * 16 * cfg.head_dim, sizeof(float)); // d_qsa_part_o_
-    add(static_cast<size_t>(kMaxMultiWays) * cfg.num_attention_heads * 16 * 2, sizeof(float));            // d_qsa_part_ml_
+    add(static_cast<size_t>(kMaxMultiVerifyRows) * bt_stride_, sizeof(int32_t));     // d_bt_multi_
+    add(static_cast<size_t>(kMaxMultiVerifyRows) * cfg.num_attention_heads * 16 * cfg.head_dim, sizeof(float)); // d_qsa_part_o_
+    add(static_cast<size_t>(kMaxMultiVerifyRows) * cfg.num_attention_heads * 16 * 2, sizeof(float));            // d_qsa_part_ml_
 
     add(M * cfg.num_experts, sizeof(float));                  // d_router_logits_
     add(M * cfg.num_experts_per_tok, sizeof(int32_t));        // d_topk_ids_
@@ -500,7 +535,7 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
     add(M * H, sizeof(bf16_t));                               // d_sh_out_
     add(M, sizeof(bf16_t));                                   // d_sh_scalar_
 
-    add(static_cast<size_t>(kMaxMultiWays) * cfg.vocab_size, sizeof(float)); // d_logits_
+    add(static_cast<size_t>(kMaxMultiVerifyRows) * cfg.vocab_size, sizeof(float)); // d_logits_
 
     if (rcfg.enable_mtp && w_->mtp.present) {
         add(kMaxMultiWays * H, sizeof(bf16_t));
@@ -511,7 +546,7 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
         add(static_cast<size_t>(lin_i) * gdn_conv_elems, sizeof(bf16_t));
         add(static_cast<size_t>(lin_i) * gdn_ssm_elems, sizeof(float));
         add(static_cast<size_t>(cfg.ple_conv_state_len()) * HC, sizeof(bf16_t));
-        // Zero-backbone-replay stashes
+        // Zero-backbone-replay stashes (1-way MTP)
         add(static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.gdn_conv_dim(), sizeof(bf16_t));
         add(static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.gdn_conv_dim(), sizeof(bf16_t));
         add(static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.linear_num_value_heads, sizeof(float));
@@ -519,6 +554,15 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
         add(static_cast<size_t>(kMaxMtpDraft) * HC, sizeof(bf16_t));
         add(static_cast<size_t>(kMaxMtpDraft) * HC, sizeof(bf16_t));
         add(static_cast<size_t>(qsa_i) * 8ULL * cfg.indexer_head_dim, sizeof(bf16_t));
+        // Multi-way batched MTP draft-only commit stashes (~8.3 MiB, ZERO GDN backup!)
+        add(static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.gdn_conv_dim(), sizeof(bf16_t));
+        add(static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.gdn_conv_dim(), sizeof(bf16_t));
+        add(static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.linear_num_value_heads, sizeof(float));
+        add(static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.linear_num_value_heads, sizeof(float));
+        add(static_cast<size_t>(kMaxMultiWays) * HC, sizeof(bf16_t));
+        add(static_cast<size_t>(kMaxMultiWays) * HC, sizeof(bf16_t));
+        add(static_cast<size_t>(qsa_i) * kMaxMultiWays * 4ULL * cfg.indexer_head_dim, sizeof(bf16_t));
+        add(static_cast<size_t>(kMaxMultiWays) * HC, sizeof(bf16_t));
     }
 
     scratch_slab_ = metal_alloc_shared(total);
@@ -531,9 +575,9 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
 
     uint8_t* p = static_cast<uint8_t*>(scratch_slab_);
     d_tokens_ = bump_alloc<int32_t>(p, M);
-    d_argmax_ = bump_alloc<int32_t>(p, kMaxMultiWays);
-    d_argmax_pv_ = bump_alloc<float>(p, kMaxMultiWays * 64);
-    d_argmax_pi_ = bump_alloc<int32_t>(p, kMaxMultiWays * 64);
+    d_argmax_ = bump_alloc<int32_t>(p, kMaxMultiVerifyRows);
+    d_argmax_pv_ = bump_alloc<float>(p, kMaxMultiVerifyRows * 64);
+    d_argmax_pi_ = bump_alloc<int32_t>(p, kMaxMultiVerifyRows * 64);
     d_hyper_ = bump_alloc<bf16_t>(p, M * HC);
     d_normed_ = bump_alloc<bf16_t>(p, M * HC);
     d_hc_fused_ = bump_alloc<bf16_t>(p, M * (cfg.hc_lowrank + cfg.hc_count));
@@ -544,7 +588,10 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
     d_mixed_ = bump_alloc<bf16_t>(p, M * H);
     d_branch_ = bump_alloc<bf16_t>(p, M * H);
 
-    d_ple_emb_ = bump_alloc<bf16_t>(p, M * cfg.ple_embed_dim);
+    d_ple_emb_[0] = bump_alloc<bf16_t>(p, M * cfg.ple_embed_dim);
+    d_ple_emb_[1] = bump_alloc<bf16_t>(p, M * cfg.ple_embed_dim);
+    active_ple_slot_ = 0;
+    ple_prefetch_slot_ = -1;
     d_ple_keys_ = bump_alloc<bf16_t>(p, M * HC);
     d_ple_vals_ = bump_alloc<bf16_t>(p, M * H);
     d_ple_gated_ = bump_alloc<bf16_t>(p, M * HC);
@@ -565,9 +612,9 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
     d_idx_k_chunk_ = bump_alloc<bf16_t>(p, (M + 4) * cfg.indexer_head_dim);
     d_idx_scores_ = bump_alloc<float>(p, M * max_blocks);
     d_sel_blocks_ = bump_alloc<int32_t>(p, M * cfg.indexer_block_topk());
-    d_bt_multi_ = bump_alloc<int32_t>(p, static_cast<size_t>(kMaxMultiWays) * bt_stride_);
-    d_qsa_part_o_ = bump_alloc<float>(p, static_cast<size_t>(kMaxMultiWays) * cfg.num_attention_heads * 16 * cfg.head_dim);
-    d_qsa_part_ml_ = bump_alloc<float>(p, static_cast<size_t>(kMaxMultiWays) * cfg.num_attention_heads * 16 * 2);
+    d_bt_multi_ = bump_alloc<int32_t>(p, static_cast<size_t>(kMaxMultiVerifyRows) * bt_stride_);
+    d_qsa_part_o_ = bump_alloc<float>(p, static_cast<size_t>(kMaxMultiVerifyRows) * cfg.num_attention_heads * 16 * cfg.head_dim);
+    d_qsa_part_ml_ = bump_alloc<float>(p, static_cast<size_t>(kMaxMultiVerifyRows) * cfg.num_attention_heads * 16 * 2);
 
     d_router_logits_ = bump_alloc<float>(p, M * cfg.num_experts);
     d_topk_ids_ = bump_alloc<int32_t>(p, M * cfg.num_experts_per_tok);
@@ -584,7 +631,7 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
     d_sh_out_ = bump_alloc<bf16_t>(p, M * H);
     d_sh_scalar_ = bump_alloc<bf16_t>(p, M);
 
-    d_logits_ = bump_alloc<float>(p, static_cast<size_t>(kMaxMultiWays) * cfg.vocab_size);
+    d_logits_ = bump_alloc<float>(p, static_cast<size_t>(kMaxMultiVerifyRows) * cfg.vocab_size);
 
     if (rcfg.enable_mtp && w_->mtp.present) {
         d_mtp_emb_ = bump_alloc<bf16_t>(p, kMaxMultiWays * H);
@@ -602,6 +649,14 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
         d_mtp_stash_ple_gated_ = bump_alloc<bf16_t>(p, static_cast<size_t>(kMaxMtpDraft) * HC);
         d_mtp_stash_ple_nconv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(kMaxMtpDraft) * HC);
         d_mtp_stash_qsa_ik_ = bump_alloc<bf16_t>(p, static_cast<size_t>(qsa_i) * 8ULL * cfg.indexer_head_dim);
+        d_multi_mtp_gdn_qkv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.gdn_conv_dim());
+        d_multi_mtp_gdn_conv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.gdn_conv_dim());
+        d_multi_mtp_gdn_g_ = bump_alloc<float>(p, static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.linear_num_value_heads);
+        d_multi_mtp_gdn_beta_ = bump_alloc<float>(p, static_cast<size_t>(lin_i) * kMaxMultiWays * cfg.linear_num_value_heads);
+        d_multi_mtp_ple_gated_ = bump_alloc<bf16_t>(p, static_cast<size_t>(kMaxMultiWays) * HC);
+        d_multi_mtp_ple_nconv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(kMaxMultiWays) * HC);
+        d_multi_mtp_qsa_tail_ = bump_alloc<bf16_t>(p, static_cast<size_t>(qsa_i) * kMaxMultiWays * 4ULL * cfg.indexer_head_dim);
+        d_multi_mtp_hyper_ = bump_alloc<bf16_t>(p, static_cast<size_t>(kMaxMultiWays) * HC);
     }
 
     return true;
@@ -666,6 +721,7 @@ void Qwen4Runner::run_hc_block(const HyperConnectionWeights& hc,
                                float* next_inj_w_out,
                                bool has_inject,
                                int M) {
+    ScopedMetalProfTag ptag("hc_block");
     const auto& cfg = w_->cfg;
     op_hc_write_and_norm(hyper_io, d_normed_, pending_branch, pending_inj_w,
                          hc.hc_norm_scale, M, cfg.hc_count, cfg.hidden_size,
@@ -687,36 +743,42 @@ void Qwen4Runner::run_hc_block(const HyperConnectionWeights& hc,
 
 void Qwen4Runner::run_moe_block(const MoeWeights& moe, const bf16_t* x_in, bf16_t* y_out, int M) {
     const auto& cfg = w_->cfg;
-    op_linear(nullptr, d_router_logits_, x_in, moe.gate, M, true);
-    if (moe.shared_gate_up.valid()) {
-        op_linear(d_sh_gate_up_, nullptr, x_in, moe.shared_gate_up, M, false);
-    } else {
-        op_linear(d_sh_gate_, nullptr, x_in, moe.shared_gate_proj, M, false);
-        op_linear(d_sh_up_, nullptr, x_in, moe.shared_up_proj, M, false);
-    }
-    op_linear(d_sh_scalar_, nullptr, x_in, moe.shared_expert_gate, M, false);
+    {
+        ScopedMetalProfTag ptag("moe_router_shared");
+        op_linear(nullptr, d_router_logits_, x_in, moe.gate, M, true);
+        if (moe.shared_gate_up.valid()) {
+            op_linear(d_sh_gate_up_, nullptr, x_in, moe.shared_gate_up, M, false);
+        } else {
+            op_linear(d_sh_gate_, nullptr, x_in, moe.shared_gate_proj, M, false);
+            op_linear(d_sh_up_, nullptr, x_in, moe.shared_up_proj, M, false);
+        }
+        op_linear(d_sh_scalar_, nullptr, x_in, moe.shared_expert_gate, M, false);
 
-    op_moe_router_topk(d_topk_ids_, d_topk_w_, d_router_logits_, M,
-                       cfg.num_experts, cfg.num_experts_per_tok, cfg.norm_topk_prob);
-    if (moe.shared_gate_up.valid()) {
-        op_swiglu_fused(d_sh_gate_, d_sh_gate_up_, M, cfg.shared_expert_intermediate_size);
-    } else {
-        op_swiglu(d_sh_gate_, d_sh_gate_, d_sh_up_, M * cfg.shared_expert_intermediate_size);
+        op_moe_router_topk(d_topk_ids_, d_topk_w_, d_router_logits_, M,
+                           cfg.num_experts, cfg.num_experts_per_tok, cfg.norm_topk_prob);
+        if (moe.shared_gate_up.valid()) {
+            op_swiglu_fused(d_sh_gate_, d_sh_gate_up_, M, cfg.shared_expert_intermediate_size);
+        } else {
+            op_swiglu(d_sh_gate_, d_sh_gate_, d_sh_up_, M * cfg.shared_expert_intermediate_size);
+        }
+        op_linear(d_sh_out_, nullptr, d_sh_gate_, moe.shared_down_proj, M, false);
     }
-    op_linear(d_sh_out_, nullptr, d_sh_gate_, moe.shared_down_proj, M, false);
 
-    if (M >= 2) {
-        op_moe_prefill_grouped(y_out, d_moe_inter_, d_moe_down_,
-                               d_moe_sorted_, d_moe_offsets_, d_moe_tiles_, d_moe_tile_cnt_,
-                               x_in, d_topk_ids_, d_topk_w_,
-                               moe.switch_gate, moe.switch_up, moe.switch_down,
-                               d_sh_out_, d_sh_scalar_,
-                               M, cfg.num_experts, cfg.num_experts_per_tok);
-    } else {
-        op_moe_gate_up_swiglu(d_moe_inter_, x_in, d_topk_ids_, moe.switch_gate, moe.switch_up,
-                              M, cfg.num_experts_per_tok);
-        op_moe_down_combine(y_out, d_moe_inter_, d_topk_ids_, d_topk_w_, moe.switch_down,
-                            d_sh_out_, d_sh_scalar_, M, cfg.num_experts_per_tok);
+    {
+        ScopedMetalProfTag ptag("moe_routed");
+        if (M >= 2) {
+            op_moe_prefill_grouped(y_out, d_moe_inter_, d_moe_down_,
+                                   d_moe_sorted_, d_moe_offsets_, d_moe_tiles_, d_moe_tile_cnt_,
+                                   x_in, d_topk_ids_, d_topk_w_,
+                                   moe.switch_gate, moe.switch_up, moe.switch_down,
+                                   d_sh_out_, d_sh_scalar_,
+                                   M, cfg.num_experts, cfg.num_experts_per_tok);
+        } else {
+            op_moe_gate_up_swiglu(d_moe_inter_, x_in, d_topk_ids_, moe.switch_gate, moe.switch_up,
+                                  M, cfg.num_experts_per_tok);
+            op_moe_down_combine(y_out, d_moe_inter_, d_topk_ids_, d_topk_w_, moe.switch_down,
+                                d_sh_out_, d_sh_scalar_, M, cfg.num_experts_per_tok);
+        }
     }
 }
 
@@ -740,19 +802,43 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
     const bool do_time = timing_enabled();
     const double t0 = do_time ? runner_now_ms() : 0.0;
     // 0. Prepare PLE embeddings on CPU BEFORE GPU encoding (zero mid-step GPU sync!).
-    //    Since PLE is at Layer 1 and depends ONLY on token IDs + token_history,
-    //    d_ple_emb_ is written once into MTLResourceStorageModeShared before GPU starts!
+    //    If async double-buffered prefetch already loaded this exact chunk in parallel with
+    //    the previous GPU chunk, consume it immediately with ~0 ms stall!
     if (w_->ple.present) {
-        std::vector<int64_t> ngram_ids(static_cast<size_t>(T) * cfg.ple_ngram_heads());
-        compute_ple_ngram_ids(state.ple_token_history, tokens, T, ngram_ids.data(), state.ple_token_history);
-        w_->gather_ple_embeddings_cpu(ngram_ids.data(), T, d_ple_emb_);
+        const bool prefetch_match =
+            (ple_prefetch_slot_ >= 0) &&
+            (ple_prefetch_hist_in_[0] == state.ple_token_history[0]) &&
+            (ple_prefetch_hist_in_[1] == state.ple_token_history[1]) &&
+            (static_cast<int>(ple_prefetch_tokens_.size()) == T) &&
+            (std::memcmp(ple_prefetch_tokens_.data(), tokens, static_cast<size_t>(T) * sizeof(int32_t)) == 0);
+        if (prefetch_match) {
+            wait_ple_prefetch();
+            active_ple_slot_ = ple_prefetch_slot_;
+            ple_prefetch_slot_ = -1;
+            state.ple_token_history[0] = ple_prefetch_hist_out_[0];
+            state.ple_token_history[1] = ple_prefetch_hist_out_[1];
+            HloCounters::get().async_ple_prefetch_hits.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            // Preserve any unrelated in-flight prefetch by writing to the OTHER slot!
+            if (ple_prefetch_slot_ >= 0) {
+                active_ple_slot_ = 1 - ple_prefetch_slot_;
+            } else {
+                active_ple_slot_ = 0;
+            }
+            std::vector<int64_t> ngram_ids(static_cast<size_t>(T) * cfg.ple_ngram_heads());
+            compute_ple_ngram_ids(state.ple_token_history, tokens, T, ngram_ids.data(), state.ple_token_history);
+            w_->gather_ple_embeddings_cpu(ngram_ids.data(), T, d_ple_emb_[active_ple_slot_]);
+        }
     }
     const double t1 = do_time ? runner_now_ms() : 0.0;
 
     std::memcpy(d_tokens_, tokens, static_cast<size_t>(T) * sizeof(int32_t));
 
     metal_begin_step_batch();
-    op_embed_gather(d_hyper_, d_tokens_, w_->embed_tokens, T, cfg.hc_count);
+    {
+        ScopedMetalProfTag ptag("embed_gather");
+        op_embed_gather(d_hyper_, d_tokens_, w_->embed_tokens, T, cfg.hc_count);
+    }
 
     auto tap_if = [&](const std::string& name, const bf16_t* ptr, size_t elems) {
         if (!layer_tap_) return;
@@ -772,12 +858,13 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
 
         // Layer 1 PLE injection (requires completed residual before reading hidden_states)
         if (lw.has_ple && w_->ple.present) {
+            ScopedMetalProfTag ptag("ple_gpu");
             if (has_pending_write) {
                 op_hc_write_only(d_hyper_, d_branch_, d_inj_w_, T, cfg.hc_count, cfg.hidden_size);
                 has_pending_write = false;
             }
-            op_linear(d_ple_keys_, nullptr, d_ple_emb_, w_->ple.key_proj, T, false);
-            op_linear(d_ple_vals_, nullptr, d_ple_emb_, w_->ple.value_proj, T, false);
+            op_linear(d_ple_keys_, nullptr, d_ple_emb_[active_ple_slot_], w_->ple.key_proj, T, false);
+            op_linear(d_ple_vals_, nullptr, d_ple_emb_[active_ple_slot_], w_->ple.value_proj, T, false);
             op_ple_gate_norm(d_ple_gated_, d_ple_nconv_, d_ple_keys_, d_ple_vals_, d_hyper_,
                              w_->ple.norm_key_scale, w_->ple.norm_query_scale, w_->ple.norm_conv_scale,
                              T, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps);
@@ -802,24 +889,27 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
             const bf16_t* z_ptr = d_z_or_q_;
             const bf16_t* a_ptr = d_a_or_k_;
             const bf16_t* b_ptr = d_b_or_v_;
-            if (lw.gdn.in_proj_all.valid()) {
-                op_linear(d_proj_fused_, nullptr, d_mixed_, lw.gdn.in_proj_all, T, false);
-                if (T == 1) {
-                    // Zero-copy slice! [1, 12352] = [qkv(8192), z(4096), a(32), b(32)]
-                    qkv_ptr = d_proj_fused_;
-                    z_ptr = d_proj_fused_ + cfg.gdn_conv_dim();
-                    a_ptr = z_ptr + cfg.gdn_value_dim();
-                    b_ptr = a_ptr + cfg.linear_num_value_heads;
+            {
+                ScopedMetalProfTag ptag("gdn_in_proj");
+                if (lw.gdn.in_proj_all.valid()) {
+                    op_linear(d_proj_fused_, nullptr, d_mixed_, lw.gdn.in_proj_all, T, false);
+                    if (T == 1) {
+                        // Zero-copy slice! [1, 12352] = [qkv(8192), z(4096), a(32), b(32)]
+                        qkv_ptr = d_proj_fused_;
+                        z_ptr = d_proj_fused_ + cfg.gdn_conv_dim();
+                        a_ptr = z_ptr + cfg.gdn_value_dim();
+                        b_ptr = a_ptr + cfg.linear_num_value_heads;
+                    } else {
+                        op_split4_rows(d_qkv_, d_z_or_q_, d_a_or_k_, d_b_or_v_, d_proj_fused_, T,
+                                       cfg.gdn_conv_dim(), cfg.gdn_value_dim(),
+                                       cfg.linear_num_value_heads, cfg.linear_num_value_heads);
+                    }
                 } else {
-                    op_split4_rows(d_qkv_, d_z_or_q_, d_a_or_k_, d_b_or_v_, d_proj_fused_, T,
-                                   cfg.gdn_conv_dim(), cfg.gdn_value_dim(),
-                                   cfg.linear_num_value_heads, cfg.linear_num_value_heads);
+                    op_linear(d_qkv_, nullptr, d_mixed_, lw.gdn.in_proj_qkv, T, false);
+                    op_linear(d_z_or_q_, nullptr, d_mixed_, lw.gdn.in_proj_z, T, false);
+                    op_linear(d_a_or_k_, nullptr, d_mixed_, lw.gdn.in_proj_a, T, false);
+                    op_linear(d_b_or_v_, nullptr, d_mixed_, lw.gdn.in_proj_b, T, false);
                 }
-            } else {
-                op_linear(d_qkv_, nullptr, d_mixed_, lw.gdn.in_proj_qkv, T, false);
-                op_linear(d_z_or_q_, nullptr, d_mixed_, lw.gdn.in_proj_z, T, false);
-                op_linear(d_a_or_k_, nullptr, d_mixed_, lw.gdn.in_proj_a, T, false);
-                op_linear(d_b_or_v_, nullptr, d_mixed_, lw.gdn.in_proj_b, T, false);
             }
 
             if (stash_k > 0) {
@@ -828,12 +918,15 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                     d_mtp_stash_gdn_qkv_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * cdim,
                     qkv_ptr, static_cast<size_t>(stash_k) * cdim * sizeof(bf16_t));
             }
-            op_gdn_conv_silu(d_conv_out_, state.gdn_conv_state[g_idx], qkv_ptr,
-                             lw.gdn.conv1d_w, T, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
-            op_gdn_qk_norm_gates(d_conv_out_, d_g_, d_beta_, a_ptr, b_ptr,
-                                 lw.gdn.A_log, lw.gdn.dt_bias, T,
-                                 cfg.linear_num_key_heads, cfg.linear_key_head_dim,
-                                 cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            {
+                ScopedMetalProfTag ptag("gdn_conv_prep");
+                op_gdn_conv_silu(d_conv_out_, state.gdn_conv_state[g_idx], qkv_ptr,
+                                 lw.gdn.conv1d_w, T, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
+                op_gdn_qk_norm_gates(d_conv_out_, d_g_, d_beta_, a_ptr, b_ptr,
+                                     lw.gdn.A_log, lw.gdn.dt_bias, T,
+                                     cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            }
             if (stash_k > 0) {
                 const size_t cdim = static_cast<size_t>(cfg.gdn_conv_dim());
                 const size_t hv = static_cast<size_t>(cfg.linear_num_value_heads);
@@ -847,13 +940,19 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                     d_mtp_stash_gdn_beta_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * hv,
                     d_beta_, static_cast<size_t>(stash_k) * hv * sizeof(float));
             }
-            op_gdn_recurrence(d_y_or_gate_, state.gdn_ssm_state[g_idx], d_conv_out_, d_g_, d_beta_,
-                              T, cfg.linear_num_key_heads, cfg.linear_key_head_dim,
-                              cfg.linear_num_value_heads, cfg.linear_value_head_dim);
-            op_gdn_gated_rmsnorm(d_y_or_gate_, z_ptr, lw.gdn.norm_w, T,
-                                 cfg.linear_num_value_heads, cfg.linear_value_head_dim,
-                                 cfg.output_gate_sigmoid, cfg.rms_norm_eps);
-            op_linear(d_branch_, nullptr, d_y_or_gate_, lw.gdn.out_proj, T, false);
+            {
+                ScopedMetalProfTag ptag("gdn_recurrence");
+                op_gdn_recurrence(d_y_or_gate_, state.gdn_ssm_state[g_idx], d_conv_out_, d_g_, d_beta_,
+                                  T, cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                                  cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            }
+            {
+                ScopedMetalProfTag ptag("gdn_norm_out");
+                op_gdn_gated_rmsnorm(d_y_or_gate_, z_ptr, lw.gdn.norm_w, T,
+                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim,
+                                     cfg.output_gate_sigmoid, cfg.rms_norm_eps);
+                op_linear(d_branch_, nullptr, d_y_or_gate_, lw.gdn.out_proj, T, false);
+            }
         } else {
             const int q_idx = layer_to_qsa_[li];
             const bf16_t* qp_ptr = d_qkv_;
@@ -863,22 +962,25 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
             const int q_cols = 2 * cfg.num_attention_heads * cfg.head_dim;
             const int kv_cols = cfg.num_key_value_heads * cfg.head_dim;
             const int idx_cols = (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim;
-            if (lw.qsa.qkv_idx_proj.valid()) {
-                op_linear(d_proj_fused_, nullptr, d_mixed_, lw.qsa.qkv_idx_proj, T, false);
-                if (T == 1) {
-                    qp_ptr = d_proj_fused_;
-                    kp_ptr = qp_ptr + q_cols;
-                    vp_ptr = kp_ptr + kv_cols;
-                    ip_ptr = vp_ptr + kv_cols;
+            {
+                ScopedMetalProfTag ptag("qsa_qkv_proj");
+                if (lw.qsa.qkv_idx_proj.valid()) {
+                    op_linear(d_proj_fused_, nullptr, d_mixed_, lw.qsa.qkv_idx_proj, T, false);
+                    if (T == 1) {
+                        qp_ptr = d_proj_fused_;
+                        kp_ptr = qp_ptr + q_cols;
+                        vp_ptr = kp_ptr + kv_cols;
+                        ip_ptr = vp_ptr + kv_cols;
+                    } else {
+                        op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, T,
+                                       q_cols, kv_cols, kv_cols, idx_cols);
+                    }
                 } else {
-                    op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, T,
-                                   q_cols, kv_cols, kv_cols, idx_cols);
+                    op_linear(d_qkv_, nullptr, d_mixed_, lw.qsa.q_proj, T, false);
+                    op_linear(d_a_or_k_, nullptr, d_mixed_, lw.qsa.k_proj, T, false);
+                    op_linear(d_b_or_v_, nullptr, d_mixed_, lw.qsa.v_proj, T, false);
+                    op_linear(d_idx_qk_, nullptr, d_mixed_, lw.qsa.index_qk_proj, T, false);
                 }
-            } else {
-                op_linear(d_qkv_, nullptr, d_mixed_, lw.qsa.q_proj, T, false);
-                op_linear(d_a_or_k_, nullptr, d_mixed_, lw.qsa.k_proj, T, false);
-                op_linear(d_b_or_v_, nullptr, d_mixed_, lw.qsa.v_proj, T, false);
-                op_linear(d_idx_qk_, nullptr, d_mixed_, lw.qsa.index_qk_proj, T, false);
             }
 
             const int new_kv_len = pos0 + T;
@@ -892,33 +994,37 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                 const bool kv_q8 = pool->is_q8();
                 const int n_bt = static_cast<int>(state.pages.size());
 
-                op_qsa_qkv_prep_paged(d_z_or_q_, d_y_or_gate_,
-                                      pool->k_layers[q_idx], pool->v_layers[q_idx], kv_pool_bytes,
-                                      d_idx_q_, d_idx_k_chunk_,
-                                      state.qsa_idx_tail[q_idx], state.d_block_table, n_bt,
-                                      qp_ptr, kp_ptr, vp_ptr, ip_ptr,
-                                      lw.qsa.q_norm_scale, lw.qsa.k_norm_scale, lw.qsa.index_q_norm,
-                                      T, pos0, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                      cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
-                                      cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
-                if (stash_k > 0) {
-                    const int ik_rows = (pos0 & 3) + stash_k;
-                    (void)metal_copy_d2d_async(
-                        d_mtp_stash_qsa_ik_ + static_cast<size_t>(q_idx) * 8ULL * cfg.indexer_head_dim,
-                        d_idx_k_chunk_,
-                        static_cast<size_t>(ik_rows) * cfg.indexer_head_dim * sizeof(bf16_t));
+                {
+                    ScopedMetalProfTag ptag("qsa_prep_pool");
+                    op_qsa_qkv_prep_paged(d_z_or_q_, d_y_or_gate_,
+                                          pool->k_layers[q_idx], pool->v_layers[q_idx], kv_pool_bytes,
+                                          d_idx_q_, d_idx_k_chunk_,
+                                          state.qsa_idx_tail[q_idx], state.d_block_table, n_bt,
+                                          qp_ptr, kp_ptr, vp_ptr, ip_ptr,
+                                          lw.qsa.q_norm_scale, lw.qsa.k_norm_scale, lw.qsa.index_q_norm,
+                                          T, pos0, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                          cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                          cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
+                    if (stash_k > 0) {
+                        const int ik_rows = (pos0 & 3) + stash_k;
+                        (void)metal_copy_d2d_async(
+                            d_mtp_stash_qsa_ik_ + static_cast<size_t>(q_idx) * 8ULL * cfg.indexer_head_dim,
+                            d_idx_k_chunk_,
+                            static_cast<size_t>(ik_rows) * cfg.indexer_head_dim * sizeof(bf16_t));
+                    }
+
+                    // Always pool completed 4-token blocks & update the 4-token raw indexer tail!
+                    op_qsa_pool_index_keys_paged(pool->pk_layers[q_idx], pk_pool_bytes,
+                                                 state.qsa_idx_tail[q_idx], d_idx_k_chunk_,
+                                                 state.d_block_table, n_bt,
+                                                 lw.qsa.index_k_norm, pos0, T,
+                                                 cfg.indexer_compress_ratio, cfg.indexer_head_dim,
+                                                 cfg.rope_theta, cfg.rms_norm_eps);
+                    state.qsa_pooled_blocks[q_idx] = complete_blocks;
                 }
 
-                // Always pool completed 4-token blocks & update the 4-token raw indexer tail!
-                op_qsa_pool_index_keys_paged(pool->pk_layers[q_idx], pk_pool_bytes,
-                                             state.qsa_idx_tail[q_idx], d_idx_k_chunk_,
-                                             state.d_block_table, n_bt,
-                                             lw.qsa.index_k_norm, pos0, T,
-                                             cfg.indexer_compress_ratio, cfg.indexer_head_dim,
-                                             cfg.rope_theta, cfg.rms_norm_eps);
-                state.qsa_pooled_blocks[q_idx] = complete_blocks;
-
                 if (has_sparse) {
+                    ScopedMetalProfTag ptag("qsa_indexer");
                     op_qsa_indexer_select_paged(d_sel_blocks_, d_idx_scores_, d_idx_q_,
                                                 pool->pk_layers[q_idx], pk_pool_bytes,
                                                 state.d_block_table, n_bt,
@@ -927,20 +1033,23 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                                                 cfg.indexer_compress_ratio, cfg.indexer_block_topk());
                 }
 
-                if (T == 1) {
-                    op_qsa_decode_attn_paged(d_attn_out_, d_z_or_q_, d_y_or_gate_,
-                                             pool->k_layers[q_idx], pool->v_layers[q_idx], kv_pool_bytes,
-                                             state.d_block_table, n_bt,
-                                             d_sel_blocks_, new_kv_len,
-                                             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                             cfg.indexer_compress_ratio, cfg.indexer_block_topk(), kv_q8);
-                } else {
-                    op_qsa_prefill_attn_paged(d_attn_out_, d_z_or_q_, d_y_or_gate_,
-                                              pool->k_layers[q_idx], pool->v_layers[q_idx], kv_pool_bytes,
-                                              state.d_block_table, n_bt,
-                                              d_sel_blocks_, T, pos0,
-                                              cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                              cfg.indexer_compress_ratio, cfg.indexer_block_topk(), has_sparse, kv_q8);
+                {
+                    ScopedMetalProfTag ptag("qsa_attn");
+                    if (T == 1) {
+                        op_qsa_decode_attn_paged(d_attn_out_, d_z_or_q_, d_y_or_gate_,
+                                                 pool->k_layers[q_idx], pool->v_layers[q_idx], kv_pool_bytes,
+                                                 state.d_block_table, n_bt,
+                                                 d_sel_blocks_, new_kv_len,
+                                                 cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                                 cfg.indexer_compress_ratio, cfg.indexer_block_topk(), kv_q8);
+                    } else {
+                        op_qsa_prefill_attn_paged(d_attn_out_, d_z_or_q_, d_y_or_gate_,
+                                                  pool->k_layers[q_idx], pool->v_layers[q_idx], kv_pool_bytes,
+                                                  state.d_block_table, n_bt,
+                                                  d_sel_blocks_, T, pos0,
+                                                  cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                                  cfg.indexer_compress_ratio, cfg.indexer_block_topk(), has_sparse, kv_q8);
+                    }
                 }
             } else {
                 op_qsa_qkv_prep(d_z_or_q_, d_y_or_gate_,
@@ -981,7 +1090,10 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                                         cfg.indexer_compress_ratio, cfg.indexer_block_topk(), has_sparse);
                 }
             }
-            op_linear(d_branch_, nullptr, d_attn_out_, lw.qsa.o_proj, T, false);
+            {
+                ScopedMetalProfTag ptag("qsa_o_proj");
+                op_linear(d_branch_, nullptr, d_attn_out_, lw.qsa.o_proj, T, false);
+            }
         }
 
         // MLP Hyper-Connection (fuses attention residual writeback!)
@@ -1011,6 +1123,7 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
     tap_if("final_mixed", d_mixed_, static_cast<size_t>(T) * cfg.hidden_size);
 
     if (compute_logits) {
+        ScopedMetalProfTag ptag("lm_head_argmax");
         const int rows = std::clamp(logits_rows, 1, std::min(T, kMaxMultiWays));
         const bf16_t* logits_in = d_mixed_ + static_cast<size_t>(T - rows) * cfg.hidden_size;
         op_linear(nullptr, d_logits_, logits_in, w_->lm_head, rows, true);
@@ -1034,7 +1147,9 @@ bool Qwen4Runner::prefill(Qwen4StreamState& state,
                           int32_t* out_next_token,
                           std::vector<float>* out_last_logits,
                           std::string* err,
-                          const SamplingParams* sp) {
+                          const SamplingParams* sp,
+                          const int32_t* lookahead_tokens,
+                          int lookahead_T) {
     if (!w_ || !tokens || num_tokens <= 0) {
         if (err) *err = "invalid prefill arguments";
         return false;
@@ -1048,7 +1163,13 @@ bool Qwen4Runner::prefill(Qwen4StreamState& state,
                                   compute_logits && is_last, 1, is_last, err)) {
             return false;
         }
-        // Sync between chunks because CPU PLE gather on next chunk writes d_ple_emb_
+        // Overlap next chunk's CPU+NVMe PLE gather WHILE GPU runs the current chunk!
+        if (!is_last) {
+            const int next_chunk = std::min(chunk_max, num_tokens - (offset + chunk));
+            prefetch_ple_async(state.ple_token_history, tokens + offset + chunk, next_chunk);
+        } else if (lookahead_tokens && lookahead_T > 0) {
+            prefetch_ple_async(state.ple_token_history, lookahead_tokens, std::min(chunk_max, lookahead_T));
+        }
         if (!metal_sync(err)) return false;
         offset += chunk;
     }
@@ -1154,6 +1275,8 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
     }
 
     // 0. Gather PLE embeddings for all W streams on CPU (only W * 16 rows!)
+    //    Write into the slot NOT occupied by any pending prefill prefetch!
+    const int dec_ple_slot = (ple_prefetch_slot_ >= 0) ? (1 - ple_prefetch_slot_) : 0;
     if (w_->ple.present) {
         std::vector<int64_t> ngram_ids(static_cast<size_t>(W) * cfg.ple_ngram_heads());
         for (int s = 0; s < W; ++s) {
@@ -1161,11 +1284,14 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
                                   ngram_ids.data() + static_cast<size_t>(s) * cfg.ple_ngram_heads(),
                                   items[s].state->ple_token_history);
         }
-        w_->gather_ple_embeddings_cpu(ngram_ids.data(), W, d_ple_emb_);
+        w_->gather_ple_embeddings_cpu(ngram_ids.data(), W, d_ple_emb_[dec_ple_slot]);
     }
 
     metal_begin_step_batch();
-    op_embed_gather(d_hyper_, d_tokens_, w_->embed_tokens, W, cfg.hc_count);
+    {
+        ScopedMetalProfTag ptag("embed_gather");
+        op_embed_gather(d_hyper_, d_tokens_, w_->embed_tokens, W, cfg.hc_count);
+    }
 
     bool has_pending_write = false;
     const size_t Q_DIM = static_cast<size_t>(cfg.num_attention_heads * cfg.head_dim);
@@ -1177,12 +1303,13 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
         const auto& lw = w_->layers[li];
 
         if (lw.has_ple && w_->ple.present) {
+            ScopedMetalProfTag ptag("ple_gpu");
             if (has_pending_write) {
                 op_hc_write_only(d_hyper_, d_branch_, d_inj_w_, W, cfg.hc_count, cfg.hidden_size);
                 has_pending_write = false;
             }
-            op_linear(d_ple_keys_, nullptr, d_ple_emb_, w_->ple.key_proj, W, false);
-            op_linear(d_ple_vals_, nullptr, d_ple_emb_, w_->ple.value_proj, W, false);
+            op_linear(d_ple_keys_, nullptr, d_ple_emb_[dec_ple_slot], w_->ple.key_proj, W, false);
+            op_linear(d_ple_vals_, nullptr, d_ple_emb_[dec_ple_slot], w_->ple.value_proj, W, false);
             op_ple_gate_norm(d_ple_gated_, d_ple_nconv_, d_ple_keys_, d_ple_vals_, d_hyper_,
                              w_->ple.norm_key_scale, w_->ple.norm_query_scale, w_->ple.norm_conv_scale,
                              W, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps);
@@ -1200,16 +1327,19 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
 
         if (lw.is_linear) {
             const int g_idx = layer_to_linear_[li];
-            if (lw.gdn.in_proj_all.valid()) {
-                op_linear(d_proj_fused_, nullptr, d_mixed_, lw.gdn.in_proj_all, W, false);
-                op_split4_rows(d_qkv_, d_z_or_q_, d_a_or_k_, d_b_or_v_, d_proj_fused_, W,
-                               cfg.gdn_conv_dim(), cfg.gdn_value_dim(),
-                               cfg.linear_num_value_heads, cfg.linear_num_value_heads);
-            } else {
-                op_linear(d_qkv_, nullptr, d_mixed_, lw.gdn.in_proj_qkv, W, false);
-                op_linear(d_z_or_q_, nullptr, d_mixed_, lw.gdn.in_proj_z, W, false);
-                op_linear(d_a_or_k_, nullptr, d_mixed_, lw.gdn.in_proj_a, W, false);
-                op_linear(d_b_or_v_, nullptr, d_mixed_, lw.gdn.in_proj_b, W, false);
+            {
+                ScopedMetalProfTag ptag("gdn_in_proj");
+                if (lw.gdn.in_proj_all.valid()) {
+                    op_linear(d_proj_fused_, nullptr, d_mixed_, lw.gdn.in_proj_all, W, false);
+                    op_split4_rows(d_qkv_, d_z_or_q_, d_a_or_k_, d_b_or_v_, d_proj_fused_, W,
+                                   cfg.gdn_conv_dim(), cfg.gdn_value_dim(),
+                                   cfg.linear_num_value_heads, cfg.linear_num_value_heads);
+                } else {
+                    op_linear(d_qkv_, nullptr, d_mixed_, lw.gdn.in_proj_qkv, W, false);
+                    op_linear(d_z_or_q_, nullptr, d_mixed_, lw.gdn.in_proj_z, W, false);
+                    op_linear(d_a_or_k_, nullptr, d_mixed_, lw.gdn.in_proj_a, W, false);
+                    op_linear(d_b_or_v_, nullptr, d_mixed_, lw.gdn.in_proj_b, W, false);
+                }
             }
 
             bf16_t* gdn_convs[8] = {nullptr};
@@ -1218,33 +1348,45 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
                 gdn_convs[s] = items[s].state->gdn_conv_state[g_idx];
                 gdn_ssms[s] = items[s].state->gdn_ssm_state[g_idx];
             }
-            op_gdn_conv_silu_multi(d_conv_out_, gdn_convs, W, d_qkv_, lw.gdn.conv1d_w,
-                                   cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
-            op_gdn_qk_norm_gates(d_conv_out_, d_g_, d_beta_, d_a_or_k_, d_b_or_v_,
-                                 lw.gdn.A_log, lw.gdn.dt_bias, W,
-                                 cfg.linear_num_key_heads, cfg.linear_key_head_dim,
-                                 cfg.linear_num_value_heads, cfg.linear_value_head_dim);
-            op_gdn_recurrence_multi(d_y_or_gate_, gdn_ssms, W, d_conv_out_, d_g_, d_beta_,
-                                    cfg.linear_num_key_heads, cfg.linear_key_head_dim,
-                                    cfg.linear_num_value_heads, cfg.linear_value_head_dim);
-            op_gdn_gated_rmsnorm(d_y_or_gate_, d_z_or_q_, lw.gdn.norm_w, W,
-                                 cfg.linear_num_value_heads, cfg.linear_value_head_dim,
-                                 cfg.output_gate_sigmoid, cfg.rms_norm_eps);
-            op_linear(d_branch_, nullptr, d_y_or_gate_, lw.gdn.out_proj, W, false);
+            {
+                ScopedMetalProfTag ptag("gdn_conv_prep");
+                op_gdn_conv_silu_multi(d_conv_out_, gdn_convs, W, d_qkv_, lw.gdn.conv1d_w,
+                                       cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
+                op_gdn_qk_norm_gates(d_conv_out_, d_g_, d_beta_, d_a_or_k_, d_b_or_v_,
+                                     lw.gdn.A_log, lw.gdn.dt_bias, W,
+                                     cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            }
+            {
+                ScopedMetalProfTag ptag("gdn_recurrence");
+                op_gdn_recurrence_multi(d_y_or_gate_, gdn_ssms, W, d_conv_out_, d_g_, d_beta_,
+                                        cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                                        cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            }
+            {
+                ScopedMetalProfTag ptag("gdn_norm_out");
+                op_gdn_gated_rmsnorm(d_y_or_gate_, d_z_or_q_, lw.gdn.norm_w, W,
+                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim,
+                                     cfg.output_gate_sigmoid, cfg.rms_norm_eps);
+                op_linear(d_branch_, nullptr, d_y_or_gate_, lw.gdn.out_proj, W, false);
+            }
         } else {
             const int q_idx = layer_to_qsa_[li];
-            if (lw.qsa.qkv_idx_proj.valid()) {
-                op_linear(d_proj_fused_, nullptr, d_mixed_, lw.qsa.qkv_idx_proj, W, false);
-                op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, W,
-                               2 * cfg.num_attention_heads * cfg.head_dim,
-                               cfg.num_key_value_heads * cfg.head_dim,
-                               cfg.num_key_value_heads * cfg.head_dim,
-                               (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim);
-            } else {
-                op_linear(d_qkv_, nullptr, d_mixed_, lw.qsa.q_proj, W, false);
-                op_linear(d_a_or_k_, nullptr, d_mixed_, lw.qsa.k_proj, W, false);
-                op_linear(d_b_or_v_, nullptr, d_mixed_, lw.qsa.v_proj, W, false);
-                op_linear(d_idx_qk_, nullptr, d_mixed_, lw.qsa.index_qk_proj, W, false);
+            {
+                ScopedMetalProfTag ptag("qsa_qkv_proj");
+                if (lw.qsa.qkv_idx_proj.valid()) {
+                    op_linear(d_proj_fused_, nullptr, d_mixed_, lw.qsa.qkv_idx_proj, W, false);
+                    op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, W,
+                                   2 * cfg.num_attention_heads * cfg.head_dim,
+                                   cfg.num_key_value_heads * cfg.head_dim,
+                                   cfg.num_key_value_heads * cfg.head_dim,
+                                   (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim);
+                } else {
+                    op_linear(d_qkv_, nullptr, d_mixed_, lw.qsa.q_proj, W, false);
+                    op_linear(d_a_or_k_, nullptr, d_mixed_, lw.qsa.k_proj, W, false);
+                    op_linear(d_b_or_v_, nullptr, d_mixed_, lw.qsa.v_proj, W, false);
+                    op_linear(d_idx_qk_, nullptr, d_mixed_, lw.qsa.index_qk_proj, W, false);
+                }
             }
 
             const size_t max_blocks = static_cast<size_t>(rcfg_.max_seq_len / cfg.indexer_compress_ratio + 1);
@@ -1255,17 +1397,20 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
                 bf16_t* tails[8] = {nullptr};
                 for (int s = 0; s < W; ++s) tails[s] = items[s].state->qsa_idx_tail[q_idx];
 
-                op_qsa_qkv_prep_paged_multi(d_z_or_q_, d_y_or_gate_,
-                                            shared_pool->k_layers[q_idx], shared_pool->v_layers[q_idx], kv_pool_bytes,
-                                            shared_pool->pk_layers[q_idx], pk_pool_bytes,
-                                            d_idx_q_, d_bt_multi_, bt_stride_,
-                                            d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_,
-                                            lw.qsa.q_norm_scale, lw.qsa.k_norm_scale,
-                                            lw.qsa.index_q_norm, lw.qsa.index_k_norm,
-                                            tails, pos_arr, W,
-                                            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                            cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
-                                            cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
+                {
+                    ScopedMetalProfTag ptag("qsa_prep_pool");
+                    op_qsa_qkv_prep_paged_multi(d_z_or_q_, d_y_or_gate_,
+                                                shared_pool->k_layers[q_idx], shared_pool->v_layers[q_idx], kv_pool_bytes,
+                                                shared_pool->pk_layers[q_idx], pk_pool_bytes,
+                                                d_idx_q_, d_bt_multi_, bt_stride_,
+                                                d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_,
+                                                lw.qsa.q_norm_scale, lw.qsa.k_norm_scale,
+                                                lw.qsa.index_q_norm, lw.qsa.index_k_norm,
+                                                tails, pos_arr, W,
+                                                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                                cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                                cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
+                }
 
                 int complete_blocks_arr[8] = {0};
                 for (int s = 0; s < W; ++s) {
@@ -1273,20 +1418,26 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
                     complete_blocks_arr[s] = cb;
                     items[s].state->qsa_pooled_blocks[q_idx] = cb;
                 }
-                op_qsa_indexer_select_paged_multi(d_sel_blocks_, d_idx_scores_, static_cast<int>(max_blocks),
-                                                  d_idx_q_, shared_pool->pk_layers[q_idx], pk_pool_bytes,
-                                                  d_bt_multi_, bt_stride_,
-                                                  complete_blocks_arr, use_sparse_arr, W,
-                                                  cfg.indexer_n_heads, cfg.indexer_head_dim,
-                                                  cfg.indexer_compress_ratio, cfg.indexer_block_topk());
+                {
+                    ScopedMetalProfTag ptag("qsa_indexer");
+                    op_qsa_indexer_select_paged_multi(d_sel_blocks_, d_idx_scores_, static_cast<int>(max_blocks),
+                                                      d_idx_q_, shared_pool->pk_layers[q_idx], pk_pool_bytes,
+                                                      d_bt_multi_, bt_stride_,
+                                                      complete_blocks_arr, use_sparse_arr, W,
+                                                      cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                                      cfg.indexer_compress_ratio, cfg.indexer_block_topk());
+                }
 
-                op_qsa_decode_attn_paged_multi(d_attn_out_, d_qsa_part_o_, d_qsa_part_ml_,
-                                               d_z_or_q_, d_y_or_gate_,
-                                               shared_pool->k_layers[q_idx], shared_pool->v_layers[q_idx], kv_pool_bytes,
-                                               d_bt_multi_, bt_stride_, d_sel_blocks_,
-                                               kv_len_arr, use_sparse_arr, W,
-                                               cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                               cfg.indexer_compress_ratio, cfg.indexer_block_topk(), kv_q8);
+                {
+                    ScopedMetalProfTag ptag("qsa_attn");
+                    op_qsa_decode_attn_paged_multi(d_attn_out_, d_qsa_part_o_, d_qsa_part_ml_,
+                                                   d_z_or_q_, d_y_or_gate_,
+                                                   shared_pool->k_layers[q_idx], shared_pool->v_layers[q_idx], kv_pool_bytes,
+                                                   d_bt_multi_, bt_stride_, d_sel_blocks_,
+                                                   kv_len_arr, use_sparse_arr, W,
+                                                   cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                                   cfg.indexer_compress_ratio, cfg.indexer_block_topk(), kv_q8);
+                }
             } else {
                 for (int s = 0; s < W; ++s) {
                     auto* st = items[s].state;
@@ -1326,7 +1477,10 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
                                        cfg.indexer_compress_ratio, cfg.indexer_block_topk());
                 }
             }
-            op_linear(d_branch_, nullptr, d_attn_out_, lw.qsa.o_proj, W, false);
+            {
+                ScopedMetalProfTag ptag("qsa_o_proj");
+                op_linear(d_branch_, nullptr, d_attn_out_, lw.qsa.o_proj, W, false);
+            }
         }
 
         // Batched MLP Hyper-Connection + MoE across all W streams
@@ -1337,13 +1491,22 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
 
     run_hc_block(w_->final_mixer, d_hyper_, d_branch_, d_inj_w_, has_pending_write,
                  d_mixed_, nullptr, false, W);
-    op_linear(nullptr, d_logits_, d_mixed_, w_->lm_head, W, true);
-    op_argmax(d_argmax_, d_argmax_pv_, d_argmax_pi_, d_logits_, W, cfg.vocab_size);
+    {
+        ScopedMetalProfTag ptag("lm_head_argmax");
+        op_linear(nullptr, d_logits_, d_mixed_, w_->lm_head, W, true);
+        op_argmax(d_argmax_, d_argmax_pv_, d_argmax_pi_, d_logits_, W, cfg.vocab_size);
+    }
 
     metal_end_step_batch();
     if (!metal_sync(err)) return false;
 
+    const size_t HC = static_cast<size_t>(cfg.hc_hidden_size());
     for (int s = 0; s < W; ++s) {
+        if (items[s].state->last_backbone_hidden) {
+            std::memcpy(items[s].state->last_backbone_hidden,
+                        d_hyper_ + static_cast<size_t>(s) * HC,
+                        HC * sizeof(bf16_t));
+        }
         items[s].state->seq_len += 1;
         const float* logits_s = d_logits_ + static_cast<size_t>(s) * cfg.vocab_size;
         if (items[s].out_logits) {
@@ -1657,6 +1820,612 @@ bool Qwen4Runner::mtp_decode_step(Qwen4StreamState& state,
                 state.pages.resize(keep_pages);
             }
         }
+    }
+
+    return true;
+}
+
+bool Qwen4Runner::mtp_decode_step_multi(MultiMtpDecodeItem* items, int num_streams, std::string* err) {
+    if (!w_ || !items || num_streams <= 0 || num_streams > kMaxMultiWays) {
+        if (err) *err = "invalid mtp_decode_step_multi arguments";
+        return false;
+    }
+    if (num_streams == 1) {
+        if (!items[0].state || !items[0].out_emitted_tokens) {
+            if (err) *err = "invalid single-stream mtp_decode_step_multi item";
+            return false;
+        }
+        return mtp_decode_step(*items[0].state, items[0].anchor_token, 1,
+                               items[0].sp, *items[0].out_emitted_tokens, err);
+    }
+
+    const auto& cfg = w_->cfg;
+    const auto& mtp = w_->mtp;
+    const int W = num_streams;
+    const int W2 = 2 * W;
+
+    auto fallback_plain = [&]() -> bool {
+        HloCounters::get().fallback_hits.fetch_add(1, std::memory_order_relaxed);
+        std::vector<PlainDecodeItem> pitems(W);
+        std::vector<int32_t> next_toks(W, 0);
+        for (int s = 0; s < W; ++s) {
+            pitems[s] = PlainDecodeItem{items[s].state, items[s].anchor_token, items[s].sp,
+                                        &next_toks[s], nullptr, items[s].token_counts};
+        }
+        if (!decode_step_multi(pitems.data(), W, err)) return false;
+        for (int s = 0; s < W; ++s) {
+            if (items[s].out_emitted_tokens) {
+                items[s].out_emitted_tokens->assign(1, next_toks[s]);
+            }
+        }
+        return true;
+    };
+
+    if (!mtp.present || !rcfg_.enable_mtp || !HloConfig::get().use_multi_mtp || !d_multi_mtp_gdn_qkv_) {
+        return fallback_plain();
+    }
+
+    Qwen4KvPool* shared_pool = nullptr;
+    int pos_anchor[kMaxMultiWays] = {0};
+    int pos_draft[kMaxMultiWays] = {0};
+    int mtp_pos_saved[kMaxMultiWays] = {0};
+    for (int s = 0; s < W; ++s) {
+        auto* st = items[s].state;
+        if (!st || !items[s].out_emitted_tokens || !st->is_paged() ||
+            !st->mtp_k_cache || !st->last_backbone_hidden ||
+            st->seq_len + 2 > st->max_seq_len ||
+            st->mtp_seq_len + 2 > st->mtp_max_seq_len) {
+            return fallback_plain();
+        }
+        if (!shared_pool) shared_pool = st->kv_pool;
+        else if (shared_pool != st->kv_pool) return fallback_plain();
+        if (!st->ensure_pages_for(st->seq_len + 2, err)) return false;
+        if (static_cast<int>(st->pages.size()) > bt_stride_) {
+            if (err) *err = "multi-way MTP block_table exceeds runner bt_stride";
+            return false;
+        }
+        pos_anchor[s] = st->seq_len;
+        pos_draft[s] = st->seq_len + 1;
+        mtp_pos_saved[s] = st->mtp_seq_len;
+    }
+
+    const size_t HC = static_cast<size_t>(cfg.hc_hidden_size());
+    const size_t Q_DIM = static_cast<size_t>(cfg.num_attention_heads * cfg.head_dim);
+    const size_t KV_DIM = static_cast<size_t>(cfg.num_key_value_heads * cfg.head_dim);
+    const size_t IDX_QK = static_cast<size_t>((cfg.indexer_n_heads + 1) * cfg.indexer_head_dim);
+    const size_t IDX_Q = static_cast<size_t>(cfg.indexer_n_heads * cfg.indexer_head_dim);
+    const size_t ID = static_cast<size_t>(cfg.indexer_head_dim);
+    const size_t cdim = static_cast<size_t>(cfg.gdn_conv_dim());
+    const size_t hv = static_cast<size_t>(cfg.linear_num_value_heads);
+    const size_t max_blocks = static_cast<size_t>(rcfg_.max_seq_len / cfg.indexer_compress_ratio + 1);
+    const int n_qsa = cfg.num_full_layers();
+
+    // =========================================================================
+    // Phase 1: Batched MTP Layer-0 Draft (M = W, 1 draft token per stream!)
+    // =========================================================================
+    const bool prof_all = metal_prof_is_armed();
+    for (int s = 0; s < W; ++s) {
+        std::memcpy(d_mtp_hyper_ + static_cast<size_t>(s) * HC,
+                    items[s].state->last_backbone_hidden, HC * sizeof(bf16_t));
+        d_tokens_[s] = items[s].anchor_token;
+    }
+
+    metal_begin_step_batch();
+    {
+        ScopedMetalProfTag ptag("mtp_multi_draft");
+        op_embed_gather(d_mtp_emb_, d_tokens_, w_->embed_tokens, W, 1);
+        op_rmsnorm(d_mtp_emb_, d_mtp_emb_, mtp.pre_fc_norm_embedding, W, cfg.hidden_size, cfg.rms_norm_eps);
+        op_rmsnorm(d_mtp_hid_norm_, d_mtp_hyper_, mtp.pre_fc_norm_hidden, W, cfg.hc_hidden_size(), cfg.rms_norm_eps);
+        op_linear(d_mtp_proj_e_, nullptr, d_mtp_emb_, mtp.fc_embedding, W, false);
+        op_linear(d_mtp_proj_h_, nullptr, d_mtp_hid_norm_, mtp.fc_hidden, W * cfg.hc_count, false);
+        op_mtp_fuse_add(d_mtp_hyper_, d_mtp_proj_e_, d_mtp_proj_h_, W, cfg.hc_count, cfg.hidden_size);
+
+        const auto& lw = mtp.layer0;
+        run_hc_block(lw.attn_hc, d_mtp_hyper_, nullptr, nullptr, false, d_mixed_, d_inj_w_, true, W);
+        if (lw.qsa.qkv_idx_proj.valid()) {
+            op_linear(d_proj_fused_, nullptr, d_mixed_, lw.qsa.qkv_idx_proj, W, false);
+            op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, W,
+                           static_cast<int>(2 * Q_DIM), static_cast<int>(KV_DIM),
+                           static_cast<int>(KV_DIM), static_cast<int>(IDX_QK));
+        } else {
+            op_linear(d_qkv_, nullptr, d_mixed_, lw.qsa.q_proj, W, false);
+            op_linear(d_a_or_k_, nullptr, d_mixed_, lw.qsa.k_proj, W, false);
+            op_linear(d_b_or_v_, nullptr, d_mixed_, lw.qsa.v_proj, W, false);
+            op_linear(d_idx_qk_, nullptr, d_mixed_, lw.qsa.index_qk_proj, W, false);
+        }
+
+        for (int s = 0; s < W; ++s) {
+            auto* st = items[s].state;
+            const int mpos = mtp_pos_saved[s];
+            op_qsa_qkv_prep(d_z_or_q_ + static_cast<size_t>(s) * Q_DIM,
+                            d_y_or_gate_ + static_cast<size_t>(s) * Q_DIM,
+                            st->mtp_k_cache, st->mtp_v_cache,
+                            d_idx_q_ + static_cast<size_t>(s) * IDX_Q, st->mtp_idx_k_cache,
+                            d_qkv_ + static_cast<size_t>(s) * (2 * Q_DIM),
+                            d_a_or_k_ + static_cast<size_t>(s) * KV_DIM,
+                            d_b_or_v_ + static_cast<size_t>(s) * KV_DIM,
+                            d_idx_qk_ + static_cast<size_t>(s) * IDX_QK,
+                            lw.qsa.q_norm_scale, lw.qsa.k_norm_scale, lw.qsa.index_q_norm,
+                            1, mpos, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                            cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
+                            cfg.mtp_rope_theta, cfg.rms_norm_eps);
+            const int new_mlen = mpos + 1;
+            const int m_comp = new_mlen / cfg.indexer_compress_ratio;
+            int32_t* sel_s = d_sel_blocks_ + static_cast<size_t>(s) * cfg.indexer_block_topk();
+            if (m_comp > cfg.indexer_block_topk()) {
+                if (st->mtp_pooled_blocks < m_comp) {
+                    op_qsa_pool_index_keys(st->mtp_pooled_k, st->mtp_idx_k_cache,
+                                           lw.qsa.index_k_norm, st->mtp_pooled_blocks,
+                                           m_comp - st->mtp_pooled_blocks,
+                                           cfg.indexer_compress_ratio, cfg.indexer_head_dim,
+                                           cfg.mtp_rope_theta, cfg.rms_norm_eps);
+                    st->mtp_pooled_blocks = m_comp;
+                }
+                op_qsa_indexer_select(sel_s, d_idx_scores_ + static_cast<size_t>(s) * max_blocks,
+                                      d_idx_q_ + static_cast<size_t>(s) * IDX_Q, st->mtp_pooled_k,
+                                      1, mpos, m_comp, cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                      cfg.indexer_compress_ratio, cfg.indexer_block_topk());
+            }
+            op_qsa_decode_attn(d_attn_out_ + static_cast<size_t>(s) * Q_DIM,
+                               d_z_or_q_ + static_cast<size_t>(s) * Q_DIM,
+                               d_y_or_gate_ + static_cast<size_t>(s) * Q_DIM,
+                               st->mtp_k_cache, st->mtp_v_cache, sel_s, new_mlen,
+                               cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                               cfg.indexer_compress_ratio, cfg.indexer_block_topk());
+        }
+        op_linear(d_branch_, nullptr, d_attn_out_, lw.qsa.o_proj, W, false);
+        run_hc_block(lw.mlp_hc, d_mtp_hyper_, d_branch_, d_inj_w_, true, d_mixed_, d_inj_w_, true, W);
+        run_moe_block(lw.moe, d_mixed_, d_branch_, W);
+        run_hc_block(mtp.final_mixer, d_mtp_hyper_, d_branch_, d_inj_w_, true, d_mixed_, nullptr, false, W);
+        op_linear(nullptr, d_logits_, d_mixed_, w_->lm_head, W, true);
+        op_argmax(d_argmax_, d_argmax_pv_, d_argmax_pi_, d_logits_, W, cfg.vocab_size);
+    }
+    metal_end_step_batch();
+    if (!metal_sync(err)) return false;
+
+    int32_t drafts[kMaxMultiWays] = {0};
+    for (int s = 0; s < W; ++s) {
+        drafts[s] = d_argmax_[s];
+        items[s].state->mtp_seq_len = mtp_pos_saved[s] + 1;
+    }
+
+    // =========================================================================
+    // Phase 2: Zero-Backup Batched Backbone Verify (M = 2*W)
+    //   Rows [0..W-1]   = anchor tokens (commits recurrent states in-place!)
+    //   Rows [W..2*W-1] = draft tokens  (read-only recurrent states, ZERO backup!)
+    // =========================================================================
+    int kv_len_arr[kMaxMultiVerifyRows] = {0};
+    int complete_blocks_arr[kMaxMultiVerifyRows] = {0};
+    int use_sparse_arr[kMaxMultiVerifyRows] = {0};
+    for (int s = 0; s < W; ++s) {
+        d_tokens_[s] = items[s].anchor_token;
+        d_tokens_[W + s] = drafts[s];
+        const auto& pgs = items[s].state->pages;
+        std::memcpy(d_bt_multi_ + static_cast<size_t>(s) * bt_stride_,
+                    pgs.data(), pgs.size() * sizeof(int32_t));
+        std::memcpy(d_bt_multi_ + static_cast<size_t>(W + s) * bt_stride_,
+                    pgs.data(), pgs.size() * sizeof(int32_t));
+
+        kv_len_arr[s] = pos_anchor[s] + 1;
+        kv_len_arr[W + s] = pos_anchor[s] + 2;
+        complete_blocks_arr[s] = kv_len_arr[s] / cfg.indexer_compress_ratio;
+        complete_blocks_arr[W + s] = kv_len_arr[W + s] / cfg.indexer_compress_ratio;
+        use_sparse_arr[s] = (complete_blocks_arr[s] > cfg.indexer_block_topk()) ? 1 : 0;
+        use_sparse_arr[W + s] = (complete_blocks_arr[W + s] > cfg.indexer_block_topk()) ? 1 : 0;
+    }
+
+    int64_t new_hist_anchor[kMaxMultiWays][2] = {};
+    int64_t new_hist_draft[kMaxMultiWays][2] = {};
+    const int dec_ple_slot = (ple_prefetch_slot_ >= 0) ? (1 - ple_prefetch_slot_) : 0;
+    if (w_->ple.present) {
+        const int nh = cfg.ple_ngram_heads();
+        std::vector<int64_t> ngram_ids(static_cast<size_t>(W2) * nh);
+        std::vector<int64_t> tmp2(2 * static_cast<size_t>(nh));
+        for (int s = 0; s < W; ++s) {
+            const int64_t prev_h[2] = {items[s].state->ple_token_history[0],
+                                       items[s].state->ple_token_history[1]};
+            new_hist_anchor[s][0] = prev_h[1];
+            new_hist_anchor[s][1] = items[s].anchor_token;
+            const int32_t pair_tok[2] = {items[s].anchor_token, drafts[s]};
+            compute_ple_ngram_ids(prev_h, pair_tok, 2, tmp2.data(), new_hist_draft[s]);
+            std::memcpy(ngram_ids.data() + static_cast<size_t>(s) * nh,
+                        tmp2.data(), static_cast<size_t>(nh) * sizeof(int64_t));
+            std::memcpy(ngram_ids.data() + static_cast<size_t>(W + s) * nh,
+                        tmp2.data() + nh, static_cast<size_t>(nh) * sizeof(int64_t));
+        }
+        w_->gather_ple_embeddings_cpu(ngram_ids.data(), W2, d_ple_emb_[dec_ple_slot]);
+    } else {
+        for (int s = 0; s < W; ++s) {
+            new_hist_anchor[s][0] = items[s].state->ple_token_history[1];
+            new_hist_anchor[s][1] = items[s].anchor_token;
+            new_hist_draft[s][0] = items[s].anchor_token;
+            new_hist_draft[s][1] = drafts[s];
+        }
+    }
+
+    if (prof_all) metal_prof_arm_next_step();
+    metal_begin_step_batch();
+    {
+        ScopedMetalProfTag ptag("embed_gather");
+        op_embed_gather(d_hyper_, d_tokens_, w_->embed_tokens, W2, cfg.hc_count);
+    }
+
+    bool has_pending_write = false;
+    const size_t kv_pool_bytes = shared_pool->kv_layer_bytes();
+    const size_t pk_pool_bytes = shared_pool->pk_layer_bytes();
+    const bool kv_q8 = shared_pool->is_q8();
+
+    for (int li = 0; li < cfg.num_hidden_layers; ++li) {
+        const auto& lw = w_->layers[li];
+
+        if (lw.has_ple && w_->ple.present) {
+            ScopedMetalProfTag ptag("ple_gpu");
+            if (has_pending_write) {
+                op_hc_write_only(d_hyper_, d_branch_, d_inj_w_, W2, cfg.hc_count, cfg.hidden_size);
+                has_pending_write = false;
+            }
+            op_linear(d_ple_keys_, nullptr, d_ple_emb_[dec_ple_slot], w_->ple.key_proj, W2, false);
+            op_linear(d_ple_vals_, nullptr, d_ple_emb_[dec_ple_slot], w_->ple.value_proj, W2, false);
+            op_ple_gate_norm(d_ple_gated_, d_ple_nconv_, d_ple_keys_, d_ple_vals_, d_hyper_,
+                             w_->ple.norm_key_scale, w_->ple.norm_query_scale, w_->ple.norm_conv_scale,
+                             W2, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps);
+            (void)metal_copy_d2d_async(d_multi_mtp_ple_gated_,
+                                       d_ple_gated_ + static_cast<size_t>(W) * HC,
+                                       static_cast<size_t>(W) * HC * sizeof(bf16_t));
+            (void)metal_copy_d2d_async(d_multi_mtp_ple_nconv_,
+                                       d_ple_nconv_ + static_cast<size_t>(W) * HC,
+                                       static_cast<size_t>(W) * HC * sizeof(bf16_t));
+            bf16_t* ple_states[kMaxMultiWays] = {nullptr};
+            for (int s = 0; s < W; ++s) ple_states[s] = items[s].state->ple_conv_state;
+            op_ple_dilated_conv_add_multi_verify2(d_hyper_, ple_states, W,
+                                                  d_ple_gated_, d_ple_nconv_,
+                                                  w_->ple.conv1d_w, cfg.hc_hidden_size(),
+                                                  cfg.ple_conv_kernel_size, cfg.ngram_size);
+        }
+
+        run_hc_block(lw.attn_hc, d_hyper_, d_branch_, d_inj_w_, has_pending_write,
+                     d_mixed_, d_inj_w_, true, W2);
+
+        if (lw.is_linear) {
+            const int g_idx = layer_to_linear_[li];
+            {
+                ScopedMetalProfTag ptag("gdn_in_proj");
+                if (lw.gdn.in_proj_all.valid()) {
+                    op_linear(d_proj_fused_, nullptr, d_mixed_, lw.gdn.in_proj_all, W2, false);
+                    op_split4_rows(d_qkv_, d_z_or_q_, d_a_or_k_, d_b_or_v_, d_proj_fused_, W2,
+                                   cfg.gdn_conv_dim(), cfg.gdn_value_dim(),
+                                   cfg.linear_num_value_heads, cfg.linear_num_value_heads);
+                } else {
+                    op_linear(d_qkv_, nullptr, d_mixed_, lw.gdn.in_proj_qkv, W2, false);
+                    op_linear(d_z_or_q_, nullptr, d_mixed_, lw.gdn.in_proj_z, W2, false);
+                    op_linear(d_a_or_k_, nullptr, d_mixed_, lw.gdn.in_proj_a, W2, false);
+                    op_linear(d_b_or_v_, nullptr, d_mixed_, lw.gdn.in_proj_b, W2, false);
+                }
+            }
+            (void)metal_copy_d2d_async(
+                d_multi_mtp_gdn_qkv_ + static_cast<size_t>(g_idx) * kMaxMultiWays * cdim,
+                d_qkv_ + static_cast<size_t>(W) * cdim,
+                static_cast<size_t>(W) * cdim * sizeof(bf16_t));
+
+            bf16_t* gdn_convs[kMaxMultiWays] = {nullptr};
+            float* gdn_ssms[kMaxMultiWays] = {nullptr};
+            for (int s = 0; s < W; ++s) {
+                gdn_convs[s] = items[s].state->gdn_conv_state[g_idx];
+                gdn_ssms[s] = items[s].state->gdn_ssm_state[g_idx];
+            }
+            {
+                ScopedMetalProfTag ptag("gdn_conv_prep");
+                op_gdn_conv_silu_multi_verify2(d_conv_out_, gdn_convs, W, d_qkv_,
+                                               lw.gdn.conv1d_w, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
+                op_gdn_qk_norm_gates(d_conv_out_, d_g_, d_beta_, d_a_or_k_, d_b_or_v_,
+                                     lw.gdn.A_log, lw.gdn.dt_bias, W2,
+                                     cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            }
+            (void)metal_copy_d2d_async(
+                d_multi_mtp_gdn_conv_ + static_cast<size_t>(g_idx) * kMaxMultiWays * cdim,
+                d_conv_out_ + static_cast<size_t>(W) * cdim,
+                static_cast<size_t>(W) * cdim * sizeof(bf16_t));
+            (void)metal_copy_d2d_async(
+                d_multi_mtp_gdn_g_ + static_cast<size_t>(g_idx) * kMaxMultiWays * hv,
+                d_g_ + static_cast<size_t>(W) * hv,
+                static_cast<size_t>(W) * hv * sizeof(float));
+            (void)metal_copy_d2d_async(
+                d_multi_mtp_gdn_beta_ + static_cast<size_t>(g_idx) * kMaxMultiWays * hv,
+                d_beta_ + static_cast<size_t>(W) * hv,
+                static_cast<size_t>(W) * hv * sizeof(float));
+            {
+                ScopedMetalProfTag ptag("gdn_recurrence");
+                op_gdn_recurrence_multi_verify2(d_y_or_gate_, gdn_ssms, W, d_conv_out_, d_g_, d_beta_,
+                                                cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                                                cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            }
+            {
+                ScopedMetalProfTag ptag("gdn_norm_out");
+                op_gdn_gated_rmsnorm(d_y_or_gate_, d_z_or_q_, lw.gdn.norm_w, W2,
+                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim,
+                                     cfg.output_gate_sigmoid, cfg.rms_norm_eps);
+                op_linear(d_branch_, nullptr, d_y_or_gate_, lw.gdn.out_proj, W2, false);
+            }
+        } else {
+            const int q_idx = layer_to_qsa_[li];
+            {
+                ScopedMetalProfTag ptag("qsa_qkv_proj");
+                if (lw.qsa.qkv_idx_proj.valid()) {
+                    op_linear(d_proj_fused_, nullptr, d_mixed_, lw.qsa.qkv_idx_proj, W2, false);
+                    op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, W2,
+                                   static_cast<int>(2 * Q_DIM), static_cast<int>(KV_DIM),
+                                   static_cast<int>(KV_DIM), static_cast<int>(IDX_QK));
+                } else {
+                    op_linear(d_qkv_, nullptr, d_mixed_, lw.qsa.q_proj, W2, false);
+                    op_linear(d_a_or_k_, nullptr, d_mixed_, lw.qsa.k_proj, W2, false);
+                    op_linear(d_b_or_v_, nullptr, d_mixed_, lw.qsa.v_proj, W2, false);
+                    op_linear(d_idx_qk_, nullptr, d_mixed_, lw.qsa.index_qk_proj, W2, false);
+                }
+            }
+
+            bf16_t* anchor_tails[kMaxMultiWays] = {nullptr};
+            bf16_t* draft_tails[kMaxMultiWays] = {nullptr};
+            for (int s = 0; s < W; ++s) {
+                anchor_tails[s] = items[s].state->qsa_idx_tail[q_idx];
+                draft_tails[s] = d_multi_mtp_qsa_tail_ +
+                                 (static_cast<size_t>(q_idx) * kMaxMultiWays + static_cast<size_t>(s)) * 4ULL * ID;
+            }
+            {
+                ScopedMetalProfTag ptag("qsa_prep_pool");
+                // Call 1: Anchor rows [0..W-1] at pos_anchor (updates state->qsa_idx_tail permanently!)
+                op_qsa_qkv_prep_paged_multi(d_z_or_q_, d_y_or_gate_,
+                                            shared_pool->k_layers[q_idx], shared_pool->v_layers[q_idx], kv_pool_bytes,
+                                            shared_pool->pk_layers[q_idx], pk_pool_bytes,
+                                            d_idx_q_, d_bt_multi_, bt_stride_,
+                                            d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_,
+                                            lw.qsa.q_norm_scale, lw.qsa.k_norm_scale,
+                                            lw.qsa.index_q_norm, lw.qsa.index_k_norm,
+                                            anchor_tails, pos_anchor, W,
+                                            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                            cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                            cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
+                // Snapshot post-anchor 4-token tail (1 KiB/stream) so draft prep never mutates anchor tail!
+                for (int s = 0; s < W; ++s) {
+                    (void)metal_copy_d2d_async(draft_tails[s], anchor_tails[s], 4ULL * ID * sizeof(bf16_t));
+                }
+                // Call 2: Draft rows [W..2*W-1] at pos_draft (mutates only scratch draft_tails!)
+                op_qsa_qkv_prep_paged_multi(d_z_or_q_ + static_cast<size_t>(W) * Q_DIM,
+                                            d_y_or_gate_ + static_cast<size_t>(W) * Q_DIM,
+                                            shared_pool->k_layers[q_idx], shared_pool->v_layers[q_idx], kv_pool_bytes,
+                                            shared_pool->pk_layers[q_idx], pk_pool_bytes,
+                                            d_idx_q_ + static_cast<size_t>(W) * IDX_Q,
+                                            d_bt_multi_ + static_cast<size_t>(W) * bt_stride_, bt_stride_,
+                                            d_qkv_ + static_cast<size_t>(W) * (2 * Q_DIM),
+                                            d_a_or_k_ + static_cast<size_t>(W) * KV_DIM,
+                                            d_b_or_v_ + static_cast<size_t>(W) * KV_DIM,
+                                            d_idx_qk_ + static_cast<size_t>(W) * IDX_QK,
+                                            lw.qsa.q_norm_scale, lw.qsa.k_norm_scale,
+                                            lw.qsa.index_q_norm, lw.qsa.index_k_norm,
+                                            draft_tails, pos_draft, W,
+                                            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                            cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                            cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
+            }
+            {
+                ScopedMetalProfTag ptag("qsa_indexer");
+                op_qsa_indexer_select_paged_multi(d_sel_blocks_, d_idx_scores_, static_cast<int>(max_blocks),
+                                                  d_idx_q_, shared_pool->pk_layers[q_idx], pk_pool_bytes,
+                                                  d_bt_multi_, bt_stride_,
+                                                  complete_blocks_arr, use_sparse_arr, W2,
+                                                  cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                                  cfg.indexer_compress_ratio, cfg.indexer_block_topk());
+            }
+            {
+                ScopedMetalProfTag ptag("qsa_attn");
+                op_qsa_decode_attn_paged_multi(d_attn_out_, d_qsa_part_o_, d_qsa_part_ml_,
+                                               d_z_or_q_, d_y_or_gate_,
+                                               shared_pool->k_layers[q_idx], shared_pool->v_layers[q_idx], kv_pool_bytes,
+                                               d_bt_multi_, bt_stride_, d_sel_blocks_,
+                                               kv_len_arr, use_sparse_arr, W2,
+                                               cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                               cfg.indexer_compress_ratio, cfg.indexer_block_topk(), kv_q8);
+            }
+            {
+                ScopedMetalProfTag ptag("qsa_o_proj");
+                op_linear(d_branch_, nullptr, d_attn_out_, lw.qsa.o_proj, W2, false);
+            }
+        }
+
+        run_hc_block(lw.mlp_hc, d_hyper_, d_branch_, d_inj_w_, true, d_mixed_, d_inj_w_, true, W2);
+        run_moe_block(lw.moe, d_mixed_, d_branch_, W2);
+        has_pending_write = true;
+    }
+
+    run_hc_block(w_->final_mixer, d_hyper_, d_branch_, d_inj_w_, has_pending_write,
+                 d_mixed_, nullptr, false, W2);
+    {
+        ScopedMetalProfTag ptag("lm_head_argmax");
+        op_linear(nullptr, d_logits_, d_mixed_, w_->lm_head, W2, true);
+        op_argmax(d_argmax_, d_argmax_pv_, d_argmax_pi_, d_logits_, W2, cfg.vocab_size);
+    }
+
+    metal_end_step_batch();
+    if (!metal_sync(err)) return false;
+
+    // =========================================================================
+    // Phase 3: Per-Stream Accept/Reject + Tiny Accepted-Only Commit!
+    //   Rejected streams need ZERO recurrent rollback!
+    //   Accepted streams commit 1 draft step of PLE + 30 GDN + MTP KV fill!
+    // =========================================================================
+    int acc_idx[kMaxMultiWays] = {0};
+    int W_acc = 0;
+
+    for (int s = 0; s < W; ++s) {
+        auto* st = items[s].state;
+        const float* row0 = d_logits_ + static_cast<size_t>(s) * cfg.vocab_size;
+        int32_t tok0 = d_argmax_[s];
+        if (items[s].sp.needs_host_sampling()) {
+            tok0 = sample_logits_host(row0, cfg.vocab_size, items[s].sp,
+                                      static_cast<uint64_t>(pos_anchor[s] + 1), items[s].token_counts);
+        }
+        items[s].out_emitted_tokens->clear();
+        items[s].out_emitted_tokens->push_back(tok0);
+
+        const bool can_accept = (tok0 == drafts[s]) &&
+                                !(items[s].sp.needs_host_sampling() && items[s].token_counts != nullptr);
+        if (can_accept) {
+            const float* row1 = d_logits_ + static_cast<size_t>(W + s) * cfg.vocab_size;
+            int32_t tok1 = d_argmax_[W + s];
+            if (items[s].sp.needs_host_sampling()) {
+                tok1 = sample_logits_host(row1, cfg.vocab_size, items[s].sp,
+                                          static_cast<uint64_t>(pos_anchor[s] + 2), nullptr);
+            }
+            items[s].out_emitted_tokens->push_back(tok1);
+            st->seq_len = pos_anchor[s] + 2;
+            st->ple_token_history[0] = new_hist_draft[s][0];
+            st->ple_token_history[1] = new_hist_draft[s][1];
+            // Capture post-draft backbone hidden for NEXT step's MTP draft!
+            std::memcpy(st->last_backbone_hidden,
+                        d_hyper_ + static_cast<size_t>(W + s) * HC, HC * sizeof(bf16_t));
+            // Save anchor backbone hidden for Phase 3 MTP KV fill at (mtp_pos_saved[s] + 1)!
+            std::memcpy(d_multi_mtp_hyper_ + static_cast<size_t>(W_acc) * HC,
+                        d_hyper_ + static_cast<size_t>(s) * HC, HC * sizeof(bf16_t));
+            d_tokens_[W_acc] = drafts[s];
+            for (int q = 0; q < n_qsa; ++q) {
+                st->qsa_pooled_blocks[q] = complete_blocks_arr[W + s];
+                std::memcpy(st->qsa_idx_tail[q],
+                            d_multi_mtp_qsa_tail_ +
+                                (static_cast<size_t>(q) * kMaxMultiWays + static_cast<size_t>(s)) * 4ULL * ID,
+                            4ULL * ID * sizeof(bf16_t));
+            }
+            acc_idx[W_acc++] = s;
+        } else {
+            // REJECTED: anchor state is ALREADY committed in-place -> ZERO recurrent rollback!
+            st->seq_len = pos_anchor[s] + 1;
+            st->ple_token_history[0] = new_hist_anchor[s][0];
+            st->ple_token_history[1] = new_hist_anchor[s][1];
+            std::memcpy(st->last_backbone_hidden,
+                        d_hyper_ + static_cast<size_t>(s) * HC, HC * sizeof(bf16_t));
+            for (int q = 0; q < n_qsa; ++q) {
+                st->qsa_pooled_blocks[q] = complete_blocks_arr[s];
+            }
+            const int keep_pages = (st->seq_len + Qwen4KvPool::kPageTokens - 1) / Qwen4KvPool::kPageTokens;
+            if (static_cast<int>(st->pages.size()) > keep_pages) {
+                std::vector<int32_t> extra(st->pages.begin() + keep_pages, st->pages.end());
+                st->kv_pool->release_pages(extra);
+                st->pages.resize(keep_pages);
+            }
+        }
+    }
+
+    HloCounters::get().multi_mtp_steps.fetch_add(1, std::memory_order_relaxed);
+    HloCounters::get().multi_mtp_drafts.fetch_add(static_cast<uint64_t>(W), std::memory_order_relaxed);
+    HloCounters::get().multi_mtp_accepted.fetch_add(static_cast<uint64_t>(W_acc), std::memory_order_relaxed);
+
+    if (W_acc > 0) {
+        // In-place compaction of accepted draft rows (k <= acc_idx[k] always, zero overlap!)
+        const int n_lin = cfg.num_linear_layers();
+        for (int k = 0; k < W_acc; ++k) {
+            const int s = acc_idx[k];
+            if (k == s) continue;
+            if (w_->ple.present) {
+                std::memcpy(d_multi_mtp_ple_gated_ + static_cast<size_t>(k) * HC,
+                            d_multi_mtp_ple_gated_ + static_cast<size_t>(s) * HC, HC * sizeof(bf16_t));
+                std::memcpy(d_multi_mtp_ple_nconv_ + static_cast<size_t>(k) * HC,
+                            d_multi_mtp_ple_nconv_ + static_cast<size_t>(s) * HC, HC * sizeof(bf16_t));
+            }
+            for (int g = 0; g < n_lin; ++g) {
+                const size_t g_base = static_cast<size_t>(g) * kMaxMultiWays;
+                std::memcpy(d_multi_mtp_gdn_qkv_ + (g_base + static_cast<size_t>(k)) * cdim,
+                            d_multi_mtp_gdn_qkv_ + (g_base + static_cast<size_t>(s)) * cdim, cdim * sizeof(bf16_t));
+                std::memcpy(d_multi_mtp_gdn_conv_ + (g_base + static_cast<size_t>(k)) * cdim,
+                            d_multi_mtp_gdn_conv_ + (g_base + static_cast<size_t>(s)) * cdim, cdim * sizeof(bf16_t));
+                std::memcpy(d_multi_mtp_gdn_g_ + (g_base + static_cast<size_t>(k)) * hv,
+                            d_multi_mtp_gdn_g_ + (g_base + static_cast<size_t>(s)) * hv, hv * sizeof(float));
+                std::memcpy(d_multi_mtp_gdn_beta_ + (g_base + static_cast<size_t>(k)) * hv,
+                            d_multi_mtp_gdn_beta_ + (g_base + static_cast<size_t>(s)) * hv, hv * sizeof(float));
+            }
+        }
+
+        if (prof_all) metal_prof_arm_next_step();
+        metal_begin_step_batch();
+        {
+            ScopedMetalProfTag ptag("mtp_multi_commit");
+            // 1. Commit accepted draft PLE conv state
+            if (w_->ple.present) {
+                bf16_t* acc_ple[kMaxMultiWays] = {nullptr};
+                for (int k = 0; k < W_acc; ++k) acc_ple[k] = items[acc_idx[k]].state->ple_conv_state;
+                op_ple_dilated_conv_add_multi(d_hyper_, acc_ple, W_acc,
+                                              d_multi_mtp_ple_gated_, d_multi_mtp_ple_nconv_,
+                                              w_->ple.conv1d_w, cfg.hc_hidden_size(),
+                                              cfg.ple_conv_kernel_size, cfg.ngram_size);
+            }
+            // 2. Commit accepted draft GDN conv + SSM states across all 30 linear layers
+            for (int li = 0; li < cfg.num_hidden_layers; ++li) {
+                const auto& lw = w_->layers[li];
+                if (!lw.is_linear) continue;
+                const int g_idx = layer_to_linear_[li];
+                bf16_t* acc_convs[kMaxMultiWays] = {nullptr};
+                float* acc_ssms[kMaxMultiWays] = {nullptr};
+                for (int k = 0; k < W_acc; ++k) {
+                    acc_convs[k] = items[acc_idx[k]].state->gdn_conv_state[g_idx];
+                    acc_ssms[k] = items[acc_idx[k]].state->gdn_ssm_state[g_idx];
+                }
+                op_gdn_conv_silu_multi(d_conv_out_, acc_convs, W_acc,
+                                       d_multi_mtp_gdn_qkv_ + static_cast<size_t>(g_idx) * kMaxMultiWays * cdim,
+                                       lw.gdn.conv1d_w, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
+                op_gdn_recurrence_multi(d_y_or_gate_, acc_ssms, W_acc,
+                                        d_multi_mtp_gdn_conv_ + static_cast<size_t>(g_idx) * kMaxMultiWays * cdim,
+                                        d_multi_mtp_gdn_g_ + static_cast<size_t>(g_idx) * kMaxMultiWays * hv,
+                                        d_multi_mtp_gdn_beta_ + static_cast<size_t>(g_idx) * kMaxMultiWays * hv,
+                                        cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                                        cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            }
+            // 3. Fill MTP KV at (mtp_pos_saved[s] + 1) for accepted streams (zero holes!)
+            op_embed_gather(d_mtp_emb_, d_tokens_, w_->embed_tokens, W_acc, 1);
+            op_rmsnorm(d_mtp_emb_, d_mtp_emb_, mtp.pre_fc_norm_embedding, W_acc, cfg.hidden_size, cfg.rms_norm_eps);
+            op_rmsnorm(d_mtp_hid_norm_, d_multi_mtp_hyper_, mtp.pre_fc_norm_hidden, W_acc, cfg.hc_hidden_size(), cfg.rms_norm_eps);
+            op_linear(d_mtp_proj_e_, nullptr, d_mtp_emb_, mtp.fc_embedding, W_acc, false);
+            op_linear(d_mtp_proj_h_, nullptr, d_mtp_hid_norm_, mtp.fc_hidden, W_acc * cfg.hc_count, false);
+            op_mtp_fuse_add(d_mtp_hyper_, d_mtp_proj_e_, d_mtp_proj_h_, W_acc, cfg.hc_count, cfg.hidden_size);
+            const auto& lw0 = mtp.layer0;
+            run_hc_block(lw0.attn_hc, d_mtp_hyper_, nullptr, nullptr, false, d_mixed_, d_inj_w_, true, W_acc);
+            if (lw0.qsa.qkv_idx_proj.valid()) {
+                op_linear(d_proj_fused_, nullptr, d_mixed_, lw0.qsa.qkv_idx_proj, W_acc, false);
+                op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, W_acc,
+                               static_cast<int>(2 * Q_DIM), static_cast<int>(KV_DIM),
+                               static_cast<int>(KV_DIM), static_cast<int>(IDX_QK));
+            } else {
+                op_linear(d_qkv_, nullptr, d_mixed_, lw0.qsa.q_proj, W_acc, false);
+                op_linear(d_a_or_k_, nullptr, d_mixed_, lw0.qsa.k_proj, W_acc, false);
+                op_linear(d_b_or_v_, nullptr, d_mixed_, lw0.qsa.v_proj, W_acc, false);
+                op_linear(d_idx_qk_, nullptr, d_mixed_, lw0.qsa.index_qk_proj, W_acc, false);
+            }
+            for (int k = 0; k < W_acc; ++k) {
+                auto* st = items[acc_idx[k]].state;
+                const int fill_pos = mtp_pos_saved[acc_idx[k]] + 1;
+                op_qsa_qkv_prep(d_z_or_q_ + static_cast<size_t>(k) * Q_DIM,
+                                d_y_or_gate_ + static_cast<size_t>(k) * Q_DIM,
+                                st->mtp_k_cache, st->mtp_v_cache,
+                                d_idx_q_ + static_cast<size_t>(k) * IDX_Q, st->mtp_idx_k_cache,
+                                d_qkv_ + static_cast<size_t>(k) * (2 * Q_DIM),
+                                d_a_or_k_ + static_cast<size_t>(k) * KV_DIM,
+                                d_b_or_v_ + static_cast<size_t>(k) * KV_DIM,
+                                d_idx_qk_ + static_cast<size_t>(k) * IDX_QK,
+                                lw0.qsa.q_norm_scale, lw0.qsa.k_norm_scale, lw0.qsa.index_q_norm,
+                                1, fill_pos, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
+                                cfg.mtp_rope_theta, cfg.rms_norm_eps);
+                const int m_comp = (fill_pos + 1) / cfg.indexer_compress_ratio;
+                if (m_comp > cfg.indexer_block_topk() && st->mtp_pooled_blocks < m_comp) {
+                    op_qsa_pool_index_keys(st->mtp_pooled_k, st->mtp_idx_k_cache,
+                                           lw0.qsa.index_k_norm, st->mtp_pooled_blocks,
+                                           m_comp - st->mtp_pooled_blocks,
+                                           cfg.indexer_compress_ratio, cfg.indexer_head_dim,
+                                           cfg.mtp_rope_theta, cfg.rms_norm_eps);
+                    st->mtp_pooled_blocks = m_comp;
+                }
+                st->mtp_seq_len = fill_pos + 1;
+            }
+        }
+        metal_end_step_batch();
+        if (!metal_sync(err)) return false;
     }
 
     return true;
