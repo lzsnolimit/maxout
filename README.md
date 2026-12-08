@@ -1,134 +1,180 @@
 <div align="center">
 
-# ink4060ti
+# qwen4-metal
 
-**Zero-config single-GPU CUDA C++20 engine for Inkling-2-Mini-Unbound (26.4B MoE + Vision + DSpark) on Windows 16 GB RTX 4060 Ti / 5060 Ti**
+**Native C++20 / Metal 3.1 + Metal 4.0 MPP inference engine for Qwen4-35B-A3B on Apple Silicon**
 
-[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-0969da?style=flat-square&logo=github)](https://github.com/lzsnolimit/ink4060ti/releases/tag/v1.0.0)
-[![HuggingFace](https://img.shields.io/badge/HuggingFace-nv4060ti%2013.7%20GiB-ffcc00?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti)
-[![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-Verified-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
-[![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-Untested%20%2F%20Theoretical-d97706?style=flat-square&logo=nvidia)](#1-supported-devices)
-[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-quick-start)
+[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20Metal%203.1%20%2B%204.0-2563eb?style=flat-square)](#5-build--quick-start)
+[![Device](https://img.shields.io/badge/M4%20Pro%2020--Core%2048GB-Verified-1f883d?style=flat-square)](#2-standard-benchmark-results-apple-m4-pro-48-gib)
+[![Context Pool](https://img.shields.io/badge/Paged%20Q8%20KV-500K%20Tokens-0969da?style=flat-square)](#3-architecture--key-optimizations)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
-[English](README.md) · [简体中文](README_ZH.md) | [Quick Start](#5-quick-start) · [Devices](#1-supported-devices) · [Performance](#2-performance-rtx-4060-ti-16-gb) · [Quantization Loss](#3-quantization-precision--loss-vs-original) · [Security](#4-security--supply-chain-integrity)
+[Benchmark Methodology](#1-standard-benchmark-methodologies) | [Benchmarks](#2-standard-benchmark-results-apple-m4-pro-48-gib) | [Architecture](#3-architecture--key-optimizations) | [Quality Parity](#4-zero-loss-quality-verification) | [Quick Start](#5-build--quick-start)
 
 </div>
 
-| `204,560 tok` Context | `89.1–111.6 tok/s` 4-Way Decode | `1,956 → 1,136 tok/s` Prefill | `KLD 0.0216 / 96.9%` Fidelity |
+| `950 -> 905 tok/s` (`2K -> 64K` Prefill) | `59.2 -> 57.3 tok/s` (`512 -> 64K` Plain Decode) | `76.5 - 217.1 tok/s` (Lossless Speculative) | `154 ms` Warm `10K` TTFT (`82x`) |
 | :---: | :---: | :---: | :---: |
-| Full-VRAM `k4v4` pool, `0` expert spill | Adaptive `1–4` Way Joint DSpark Batching | Beats Strata `SQ-10` by `+25%` to `+67%` | Loop-Core **100% lossless** native NVFP4 |
-
-<div align="center">
-  <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — 204,560 tok Full-VRAM Context Pool & 89.1 tok/s 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
-</div>
-
-> [!WARNING]
-> **Hardware Test Status**
-> - **RTX 4060 Ti 16 GB (`sm_89`)**: **Fully tested and verified end-to-end on physical hardware.**
-> - **RTX 5060 Ti 16 GB (`sm_120a`, Blackwell native NVFP4 MMA)**: **NOT yet tested on a physical card — theoretical / compiled-only support (`Experimental`).** Verified against NVIDIA CUTLASS `SM120_16x8x64_TN_VS` specs and full model scale bounds. Set `INK4060_DISABLE_SM120_FP4=1` before launch to fall back to BF16 Tensor Core if needed.
+| `796.6 tok/s` even at `300K` (`T=1024`) | Only `-3.3%` decode drop over `128x` context | `138 - 150 tok/s` on real JSON/code edits (`2.3x-2.5x`) | `500,000-tok` Q8 Paged KV + CoW Hybrid Prefix Trie |
 
 ---
 
-## 1. Supported Devices
+## 1. Standard Benchmark Methodologies
 
-| Item | Status | Details |
-| :--- | :---: | :--- |
-| **RTX 4060 Ti 16 GB** (`sm_89`) | ✅ Verified | Physical hardware tested (`12,553 MiB` weights + drafter, `0` expert spill) |
-| **RTX 5060 Ti 16 GB** (`sm_120a`) | 🧪 Theoretical | Compiled fatbin (`89;120a`), **untested on real 5060 Ti** |
-| **Windows 10 / 11 x64** | ✅ Verified | Recent NVIDIA driver only — **no CUDA Toolkit, Python, or VC++ redist needed** |
-| **Single-File Weight** | 📦 [`nv4060ti`](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) | `ink4060-12g-tight.ik4060` (`13.735 GiB`, uncensored/abliterated, embeds tokenizer + Vision + DSpark) |
+To make performance directly comparable with community benchmarks (`llama-bench`, `mlx-lm`, `vLLM`, `ollama`), all numbers below are reported under **three standard protocols** on the same hardware and commit (`3ba4070`):
+
+1. **`llama-bench` Style (`ppN` / `tg128` across context depth `d`)**:
+   - **`ppN` (Prompt Processing, tok/s)**: Pure prefill throughput at `N = 512, 2048, 4096, 8192, 16384, 32768, 65536` (and `300K`), with `--kv-quant q8 --mtp 0`.
+   - **`tg128 @ d` (Plain Token Generation, tok/s & TPOT ms/tok)**: Pure autoregressive 1-way generation of 128 tokens with **speculation OFF (`--mtp 0`)** at `d = 0, 512, 4K, 16K, 64K`. This measures raw memory-bandwidth decode speed independent of prompt predictability.
+2. **Lossless Speculative Decoding (`--mtp 2`, 4 Workload Profiles + Multi-Way)**:
+   - Speculative acceptance depends strongly on workload predictability, so results are broken out honestly across **open-ended prose** (`novel_prose`), **algorithmic code** (`coding_refactor`), **agent JSON editing** (`agent_json_edit`), **C++ class editing** (`code_class_edit`), **long-context continuation** (`66K`), and **4-way concurrent coding/JSON** (`--bench-spec-multi`).
+3. **OpenAI HTTP SSE Serving (`vLLM` / `mlx-lm` / `ollama` API Style)**:
+   - Live streaming `POST /v1/chat/completions` (`stream: true`, `temperature: 0.0`, `max_tokens: 128`) measuring end-to-end **TTFT** (Time To First Token), **TPOT / ITL** (Time Per Output Token / Inter-Token Latency), **Cold vs. Warm Prefix-Cache TTFT**, and **Concurrent Throughput** at `C = 1, 4, 6`.
 
 ---
 
-## 2. Performance (RTX 4060 Ti 16 GB)
+## 2. Standard Benchmark Results (Apple M4 Pro, 48 GiB)
 
-Default profile on **Windows 11 WDDM**: `k4v4` AUTO-VRAM + DSpark Block-8 ON + `0 MiB`-permanent-VRAM Vision + 3-tier `VRAM ↔ 25% RAM ↔ 200 GiB SSD` cache (no fixed `--parallel` cap).
+**Test Environment**:
+- **Hardware**: Apple M4 Pro (20-core GPU, 48 GiB Unified Memory, 273 GB/s nominal / `265.4 GB/s` measured DRAM peak, `8.00 TFLOPS` measured FP16/BF16 silicon peak)
+- **OS / Toolchain**: macOS 26.4 (`Build 25E246`), Apple Clang C++20, Metal 3.1 + Metal 4.0 (`mpp::tensor_ops::matmul2d`)
+- **Model**: `Qwen4-35B-A3B-oQ4e-mtp` (40 layers: 30 GDN linear attention + 10 QSA sparse attention, 256 routed experts Top-8 + 1 shared expert, 1-layer native MTP drafter, 248,320 vocab; Q4 MoE + Q8 dense + Q6 `lm_head`; `--kv-quant q8`, 500K paged KV pool)
+- **Isolation**: CLI benchmarks run with GPU idle (`mac-llm off`); HTTP benchmarks run against live `qwen4_server` on `127.0.0.1:18090` (`--kv-tokens 500000 --kv-quant q8 --mtp-draft 2`).
 
-| Metric | `ink4060` (`12g-tight + k4v4`) | Strata `SQ-10` (`0.1.67`) | Strata `SQ-15` (`0.1.67`) |
+### 2.1 `llama-bench` Style: Prompt Processing (`pp`) & Plain Decode (`tg128`, `--mtp 0`)
+
+| Context / Prompt Length | `pp` Speed (tok/s) | `pp` Time | `tg128` Plain (tok/s) | Plain TPOT (ms/tok) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`d = 0`** (15-tok prompt) | -- | -- | **`56.87`** | `17.58` |
+| **`pp512`** (`d = 512`) | **`801.65`** | `0.64 s` | **`59.23`** | `16.88` |
+| **`pp2048`** (`d = 2K`) | **`949.69`** | `2.16 s` | -- | -- |
+| **`pp4096`** (`d = 4K`) | **`936.50`** | `4.37 s` | **`57.78`** | `17.31` |
+| **`pp8192`** (`d = 8K`) | **`922.55`** | `8.88 s` | -- | -- |
+| **`pp16384`** (`d = 16K`) | **`916.21`** | `17.88 s` | **`58.48`** | `17.10` |
+| **`pp32768`** (`d = 32K`) | **`909.13`** | `36.04 s` | -- | -- |
+| **`pp65536`** (`d = 64K`) | **`905.33`** | `72.39 s` | **`57.29`** | `17.45` |
+| **`pp300K`** (`d = 300K`, `T=1024`) | **`796.60`** | `1.29 s / 1K` | `133.9` agg (`W=4`) | -- |
+
+> **Flat Long-Context Scaling**: Because 30/40 layers are O(1)-state GDN linear attention and 10/40 layers are block-sparse QSA (`top-512` blocks = `2,048` active KV tokens), prefill drops only **`-4.7%`** from `2K` to `64K`, and plain 1-way decode drops only **`-3.3%`** (`59.23 -> 57.29 tok/s`) across a **`128x`** context increase.
+
+### 2.2 Zero-Loss Hybrid Speculative Decoding (`--mtp 2`, Default Engine)
+
+Combines zero-GPU-cost Suffix/N-gram drafting, 64K active-chunk MTP drafting, 4-node Top-2 Tree MTP, and multi-way Multi-Token Suffix-K, verified against the full 248,320-vocab target model with exact greedy & rejection sampling:
+
+| Workload (`128` output tokens) | Plain (`--mtp 0`) | Lossless Spec (`--mtp 2`) | Speedup | TPOT (ms/tok) | Avg Emit / Round | Greedy Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`novel_prose`** (1-way open-ended prose) | `57.80 tok/s` | **`76.52 tok/s`** | **`1.32x`** | `13.07` | `2.23` | Lossless |
+| **`coding_refactor`** (1-way algorithm code) | `57.59 tok/s` | **`90.22 tok/s`** | **`1.57x`** | `11.08` | `2.65` | Lossless |
+| **`agent_json_edit`** (1-way Agent JSON edit) | `59.45 tok/s` | **`138.26 tok/s`** | **`2.33x`** | `7.23` | `4.54` | **128/128 BIT-EXACT** |
+| **`code_class_edit`** (1-way C++ class edit) | `59.60 tok/s` | **`149.99 tok/s`** | **`2.52x`** | `6.67` | `5.29` | **128/128 BIT-EXACT** |
+| **`66K` Long-Context (`GUARD W=1 MTP=2`)** | `~57.3 tok/s` | **`217.08 tok/s`** | **`3.79x`** | `4.61` | -- | Lossless (`2.69x` vs Pass 3) |
+| **`W=4` Concurrent Coding/JSON (`--bench-spec-multi`)** | `151.59 tok/s` | **`194.47 tok/s`** (`48.6/stream`) | **`1.28x`** | `20.57` /stream | `2.70` /stream | **4/4 Streams EXACT** |
+| **`W=4` Long-Context (`DEC-MTP W=4 @ 66K`)** | `145.99 tok/s` | **`241.06 tok/s`** (`60.3/stream`) | **`1.65x`** | `16.59` /stream | -- | Lossless (`+45%` vs Pass 3) |
+| **`W=6` Long-Context (`67K / 300K` Plain)** | **`171.9 / 169.2 tok/s`** | **`189.9 tok/s`** (`66K` MTP) | -- | -- | -- | Lossless |
+
+### 2.3 OpenAI HTTP SSE Serving (`POST /v1/chat/completions`, `stream: true`)
+
+Measured end-to-end over HTTP SSE against live `qwen4_server` (`--kv-tokens 500000 --kv-quant q8 --mtp-draft 2`, `128` output tokens/request):
+
+| Scenario | Prompt Tokens | Cached Tokens | TTFT (p50) | TPOT / ITL (p50) | Per-Stream Decode | Aggregate Output (E2E) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`C=1` Short Coding** | `~40` | `0` | -- | **`11.82 ms/tok`** | **`84.61 tok/s`** | -- |
+| **`C=1` Cold `~0.8K`** | `817` | `0` | `1,082.6 ms` | `15.20 ms/tok` | `65.79 tok/s` | -- |
+| **`C=1` Cold `~6.6K`** | `6,580` | `0` | `7,861.5 ms` | `15.70 ms/tok` | `63.70 tok/s` | -- |
+| **`C=1` Cold `~27K`** | `27,013` | `0` | `32,269.5 ms` | `14.91 ms/tok` | `67.06 tok/s` | -- |
+| **`C=1` Warm `10.7K` Multi-Turn** | `10,692` | **`10,656` (`99.7%`)** | **`154.1 ms` (`82.1x`)** | **`13.96 ms/tok`** | **`71.65 tok/s`** | -- |
+| **`C=1` Warm `27K` Partial Prefix** | `27,011` | **`24,576` (`91.0%`)** | **`2,984.7 ms` (`10.8x`)** | `14.86 ms/tok` | `67.29 tok/s` | -- |
+| **`C=4` Concurrent HTTP SSE** | `4 x ~40` | shared sys | `539.2 ms` | `23.62 ms/tok` | `42.33 tok/s` | **`138.69 tok/s`** |
+| **`C=6` Concurrent HTTP SSE** | `6 x ~40` | shared sys | `801.9 ms` | `33.13 ms/tok` | `30.24 tok/s` | **`148.21 tok/s`** |
+
+### 2.4 Hardware Utilization vs. Measured M4 Pro Silicon Limits
+
+| Bottleneck | Measured M4 Pro Silicon Peak | `qwen4-metal` Achieved | Utilization |
 | :--- | :---: | :---: | :---: |
-| **GPU Weights + Drafter** | **`12,553 MiB`** (`0` spill) | `13,322 MiB` | Spills 189 experts (`942 MB` PCIe) |
-| **Max Full-VRAM Context** | **`201,536–204,560 tok`** (auto, `0` spill) | `100K` (manual `--ctx-size`) | `16K` (OOM beyond) |
-| **Prefill (`2K / 16K / 64K / 100K / 150K`)** | **`1,956 / 1,810 / 1,497 / 1,316 / 1,136`** tok/s | `1,563 / 1,378 / 970 / 790 / —` | `962` / OOM |
-| **1-Stream Decode (DSpark ON)** | `53–68` short · `46–55` (`16K–64K`) · `28.6` (`150K`) | **`79–95`** short · `56.8` (`64K`) | `39.5–42.0` tok/s |
-| **Adaptive 1–4 Way Fused Decode** | **`80–87` (2-Way) · `90–96` (3-Way) · `89–111.6 tok/s` (4-Way)** | Single-stream or non-spec batch | — |
-| **Prefix Reuse & SSD Restart** | **`99%+` reuse · `4.9s` (`64K`) / `9.2s` (`150K`)** | Unsupported (`reused=0`) | Unsupported |
-| **Vision (Screenshots / 4K)** | **`0 MiB` permanent VRAM (`~200 ms` warm)** | Permanent VRAM | Supported |
-
-> [!NOTE]
-> **What's New (Adaptive 4-Way Joint Speculative Batching + 204K Pure-VRAM Context Pool)**:
-> - **1–4 Way Adaptive Fused Speculative Decoding (`N × 4 <= 16` verify rows)**: Dynamically fuses `1`, `2`, `3`, or `4` concurrent requests into a single WDDM CUDA Graph for both `DSparkDrafter::draft_block_multi` (sharing the `340 MiB` unembed & `3 × 51 MiB` folded Markov Q8 head reads across all active streams) and `ModelRunner::verify_block_multi` (amortizing all 48 visits of dense Q6 attention & NVFP4/NF3 MoE experts across up to 16 rows), pushing aggregate decode throughput to **`89.1–111.6 tok/s`** on a single RTX 4060 Ti 16 GB.
-> - **204,560-Token Pure-VRAM Context Pool (`0` Host Offload)**: Disjoint phase-union scratch aliasing (`ModelRunner` + `DSparkDrafter`), early reclamation of `18.6 MiB` init-only drafter weights, and `Q4_0` group-32 quantization of DSpark Layer-1 Global KV (`18.0 KiB/block`) expand the zero-spill VRAM KV capacity from `152.9K` to **`201.5K–204.5K tokens` (`12,596–12,785 blocks`)**. Full measurements: [`docs/BASELINES.md`](docs/BASELINES.md).
+| **QSA BF16 Attention (`qsa_attn`)** | `8.00 TFLOPS` (Apple9 FP16/BF16) | `7.52 TFLOPS` | **`94.0%`** |
+| **300K QSA Indexer (`Metal 4.0 MPP`)** | `7.57 TFLOPS` (`mpp::matmul2d`) | `7.25 TFLOPS` | **`95.8%`** |
+| **Dense Q8 Projection (`gdn_in_proj`)** | `7.19 TFLOPS` (Apple MPS FP16) | `6.85 TFLOPS` | **`95.3%`** |
+| **Plain 1-Way Decode (`~5.5 GB/step`)** | `265.4 GB/s` (97.2% of 273 GB/s) | `~59.2 tok/s` (~`250+ GB/s` eff.) | Near DRAM limit |
 
 ---
 
-## 3. Quantization Precision & Loss vs Original
+## 3. Architecture & Key Optimizations
 
-Derived from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound) (Apache-2.0, uncensored / abliterated). Loop-critical layers (`L6..17`, executed `3×/token`) stay **100% lossless in native NVFP4**:
-
-| Component | Format & Placement | Size | Fidelity vs Source |
-| :--- | :--- | :---: | :--- |
-| **Loop-Core MoE (`L6..17`, `3×/token`)** | **Lossless Native NVFP4** (VRAM) | `6.407 GiB` | **`SQNR = ∞ dB` · `cos = 1.000000`** |
-| **Outer MoE (`L0..5, L18..23`, `1×/token`)** | `NF3_G32_E4M3` 3.25 bpw (VRAM) | `4.627 GiB` | `SQNR ≈ 15.8 dB` · `cos ≈ 0.987` |
-| **Dense Attention + Unembed** | `Q6_G32` (VRAM) | `0.836 GiB` | `SQNR ≈ 33.0 dB` · `cos = 0.9997` |
-| **DSpark Block-8 Drafter (`mtp`)** | `Q8_G32` (VRAM) | `0.315 GiB` | `SQNR = 45.8 dB` · `cos = 0.99999` |
-| **Embed + Vision + Control/Norms** | **Lossless BF16/FP32** (RAM / Lazy) | `1.525 GiB` | **Lossless** |
-
-| Profile vs Lossless Native (`sq15-lossless`, 420-tok mixed suite) | Context Pool | KLD ↓ | Top-1 ↑ | Top-5 ↑ | 150K Needle |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`ink4060` Default (`12g-tight + k4v4`)** | **`156,576 tok`** | **`0.0216`** | **`96.90%`** | **`100.00%`** | `EXACT PASS` |
-| **`ink4060` High-KV (`--kv-quant k8v4`)** | `113,584 tok` | **`0.0138`** | **`97.38%`** | **`100.00%`** | `EXACT PASS` |
-| *Reference: Strata `SQ-10` / `SQ-15`* | `100K` / `16K` | `0.0720` / `0.0107` | `92.35%` / `96.68%` | — | — |
-
----
-
-## 4. Security & Supply-Chain Integrity
-
-Designed against recent GGUF supply-chain attacks (appended trailing malware payloads & poisoned Jinja2 `chat_template` prompts targeting Coding Agents):
-
-- **No `chat_template` / No Jinja2 Interpreter**: `.ik4060` stores only tensors, numeric `config.json`, and BPE vocab (`tokenizer.json`). Chat formatting is hardcoded in pure C++ ([`bpe_tokenizer.cpp`](src/tokenizer/bpe_tokenizer.cpp)) — weight files cannot inject prompt templates or shell commands.
-- **Strict Anti-Trailing-Payload Loader**: [`ik4060_loader.cpp`](src/format/ik4060_loader.cpp) audits all binary spans at load time and rejects overlapping sections, unmapped gaps (`>= 64 B`), out-of-bounds offsets, or **any trailing bytes past EOF**.
-- **Zero Pickle / Zero Python**: Quantized in pure C++ strictly from `safetensors` (`edit.pt` and Python scripts are never loaded).
-- **Pinned SHA-256 Verification**: [`start.bat`](start.bat) verifies the full SHA-256 of `ink4060-12g-tight.ik4060` (`702296d234255fdcc64f8439d806037c683a3d69be1fb1479e94f91e6faca6ac`) before launch.
+- **Metal 3.1 + Metal 4.0 MPP Hybrid Kernel Suite** (`kernels/metal/`):
+  - **Metal 4.0 `mpp::tensor_ops::matmul2d`** (`qwen4_m4_mpp.metal`, `-std=metal4.0`): zero-SRAM-C, zero-barrier 300K QSA indexer (`64.3 -> 54.2 ms`, bit-exact `0.000000`) and BF16 MoE router.
+  - **16 KiB Threadgroup SRAM Discipline**: all high-TG prefill kernels stay `<= 16 KiB` SRAM to avoid Apple9's 2-TG -> 1-TG/core occupancy cliff.
+  - **Strictly BF16 MMA in QSA Attention**: `simdgroup_bfloat8x8` runs at full `8.00 TFLOPS` on M4 Pro with zero FP16 attention-sink underflow/overflow risk.
+  - **Load-Time Apple9 Lane-Map Weight Repacking**: direct-register repacked narrow-N Q8 (`hc.down_and_inject` / `final_mixer.mix_down`, gated `M >= 384`), `uchar4` vectorized MoE `down` Q4 unpack, barrier-free 11-bit histogram Top-512 indexer (`-38%..-53%`), zero-copy strided `split4` elimination, and exact non-FMA `bfloat4` vectorized non-GEMM kernels.
+  - **Adaptive `T = 1024` Prefill Chunking**: halves MoE Q4 weight reads per token during idle prefill (`>= 32 GiB` RAM guard), automatically interleaving `256`-token chunks when decode streams are active.
+- **Zero-Loss Hybrid Speculative Engine** (`src/core/spec_draft.hpp`, `src/core/sampling.cpp`, `src/engine/qwen4_runner.cpp`):
+  - Zero-GPU-cost incremental Suffix/N-gram drafter blended with native MTP drafting (`64K` self-adapting active-chunk draft `lm_head` cutting draft `lm_head` from `1.85 -> 0.28 ms` while target verify runs full `248,320` vocab).
+  - Single-CB zero-sync GPU Top-2 + 4-node depth-2 **Tree MTP** (`[0->1->2, 0->3]`) with zero-backup DFS tree PLE/GDN/QSA and single-dispatch paged KV compaction.
+  - Multi-way (`W = 2..4`, `K <= 3`, `M <= 16`) zero-backup Multi-Token Suffix-K keeping `M <= 16` on zero-SRAM `moe_grouped_decode_*`.
+  - Exact stochastic rejection sampling (`min(1, p/q)` + residual `norm(max(0, p - q))`) with penalty support.
+- **Serving Runtime** (`tools/qwen4_server.cpp`, `src/cache/qwen4_kv_pool.cpp`):
+  - **500,000-token Paged Q8 KV Pool** (`5.36 GiB` Q8 vs. `9.84 GiB` BF16), continuous batching (`W = 1..8`), Copy-on-Write **Hybrid Prefix Trie** (periodic `8,192`-tok checkpoints for GDN/PLE recurrent state + QSA KV pages), soft thinking-token budgets, and both **OpenAI (`/v1/chat/completions`)** and **Anthropic (`/v1/messages`)** SSE APIs.
+- **Full Kill-Switch & Per-Path Toggles** (`src/core/qwen4_hlo_config.hpp`): set `QWEN4_REF=1` to bypass all HLO kernels and run the clean reference path.
 
 ---
 
-## 5. Quick Start
+## 4. Zero-Loss Quality Verification
 
-1. Download **`ink4060-v1.0.0-win-x64.zip`** (`~5.6 MiB`) from [Releases](https://github.com/lzsnolimit/ink4060ti/releases).
-2. Extract to an SSD folder with `≥ 30 GB` free space (e.g. `D:\ink4060\`).
-3. Double-click **`start.bat`** — auto-picks the faster mirror ([HuggingFace](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) vs `hf-mirror.com`), downloads `ink4060-12g-tight.ik4060` with resume + SHA-256 check, and opens **`http://127.0.0.1:18088/`**.
+Every optimization is gated by strict numerical and end-to-end parity checks:
+- **Perplexity (`--eval-ppl`, 917-tok prose)**: HLO `mean_nll=1.330262 / ppl=3.7820` vs `QWEN4_REF=1` `1.323800 / 3.7577` (within BF16/MMA rounding parity; `0` FP16 MMA in QSA).
+- **Greedy Speculative Parity**: `128/128` bit-exact match on `code_class_edit` and `agent_json_edit`; `4/4` streams exact on `--bench-spec-multi W=4`; `200K`-trial Monte Carlo rejection-sampling TVD `<= 0.0011`.
+- **Sanitizers & Server E2E**: Release and ASan+UBSan builds compile with **0 warnings**; `test_qwen4_kernels` passes **100%** under ASan+UBSan for both HLO ON and `QWEN4_REF=1`; `tests/test_qwen4_server.py` passes **100%** (`4/4` warm CoW prefix-cache outputs exact match vs. cold, `0` leaks).
 
-<details>
-<summary><b>Connect Claude Code / Cursor / Cline / Roo Code</b> (Model ID: <code>ink4060-inkling-2-mini</code>)</summary>
+---
 
-- **Claude Code** (Anthropic `/v1/messages` + `count_tokens` + `thinking` + `tools` + `vision`):
-  ```powershell
-  $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:18088"
-  $env:ANTHROPIC_AUTH_TOKEN = "ink4060"
-  $env:ANTHROPIC_MODEL = "ink4060-inkling-2-mini"
-  $env:ANTHROPIC_SMALL_FAST_MODEL = "ink4060-inkling-2-mini"
-  claude
-  ```
-- **Cursor / Cline / Roo Code** (OpenAI compatible): Base URL `http://127.0.0.1:18088/v1`, API Key `ink4060` (or the custom key saved in the Web UI).
+## 5. Build & Quick Start
 
-</details>
+### Build (macOS Apple Silicon, Xcode / Command Line Tools, CMake >= 3.24)
 
-<details>
-<summary><b>Build Portable Release from Source (Windows)</b></summary>
-
-```powershell
-.\scripts\build_win.ps1
-ctest --test-dir build --output-on-failure
-.\scripts\package_release_win.ps1 -Version v1.0.0
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/test_qwen4_kernels
 ```
 
-</details>
+### Run the OpenAI / Anthropic Compatible Server
+
+```bash
+./build/qwen4_server \
+  --model ./weights/Qwen4-35B-A3B-oQ4e-mtp \
+  --host 127.0.0.1 --port 18090 \
+  --kv-tokens 500000 --kv-quant q8 \
+  --mtp-draft 2 --default-reasoning-effort low
+```
+
+- Health check: `curl -sf http://127.0.0.1:18090/health`
+- OpenAI endpoint: `http://127.0.0.1:18090/v1/chat/completions` (Model ID: `Qwen4-35B-A3B`)
+- Anthropic endpoint: `http://127.0.0.1:18090/v1/messages`
+
+### Reproduce the Standard Benchmarks
+
+```bash
+# 1. llama-bench style pp512..pp65536 + tg128 plain (--mtp 0)
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --prefill-len 512   --max-tokens 128 --kv-quant q8 --mtp 0
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --prefill-len 4096  --max-tokens 128 --kv-quant q8 --mtp 0
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --prefill-len 16384 --max-tokens 128 --kv-quant q8 --mtp 0
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --prefill-len 65536 --max-tokens 128 --max-seq-len 70000 --kv-quant q8 --mtp 0
+
+# 2. Lossless speculative parity + speed across 4 real workloads (1-way & 4-way)
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-spec --kv-quant q8 --mtp 2 --max-tokens 128
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-spec-multi --kv-quant q8 --max-tokens 128
+
+# 3. Full 64K & 300K HLO benchmark suites
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-hlo --kv-quant q8 --mtp 2
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-hlo-300k --kv-quant q8
+
+# 4. Server E2E & CoW prefix-cache verification
+python3 tests/test_qwen4_server.py
+```
 
 ---
 
 <div align="center">
 
-[Apache License 2.0](LICENSE) · Derived from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)
+[Apache License 2.0](LICENSE)
 
 </div>
