@@ -87,7 +87,34 @@ Measured end-to-end over HTTP SSE against live `qwen4_server` (`--kv-tokens 5000
 | **`C=4` Concurrent HTTP SSE** | `4 x ~40` | shared sys | `539.2 ms` | `23.62 ms/tok` | `42.33 tok/s` | **`138.69 tok/s`** |
 | **`C=6` Concurrent HTTP SSE** | `6 x ~40` | shared sys | `801.9 ms` | `33.13 ms/tok` | `30.24 tok/s` | **`148.21 tok/s`** |
 
-### 2.4 Hardware Utilization vs. Measured M4 Pro Silicon Limits
+### 2.4 Engine Comparison on Apple M4 Pro (48 GiB, 20-Core GPU)
+
+#### Same-Machine, Same-Weights Direct Comparison (`Qwen4-35B-A3B-oQ4e-mtp`)
+
+Measured on this exact Apple M4 Pro 48 GiB machine against the installed native **oMLX (Apple MLX)** runtime using the identical `Qwen4-35B-A3B-oQ4e-mtp` weights (`scripts/eval_speed_and_quality.py`, mmap PLE):
+
+| Metric | `oMLX` (Apple MLX, Same Machine) | **`qwen4-metal` (`3ba4070`, Same Machine)** | Speedup vs `oMLX` |
+| :--- | :---: | :---: | :---: |
+| **`pp512` Prefill** | `627.15 tok/s` | **`801.65 tok/s`** | **`+27.8%`** |
+| **Long-Context Sparse Prefill** | `407.4 tok/s` (`2,527 tok`) | **`949.7 -> 905.3 tok/s`** (`2K -> 64K`) | **`2.2x - 2.3x`** |
+| **1-Way Plain Decode (No Spec)** | `48.03 tok/s` (`20.82 ms/tok`) | **`59.23 tok/s`** (`57.29` @ `64K`) | **`+23.3%`** |
+| **1-Way Default Speculative (`--mtp 2`)** | No Suffix/Tree (community MTP `~55-75`) | **`76.5`** (prose) / **`90.2`** (code) / **`138-150`** (edit) / **`217`** (`66K`) | **`1.6x - 4.5x`** |
+| **Multi-Way Serving (`W=4 / W=6`)** | Single-stream focused | **`194.5 - 241.1 tok/s`** (HTTP SSE `138.7 - 148.2`) | Architectural |
+| **Quality Parity (47-tok Multi-Domain PPL)** | `7.7996` | **`7.6005`** (`Top-1 95.7%`, Needle `PASS`) | Zero loss |
+
+#### Community Reference Ranges on Apple M4 Pro 48 GiB (4-bit `Qwen4 / Qwen3.5 35B-A3B`)
+
+Public community benchmarks on Apple M4 Pro (48 GiB, 273 GB/s) across common runtimes (note: exact numbers vary by 4-bit quant such as `oQ4e`, `Q4_K_M`, or `UD-IQ4_XS` and batch flags):
+
+| Engine | Backend / Format | `pp512` / Long Prefill | 1-Way Plain Decode (`tg128`) | 1-Way with MTP / Spec | Long Context & Serving |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`qwen4-metal` (This Repo)** | Native C++20 + Metal 3.1 / 4.0 MPP (`oQ4e-mtp`) | **`802`** (`pp512`), **`950->905`** (`2K->64K`), **`797`** (`300K`) | **`56.9 - 59.2 tok/s`** (`57.3` @ `64K`) | **`76.5 - 150.0 tok/s`** (`217` @ `66K`) | `500K` Q8 paged pool, `154 ms` warm `10.7K` TTFT, `W=4/6` batched spec |
+| **`oMLX`** (Same-machine + community) | Apple MLX (`oQ4e-mtp`) | `627` (`pp512`), `407` (`2.5K` local); community peak `~790` | `48.0 tok/s` (local) | `~55 - 75 tok/s` (native MTP) | SSD mmap Engram; no multi-way Suffix-K batching |
+| **`mlx-lm`** (Community) | Apple MLX 4-bit | `~300 - 450 tok/s` (`pp512`) | `~45 - 60 tok/s` | Experimental MTP | Single-stream focused |
+| **`llama.cpp` Metal** (Community) | GGUF `Q4_K_M` / `UD-IQ4_XS` | `~370 - 440 tok/s` (`pp512`); tuned batch `~600 - 800` | `~42 - 58 tok/s` | `~55 - 77 tok/s` (`+15%-39%` MTP) | No built-in Suffix + Top-2 Tree + multi-way Suffix-K |
+| **`Ollama` / `LM Studio`** (Community) | Wrapped MLX / `llama.cpp` | `~250 - 380 tok/s` | `~40 - 58 tok/s` | `~63 - 77 tok/s` (Ollama MLX warm) | Higher wrapper overhead on concurrency / long ctx |
+
+### 2.5 Hardware Utilization vs. Measured M4 Pro Silicon Limits
 
 | Bottleneck | Measured M4 Pro Silicon Peak | `qwen4-metal` Achieved | Utilization |
 | :--- | :---: | :---: | :---: |
