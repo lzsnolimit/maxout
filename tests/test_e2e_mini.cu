@@ -2,6 +2,7 @@
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "core/config.hpp"
+#include "engine/launch_counters.hpp"
 #include "engine/model_runner.hpp"
 #include "format/ik4060_format.hpp"
 #include "format/ik4060_loader.hpp"
@@ -1299,6 +1300,287 @@ int main() {
         }
         std::printf("\n");
         for (int b = 0; b < kD10NumBits; ++b) CHECK(d10_launches(b) > fast_before[b]);
+    }
+
+    // GATE 3d (perf/node-rowclass): row class of decode launches and the single-stream local attention launcher.
+    // Graph mode (step meta in every verify launch, as in production). Each scenario starts from the same 4 prefilled
+    // streams and feeds each stream the same 8 tokens (its greedy chain), in launches of other shapes:
+    //   decode    8 decode steps (1 row for each launch)
+    //   solo 4    2 single-stream verify blocks of 4 rows         solo 8   1 single-stream verify block of 8 rows
+    //   solo mix  single-stream verify blocks of 3 + 5 and 6 + 2 rows
+    //   fused 16  2 fused rounds of 4 streams x 4 rows            fused 8  fused rounds of 2 streams x 4 rows
+    //   fused mix 4 fused rounds of 3 streams with 1..4 rows (6, 9, 10 and 7 rows)
+    // With INK4060_ROWCLASS16 on, every scenario must accept all drafts (each row predicts the chain token), give the
+    // same tap bytes for each token and leave a state that gives the same logit bits in one more decode step.
+    // With the switch off the same scenarios run for the routing counters; they need not agree (today's row classes).
+    // The second part compares single-stream verify blocks with INK4060_SOLO_LOCAL_FAST off and on (same bits).
+    {
+        RunnerConfig ccfg = rcfg;
+        ccfg.enable_dspark = true;
+        ccfg.use_cuda_graph = true;
+        ModelRunner cr;
+        CHECK(cr.init(weights, pool, cuda_be, ccfg, &err));
+        const int kS = 4, kSteps = 8;
+        const size_t tap_row = 4ULL * cfg.hidden_size * sizeof(__nv_bfloat16);
+        struct Round {
+            int n;
+            int stream[4];
+            int count[4];
+        };
+        struct Result {
+            std::vector<uint8_t> taps[4];
+            std::vector<float> probe[4];
+            bool chain_ok = true;
+        };
+        std::vector<int32_t> chain[4];   // chain[s][0] = first token after the prompt, chain[s][j + 1] = greedy next token
+        auto regraph = [&] {             // a captured graph keeps the kernel selection of its capture
+            cr.set_cuda_graph(false);
+            cr.set_cuda_graph(true);
+        };
+        auto prefill_streams = [&](SequenceKvState* vs, int32_t* cur) -> bool {
+            for (int s = 0; s < kS; ++s) {
+                vs[s] = SequenceKvState{};
+                vs[s].seq_id = 300 + s;
+                vs[s].local_slot_id = pool.acquire_local_slot();
+                if (vs[s].local_slot_id < 0) return false;
+                const int n = static_cast<int>(prompt.size()) - 5 * s;
+                if (!cr.prefill(vs[s], prompt.data() + s, n, true, &cur[s], nullptr, &err)) return false;
+            }
+            return true;
+        };
+        auto probe_and_release = [&](SequenceKvState* vs, Result& r) -> bool {
+            bool ok = true;
+            for (int s = 0; s < kS; ++s) {
+                int32_t nxt = -1;
+                ok = ok && cr.decode_step(vs[s], chain[s][kSteps], greedy, &nxt, &r.probe[s], &err);
+                vs[s].release_all(pool);
+            }
+            return ok;
+        };
+        auto run_decode = [&](Result& r) -> bool {
+            SequenceKvState vs[4]{};
+            int32_t cur[4] = {};
+            if (!prefill_streams(vs, cur)) return false;
+            for (int s = 0; s < kS; ++s) {
+                chain[s].assign(1, cur[s]);
+                for (int j = 0; j < kSteps; ++j) {
+                    int32_t nxt = -1;
+                    if (!cr.decode_step(vs[s], chain[s].back(), greedy, &nxt, nullptr, &err)) return false;
+                    chain[s].push_back(nxt);
+                }
+            }
+            return probe_and_release(vs, r);
+        };
+        auto run_verify = [&](const std::vector<Round>& rounds, Result& r) -> bool {
+            SequenceKvState vs[4]{};
+            int32_t cur[4] = {};
+            int at[4] = {};
+            if (!prefill_streams(vs, cur)) return false;
+            std::vector<uint8_t> host_taps(static_cast<size_t>(kMaxMultiVerifyRows) * tap_row);
+            for (int s = 0; s < kS; ++s) {
+                r.taps[s].assign(static_cast<size_t>(kSteps) * tap_row, 0);
+                if (cur[s] != chain[s][0]) r.chain_ok = false;
+            }
+            for (const Round& rd : rounds) {
+                if (!r.chain_ok) break;
+                int32_t toks[4][8] = {};
+                int accepted[4] = {};
+                std::vector<int32_t> emitted[4];
+                ModelRunner::VerifyStreamSlice sl[4];
+                int rows = 0;
+                for (int i = 0; i < rd.n; ++i) {
+                    const int s = rd.stream[i];
+                    for (int j = 0; j < rd.count[i]; ++j) toks[i][j] = chain[s][static_cast<size_t>(at[s] + j)];
+                    sl[i].seq = &vs[s];
+                    sl[i].tokens = toks[i];
+                    sl[i].count = rd.count[i];
+                    sl[i].out_accepted_kv_count = &accepted[i];
+                    sl[i].out_emitted_tokens = &emitted[i];
+                    rows += rd.count[i];
+                }
+                const bool ok = (rd.n == 1) ? cr.verify_block(vs[rd.stream[0]], toks[0], rd.count[0], greedy, nullptr, &accepted[0],
+                                                              &emitted[0], &err)
+                                            : cr.verify_block_multi(sl, rd.n, &err);
+                if (!ok) return false;
+                if (cudaMemcpy(host_taps.data(), cr.d_tap_buf(), static_cast<size_t>(rows) * tap_row, cudaMemcpyDeviceToHost) !=
+                    cudaSuccess) {
+                    return false;
+                }
+                int row_off = 0;
+                for (int i = 0; i < rd.n; ++i) {
+                    const int s = rd.stream[i];
+                    const int k = rd.count[i];
+                    const std::vector<int32_t> want(chain[s].begin() + at[s] + 1, chain[s].begin() + at[s] + k + 1);
+                    if (accepted[i] != k || emitted[i] != want) r.chain_ok = false;
+                    std::memcpy(r.taps[s].data() + static_cast<size_t>(at[s]) * tap_row,
+                                host_taps.data() + static_cast<size_t>(row_off) * tap_row, static_cast<size_t>(k) * tap_row);
+                    at[s] += k;
+                    row_off += k;
+                }
+            }
+            if (!r.chain_ok) {   // the streams left the chain: no probe
+                for (int s = 0; s < kS; ++s) vs[s].release_all(pool);
+                return true;
+            }
+            for (int s = 0; s < kS; ++s) {
+                if (at[s] != kSteps) return false;
+            }
+            return probe_and_release(vs, r);
+        };
+        std::vector<std::vector<Round>> scen(6);
+        const char* scen_name[6] = {"solo 4", "solo 8", "solo mix", "fused 16", "fused 8", "fused mix"};
+        for (int s = 0; s < kS; ++s) {
+            scen[0].push_back({1, {s}, {4}});
+            scen[0].push_back({1, {s}, {4}});
+            scen[1].push_back({1, {s}, {8}});
+            scen[2].push_back({1, {s}, {s < 2 ? 3 : 6}});
+            scen[2].push_back({1, {s}, {s < 2 ? 5 : 2}});
+        }
+        scen[3] = {{4, {0, 1, 2, 3}, {4, 4, 4, 4}}, {4, {0, 1, 2, 3}, {4, 4, 4, 4}}};
+        scen[4] = {{2, {0, 1}, {4, 4}}, {2, {2, 3}, {4, 4}}, {2, {0, 1}, {4, 4}}, {2, {2, 3}, {4, 4}}};
+        scen[5] = {{3, {0, 1, 2}, {3, 1, 2}}, {3, {1, 2, 3}, {3, 2, 4}}, {3, {0, 1, 3}, {4, 4, 2}}, {3, {0, 2, 3}, {1, 4, 2}}};
+
+        // switch off (today's row classes): the routing counter must not move
+        set_rowclass16_override(0);
+        regraph();
+        const uint64_t rc_off0 = rowclass16_launches();
+        int off_agree = 0;
+        {
+            Result d0;
+            CHECK(run_decode(d0));
+            for (size_t i = 0; i < scen.size(); ++i) {
+                Result r;
+                CHECK(run_verify(scen[i], r));
+                bool same = r.chain_ok;
+                for (int s = 0; s < kS && same; ++s) same = r.probe[s] == d0.probe[s];
+                off_agree += same ? 1 : 0;
+            }
+        }
+        CHECK(rowclass16_launches() == rc_off0);
+
+        // switch on: one class
+        set_rowclass16_override(1);
+        regraph();
+        const uint64_t rc_on0 = rowclass16_launches();
+        Result d1;
+        CHECK(run_decode(d1));
+        CHECK(rowclass16_launches() > rc_on0);
+        std::vector<uint8_t> taps_ref[4];
+        size_t probe_vals = 0, tap_cmp = 0;
+        for (size_t i = 0; i < scen.size(); ++i) {
+            Result r;
+            CHECK(run_verify(scen[i], r));
+            if (!r.chain_ok) std::fprintf(stderr, "GATE 3d: scenario '%s' left the greedy chain of the decode steps\n", scen_name[i]);
+            CHECK(r.chain_ok);
+            for (int s = 0; s < kS; ++s) {
+                CHECK(r.probe[s].size() == static_cast<size_t>(cfg.unpadded_vocab_size));
+                if (std::memcmp(r.probe[s].data(), d1.probe[s].data(), r.probe[s].size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "GATE 3d: scenario '%s' stream %d: probe logits differ from the decode-step scenario\n",
+                                 scen_name[i], s);
+                    return 1;
+                }
+                probe_vals += r.probe[s].size();
+                if (i == 0) {
+                    taps_ref[s] = r.taps[s];
+                } else {
+                    if (r.taps[s] != taps_ref[s]) {
+                        std::fprintf(stderr, "GATE 3d: scenario '%s' stream %d: tap bytes differ from 'solo 4'\n", scen_name[i], s);
+                        return 1;
+                    }
+                    tap_cmp += r.taps[s].size();
+                }
+            }
+        }
+        const uint64_t rc_on = rowclass16_launches() - rc_on0;
+        // prefill is outside the switch: chunks of 5 rows and of 1 row give the logit bits of the switch-off run
+        // and the counter does not move
+        {
+            std::vector<float> pl[2][2];
+            for (int mode = 1; mode >= 0; --mode) {
+                set_rowclass16_override(mode);
+                const uint64_t c0 = rowclass16_launches();
+                SequenceKvState ps{};
+                ps.local_slot_id = pool.acquire_local_slot();
+                CHECK(ps.local_slot_id >= 0);
+                int32_t t = -1;
+                CHECK(cr.prefill(ps, prompt.data(), 5, true, &t, &pl[mode][0], &err));
+                CHECK(cr.prefill(ps, prompt.data() + 5, 1, true, &t, &pl[mode][1], &err));
+                ps.release_all(pool);
+                CHECK(rowclass16_launches() == c0);
+            }
+            for (int k = 0; k < 2; ++k) {
+                CHECK(!pl[0][k].empty() && pl[0][k].size() == pl[1][k].size());
+                CHECK(std::memcmp(pl[0][k].data(), pl[1][k].data(), pl[0][k].size() * sizeof(float)) == 0);
+            }
+            set_rowclass16_override(1);
+        }
+        // master switch: the row-class switch is off (the counter does not move)
+        set_reference_kernels_override(1);
+        regraph();
+        {
+            const uint64_t rc_m = rowclass16_launches();
+            Result dm;
+            CHECK(run_decode(dm));
+            CHECK(rowclass16_launches() == rc_m);
+        }
+        set_reference_kernels_override(-1);
+        set_rowclass16_override(-1);
+        regraph();
+        std::printf("[GATE 3d] row class on: decode steps, single-stream verify blocks (4, 8, 3+5, 6+2 rows) and fused rounds "
+                    "(16, 8, 6..10 rows) accept the same chain; %zu tap bytes and %zu probe logit values identical; %llu "
+                    "routed launches | switch off: %d of %zu scenarios agree with the decode steps, counter not moved\n",
+                    tap_cmp, probe_vals, static_cast<unsigned long long>(rc_on), off_agree, scen.size());
+
+        // INK4060_SOLO_LOCAL_FAST off against on: single-stream verify blocks with rejected drafts (rewinds)
+        std::vector<int32_t> lf_toks[2];
+        std::vector<uint8_t> lf_taps[2];
+        uint64_t lf_count[2] = {};
+        const int lf_counts[6] = {4, 8, 2, 5, 3, 7};
+        for (int mode = 0; mode < 2; ++mode) {
+            set_solo_local_fast_override(mode);
+            regraph();
+            const uint64_t c0 = solo_local_fast_launches();
+            SequenceKvState vs[4]{};
+            int32_t cur[4] = {};
+            CHECK(prefill_streams(vs, cur));
+            std::vector<uint8_t> host_taps(8 * tap_row);
+            for (int round = 0; round < 6; ++round) {
+                for (int s = 0; s < kS; ++s) {
+                    const int k = lf_counts[(round + s) % 6];
+                    int32_t toks[8];
+                    toks[0] = cur[s];
+                    for (int j = 1; j < k; ++j) toks[j] = (cur[s] * 7 + 13 * j + 31 * s + round) % 500;
+                    int accepted = 0;
+                    std::vector<int32_t> emitted;
+                    CHECK(cr.verify_block(vs[s], toks, k, greedy, nullptr, &accepted, &emitted, &err));
+                    CHECK(!emitted.empty());
+                    CHECK(cudaMemcpy(host_taps.data(), cr.d_tap_buf(), static_cast<size_t>(k) * tap_row, cudaMemcpyDeviceToHost) ==
+                          cudaSuccess);
+                    lf_taps[mode].insert(lf_taps[mode].end(), host_taps.begin(), host_taps.begin() + static_cast<size_t>(k) * tap_row);
+                    lf_toks[mode].push_back(accepted);
+                    lf_toks[mode].insert(lf_toks[mode].end(), emitted.begin(), emitted.end());
+                    cur[s] = emitted.back();
+                }
+            }
+            for (int s = 0; s < kS; ++s) vs[s].release_all(pool);
+            lf_count[mode] = solo_local_fast_launches() - c0;
+        }
+        set_solo_local_fast_override(-1);
+        regraph();
+        CHECK(lf_count[0] == 0);
+        CHECK(lf_count[1] > 0);
+        CHECK(lf_toks[0] == lf_toks[1]);
+        CHECK(lf_taps[0] == lf_taps[1]);
+        // the two counters are in the list of the CLI and of /metrics
+        int listed = 0;
+        for (const LaunchCounter& c : launch_counters()) {
+            if (std::string(c.name) == "rowclass16") listed += (c.value == rowclass16_launches()) ? 1 : 0;
+            if (std::string(c.name) == "solo_local_fast") listed += (c.value == solo_local_fast_launches()) ? 1 : 0;
+        }
+        CHECK(listed == 2);
+        std::printf("[GATE 3d] single-stream local attention launcher off against on: %zu token values and %zu tap bytes "
+                    "identical; %llu launches counted\n",
+                    lf_toks[0].size(), lf_taps[0].size(), static_cast<unsigned long long>(lf_count[1]));
     }
 
     // GATE 3c (perf/node-mb, INK4060_MOE_PF_BATCH): prefill chunks of two streams in lockstep with batched MoE

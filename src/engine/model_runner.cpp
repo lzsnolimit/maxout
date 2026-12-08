@@ -43,7 +43,20 @@ static bool single_graph_enabled() {
     }();
     return v;
 }
-static bool moe_use_m16(int rows) { return moe16_mode() == Moe16Mode::M16 && rows >= moe_m16_min_rows(); }
+// Decode scope of the row-class switch (INK4060_ROWCLASS16): the switch acts only on launches queued inside it.
+namespace {
+struct RowclassDecodeScope {
+    bool prev;
+    explicit RowclassDecodeScope(bool decode) : prev(ink4060::set_rowclass16_decode_scope(decode)) {}
+    ~RowclassDecodeScope() { ink4060::set_rowclass16_decode_scope(prev); }
+    RowclassDecodeScope(const RowclassDecodeScope&) = delete;
+    RowclassDecodeScope& operator=(const RowclassDecodeScope&) = delete;
+};
+}  // namespace
+// Row-class switch (INK4060_ROWCLASS16=1): the m16 kernels for every row count (1..16), as in a 16-row round.
+static bool moe_use_m16(int rows) {
+    return moe16_mode() == Moe16Mode::M16 && (rows >= moe_m16_min_rows() || ink4060::rowclass16_route());
+}
 
 namespace ink4060 {
 
@@ -750,7 +763,8 @@ void ModelRunner::launch_linear(const __nv_bfloat16* x,
         const auto* lo4 = w->sub_ptr(0);
         const auto* hi2 = w->sub_ptr(1);
         const auto* sc = reinterpret_cast<const __half*>(w->sub_ptr(2));
-        if (rows >= 2 && rows <= 8) {
+        // Row-class switch: 2..8 rows go to the tensor-core GEMM below (as 9..16 rows), not to the FP32 GEMV.
+        if (rows >= 2 && rows <= 8 && !rowclass16_route()) {
             launch_gemv_batch_q6_g32(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream);
         } else {
             launch_gemm_q6_g32_prefill(x, lo4, hi2, sc, out_bf16, out_fp32, rows, N, K, stream);
@@ -844,6 +858,9 @@ void ModelRunner::enqueue_48_visits(int rows,
     auto* swa_rings = static_cast<uint8_t*>(slot->swa_rings_vram);
     auto* conv_base = static_cast<float*>(slot->conv_state_vram);
     const size_t conv_stride = cfg_.conv_state_floats_per_visit();
+
+    // The row-class switch (INK4060_ROWCLASS16) is for decode launches: a prefill chunk keeps its kernels.
+    RowclassDecodeScope rowclass_scope(use_decode_meta || use_verify_meta || verify_all_rows);
 
     // 0. Embed RMSNorm -> blocks[0] (skipped when caller already normalized + injected multimodal image embeddings)
     if (!skip_embed_norm) {
@@ -1089,12 +1106,31 @@ void ModelRunner::enqueue_48_visits(int rows,
                 // Stage new chunk linearly so live past ring slots aren't overwritten before prefill attention reads them!
                 launch_kv_write_linear_k8v4_prefill(d_k_conv_, d_v_conv_, d_swa_chunk_kv_, rows, KVH,
                                                     cfg_.qk_l2_clip_threshold, EPS, stream, kv_is_k4v4);
-                launch_attn_k8v4_prefill(d_q_raw_, q_scale, d_rel_tab_, d_sink_buf_, d_gate_buf_,
-                                         swa_rings, nullptr, d_swa_chunk_kv_, d_attn_out_,
-                                         pos0, rows, 0, vs.local_visit_idx, cfg_.num_global_visits, WIN,
-                                         H, KVH, REXT, cfg_.qk_l2_clip_threshold,
-                                         cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
-                                         nullptr, 0, kv_is_k4v4, v_meta, rel_inl);
+                // Verify launch (1..8 rows): the launcher of the fused round with one stream (same output bits as
+                // launch_attn_k8v4_prefill; it uses the decode-round fast kernel). INK4060_SOLO_LOCAL_FAST=0: off.
+                if ((use_verify_meta || verify_all_rows) && rows <= 8 && solo_local_fast_route()) {
+                    AttnLocalMultiArgs la{};
+                    la.q_raw[0] = d_q_raw_;
+                    la.rel_tab[0] = d_rel_tab_;
+                    la.sink[0] = d_sink_buf_;
+                    la.gate[0] = d_gate_buf_;
+                    la.ring[0] = swa_rings;
+                    la.chunk[0] = d_swa_chunk_kv_;
+                    la.out[0] = d_attn_out_;
+                    la.meta[0] = v_meta;
+                    la.pos0[0] = pos0;
+                    la.rows[0] = rows;
+                    launch_attn_k8v4_local_multi(la, 1, q_scale, vs.local_visit_idx, cfg_.num_global_visits, WIN,
+                                                 H, KVH, REXT, cfg_.qk_l2_clip_threshold, cfg_.log_scaling_n_floor,
+                                                 cfg_.log_scaling_alpha, kv_is_k4v4, stream);
+                } else {
+                    launch_attn_k8v4_prefill(d_q_raw_, q_scale, d_rel_tab_, d_sink_buf_, d_gate_buf_,
+                                             swa_rings, nullptr, d_swa_chunk_kv_, d_attn_out_,
+                                             pos0, rows, 0, vs.local_visit_idx, cfg_.num_global_visits, WIN,
+                                             H, KVH, REXT, cfg_.qk_l2_clip_threshold,
+                                             cfg_.log_scaling_n_floor, cfg_.log_scaling_alpha, stream,
+                                             nullptr, 0, kv_is_k4v4, v_meta, rel_inl);
+                }
                 launch_swa_commit_chunk_k8v4(d_swa_chunk_kv_, swa_rings, pos0, rows,
                                              vs.local_visit_idx, WIN, KVH, stream, kv_is_k4v4, v_meta);
             }
@@ -1145,7 +1181,9 @@ void ModelRunner::enqueue_48_visits(int rows,
         if (d_moe_trace_) trace_moe_pick(v, rows, stream);
 
         const QuantType moe_qt = lw.moe_w13->meta.qtype;
-        if (rows == 1) {
+        // One decision for the visit (the row-class switch counts it): m16 kernels, or the FP32 decode / verify kernels.
+        const bool moe_m16 = rows <= 12 && moe_qt != QuantType::MXFP8 && moe_use_m16(rows);
+        if (rows == 1 && !moe_m16) {
             if (moe_qt == QuantType::NVFP4) {
                 launch_moe_nvfp4_w13_swiglu_decode(
                     d_uq_, d_moe_pick_,
@@ -1188,7 +1226,7 @@ void ModelRunner::enqueue_48_visits(int rows,
             launch_moe_plan(d_moe_pick_, d_moe_items_, d_moe_members_, d_moe_item_count_,
                             rows, KTOP, E, 16, stream);
             const int max_items = std::min(rows * KTOP, E);
-            if (moe_qt == QuantType::NVFP4 && moe_use_m16(rows)) {
+            if (moe_qt == QuantType::NVFP4 && moe_m16) {
                 launch_moe_nvfp4_w13_swiglu_m16(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     lw.moe_w13->sub_ptr(0), lw.moe_w13->sub_ptr(1),
@@ -1201,7 +1239,7 @@ void ModelRunner::enqueue_48_visits(int rows,
                     reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(2)),
                     reinterpret_cast<const float*>(lw.moe_w2->sub_ptr(3)),
                     d_moe_w2_, max_items, C, M, stream);
-            } else if (moe_qt == QuantType::NF3_G32_E4M3 && moe_use_m16(rows)) {
+            } else if (moe_qt == QuantType::NF3_G32_E4M3 && moe_m16) {
                 launch_moe_nf3_w13_swiglu_m16(
                     d_uq_, d_moe_items_, d_moe_item_count_, d_moe_members_,
                     reinterpret_cast<const uint32_t*>(lw.moe_w13->sub_ptr(0)),
@@ -1633,18 +1671,28 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
     cudaMemcpyAsync(d_step_meta_, h_meta_stage_, sizeof(DecodeStepMeta), cudaMemcpyHostToDevice, stream_);
     upload_block_table(seq, stream_);
 
+    // Row-class switch (INK4060_ROWCLASS16=1): the step runs as a 1-row verify launch (the kernels of a verify
+    // round, position from the step meta), so its row has the bits of the same row in a larger round.
+    auto enqueue_step = [&] {
+        RowclassDecodeScope rowclass_scope(true);
+        if (rowclass16_route()) {
+            enqueue_48_visits(1, pos, false, true, false, false, slot, stream_, true);
+        } else {
+            enqueue_48_visits(1, 0, true, true, false, false, slot, stream_);
+        }
+    };
     if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && slot->slot_id >= 0 &&
         static_cast<size_t>(slot->slot_id) < decode_graphs_.size()) {
         DecodeCudaGraph& graph = *decode_graphs_[static_cast<size_t>(slot->slot_id)];
         if (!graph.is_captured() || graph.captured_slot_id() != slot->slot_id) {
             if (!check_cuda(cudaStreamSynchronize(stream_), "pre-capture sync", err)) return false;
             if (!graph.begin_capture(stream_, err)) return false;
-            enqueue_48_visits(1, 0, true, true, false, false, slot, stream_);
+            enqueue_step();
             if (!graph.end_capture(stream_, slot->slot_id, err)) return false;
         }
         if (!graph.launch(stream_, err)) return false;
     } else {
-        enqueue_48_visits(1, 0, true, true, false, false, slot, stream_);
+        enqueue_step();
     }
 
     seq.num_tokens = next_total;
@@ -2080,6 +2128,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                                           ActiveLocalSlot* const* slots,
                                           cudaStream_t stream,
                                           bool use_verify_meta) {
+    RowclassDecodeScope rowclass_scope(true);  // fused verify round: a decode launch for INK4060_ROWCLASS16
     int rows = 0;
     int row_offs[4] = {};
     for (int s = 0; s < num_streams; ++s) {

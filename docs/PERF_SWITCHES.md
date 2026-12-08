@@ -1,7 +1,7 @@
 # Fast-path switches and launch counters
 
-All fast paths of the first two tables give the same output bits as the path that they replace. The one path
-that changes output bits has its own table ("Paths that change output bits") and is off by default. Each path has
+All fast paths of the first two tables give the same output bits as the path that they replace. The paths
+that change output bits have their own tables ("Paths that change output bits") and are off by default. Each path has
 an environment switch (read one time, at the first use) and a launch counter. The master switch `INK4060_REFERENCE_KERNELS=1` (a value that is not
 0) forces the reference path of every kernel fast path and wins over each switch and each run-time override.
 
@@ -17,6 +17,7 @@ that stays 0 while its path is selected shows a fallback (shape, alignment or de
 | Fast global k3v3 decode / verify attention | decode | `INK4060_ATTN_FAST` (on) | `0`: reference kernels | `attn_global_fast` | yes |
 | Decode-round fast paths: bit 0 local attention, bit 1 KV write multi, bit 2 MoE scale table | decode | `INK4060_DECFIX=<mask>` (7) | `0`: reference launches | `decfix_local_attn`, `decfix_kv_multi`, `decfix_moe_tab` | yes |
 | Local verify attention layout (wide V2) | decode | `INK4060_LOCAL_SPLIT` (3) | `2`: previous wide kernel; `1` / `0`: split / unsplit | `decfix_local_wide2` | yes (through `INK4060_DECFIX`) |
+| Local attention of a single-stream verify launch (step meta or verify block, 1..8 rows) through the launcher of the fused round (`launch_attn_k8v4_local_multi` with one stream; the fast kernel of `INK4060_DECFIX` bit 0) | decode: single-stream verify blocks; the decode step when `INK4060_ROWCLASS16=1` | `INK4060_SOLO_LOCAL_FAST` (on) | `0`: `launch_attn_k8v4_prefill` (FP32 reference kernel) | `solo_local_fast` (launches sent to the launcher; the kernel in it follows `INK4060_DECFIX` bit 0, and these launches also count in `decfix_local_attn` / `decfix_local_wide2`, which so no longer show the fused round alone) | yes |
 | MoE m16 scale table selection | decode | `INK4060_MOE_M16_TAB=<mask>` (9) | `0`: no table | `decfix_moe_tab` | yes |
 | Small-kernel chain: bit 0 rel table, bit 1 router top-k / MoE plan / combine, bit 2 AttnRes, bit 3 fused verify launches, bit 4 prefill loop gate | decode and prefill | `INK4060_D10=<mask>` (31) | `0`: reference launches | `d10_rel`, `d10_moe`, `d10_ar`, `d10_fuse`, `d10_pf_gate` | yes |
 | Prefill reference selection (staged global attention, table decode in MoE prefill, and the newer attention and MoE prefill paths below; not the dense GEMM) | prefill | `INK4060_PREFILL_REFERENCE` (off) | `1`: reference prefill kernels | `prefill_staged_attn`, `prefill_lut_moe` | yes (forced on) |
@@ -81,6 +82,35 @@ counted in `attn_global_fast`, so `attn_global_fast` can stay 0 while `attn_tc_d
 alternatives of one path: `scripts/perf_gate.py` checks their sum ("counters_any_gt0" in
 `scripts/perf_gate_baseline.json`) and prints which counter moved.
 
+### Row class of small launches (`INK4060_ROWCLASS16`, off by default)
+
+| Path | Phase | Switch (default) | Values | Counter | Off under master switch |
+|---|---|---|---|---|---|
+| One arithmetic class for decode launches of 1..16 rows: Q6 dense linears and the unembed on the tensor-core GEMM kernels for 1..8 rows (not the FP32 GEMV kernels), NVFP4 / NF3 experts on the m16 kernels for 1..15 rows (not the FP32 decode / verify kernels), the loop gate on the batch kernels for 1 row, and the single-token decode step as a 1-row verify launch | decode only: fused rounds of 2..15 rows, single-stream verify blocks, the decode step. Prefill chunks are not changed | `INK4060_ROWCLASS16` (**off**) | `1` (exactly): on; other values: off | `rowclass16` (one count for each launch or MoE visit that the switch moves to another kernel) | yes |
+
+With the switch off (default) the kernels of a decode launch depend on its row count: 1 row uses the FP32 decode kernels,
+2..8 rows the FP32 GEMV / verify kernels, 9..15 rows the tensor-core dense kernels with the FP32 MoE verify kernels,
+16 rows the tensor-core dense and m16 MoE kernels. So the bits of a token depend on how many streams share its
+round. With the switch on, each of these launches uses the kernels of the 16-row round, and a row has the same bits
+for each row count (1..16) and each row index of its launch (`tests/test_rowclass.cu` compares the bits for each
+kernel; GATE 3d of `tests/test_e2e_mini.cu` compares decode steps, single-stream verify blocks and fused rounds).
+The switch changes the output bits of every launch of 1..15 rows against the default path (FP32 arithmetic with
+exact dequantized weights against BF16 tensor-core arithmetic, the class of the 16-row round and of prefill).
+
+Not changed by the switch: every prefill chunk (so the prompt logits and the prefix KV in the caches have the same
+bits with the switch off and on), the diagnostic `--profile-at` forward, `INK4060_MOE16` other than `m16` (then the experts keep the FP32 kernels below 16 rows),
+Q8_G32 dense tensors and MXFP8 experts (not in the production model), the drafter (its linears use the FP32 GEMV
+for 2..8 rows of one stream and tensor-core kernels for the rows of 2..4 streams; it selects draft tokens only),
+global attention (`INK4060_ATTN_TC_DECODE` selects one kernel for all launches of 1..8 rows), and prefill launches
+of 9 rows or more (tensor-core attention kernels, as before). With sampling (temperature above 0) the tokens of a
+request depend on the round structure through the draft acceptance test, with or without the switch.
+
+The switch acts only in a decode scope of the calling thread (`set_rowclass16_decode_scope`; `ModelRunner` opens
+it around the launches of a decode step, a verify block and a fused verify round). A caller outside the scope
+(prefill chunk, drafter, `--profile-at`) keeps its kernels. One exception to "the same bits for each row count":
+a verify block of 1 row is queued without step meta, so with `INK4060_ATTN_TC_DECODE` on its global attention
+uses the FP32 prefill kernel below position 256 (the launch rule of the tensor-core kernels above).
+
 ## Scheduler paths (not kernel paths; the master switch does not change them)
 
 | Path | Switch (default) | Off value gives | Counter |
@@ -132,7 +162,7 @@ change them, and they have no launch counter of their own.
 | `INK4060_DRAFT_BATCH` (on), `INK4060_DRAFT_MULTI_GRAPH` (on) | `0`: per-stream drafter layers / eager multi-stream draft |
 | `INK4060_MULTI_NS` (3) | Drafts for each stream in a fused round (1..3) |
 | `INK4060_ADAPT_ROWS` (off), `INK4060_NGRAM` (off) | `1`: per-stream draft lengths 1..3 / prompt-lookup drafts |
-| `INK4060_MOE16` (m16), `INK4060_MOE_M16_MIN_ROWS` (16) | MoE kernel family of multi-row verify (`verify`, `prefill`) and the smallest row count for the m16 kernels |
+| `INK4060_MOE16` (m16), `INK4060_MOE_M16_MIN_ROWS` (16) | MoE kernel family of multi-row verify (`verify`, `prefill`) and the smallest row count for the m16 kernels (`INK4060_ROWCLASS16=1` selects the m16 kernels for each row count) |
 | `INK4060_MOE_M16_LUT` (on), `INK4060_MOE_M16_GY` (0), `INK4060_MOE_M16_UF`, `INK4060_MOE_M16_NT` | Tuning of the m16 MoE kernels (table decode, grid rows, load-ahead groups, threads) |
 | `INK4060_LOCAL_RPB` (4) | Rows for each block of the fast local attention |
 | `INK4060_DISABLE_SM120_FP4` (off) | `1`: no native FP4 path on compute capability 12.0 |
