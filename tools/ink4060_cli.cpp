@@ -1334,6 +1334,9 @@ int main(int argc, char** argv) {
     bool round_profile = false;
     std::string dump_attn_prefix;  // --dump-attn PREFIX (with --multi-ctx and --round-profile): see engine/attn_dump.hpp
     std::string spec_phases;       // --spec-phases L (with --multi-ctx): more fused decode phases on the same prefill, see the block
+    int spec_cycles = 1;           // --spec-cycles N
+    int spec_phase_gen = 0;        // --spec-phase-gen L (0 = min(ctx-gen, 256))
+    std::string multi_ctx_list;    // --multi-ctx-list A,B,C,D (with --multi-ctx): stream count and context tokens of each stream
     std::string dump_gen_path;     // --dump-gen FILE (with --multi-ctx): the generated token ids of each stream, as text
     std::vector<std::string> count_token_files;
     std::vector<int> ctx_lengths = {2048, 16384, 32768, 65536, 102400, 128000};
@@ -1397,6 +1400,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump-gen") dump_gen_path = next_val();
         else if (a == "--round-profile") round_profile = true;
         else if (a == "--spec-phases") spec_phases = next_val();
+        else if (a == "--spec-cycles") spec_cycles = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--spec-phase-gen") spec_phase_gen = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--multi-ctx-list") multi_ctx_list = next_val();
         else if (a == "--dump-attn") dump_attn_prefix = next_val();
         else if (a == "--dspark-kv-window") {
             dspark_kv_window = std::max(0, std::atoi(next_val().c_str()));
@@ -1635,6 +1641,22 @@ int main(int argc, char** argv) {
         SamplingParams greedy{};
         greedy.temperature = 0.0f;
         std::string err;
+        // --multi-ctx-list A[,B[,C[,D]]]: the stream count (1..4) and the context tokens of each stream (mixed lengths)
+        int n_use = 4;
+        int ctx_n[4] = {multi_ctx, multi_ctx, multi_ctx, multi_ctx};
+        if (!multi_ctx_list.empty()) {
+            n_use = 0;
+            size_t q0 = 0;
+            while (q0 < multi_ctx_list.size() && n_use < 4) {
+                size_t q1 = multi_ctx_list.find(',', q0);
+                if (q1 == std::string::npos) q1 = multi_ctx_list.size();
+                ctx_n[n_use++] = std::max(16, std::atoi(multi_ctx_list.substr(q0, q1 - q0).c_str()));
+                q0 = q1 + 1;
+            }
+            if (n_use < 1) n_use = 1;
+            std::printf("  streams=%d context tokens=%d,%d,%d,%d\n", n_use, ctx_n[0], n_use > 1 ? ctx_n[1] : 0, n_use > 2 ? ctx_n[2] : 0,
+                        n_use > 3 ? ctx_n[3] : 0);
+        }
         std::vector<int32_t> pids[4];
         SequenceKvState seqs[4]{};
         DSparkSeqState dseqs[4]{};
@@ -1642,14 +1664,14 @@ int main(int argc, char** argv) {
         std::vector<int32_t> gens[4];
         DSparkStats sts[4]{};
         const auto tp0 = std::chrono::steady_clock::now();
-        for (int s = 0; s < 4; ++s) {
-            if (static_cast<int>(src.size()) >= multi_ctx) {
+        for (int s = 0; s < n_use; ++s) {
+            if (static_cast<int>(src.size()) >= ctx_n[s]) {
                 // 4 different windows of the file
-                const size_t off = (src.size() - static_cast<size_t>(multi_ctx)) / 3 * static_cast<size_t>(s);
-                pids[s].assign(src.begin() + off, src.begin() + off + multi_ctx);
+                const size_t off = (src.size() - static_cast<size_t>(ctx_n[s])) / 3 * static_cast<size_t>(s);
+                pids[s].assign(src.begin() + off, src.begin() + off + ctx_n[s]);
             } else {
                 // synthetic: the same periodic text at 4 different phases
-                auto ids = make_synthetic_context(tok, multi_ctx + 13 * s);
+                auto ids = make_synthetic_context(tok, ctx_n[s] + 13 * s);
                 pids[s].assign(ids.begin() + 13 * s, ids.end());
             }
             seqs[s].virtual_slot_id = pool.acquire_virtual_slot();
@@ -1658,7 +1680,7 @@ int main(int argc, char** argv) {
         // INK4060_MOE_PF_BATCH=1: streams (0,1) and (2,3) (--multi-pairs 1: only (0,1)) run their full chunks as
         // pairs with batched MoE launches. Chunk boundaries are those of the single call: full chunks, then the
         // last chunk (with the logits) alone. Each stream must give the same bits as without the switch.
-        const int n_pairs = runner.moe_prefill_batch_ready() ? multi_pairs : 0;
+        const int n_pairs = runner.moe_prefill_batch_ready() ? std::min(multi_pairs, n_use / 2) : 0;
         int pair_done[4] = {0, 0, 0, 0};
         const uint64_t pairs0 = ModelRunner::moe_prefill_batch_pairs();
         auto make_tap = [&](int s) {
@@ -1682,7 +1704,7 @@ int main(int argc, char** argv) {
                 pair_done[sb] += chunk;
             }
         }
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < n_use; ++s) {
             if (!runner.prefill_with_taps(seqs[s], pids[s].data() + pair_done[s], static_cast<int>(pids[s].size()) - pair_done[s], true,
                                           make_tap(s), &anchors[s], nullptr, &err)) {
                 std::fprintf(stderr, "multi-ctx prefill failed (s=%d): %s\n", s, err.c_str());
@@ -1707,7 +1729,7 @@ int main(int argc, char** argv) {
         int width_rounds[5] = {0, 0, 0, 0, 0};
         int rows_hist[5] = {0, 0, 0, 0, 0};       // fused rounds: streams with 1..4 verify rows
         int mixed_row_rounds = 0;                 // fused rounds in which the streams had different row counts
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < n_use; ++s) {
             tgt[s] = multi_mixed ? std::max(8, gen_target * (s + 1) / 4) : gen_target;
             if (multi_mixed) {
                 hist[s] = pids[s];
@@ -1722,11 +1744,11 @@ int main(int argc, char** argv) {
         const auto td0 = std::chrono::steady_clock::now();
         while (true) {
             int act[4], n_act = 0;
-            for (int s = 0; s < 4; ++s) {
+            for (int s = 0; s < n_use; ++s) {
                 if (static_cast<int>(gens[s].size()) < tgt[s] && anchors[s] != cfg.eos_token_id) act[n_act++] = s;
             }
             // default schedule: stop when the first stream is done, so every round stays 4-way
-            if (n_act == 0 || (!multi_mixed && n_act < 4)) break;
+            if (n_act == 0 || (!multi_mixed && n_act < n_use)) break;
             std::vector<int32_t> ems[4];
             DSparkDrafter::SpeculativeStreamItem items[4]{};
             for (int k = 0; k < n_act; ++k) {
@@ -1779,7 +1801,7 @@ int main(int argc, char** argv) {
         auto print_spec = [&](const char* tag, int n_rounds, uint64_t drafted0) {
             uint64_t drafted = 0;
             DraftDepthHist hh;
-            for (int s = 0; s < 4; ++s) {
+            for (int s = 0; s < n_use; ++s) {
                 drafted += sts[s].total_drafted;
                 hh.merge(sts[s].hist);
             }
@@ -1801,7 +1823,7 @@ int main(int argc, char** argv) {
             drafter->set_round_profiler(nullptr);
         }
         auto print_mc_hashes = [&](const char* tag) {
-            for (int s = 0; s < 4; ++s) {
+            for (int s = 0; s < n_use; ++s) {
                 uint64_t hsh = 1469598103934665603ULL;
                 for (int32_t t : gens[s]) { hsh ^= static_cast<uint32_t>(t); hsh *= 1099511628211ULL; }
                 std::printf("    [%s] stream=%d ctx=%zu len=%zu hash=%016llx drafted=%llu accepted=%llu\n", tag, s,
@@ -1822,7 +1844,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Failed to open --dump-gen file %s\n", dump_gen_path.c_str());
                 return;
             }
-            for (int s = 0; s < 4; ++s) {
+            for (int s = 0; s < n_use; ++s) {
                 std::fprintf(gf, "%s %d %zu", tag, s, gens[s].size());
                 for (int32_t t : gens[s]) std::fprintf(gf, " %d", t);
                 std::fprintf(gf, "\n");
@@ -1830,7 +1852,7 @@ int main(int argc, char** argv) {
             std::fclose(gf);
         };
         dump_gens("G", "w");
-        if (round_profile && !multi_mixed) {
+        if (round_profile && !multi_mixed && n_use == 4) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
             // as in the graph rounds, so the token stream continues without change (hash line below).
             runner.set_multi_prof(true);
@@ -1841,11 +1863,11 @@ int main(int argc, char** argv) {
             // One eager fused round of the 4 streams. 1 = done, 0 = a stream has ended (no round ran), -1 = error.
             auto eager_round = [&]() -> int {
                 bool all_active = true;
-                for (int s = 0; s < 4; ++s) all_active = all_active && anchors[s] != cfg.eos_token_id;
+                for (int s = 0; s < n_use; ++s) all_active = all_active && anchors[s] != cfg.eos_token_id;
                 if (!all_active) return 0;
                 std::vector<int32_t> ems[4];
                 DSparkDrafter::SpeculativeStreamItem items[4]{};
-                for (int s = 0; s < 4; ++s) {
+                for (int s = 0; s < n_use; ++s) {
                     items[s].seq = &seqs[s];
                     items[s].dseq = &dseqs[s];
                     items[s].anchor = anchors[s];
@@ -1853,11 +1875,11 @@ int main(int argc, char** argv) {
                     items[s].out_emitted = &ems[s];
                     items[s].stats = &sts[s];
                 }
-                if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
+                if (!drafter->speculative_step_multi(runner, items, n_use, &err)) {
                     std::fprintf(stderr, "speculative_step_multi(4) failed in the profile rounds: %s\n", err.c_str());
                     return -1;
                 }
-                for (int s = 0; s < 4; ++s) {
+                for (int s = 0; s < n_use; ++s) {
                     for (int32_t t : ems[s]) {
                         anchors[s] = t;
                         gens[s].push_back(t);
@@ -1888,121 +1910,132 @@ int main(int argc, char** argv) {
             drafter->set_multi_prof(nullptr);
             runner.set_multi_prof(false);
         }
-        // --spec-phases "7,5,3,a": more fused graph phases on the same prefill, each with ctx_gen more tokens for
-        // each stream. A number = that fixed draft count for all streams, "a" = the row allocator. The text position
-        // goes on, so the tokens of a phase do not compare with another run; the round time of each shape does.
+        // --spec-phases "a,7,6,h7,3p" [--spec-cycles N] [--spec-phase-gen L]: more fused graph rounds on the same prefill.
+        // Each cycle runs every setting for L more tokens of each stream (the first stream that has them ends the block),
+        // so with several cycles each setting samples text positions over the whole stretch. A number = that fixed draft
+        // count for all streams, "a" = the row allocator, "h" before it = the halves route above 16 rows, "p" after it =
+        // 16 eager rounds with the class profile after the last cycle. The tokens stay the greedy sequence.
         if (!spec_phases.empty() && !multi_mixed) {
+            struct PhaseSet {
+                std::string name;
+                bool halves = false, prof = false, alloc = false;
+                int ns = 0;
+                RoundProfiler rp;
+                int rounds = 0, emitted = 0;
+                uint64_t drafted = 0;
+                double ms = 0.0;
+            };
+            std::vector<std::unique_ptr<PhaseSet>> sets;
             size_t p0 = 0;
             while (p0 < spec_phases.size()) {
                 size_t p1 = spec_phases.find(',', p0);
                 if (p1 == std::string::npos) p1 = spec_phases.size();
-                const std::string ph = spec_phases.substr(p0, p1 - p0);
+                std::string item = spec_phases.substr(p0, p1 - p0);
                 p0 = p1 + 1;
-                if (ph.empty()) continue;
-                // "h" before the item: the halves route for rounds above 16 rows; "p" after it: 16 eager rounds with the
-                // class profile after the graph rounds of the phase.
-                std::string item = ph;
-                const bool halves = !item.empty() && item.front() == 'h';
-                if (halves) item.erase(item.begin());
-                const bool prof = !item.empty() && item.back() == 'p';
-                if (prof) item.pop_back();
-                const bool alloc = item == "a";
-                ModelRunner::set_spec_split_override(halves ? 1 : -1);
-                drafter->set_spec_round_override(alloc ? 0 : std::atoi(item.c_str()), alloc ? 1 : 0);
+                if (item.empty()) continue;
+                auto ps = std::make_unique<PhaseSet>();
+                ps->name = item;
+                ps->halves = item.front() == 'h';
+                if (ps->halves) item.erase(item.begin());
+                ps->prof = !item.empty() && item.back() == 'p';
+                if (ps->prof) item.pop_back();
+                ps->alloc = item == "a";
+                ps->ns = ps->alloc ? 0 : std::atoi(item.c_str());
+                sets.push_back(std::move(ps));
+            }
+            const int phase_gen = spec_phase_gen > 0 ? spec_phase_gen : std::min(gen_target, 256);
+            auto one_round = [&](PhaseSet* acc) -> int {   // 1 = done, 0 = a stream has ended, -1 = error
+                for (int s = 0; s < n_use; ++s) {
+                    if (anchors[s] == cfg.eos_token_id) return 0;
+                }
+                std::vector<int32_t> ems[4];
+                DSparkDrafter::SpeculativeStreamItem items[4]{};
                 uint64_t d0 = 0;
-                for (int s = 0; s < 4; ++s) d0 += sts[s].total_drafted;
-                size_t goal[4];
-                for (int s = 0; s < 4; ++s) goal[s] = gens[s].size() + static_cast<size_t>(gen_target);
-                if (round_profile) {
-                    mc_rprof.reset();
-                    runner.set_round_profiler(&mc_rprof);
-                    drafter->set_round_profiler(&mc_rprof);
+                for (int s = 0; s < n_use; ++s) {
+                    items[s].seq = &seqs[s];
+                    items[s].dseq = &dseqs[s];
+                    items[s].anchor = anchors[s];
+                    items[s].sp = greedy;
+                    items[s].out_emitted = &ems[s];
+                    items[s].stats = &sts[s];
+                    d0 += sts[s].total_drafted;
                 }
-                int ph_rounds = 0, ph_emitted = 0;
-                bool ended = false;
-                const auto t0 = std::chrono::steady_clock::now();
-                while (!ended) {
-                    for (int s = 0; s < 4; ++s) ended = ended || gens[s].size() >= goal[s] || anchors[s] == cfg.eos_token_id;
-                    if (ended) break;
-                    std::vector<int32_t> ems[4];
-                    DSparkDrafter::SpeculativeStreamItem items[4]{};
-                    for (int s = 0; s < 4; ++s) {
-                        items[s].seq = &seqs[s];
-                        items[s].dseq = &dseqs[s];
-                        items[s].anchor = anchors[s];
-                        items[s].sp = greedy;
-                        items[s].out_emitted = &ems[s];
-                        items[s].stats = &sts[s];
-                    }
-                    if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
-                        std::fprintf(stderr, "speculative_step_multi(4) failed in phase %s: %s\n", ph.c_str(), err.c_str());
-                        return 1;
-                    }
-                    ++ph_rounds;
-                    for (int s = 0; s < 4; ++s) {
-                        for (int32_t t : ems[s]) {
-                            anchors[s] = t;
-                            gens[s].push_back(t);
-                            ++ph_emitted;
-                            if (t == cfg.eos_token_id) break;
-                        }
-                    }
+                if (!drafter->speculative_step_multi(runner, items, n_use, &err)) {
+                    std::fprintf(stderr, "speculative_step_multi(%d) failed in a phase: %s\n", n_use, err.c_str());
+                    return -1;
                 }
-                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                std::printf("  [SPEC-PHASE %s] %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate\n", ph.c_str(),
-                            ph_emitted, ph_rounds, ph_rounds ? ms / ph_rounds : 0.0,
-                            ph_rounds ? static_cast<double>(ph_emitted) / ph_rounds : 0.0, ms > 0.0 ? ph_emitted * 1000.0 / ms : 0.0);
-                print_spec(ph.c_str(), ph_rounds, d0);
-                if (round_profile) {
-                    mc_rprof.print(("spec-phase " + ph).c_str());
+                for (int s = 0; s < n_use; ++s) {
+                    for (int32_t t : ems[s]) {
+                        anchors[s] = t;
+                        gens[s].push_back(t);
+                        if (acc) ++acc->emitted;
+                        if (t == cfg.eos_token_id) break;
+                    }
+                    if (acc) acc->drafted += sts[s].total_drafted;
+                }
+                if (acc) {
+                    acc->drafted -= d0;
+                    ++acc->rounds;
+                }
+                return 1;
+            };
+            bool stop = false;
+            for (int cyc = 0; cyc < std::max(1, spec_cycles) && !stop; ++cyc) {
+                for (auto& ps : sets) {
+                    ModelRunner::set_spec_split_override(ps->halves ? 1 : -1);
+                    drafter->set_spec_round_override(ps->ns, ps->alloc ? 1 : 0);
+                    runner.set_round_profiler(&ps->rp);
+                    drafter->set_round_profiler(&ps->rp);
+                    size_t goal[4] = {};
+                    for (int s = 0; s < n_use; ++s) goal[s] = gens[s].size() + static_cast<size_t>(phase_gen);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    while (true) {
+                        bool ended = false;
+                        for (int s = 0; s < n_use; ++s) ended = ended || gens[s].size() >= goal[s];
+                        if (ended) break;
+                        const int rr = one_round(ps.get());
+                        if (rr < 0) return 1;
+                        if (rr == 0) { stop = true; break; }
+                    }
+                    ps->ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                     runner.set_round_profiler(nullptr);
                     drafter->set_round_profiler(nullptr);
+                    if (stop) break;
                 }
-                if (prof) {
-                    runner.set_multi_prof(true);
-                    MultiProf* mp = runner.multi_prof();
-                    drafter->set_multi_prof(mp);
-                    mp->reset_stats();
-                    mp->print_every_ = 0;
-                    for (int pr = 0; pr < 16; ++pr) {
-                        bool all_active = true;
-                        for (int s = 0; s < 4; ++s) all_active = all_active && anchors[s] != cfg.eos_token_id;
-                        if (!all_active) break;
-                        std::vector<int32_t> ems[4];
-                        DSparkDrafter::SpeculativeStreamItem items[4]{};
-                        for (int s = 0; s < 4; ++s) {
-                            items[s].seq = &seqs[s];
-                            items[s].dseq = &dseqs[s];
-                            items[s].anchor = anchors[s];
-                            items[s].sp = greedy;
-                            items[s].out_emitted = &ems[s];
-                            items[s].stats = &sts[s];
-                        }
-                        if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
-                            std::fprintf(stderr, "speculative_step_multi(4) failed in the profile rounds of phase %s: %s\n", ph.c_str(), err.c_str());
-                            return 1;
-                        }
-                        for (int s = 0; s < 4; ++s) {
-                            for (int32_t t : ems[s]) {
-                                anchors[s] = t;
-                                gens[s].push_back(t);
-                                if (t == cfg.eos_token_id) break;
-                            }
-                        }
-                    }
-                    std::printf("  [SPEC-PHASE %s] eager class profile:\n", ph.c_str());
-                    mp->print();
-                    drafter->set_multi_prof(nullptr);
-                    runner.set_multi_prof(false);
-                }
-                std::fflush(stdout);
             }
+            for (auto& ps : sets) {
+                std::printf("  [SPEC-PHASE %s] %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate (with capture rounds), "
+                            "rows/round=%.2f\n", ps->name.c_str(), ps->emitted, ps->rounds, ps->rounds ? ps->ms / ps->rounds : 0.0,
+                            ps->rounds ? static_cast<double>(ps->emitted) / ps->rounds : 0.0, ps->ms > 0.0 ? ps->emitted * 1000.0 / ps->ms : 0.0,
+                            ps->rounds ? static_cast<double>(ps->drafted) / ps->rounds + n_use : 0.0);
+                ps->rp.print(("spec-phase " + ps->name).c_str());
+            }
+            for (auto& ps : sets) {
+                if (!ps->prof || n_use != 4) continue;
+                ModelRunner::set_spec_split_override(ps->halves ? 1 : -1);
+                drafter->set_spec_round_override(ps->ns, ps->alloc ? 1 : 0);
+                runner.set_multi_prof(true);
+                MultiProf* mp = runner.multi_prof();
+                drafter->set_multi_prof(mp);
+                mp->reset_stats();
+                mp->print_every_ = 0;
+                for (int pr = 0; pr < 16; ++pr) {
+                    const int rr = one_round(nullptr);
+                    if (rr < 0) return 1;
+                    if (rr == 0) break;
+                }
+                std::printf("  [SPEC-PHASE %s] eager class profile:\n", ps->name.c_str());
+                mp->print();
+                drafter->set_multi_prof(nullptr);
+                runner.set_multi_prof(false);
+            }
+            print_spec("phases", 0, 0);
             ModelRunner::set_spec_split_override(-1);
             drafter->set_spec_round_override(-1, -1);
             print_mc_hashes("MULTI-CTX-HASH-AFTER-PHASES");
             dump_gens("S", "a");
         }
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < n_use; ++s) {
             drafter->release_seq(dseqs[s]);
             seqs[s].release_all(pool);
         }
