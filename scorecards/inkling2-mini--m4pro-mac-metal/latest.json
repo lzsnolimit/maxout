@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "engine_id": "inkling2-mini--m4pro-mac-metal",
+  "timestamp_utc": "2026-12-08T23:40:00Z",
+  "git_sha": "08cca7d",
+  "git_dirty": false,
+  "hardware": {
+    "device": "apple-m4-pro-48g",
+    "os": "macos",
+    "backend": "metal",
+    "peak_bw_gbs": 265.4,
+    "peak_tflops_fp16": 8.0,
+    "active_weight_gb": 5.5
+  },
+  "artifact": {
+    "model_id": "ink4060-inkling-2-mini",
+    "quant_profile": "12g-tight-dq6 + k8v4 (484K)",
+    "size_bytes": 14682033040,
+    "sha256": "601c1198670b"
+  },
+  "speed": {
+    "pp_tps": {
+      "512": 394.3,
+      "2048": 566.4,
+      "4096": 555.3,
+      "8192": 539.2,
+      "16384": 515.4,
+      "32768": 462.9,
+      "65536": 411.7
+    },
+    "tg_tps": {
+      "1way_d512": 46.74,
+      "1way_d2048": 45.19,
+      "1way_d4096": 44.58,
+      "1way_d8192": 43.5,
+      "1way_d16384": 41.3,
+      "1way_d32768": 37.13,
+      "1way_d65536": 31.69
+    },
+    "roofline_bw_pct": 96.8,
+    "spec": {
+      "mode": "dspark-block8-adapt-k",
+      "code_1way_tps": 53.39,
+      "math_1way_tps": 53.72,
+      "d512_tps": 77.26,
+      "d65536_tps": 40.13,
+      "multi_4way_code_tps": 93.52,
+      "summary": "`53.4-77.3` (`40.1` @ 64K)"
+    },
+    "http": {
+      "c1_decode_tps": 58.36,
+      "c4_total_tps": 91.3,
+      "c6_total_tps": 101.09,
+      "warm_28k_ttft_ms": 337.1,
+      "summary": "`91.3-101.1` HTTP (`337ms` 28K)"
+    },
+    "ab_vs_prev_pct": null
+  },
+  "quality": {
+    "ctest_pass": true,
+    "sanitizers_pass": null,
+    "corpus_tokens": 10000,
+    "nll": 0.7374,
+    "ppl": 2.0905,
+    "delta_nll_vs_ref": 0.0,
+    "spec_parity_exact": true,
+    "server_e2e_pass": true,
+    "gate_pass": true
+  },
+  "quant": {
+    "ref_id": "sq15-lossless-pi",
+    "kld": 0.0322,
+    "delta_ppl": 0.045,
+    "top1_agree": 95.65,
+    "top5_agree": 99.95,
+    "min_tensor_sqnr_db": 15.8,
+    "min_tensor_cos": 0.987,
+    "needle_pass": true
+  }
+}
