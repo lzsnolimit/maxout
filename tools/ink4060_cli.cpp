@@ -1333,6 +1333,7 @@ int main(int argc, char** argv) {
     KldOptions kld_opt;
     bool round_profile = false;
     std::string dump_attn_prefix;  // --dump-attn PREFIX (with --multi-ctx and --round-profile): see engine/attn_dump.hpp
+    std::string spec_phases;       // --spec-phases L (with --multi-ctx): more fused decode phases on the same prefill, see the block
     std::string dump_gen_path;     // --dump-gen FILE (with --multi-ctx): the generated token ids of each stream, as text
     std::vector<std::string> count_token_files;
     std::vector<int> ctx_lengths = {2048, 16384, 32768, 65536, 102400, 128000};
@@ -1395,6 +1396,7 @@ int main(int argc, char** argv) {
         else if (a == "--kld-per-token") kld_opt.per_token = true;
         else if (a == "--dump-gen") dump_gen_path = next_val();
         else if (a == "--round-profile") round_profile = true;
+        else if (a == "--spec-phases") spec_phases = next_val();
         else if (a == "--dump-attn") dump_attn_prefix = next_val();
         else if (a == "--dspark-kv-window") {
             dspark_kv_window = std::max(0, std::atoi(next_val().c_str()));
@@ -1773,6 +1775,26 @@ int main(int argc, char** argv) {
         std::printf("  fused decode: %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate\n", emitted,
                     rounds, rounds ? dec_ms / rounds : 0.0, rounds ? static_cast<double>(emitted) / rounds : 0.0,
                     dec_ms > 0.0 ? emitted * 1000.0 / dec_ms : 0.0);
+        // Draft depth read-out (INK4060_SPEC_DEPTH): verify rows for each round and the acceptance of each draft position.
+        auto print_spec = [&](const char* tag, int n_rounds, uint64_t drafted0) {
+            uint64_t drafted = 0;
+            DraftDepthHist hh;
+            for (int s = 0; s < 4; ++s) {
+                drafted += sts[s].total_drafted;
+                hh.merge(sts[s].hist);
+            }
+            std::printf("  [SPEC] %s depth=%d rows/round=%.2f deep_rounds=%llu split_launches=%llu | pos:tested/accepted", tag,
+                        runner.multi_drafts_per_stream(), n_rounds ? static_cast<double>(drafted - drafted0) / n_rounds + 4.0 : 0.0,
+                        static_cast<unsigned long long>(ModelRunner::spec_deep_rounds()),
+                        static_cast<unsigned long long>(ModelRunner::spec_split_launches()));
+            for (int k = 1; k <= kSpecMaxDrafts; ++k) {
+                std::printf(" %d:%llu/%llu", k, static_cast<unsigned long long>(hh.tested(k)),
+                            static_cast<unsigned long long>(hh.accepted(k)));
+            }
+            std::printf(" (cumulative)\n");
+            return drafted;
+        };
+        print_spec("main", rounds, 0);
         if (round_profile) {
             mc_rprof.print("multi-ctx");
             runner.set_round_profiler(nullptr);
@@ -1865,6 +1887,74 @@ int main(int argc, char** argv) {
             }
             drafter->set_multi_prof(nullptr);
             runner.set_multi_prof(false);
+        }
+        // --spec-phases "7,5,3,a": more fused graph phases on the same prefill, each with ctx_gen more tokens for
+        // each stream. A number = that fixed draft count for all streams, "a" = the row allocator. The text position
+        // goes on, so the tokens of a phase do not compare with another run; the round time of each shape does.
+        if (!spec_phases.empty() && !multi_mixed) {
+            size_t p0 = 0;
+            while (p0 < spec_phases.size()) {
+                size_t p1 = spec_phases.find(',', p0);
+                if (p1 == std::string::npos) p1 = spec_phases.size();
+                const std::string ph = spec_phases.substr(p0, p1 - p0);
+                p0 = p1 + 1;
+                if (ph.empty()) continue;
+                const bool alloc = ph == "a";
+                drafter->set_spec_round_override(alloc ? 0 : std::atoi(ph.c_str()), alloc ? 1 : 0);
+                uint64_t d0 = 0;
+                for (int s = 0; s < 4; ++s) d0 += sts[s].total_drafted;
+                size_t goal[4];
+                for (int s = 0; s < 4; ++s) goal[s] = gens[s].size() + static_cast<size_t>(gen_target);
+                if (round_profile) {
+                    mc_rprof.reset();
+                    runner.set_round_profiler(&mc_rprof);
+                    drafter->set_round_profiler(&mc_rprof);
+                }
+                int ph_rounds = 0, ph_emitted = 0;
+                bool ended = false;
+                const auto t0 = std::chrono::steady_clock::now();
+                while (!ended) {
+                    for (int s = 0; s < 4; ++s) ended = ended || gens[s].size() >= goal[s] || anchors[s] == cfg.eos_token_id;
+                    if (ended) break;
+                    std::vector<int32_t> ems[4];
+                    DSparkDrafter::SpeculativeStreamItem items[4]{};
+                    for (int s = 0; s < 4; ++s) {
+                        items[s].seq = &seqs[s];
+                        items[s].dseq = &dseqs[s];
+                        items[s].anchor = anchors[s];
+                        items[s].sp = greedy;
+                        items[s].out_emitted = &ems[s];
+                        items[s].stats = &sts[s];
+                    }
+                    if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
+                        std::fprintf(stderr, "speculative_step_multi(4) failed in phase %s: %s\n", ph.c_str(), err.c_str());
+                        return 1;
+                    }
+                    ++ph_rounds;
+                    for (int s = 0; s < 4; ++s) {
+                        for (int32_t t : ems[s]) {
+                            anchors[s] = t;
+                            gens[s].push_back(t);
+                            ++ph_emitted;
+                            if (t == cfg.eos_token_id) break;
+                        }
+                    }
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("  [SPEC-PHASE %s] %d tokens in %d rounds, %.2f ms/round, %.2f tok/round, %.2f tok/s aggregate\n", ph.c_str(),
+                            ph_emitted, ph_rounds, ph_rounds ? ms / ph_rounds : 0.0,
+                            ph_rounds ? static_cast<double>(ph_emitted) / ph_rounds : 0.0, ms > 0.0 ? ph_emitted * 1000.0 / ms : 0.0);
+                print_spec(ph.c_str(), ph_rounds, d0);
+                if (round_profile) {
+                    mc_rprof.print(("spec-phase " + ph).c_str());
+                    runner.set_round_profiler(nullptr);
+                    drafter->set_round_profiler(nullptr);
+                }
+                std::fflush(stdout);
+            }
+            drafter->set_spec_round_override(-1, -1);
+            print_mc_hashes("MULTI-CTX-HASH-AFTER-PHASES");
+            dump_gens("S", "a");
         }
         for (int s = 0; s < 4; ++s) {
             drafter->release_seq(dseqs[s]);

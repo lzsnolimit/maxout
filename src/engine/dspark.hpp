@@ -132,6 +132,12 @@ public:
     // Largest draft count of a stream in a fused round (3..7). Call before init(). 0 (default) = the depth in
     // force of ModelRunner::spec_depth_env(). Above 3 the Markov head buffers hold dspark_spec_extra_bytes() more.
     void set_multi_drafts(int drafts) { multi_drafts_cfg_ = drafts; }
+    // Measurement tools only (ink4060_cli --spec-phases): replaces INK4060_MULTI_NS (fixed_ns: 0 = none, 1..depth)
+    // and INK4060_SPEC_ALLOC (alloc: 0 / 1) for the next fused rounds. -1 = the environment value.
+    void set_spec_round_override(int fixed_ns, int alloc) {
+        spec_fixed_override_ = fixed_ns;
+        spec_alloc_override_ = alloc;
+    }
     int multi_drafts() const { return multi_drafts_; }
     void set_cuda_graph(bool enabled);
     bool cuda_graph_enabled() const { return use_cuda_graph_; }
@@ -281,6 +287,8 @@ private:
     int max_blocks_ = 0;
     int global_window_ = 0;
     int window_seqs_ = 1;
+    int spec_fixed_override_ = -1;                            // set_spec_round_override()
+    int spec_alloc_override_ = -1;
     int multi_drafts_cfg_ = 0;                                // set_multi_drafts()
     int multi_drafts_ = kDefaultMultiDraftsPerStream;         // in force after init()
     void apply_global_window(DSparkSeqState& dseq);

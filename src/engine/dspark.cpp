@@ -1930,7 +1930,8 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         return e ? std::atoi(e) : 0;
     }();
     const int depth = std::min(multi_drafts_, runner.multi_drafts_per_stream());
-    const int fixed_ns = (s_ns_env >= 1 && s_ns_env <= depth) ? s_ns_env : 0;
+    const int ns_req = spec_fixed_override_ >= 0 ? spec_fixed_override_ : s_ns_env;
+    const int fixed_ns = (ns_req >= 1 && ns_req <= depth) ? ns_req : 0;
     static constexpr int kDefaultMultiNs[5] = {3, 3, 3, 3, 3};
     const int base_ns = fixed_ns ? fixed_ns : kDefaultMultiNs[num_streams];
 
@@ -1984,6 +1985,7 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
                            std::getenv("INK4060_SPEC_COST"), ModelRunner::moe_tc_min_rows_in_force());
         SpecRoundCfg rc = s_spec_cfg;
         rc.depth = fixed_ns ? fixed_ns : depth;
+        if (spec_alloc_override_ >= 0) rc.alloc = spec_alloc_override_ != 0;
         rc.alloc = rc.alloc && fixed_ns == 0;
         const PosAcceptEst* est[4] = {};
         for (int s = 0; s < num_streams; ++s) {
