@@ -632,8 +632,8 @@ kernel void qwen4_hc_mix_streams_vec4_kernel(
     for (int s = 0; s < args.hc_count; ++s) {
         const size_t idx4 = row_base4 + size_t(s * D4 + d4);
         const float4 mv = float4(mu4[idx4]);
-        const float4 g = 1.0f / (1.0f + exp(-mv));
-        sum = fma(g, float4(n4[idx4]), sum);
+        const float4 g = float4(fast_sigmoid(mv.x), fast_sigmoid(mv.y), fast_sigmoid(mv.z), fast_sigmoid(mv.w));
+        sum += g * float4(n4[idx4]);
     }
-    out4[size_t(m) * size_t(D4) + size_t(d4)] = bfloat4(sum * (1.0f / float(args.hc_count)));
+    out4[size_t(m) * size_t(D4) + size_t(d4)] = bfloat4(sum / float(args.hc_count));
 }

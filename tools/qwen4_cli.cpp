@@ -86,6 +86,7 @@ int main(int argc, char** argv) {
     bool bench_hlo_300k = false;
     bool eval_ppl = false;
     int chunk = 512;
+    bool chunk_explicit = false;
     PleMode ple_mode = PleMode::kMmap;
     int ways = 1;
     int mtp_k = 0;
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-hlo") bench_hlo = true;
         else if (a == "--bench-hlo-300k") bench_hlo_300k = true;
         else if (a == "--eval-ppl") eval_ppl = true;
-        else if (a == "--chunk") chunk = std::atoi(need("--chunk"));
+        else if (a == "--chunk") { chunk = std::atoi(need("--chunk")); chunk_explicit = true; }
         else if (a == "--ple-mode") {
             std::string m = need("--ple-mode");
             ple_mode = (m == "resident") ? PleMode::kResident : PleMode::kMmap;
@@ -169,6 +170,9 @@ int main(int argc, char** argv) {
                 static_cast<double>(weights.mmap_ple_bytes) / (1024.0 * 1024.0 * 1024.0),
                 weights.mtp.present ? "yes" : "no");
 
+    if (!chunk_explicit && HloConfig::get().use_p5_chunk_1024 && tot_b >= (32ULL << 30)) {
+        chunk = 1024;
+    }
     Qwen4RunnerConfig rcfg;
     rcfg.max_prefill_chunk = chunk;
     rcfg.max_seq_len = std::max(max_seq_len,
@@ -273,8 +277,11 @@ int main(int argc, char** argv) {
         const bool do_prof = (std::getenv("QWEN4_HLO_NOPROF") == nullptr || std::atoi(std::getenv("QWEN4_HLO_NOPROF")) == 0);
         const bool quick_prof = (std::getenv("QWEN4_HLO_QUICK_PROF") != nullptr && std::atoi(std::getenv("QWEN4_HLO_QUICK_PROF")) != 0);
         const int n_ctx = quick_prof ? 4096 : 65536;
-        const int n_chunks = n_ctx / 512;
-        std::vector<int32_t> long_prompt(n_ctx + 2048);
+        const int pf_chunk = (rcfg.max_prefill_chunk >= 2048 && (n_ctx % 2048 == 0))
+                                 ? 2048
+                                 : ((rcfg.max_prefill_chunk >= 1024 && (n_ctx % 1024 == 0)) ? 1024 : 512);
+        const int n_chunks = n_ctx / pf_chunk;
+        std::vector<int32_t> long_prompt(static_cast<size_t>(std::max(n_ctx, 65536)) + 4096);
         for (size_t i = 0; i < long_prompt.size(); ++i) {
             long_prompt[i] = 1000 + static_cast<int32_t>((i * 131 + 17) % 40000);
         }
@@ -284,14 +291,14 @@ int main(int argc, char** argv) {
             Qwen4StreamState warm_st;
             if (!warm_st.init_paged(weights.cfg, &kv_pool, 131072, mtp_k > 0, &err)) return 1;
             int32_t tok = 0;
-            if (!runner.prefill(warm_st, long_prompt.data(), 512, true, &tok, nullptr, &err)) return 1;
+            if (!runner.prefill(warm_st, long_prompt.data(), pf_chunk, true, &tok, nullptr, &err)) return 1;
             for (int w = 0; w < 2; ++w) {
                 if (!runner.decode_step(warm_st, tok, sp, &tok, nullptr, &err)) return 1;
             }
             warm_st.reset(weights.cfg);
         }
 
-        // 1. Real cold prefill 0K -> 64K (128 x 512 chunks) on Stream 0
+        // 1. Real cold prefill 0K -> 64K on Stream 0
         std::vector<Qwen4StreamState> states(6);
         for (int w = 0; w < 6; ++w) {
             if (!states[w].init_paged(weights.cfg, &kv_pool, 131072, runner.mtp_enabled(), &err)) {
@@ -303,14 +310,14 @@ int main(int argc, char** argv) {
         metal_set_collect_step_stats(true);
         double total_pf_ms = 0.0;
         int32_t s0_tok = 0;
-        std::printf("\n--- [PHASE B: REAL PREFILL 0K -> 64K (T=512 chunks)] ---\n");
+        std::printf("\n--- [PHASE B: REAL PREFILL 0K -> 64K (T=%d chunks)] ---\n", pf_chunk);
         for (int ci = 0; ci < n_chunks; ++ci) {
-            const int pos = ci * 512;
+            const int pos = ci * pf_chunk;
             const bool is_last = (ci + 1 == n_chunks);
-            const int32_t* la_toks = (!is_last) ? (long_prompt.data() + pos + 512) : nullptr;
-            const int la_T = (!is_last) ? 512 : 0;
+            const int32_t* la_toks = (!is_last) ? (long_prompt.data() + pos + pf_chunk) : nullptr;
+            const int la_T = (!is_last) ? pf_chunk : 0;
             double t0 = now_ms();
-            if (!runner.prefill(states[0], long_prompt.data() + pos, 512, is_last,
+            if (!runner.prefill(states[0], long_prompt.data() + pos, pf_chunk, is_last,
                                 is_last ? &s0_tok : nullptr, nullptr, &err, nullptr, la_toks, la_T)) {
                 std::fprintf(stderr, "HLO prefill chunk %d failed: %s\n", ci, err.c_str());
                 return 1;
@@ -321,10 +328,10 @@ int main(int argc, char** argv) {
             uint64_t disps = 0, bars = 0, coms = 0;
             metal_get_last_step_stats(gpu_ms, enc_ms, wait_ms, disps, bars, coms);
             if (ci == 0 || ci == 1 || ci == 2 || ci == 4 || ci == 8 ||
-                ci == 32 || ci == 63 || ci == 64 || ci == 65 ||
-                ci == 96 || ci == 125 || ci == 126 || ci == 127) {
-                std::printf("[PF T=512 pos=%5d] wall=%7.2f ms (%.1f tok/s) | gpu=%7.2f ms | enc=%5.2f ms | disps=%llu bars=%llu commits=%llu\n",
-                            pos, dt, 512000.0 / dt, gpu_ms, enc_ms,
+                ci == 16 || ci == 31 || ci == 32 || ci == 63 || ci == 64 || ci == 65 ||
+                ci == 96 || ci == n_chunks - 2 || ci == n_chunks - 1) {
+                std::printf("[PF T=%d pos=%5d] wall=%7.2f ms (%.1f tok/s) | gpu=%7.2f ms | enc=%5.2f ms | disps=%llu bars=%llu commits=%llu\n",
+                            pf_chunk, pos, dt, (1000.0 * pf_chunk) / dt, gpu_ms, enc_ms,
                             static_cast<unsigned long long>(disps),
                             static_cast<unsigned long long>(bars),
                             static_cast<unsigned long long>(coms));
@@ -373,8 +380,16 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(bars));
         }
 
-        // Profiled prefill chunks at 64K (T=512 and T=256) and at 0K (T=512)
+        // Profiled prefill chunks at 64K (T=1024 if enabled, T=512, T=256) and at 0K (T=512)
         if (do_prof) {
+            if (rcfg.max_prefill_chunk >= 1024) {
+                std::fprintf(stderr, "\n>>> PROFILING PREFILL T=1024 @ pos=%d (64K sparse) <<<\n", states[0].seq_len);
+                metal_prof_arm_next_step();
+                double t0 = now_ms();
+                if (!runner.prefill(states[0], long_prompt.data() + states[0].seq_len, 1024, false, nullptr, nullptr, &err)) return 1;
+                double dt = now_ms() - t0;
+                std::printf("[PF64K T=1024] wall=%7.2f ms (%.1f tok/s)\n", dt, 1024000.0 / dt);
+            }
             std::fprintf(stderr, "\n>>> PROFILING PREFILL T=512 @ pos=%d (64K sparse) <<<\n", states[0].seq_len);
             metal_prof_arm_next_step();
             if (!runner.prefill(states[0], long_prompt.data() + states[0].seq_len, 512, false, nullptr, nullptr, &err)) return 1;
@@ -718,9 +733,14 @@ int main(int argc, char** argv) {
 
         metal_set_collect_step_stats(true);
 
-        // 2. Prefill at 300K: T=512 (3 runs) & T=256 (3 runs) with PLE lookahead prefetch!
+        // 2. Prefill at 300K: T=1024 (if enabled), T=512, & T=256 (3 runs each) with PLE lookahead prefetch!
         std::printf("\n--- [300K PREFILL CHUNKS @ pos=300,000] ---\n");
-        for (int T_pf : {512, 256}) {
+        std::vector<int> pf300k_sizes;
+        if (rcfg.max_prefill_chunk >= 2048) pf300k_sizes.push_back(2048);
+        if (rcfg.max_prefill_chunk >= 1024) pf300k_sizes.push_back(1024);
+        pf300k_sizes.push_back(512);
+        pf300k_sizes.push_back(256);
+        for (int T_pf : pf300k_sizes) {
             std::vector<double> wall_v, gpu_v;
             // 1 warmup chunk (to populate caches & pipelines for T_pf at 300K)
             if (!runner.prefill(states[0], long_prompt.data(), T_pf, false, nullptr, nullptr, &err,

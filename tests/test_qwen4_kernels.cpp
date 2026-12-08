@@ -2545,6 +2545,108 @@ void test_pass5_prefill_kernels() {
         metal_free_shared(pk_pool); metal_free_shared(bt); metal_free_shared(iq);
         metal_free_shared(sc); metal_free_shared(sel);
     }
+
+    // 8. P5-R2: Zero-SRAM-C Metal 4.0 MPP v2 Indexer Scores (T=100, max_blocks=4100, non-mult-64!)
+    {
+        const int T = 100, max_blocks = 4100, idx_qh = 4, idx_D = 128, topk = 512, cr = 4;
+        const int pos_offset = 16000;  // all 100 tokens are sparse (>512 blocks)
+        const int n_pages = (max_blocks + 3) / 4;
+        std::mt19937 rng(5402);
+        std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+        auto* pk_pool = static_cast<bf16_t*>(metal_alloc_shared(size_t(n_pages) * 4ULL * idx_D * sizeof(bf16_t)));
+        auto* bt = static_cast<int32_t*>(metal_alloc_shared(size_t(n_pages) * sizeof(int32_t)));
+        auto* iq = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * idx_qh * idx_D * sizeof(bf16_t)));
+        auto* sc = static_cast<float*>(metal_alloc_shared(size_t(T) * max_blocks * sizeof(float)));
+        auto* sel = static_cast<int32_t*>(metal_alloc_shared(size_t(T) * topk * sizeof(int32_t)));
+
+        for (int p = 0; p < n_pages; ++p) bt[p] = (p * 37 + 11) % n_pages;
+        for (size_t i = 0; i < size_t(n_pages) * 4ULL * idx_D; ++i) pk_pool[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(T) * idx_qh * idx_D; ++i) iq[i] = f32_to_bf16(dist(rng));
+
+        metal_begin_step_batch();
+        op_qsa_indexer_select_paged(sel, sc, iq, pk_pool, size_t(n_pages) * 4ULL * idx_D * sizeof(bf16_t),
+                                    bt, n_pages, T, pos_offset, max_blocks, idx_qh, idx_D, cr, topk);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        const float inv_s = 1.0f / std::sqrt(float(idx_D));
+        std::vector<float> ref, got;
+        // Check rows spanning interior (t=0, 63), tile boundary (t=64), and tail (t=99)
+        const int check_rows[4] = {0, 63, 64, 99};
+        for (int ri = 0; ri < 4; ++ri) {
+            const int t = check_rows[ri];
+            const int valid_b = std::min(max_blocks, (pos_offset + t + 1) / cr);
+            for (int b = 0; b < valid_b; ++b) {
+                const int pg = bt[b >> 2], sub = b & 3;
+                const bf16_t* kp = pk_pool + (size_t(pg) * 4ULL + sub) * idx_D;
+                float tot = 0.0f;
+                for (int h = 0; h < idx_qh; ++h) {
+                    const bf16_t* qp = iq + (size_t(t) * idx_qh + h) * idx_D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < idx_D; ++d) dot += bf16_to_f32(qp[d]) * bf16_to_f32(kp[d]);
+                    if (dot > 0.0f) tot += dot;
+                }
+                ref.push_back(tot * inv_s);
+                got.push_back(sc[size_t(t) * max_blocks + b]);
+            }
+        }
+        check_close("p5_r2_idx_mpp_v2_T100_B4100", got, ref, 2e-2f);
+        metal_free_shared(pk_pool); metal_free_shared(bt); metal_free_shared(iq);
+        metal_free_shared(sc); metal_free_shared(sel);
+    }
+
+    // 9. P5-R2: Group-64 Hoisted + Prefetched Q8 MMA v3 (M=130 non-mult-64, N=2048, K=2048 vs CPU ref)
+    {
+        const int M = 130, N = 1280, K = 2048;
+        const int pk = K / 4, gpr = K / 64;
+        std::mt19937 rng(5403);
+        std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+        auto* x = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * K * sizeof(bf16_t)));
+        auto* w = static_cast<uint32_t*>(metal_alloc_shared(size_t(N) * pk * sizeof(uint32_t)));
+        auto* s = static_cast<bf16_t*>(metal_alloc_shared(size_t(N) * gpr * sizeof(bf16_t)));
+        auto* b = static_cast<bf16_t*>(metal_alloc_shared(size_t(N) * gpr * sizeof(bf16_t)));
+        auto* y = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * N * sizeof(bf16_t)));
+
+        for (size_t i = 0; i < size_t(M) * K; ++i) x[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(N) * pk; ++i) w[i] = rng();
+        for (size_t i = 0; i < size_t(N) * gpr; ++i) {
+            s[i] = f32_to_bf16(0.005f + 0.003f * std::fabs(dist(rng)));
+            b[i] = f32_to_bf16(-0.4f * std::fabs(dist(rng)));
+        }
+
+        QuantLinear ql{};
+        ql.weight = w; ql.scales = s; ql.biases = b;
+        ql.E = 1; ql.N = N; ql.K = K; ql.bits = 8; ql.group_size = 64;
+        ql.packed_k_u32 = pk; ql.groups_per_row = gpr;
+
+        metal_begin_step_batch();
+        op_linear(y, nullptr, x, ql, M, false);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        // Verify interior (0, 63), boundary (64), and tail (129) rows against exact CPU dequant
+        const int rows[4] = {0, 63, 64, 129};
+        std::vector<float> ref, got;
+        for (int ri = 0; ri < 4; ++ri) {
+            const int m = rows[ri];
+            for (int n = 0; n < N; n += 17) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const uint32_t word = w[size_t(n) * pk + (k >> 2)];
+                    const uint32_t q = (word >> ((k & 3) * 8)) & 0xFFu;
+                    const int g = k >> 6;
+                    const float dw = float(q) * bf16_to_f32(s[size_t(n) * gpr + g]) + bf16_to_f32(b[size_t(n) * gpr + g]);
+                    acc += bf16_to_f32(x[size_t(m) * K + k]) * dw;
+                }
+                ref.push_back(acc);
+                got.push_back(bf16_to_f32(y[size_t(m) * N + n]));
+            }
+        }
+        check_close("p5_r2_q8_v3_M130_N1280_K2048", got, ref, 8e-2f);
+        metal_free_shared(x); metal_free_shared(w); metal_free_shared(s); metal_free_shared(b); metal_free_shared(y);
+    }
 }
 
 }  // namespace

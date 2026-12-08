@@ -31,9 +31,14 @@ struct HloConfig {
     bool use_p4_idx_fast = true;         // QWEN4_HLO_P4_IDX_FAST (2-scan 11-bit SRAM-cand TopK + float4 2-tile scores MMA)
     // Round 5 Prefill Architecture breakthroughs (all gated by QWEN4_REF=1)
     bool use_p5_elem_fusions = true;     // QWEN4_HLO_P5_ELEM_FUSIONS (strided split4 elimination + bfloat4 elemwise kernels)
-    bool use_p5_gdn_wy = true;           // QWEN4_HLO_P5_GDN_WY (chunkwise parallel WY GDN with MMA)
-    bool use_p5_qsa_mq = true;           // QWEN4_HLO_P5_QSA_MQ (multi-query tiled BF16 QSA prefill with exact top-512 union)
-    bool use_p5_repack_gemm = true;      // QWEN4_HLO_P5_REPACK_GEMM (load-time repacked Q4/Q8 weights + high-ILP MMA)
+    bool use_p5_gdn_wy = false;          // QWEN4_HLO_P5_GDN_WY (chunkwise parallel WY GDN with MMA; opt-in)
+    bool use_p5_qsa_mq = true;           // QWEN4_HLO_P5_QSA_MQ (multi-query tiled BF16 QSA prefill on dense chunks)
+    bool use_p5_repack_gemm = true;      // QWEN4_HLO_P5_REPACK_GEMM (load-time repacked narrow-N Q8 + Metal 4 MPP router + regred indexer)
+    // Round 5-R2 Prefill Moonshots (all gated by QWEN4_REF=1)
+    bool use_p5_chunk_1024 = true;       // QWEN4_HLO_P5_CHUNK_1024 (adaptive T=1024 prefill chunking on >=32 GiB RAM)
+    bool use_p5_idx_mpp = true;          // QWEN4_HLO_P5_IDX_MPP (zero-SRAM-C Metal 4 MPP matmul2d 300K indexer scores)
+    int p5_idx_mpp_tile = 64;            // QWEN4_HLO_P5_IDX_MPP_TILE (64 or 32)
+    bool use_p5_q8_v3 = false;           // QWEN4_HLO_P5_Q8_V3 (opt-in; v2 beats v3 by 3.5-4.8ms at T=1024)
 
     static bool env_flag_raw(bool ref_on, const char* name, bool default_val) {
         if (ref_on) return false;
@@ -70,6 +75,14 @@ struct HloConfig {
             c.use_p5_gdn_wy = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_GDN_WY", false);
             c.use_p5_qsa_mq = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_QSA_MQ", true);
             c.use_p5_repack_gemm = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_REPACK_GEMM", true);
+            c.use_p5_chunk_1024 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_CHUNK_1024", true);
+            c.use_p5_idx_mpp = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_IDX_MPP", true);
+            c.use_p5_q8_v3 = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_Q8_V3", false);
+            if (!c.ref_mode) {
+                if (const char* v = std::getenv("QWEN4_HLO_P5_IDX_MPP_TILE"); v && v[0] != '\0') {
+                    c.p5_idx_mpp_tile = (std::atoi(v) == 32) ? 32 : 64;
+                }
+            }
             if (c.ref_mode) {
                 c.use_multi_mtp = false;
                 c.multi_mtp_max_ways = 0;
@@ -110,6 +123,8 @@ struct HloCounters {
     std::atomic<uint64_t> p5_gdn_wy_hits{0};
     std::atomic<uint64_t> p5_qsa_mq_hits{0};
     std::atomic<uint64_t> p5_repack_gemm_hits{0};
+    std::atomic<uint64_t> p5_idx_mpp_hits{0};
+    std::atomic<uint64_t> p5_q8_v3_hits{0};
     std::atomic<uint64_t> fallback_hits{0};
 
     static HloCounters& get() {
@@ -140,6 +155,8 @@ struct HloCounters {
         p5_gdn_wy_hits.store(0, std::memory_order_relaxed);
         p5_qsa_mq_hits.store(0, std::memory_order_relaxed);
         p5_repack_gemm_hits.store(0, std::memory_order_relaxed);
+        p5_idx_mpp_hits.store(0, std::memory_order_relaxed);
+        p5_q8_v3_hits.store(0, std::memory_order_relaxed);
         fallback_hits.store(0, std::memory_order_relaxed);
     }
 
@@ -149,7 +166,7 @@ struct HloCounters {
             "[HLO-COUNTERS] ref=%d | moe_sort_par=%llu moe_dec_down=%llu moe_pf32x64=%llu "
             "gemm32x32=%llu smallm_mma=%llu qsa_idx_mma=%llu qsa_pf_mma=%llu qsa_dec_mma=%llu "
             "async_ple=%llu multi_mtp=%llu(%llu/%llu) p3[q8v2=%llu mpfv2=%llu bf32=%llu] "
-            "p4[g64x32=%llu mdq4v=%llu idx=%llu] p5[elem=%llu gdnwy=%llu qsamq=%llu rep=%llu] fallbacks=%llu\n",
+            "p4[g64x32=%llu mdq4v=%llu idx=%llu] p5[elem=%llu gdnwy=%llu qsamq=%llu rep=%llu idxmpp=%llu q8v3=%llu] fallbacks=%llu\n",
             HloConfig::get().ref_mode ? 1 : 0,
             static_cast<unsigned long long>(moe_sort_par_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(moe_dec_down_fast_hits.load(std::memory_order_relaxed)),
@@ -173,6 +190,8 @@ struct HloCounters {
             static_cast<unsigned long long>(p5_gdn_wy_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(p5_qsa_mq_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(p5_repack_gemm_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(p5_idx_mpp_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(p5_q8_v3_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(fallback_hits.load(std::memory_order_relaxed)));
     }
 };

@@ -2219,6 +2219,7 @@ int main(int argc, char** argv) {
     signal(SIGTERM, handle_signal);
 
     ServerConfig scfg;
+    bool chunk_explicit = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto need = [&](const char* opt) -> const char* {
@@ -2243,7 +2244,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--max-seq-len") scfg.max_seq_len = std::atoi(need("--max-seq-len"));
         else if (a == "--max-active") scfg.max_active = std::atoi(need("--max-active"));
-        else if (a == "--chunk") scfg.chunk = std::atoi(need("--chunk"));
+        else if (a == "--chunk") { scfg.chunk = std::atoi(need("--chunk")); chunk_explicit = true; }
         else if (a == "--prefill-interleave-chunk") scfg.prefill_interleave_chunk = std::atoi(need("--prefill-interleave-chunk"));
         else if (a == "--decode-steps-per-chunk") scfg.decode_steps_per_chunk = std::atoi(need("--decode-steps-per-chunk"));
         else if (a == "--prefix-cache-entries") scfg.prefix_cache_entries = std::atoi(need("--prefix-cache-entries"));
@@ -2266,6 +2267,11 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[qwen4-server] Device: %s\n", metal_device_name().c_str());
+    size_t free_b = 0, tot_b = 0;
+    if (metal_query_memory(free_b, tot_b) && !chunk_explicit &&
+        HloConfig::get().use_p5_chunk_1024 && tot_b >= (32ULL << 30)) {
+        scfg.chunk = 1024;
+    }
     Qwen4ServerEngine engine;
     std::string err;
     if (!engine.init(scfg, &err)) {

@@ -39,6 +39,196 @@ kernel void qwen4_qsa_gather_pk_kernel(
     dst[lane] = src[lane];
 }
 
+// Transpose idx_q[T, 4, 128] -> idx_q_ht[4, T, 128] so each head is a contiguous [T, 128] tensor.
+// Grid: (T, 4, 1), TG: (32, 1, 1) -> 1 coalesced bfloat4 load+store per lane (~5 us at T=512).
+kernel void qwen4_qsa_transpose_iq_kernel(
+    device bfloat* idx_q_ht [[buffer(0)]],
+    const device bfloat* idx_q [[buffer(1)]],
+    constant int& T [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int t = int(tgid.x);
+    const int h = int(tgid.y);
+    if (t >= T || h >= 4) return;
+    const device bfloat4* src = reinterpret_cast<const device bfloat4*>(
+        idx_q + (size_t(t) * 4ULL + size_t(h)) * 128ULL);
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(
+        idx_q_ht + (size_t(h) * size_t(T) + size_t(t)) * 128ULL);
+    dst[lane] = src[lane];
+}
+
+// Pass 5-R2: Zero-SRAM-C, Zero-Barrier Metal 4.0 MPP 300K QSA Indexer Scores (64x64x128, 7.57 TF!)
+// Keeps pk_contig[b0..b0+63, 0..127] hot in L1 across all 4 heads and accumulates ReLU directly
+// inside cooperative_tensor registers with hardware acc.store() -- ZERO user threadgroup SRAM!
+// Grid: ((max_blocks + 63) / 64, (T + 63) / 64, 1), TG: (128, 1, 1)
+kernel void qwen4_qsa_indexer_scores_mpp_v2_kernel(
+    device float* scores [[buffer(0)]],          // [T, max_blocks]
+    device bfloat* idx_q_ht [[buffer(1)]],       // [4, T, 128]
+    device bfloat* pk_contig [[buffer(2)]],      // [max_blocks, 128]
+    constant MppIdxArgs& args [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int b0 = int(tgid.x) * 64;
+    const int t0 = int(tgid.y) * 64;
+    const int T = args.T;
+    const int N = args.max_blocks;
+    if (b0 >= N || t0 >= T) return;
+
+    const size_t head_stride = size_t(T) * 128ULL;
+    auto A0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 0ULL * head_stride, dextents<int, 2>(128, T));
+    auto A1 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 1ULL * head_stride, dextents<int, 2>(128, T));
+    auto A2 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 2ULL * head_stride, dextents<int, 2>(128, T));
+    auto A3 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 3ULL * head_stride, dextents<int, 2>(128, T));
+    auto B  = tensor<device bfloat, dextents<int, 2>, tensor_inline>(pk_contig, dextents<int, 2>(128, N));
+    auto C  = tensor<device float,  dextents<int, 2>, tensor_inline>(scores, dextents<int, 2>(N, T));
+
+    constexpr auto desc = matmul2d_descriptor(
+        64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto sB0 = B.slice<128, 64>(0, b0);
+    auto sA0_t = A0.slice<128, 64>(0, t0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(sA0_t), decltype(sB0), float>();
+    auto cT  = op.get_destination_cooperative_tensor<decltype(sA0_t), decltype(sB0), float>();
+
+    const bool interior = (t0 + 64 <= T) && (b0 + 64 <= N);
+    if (interior) {
+        auto sA1 = A1.slice<128, 64>(0, t0);
+        auto sA2 = A2.slice<128, 64>(0, t0);
+        auto sA3 = A3.slice<128, 64>(0, t0);
+
+        op.run(sA0_t, sB0, acc);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = max(0.0f, acc[i]);
+
+        op.run(sA1, sB0, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(sA2, sB0, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(sA3, sB0, cT);
+        const float inv_s = args.inv_sqrt_d;
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = (acc[i] + max(0.0f, cT[i])) * inv_s;
+
+        auto sC = C.slice<64, 64>(b0, t0);
+        acc.store(sC);
+    } else {
+        auto mB  = B.slice(0, b0);
+        auto mA0 = A0.slice(0, t0);
+        auto mA1 = A1.slice(0, t0);
+        auto mA2 = A2.slice(0, t0);
+        auto mA3 = A3.slice(0, t0);
+
+        op.run(mA0, mB, acc);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = max(0.0f, acc[i]);
+
+        op.run(mA1, mB, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(mA2, mB, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(mA3, mB, cT);
+        const float inv_s = args.inv_sqrt_d;
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = (acc[i] + max(0.0f, cT[i])) * inv_s;
+
+        auto mC = C.slice(b0, t0);
+        acc.store(mC);
+    }
+}
+
+// 32x64x128 low-register-footprint variant (half cooperative_tensor regs, 2x TGs for smaller T).
+// Grid: ((max_blocks + 63) / 64, (T + 31) / 32, 1), TG: (128, 1, 1)
+kernel void qwen4_qsa_indexer_scores_mpp_32x64_kernel(
+    device float* scores [[buffer(0)]],          // [T, max_blocks]
+    device bfloat* idx_q_ht [[buffer(1)]],       // [4, T, 128]
+    device bfloat* pk_contig [[buffer(2)]],      // [max_blocks, 128]
+    constant MppIdxArgs& args [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int b0 = int(tgid.x) * 64;
+    const int t0 = int(tgid.y) * 32;
+    const int T = args.T;
+    const int N = args.max_blocks;
+    if (b0 >= N || t0 >= T) return;
+
+    const size_t head_stride = size_t(T) * 128ULL;
+    auto A0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 0ULL * head_stride, dextents<int, 2>(128, T));
+    auto A1 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 1ULL * head_stride, dextents<int, 2>(128, T));
+    auto A2 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 2ULL * head_stride, dextents<int, 2>(128, T));
+    auto A3 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(idx_q_ht + 3ULL * head_stride, dextents<int, 2>(128, T));
+    auto B  = tensor<device bfloat, dextents<int, 2>, tensor_inline>(pk_contig, dextents<int, 2>(128, N));
+    auto C  = tensor<device float,  dextents<int, 2>, tensor_inline>(scores, dextents<int, 2>(N, T));
+
+    constexpr auto desc = matmul2d_descriptor(
+        32, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto sB0 = B.slice<128, 64>(0, b0);
+    auto sA0_t = A0.slice<128, 32>(0, t0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(sA0_t), decltype(sB0), float>();
+    auto cT  = op.get_destination_cooperative_tensor<decltype(sA0_t), decltype(sB0), float>();
+
+    const bool interior = (t0 + 32 <= T) && (b0 + 64 <= N);
+    if (interior) {
+        auto sA1 = A1.slice<128, 32>(0, t0);
+        auto sA2 = A2.slice<128, 32>(0, t0);
+        auto sA3 = A3.slice<128, 32>(0, t0);
+
+        op.run(sA0_t, sB0, acc);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = max(0.0f, acc[i]);
+
+        op.run(sA1, sB0, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(sA2, sB0, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(sA3, sB0, cT);
+        const float inv_s = args.inv_sqrt_d;
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = (acc[i] + max(0.0f, cT[i])) * inv_s;
+
+        auto sC = C.slice<64, 32>(b0, t0);
+        acc.store(sC);
+    } else {
+        auto mB  = B.slice(0, b0);
+        auto mA0 = A0.slice(0, t0);
+        auto mA1 = A1.slice(0, t0);
+        auto mA2 = A2.slice(0, t0);
+        auto mA3 = A3.slice(0, t0);
+
+        op.run(mA0, mB, acc);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = max(0.0f, acc[i]);
+
+        op.run(mA1, mB, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(mA2, mB, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] += max(0.0f, cT[i]);
+
+        op.run(mA3, mB, cT);
+        const float inv_s = args.inv_sqrt_d;
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = (acc[i] + max(0.0f, cT[i])) * inv_s;
+
+        auto mC = C.slice(b0, t0);
+        acc.store(mC);
+    }
+}
+
 // 300K QSA Indexer Scores using Metal 4 mpp::tensor_ops::matmul2d (64x64x128, 4 sgs -> 7.57 TF!)
 // Fuses ReLU + 4-head reduction + inv_sqrt_d scaling in 4 KiB threadgroup SRAM (zero atomics!).
 // Grid: ((max_blocks + 63) / 64, (T + 15) / 16, 1), TG: (128, 1, 1)
