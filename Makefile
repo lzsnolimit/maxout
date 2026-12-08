@@ -5,7 +5,7 @@ BUILD_DIR := build/$(ENGINE)
 .PHONY: help list build test clean speed quality quant scorecards
 
 help:
-	@echo "Pinpoint monorepo targets:"
+	@echo "Maxout monorepo targets:"
 	@echo "  make list                           List available engines"
 	@echo "  make build ENGINE=<id>              Configure & build one engine into build/<id>"
 	@echo "  make test ENGINE=<id>               Run CTest for one engine"

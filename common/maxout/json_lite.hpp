@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace pinpoint {
+namespace maxout {
 
 struct JsonValue {
     enum class Type { kNull, kBool, kNumber, kString, kArray, kObject };
@@ -322,4 +322,4 @@ inline bool parse_json(std::string_view src, JsonValue& out, std::string* err = 
     return p.parse(out, err);
 }
 
-}  // namespace pinpoint
+}  // namespace maxout

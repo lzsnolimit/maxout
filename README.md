@@ -1,6 +1,6 @@
 <div align="center">
 
-# pinpoint
+# maxout
 
 **Hardware-limit, single-target C++20 / Metal / CUDA LLM inference engines.**
 
@@ -34,7 +34,7 @@ Every engine targets **one exact `(Model x Hardware x OS)`** coordinate and is e
 No more divergent per-target git branches. Everything lives cleanly on `main` in **6 top-level directories**:
 
 ```text
-pinpoint/
+maxout/
 |-- engines/                                # 100% autonomous per (Model x Hardware x OS)
 |   |-- qwen4-35b-a3b--m4pro-mac-metal/     # Own CMakeLists.txt, engine.json, kernels/, src/, tools/, tests/
 |   |-- inkling2-mini--m4pro-mac-metal/     # Pure macOS Metal (zero CUDA/Win32 build coupling)
@@ -77,7 +77,7 @@ make scorecards
 
 ## 4. Measured Hardware Ceilings
 
-Before writing kernels for a chip, Pinpoint measures its true silicon limits and records every occupancy cliff, compiler trap, and confirmed dead end:
+Before writing kernels for a chip, Maxout measures its true silicon limits and records every occupancy cliff, compiler trap, and confirmed dead end:
 
 - **Apple M4 Pro 48 GiB (Apple9, 20-core GPU, Metal 3.1 + Metal 4.0)**: [`docs/hardware/apple-m4pro-macos.md`](docs/hardware/apple-m4pro-macos.md) (`8.00 TFLOPS` true FP16/BF16 ceiling, `7.68 TFLOPS` Metal 4.0 `mpp::matmul2d`, `265.4 GB/s` DRAM peak, `16 KiB` SRAM cliff, `24 MiB` SLC `T=1024` sweet spot, Apple9 `8x8` lane map).
 - **NVIDIA RTX 4060 Ti 16 GB (`sm_89`, Windows 11 WDDM)**: [`docs/hardware/nvidia-rtx4060ti-win.md`](docs/hardware/nvidia-rtx4060ti-win.md) (WDDM CUDA Graphs, `NVFP4`/`NF3`/`Q6` memory budgets, 3-tier `VRAM <-> RAM <-> SSD` KV cache).
@@ -88,8 +88,8 @@ Before writing kernels for a chip, Pinpoint measures its true silicon limits and
 ## 5. Quick Start
 
 ```bash
-git clone https://github.com/lzsnolimit/pinpoint.git
-cd pinpoint
+git clone https://github.com/lzsnolimit/maxout.git
+cd maxout
 
 # List all available engines
 make list

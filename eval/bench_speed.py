@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinpoint Standardized Speed Benchmark Harness.
+"""Maxout Standardized Speed Benchmark Harness.
 
 Protocols:
   - Protocol A (--mode cli): llama-bench style pp512..pp65536 + tg128 plain (spec OFF)
@@ -185,7 +185,7 @@ def run_cli_qwen4(cli_bin: str, model: str) -> Dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pinpoint standardized speed benchmark harness")
+    ap = argparse.ArgumentParser(description="Maxout standardized speed benchmark harness")
     ap.add_argument("--engine", required=True, help="Engine ID under engines/")
     ap.add_argument("--mode", choices=["cli", "http", "ab"], default="http")
     ap.add_argument("--model", default="", help="Model path override (for CLI mode)")

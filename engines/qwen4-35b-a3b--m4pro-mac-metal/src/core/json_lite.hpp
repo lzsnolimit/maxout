@@ -1,6 +1,6 @@
 #pragma once
-#include <pinpoint/json_lite.hpp>
+#include <maxout/json_lite.hpp>
 
 namespace qwen4 {
-using namespace ::pinpoint;
+using namespace ::maxout;
 }  // namespace qwen4

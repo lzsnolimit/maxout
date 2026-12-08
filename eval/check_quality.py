@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinpoint Standardized Quality Gate (Rule A: Zero Quality Loss).
+"""Maxout Standardized Quality Gate (Rule A: Zero Quality Loss).
 
 Checks:
   - L0: CTest suite (and optional REF=1 kill-switch run)
@@ -80,7 +80,7 @@ def check_server_health(base_url: str) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pinpoint standardized Rule A quality gate")
+    ap = argparse.ArgumentParser(description="Maxout standardized Rule A quality gate")
     ap.add_argument("--engine", required=True)
     ap.add_argument("--model", default="", help="Optional model path for --eval-ppl parity check")
     ap.add_argument("--server-url", default="", help="Optional running server URL to verify")

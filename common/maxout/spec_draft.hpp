@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace pinpoint {
+namespace maxout {
 
 // Fast, zero-GPU-cost incremental Suffix / N-gram Lookup Drafter.
 // Indexes prompt + generated tokens in O(1) per token and drafts up to K continuation
@@ -259,4 +259,4 @@ private:
     int short_ngram_cooldown_ = 0;
 };
 
-}  // namespace pinpoint
+}  // namespace maxout

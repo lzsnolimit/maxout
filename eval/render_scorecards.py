@@ -22,7 +22,7 @@ def main() -> int:
         cards.append(json.loads(p.read_text(encoding="utf-8")))
 
     lines = [
-        "# Pinpoint Scorecards Leaderboard",
+        "# Maxout Scorecards Leaderboard",
         "",
         "Auto-generated from `scorecards/*/latest.json` by `python3 eval/render_scorecards.py`.",
         "",

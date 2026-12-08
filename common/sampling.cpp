@@ -1,11 +1,11 @@
-#include <pinpoint/sampling.hpp>
+#include <maxout/sampling.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <random>
 #include <utility>
 
-namespace pinpoint {
+namespace maxout {
 
 void compute_sampling_probs(const float* logits, int vocab_size, float temperature, float top_p,
                             std::vector<float>& out_probs) {
@@ -327,4 +327,4 @@ SpecVerifyResult speculative_verify_step_probs(const std::vector<float>& target_
     return res;
 }
 
-}  // namespace pinpoint
+}  // namespace maxout

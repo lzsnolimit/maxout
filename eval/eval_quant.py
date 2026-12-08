@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinpoint Standardized Quantization & Artifact Integrity Audit."""
+"""Maxout Standardized Quantization & Artifact Integrity Audit."""
 
 import argparse
 import hashlib
@@ -31,7 +31,7 @@ def compute_artifact_stats(path: pathlib.Path) -> tuple[int, str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pinpoint standardized quantization & weight integrity audit")
+    ap = argparse.ArgumentParser(description="Maxout standardized quantization & weight integrity audit")
     ap.add_argument("--engine", required=True)
     ap.add_argument("--model", required=True, help="Path to .ik4060 file or safetensors directory")
     ap.add_argument("--quant-profile", default="", help="Quantization profile tag (e.g. oQ4e-kvq8, 12g-tight-dq6)")

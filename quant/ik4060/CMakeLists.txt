@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(pinpoint_quant_ik4060 LANGUAGES CXX)
+project(maxout_quant_ik4060 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ add_executable(ink4060_quantize
 )
 target_include_directories(ink4060_quantize PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common"
     "${INKLING_SRC}"
 )
 target_compile_options(ink4060_quantize PRIVATE

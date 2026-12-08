@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared helpers for Pinpoint standardized evaluation scripts."""
+"""Shared helpers for Maxout standardized evaluation scripts."""
 
 import datetime
 import json

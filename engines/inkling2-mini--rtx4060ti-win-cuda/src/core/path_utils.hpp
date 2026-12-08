@@ -1,6 +1,6 @@
 #pragma once
-#include <pinpoint/path_utils.hpp>
+#include <maxout/path_utils.hpp>
 
 namespace ink4060 {
-using namespace ::pinpoint;
+using namespace ::maxout;
 }  // namespace ink4060

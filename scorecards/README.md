@@ -1,4 +1,4 @@
-# Pinpoint Scorecards Leaderboard
+# Maxout Scorecards Leaderboard
 
 Auto-generated from `scorecards/*/latest.json` by `python3 eval/render_scorecards.py`.
 

@@ -12,7 +12,7 @@ if (NOT APPLE)
 endif()
 
 # Core C++20 engine library
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/pinpoint_common")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/maxout_common")
 
 add_library(ink4060_core STATIC
     src/core/config.cpp
@@ -25,7 +25,7 @@ add_library(ink4060_core STATIC
     src/server/request_log.cpp
     src/tokenizer/bpe_tokenizer.cpp
 )
-target_link_libraries(ink4060_core PUBLIC pinpoint_common)
+target_link_libraries(ink4060_core PUBLIC maxout_common)
 target_include_directories(ink4060_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(ink4060_core PUBLIC INK4060_BACKEND_METAL=1)
 target_link_libraries(ink4060_core PUBLIC

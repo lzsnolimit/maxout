@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace pinpoint::unicode {
+namespace maxout::unicode {
 
 struct CpRange { uint32_t lo; uint32_t hi; };
 
@@ -446,4 +446,4 @@ inline bool is_space(uint32_t cp) { return cp < 128 ? (cp == ' ' || cp == '\t' |
 inline bool is_upper_group(uint32_t cp) { return cp < 128 ? (cp >= 'A' && cp <= 'Z') : in_ranges(cp, kUnicodeUpperGroup, kUnicodeUpperGroupCount); }
 inline bool is_lower_group(uint32_t cp) { return cp < 128 ? (cp >= 'a' && cp <= 'z') : in_ranges(cp, kUnicodeLowerGroup, kUnicodeLowerGroupCount); }
 
-}  // namespace pinpoint::unicode
+}  // namespace maxout::unicode

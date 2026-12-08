@@ -1,4 +1,4 @@
-# Pinpoint Standardized Evaluation Contract (Speed + Quality + Quantization)
+# Maxout Standardized Evaluation Contract (Speed + Quality + Quantization)
 
 Every engine under `engines/<engine_id>/` must ship an `engine.json` manifest and pass three standardized gates before any optimization merges to `main`.
 

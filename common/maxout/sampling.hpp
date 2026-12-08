@@ -4,7 +4,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace pinpoint {
+namespace maxout {
 
 struct SamplingParams {
     float temperature = 0.0f;         // 0.0 => exact greedy Top-1 on GPU (when no penalties active)
@@ -53,4 +53,4 @@ SpecVerifyResult speculative_verify_step_probs(const std::vector<float>& target_
 
 int32_t sample_from_probs_host(const std::vector<float>& probs, uint64_t seed, uint64_t step_salt);
 
-}  // namespace pinpoint
+}  // namespace maxout

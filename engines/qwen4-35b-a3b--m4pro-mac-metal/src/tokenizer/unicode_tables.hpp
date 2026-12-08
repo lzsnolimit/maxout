@@ -1,6 +1,6 @@
 #pragma once
-#include <pinpoint/unicode_tables.hpp>
+#include <maxout/unicode_tables.hpp>
 
 namespace qwen4::unicode {
-using namespace ::pinpoint::unicode;
+using namespace ::maxout::unicode;
 }  // namespace qwen4::unicode

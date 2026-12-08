@@ -60,14 +60,14 @@ add_custom_command(
 add_custom_target(qwen4_metallib ALL DEPENDS ${QWEN4_METALLIB})
 
 # Core C++20 library (config, sampling, tokenizer, safetensors loader)
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/pinpoint_common")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/maxout_common")
 
 add_library(qwen4_core STATIC
     src/core/qwen4_config.cpp
     src/format/mlx_safetensors_loader.cpp
     src/tokenizer/qwen4_tokenizer.cpp
 )
-target_link_libraries(qwen4_core PUBLIC pinpoint_common)
+target_link_libraries(qwen4_core PUBLIC maxout_common)
 target_include_directories(qwen4_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(qwen4_core PRIVATE -O3 -Wall -Wextra)
 

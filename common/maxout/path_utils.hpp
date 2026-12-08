@@ -14,7 +14,7 @@
 #include <windows.h>
 #endif
 
-namespace pinpoint {
+namespace maxout {
 
 // Convert a UTF-8 string (with graceful CP_ACP fallback on Windows) into std::filesystem::path.
 // Prevents non-ASCII Chinese/Unicode path failures on Windows non-UTF-8 system locales.
@@ -68,4 +68,4 @@ inline FILE* fopen_utf8(const std::string& path, const char* mode) {
 #endif
 }
 
-}  // namespace pinpoint
+}  // namespace maxout

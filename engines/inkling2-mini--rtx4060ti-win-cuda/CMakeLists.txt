@@ -21,7 +21,7 @@ if (INK4060_STATIC_RUNTIME)
 endif()
 
 # Core C++20 engine library (config, sampling, dynamic KV pool, 3-tier prefix/SSD cache, .ik4060 loader, BPE tokenizer, vision CPU, protocol/log utils)
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/pinpoint_common")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/maxout_common")
 
 add_library(ink4060_core STATIC
     src/core/config.cpp
@@ -35,7 +35,7 @@ add_library(ink4060_core STATIC
     src/server/stream_socket.cpp
     src/tokenizer/bpe_tokenizer.cpp
 )
-target_link_libraries(ink4060_core PUBLIC pinpoint_common)
+target_link_libraries(ink4060_core PUBLIC maxout_common)
 target_include_directories(ink4060_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if (WIN32)
     target_link_libraries(ink4060_core PUBLIC windowscodecs ole32 ws2_32)

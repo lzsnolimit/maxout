@@ -1,6 +1,6 @@
 #pragma once
-#include <pinpoint/spec_draft.hpp>
+#include <maxout/spec_draft.hpp>
 
 namespace qwen4 {
-using namespace ::pinpoint;
+using namespace ::maxout;
 }  // namespace qwen4
