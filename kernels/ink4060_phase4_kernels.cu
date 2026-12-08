@@ -10377,13 +10377,15 @@ static bool speck_dense_launch(const Q6LinearDesc* d, int n, int rows, int K, in
     using C = Q6PfCfg<NW, 2>;
     constexpr int need = C::STAGE * S;
     static_assert(need <= 48 * 1024, "the stages fit without opt-in shared memory");
+    static_assert(C::BM == kVerifyClassMaxRows, "one row tile holds all rows of the class (tiles = columns only)");
     const int smem = smem_min > need ? smem_min : need;
     static const bool ok = [] {
         const bool r = cudaFuncSetAttribute(gemm_q6_g32_pf_wide_kernel<NW, 2, S, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             48 * 1024) == cudaSuccess;
         if (!r) (void)cudaGetLastError();
-        (void)cudaFuncSetAttribute(gemm_q6_g32_pf_wide_kernel<NW, 2, S, MINB>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaGetLastError();
+        if (cudaFuncSetAttribute(gemm_q6_g32_pf_wide_kernel<NW, 2, S, MINB>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) !=
+            cudaSuccess)
+            (void)cudaGetLastError();
         return r;
     }();
     if (!ok) return false;
@@ -12553,8 +12555,9 @@ static bool d10_try_combine(
 // rows. While a VerifyRows32Scope is open on the calling thread, a launch of 17..32 rows keeps the kernels of the
 // 16-row class: each row has the bits that the same row has in a launch of 16 rows. The scope has no effect on
 // launches of <= 16 rows or of more than kVerifyClassMaxRows rows, and no effect without the scope (prefill).
-// INK4060_SPECK=<bit mask> (default: all): bit 0 kSpeckClass (off = the launch rules of the code before this
-// node: other bits above 16 rows; diagnostic), bit 1 kSpeckFuse and bit 2 kSpeckDense select fast paths. INK4060_REFERENCE_KERNELS=1
+// INK4060_SPECK=<bit mask> (default: all): bit 1 kSpeckFuse and bit 2 kSpeckDense select fast paths. Bit 0
+// kSpeckClass is always on from the environment; only set_speck_override can turn it off (the launch rules of the
+// code before this node: other bits above 16 rows; diagnostic and tests). INK4060_REFERENCE_KERNELS=1
 // turns the fast-path bits off; it does not turn the row class off (the row class selects the reference kernels
 // of the 16-row class). set_speck_override(mask): run-time selection (-1 = environment). speck_launches(bit index)
 // counts the launches that took a path of this node (a graph capture counts once).
@@ -12569,7 +12572,8 @@ bool speck_on(int bit) {
     if (bit != kSpeckClass && reference_kernels_forced()) return false;
     static const int env_mask = [] {
         const char* e = std::getenv("INK4060_SPECK");
-        return (e && e[0]) ? std::atoi(e) : ((1 << kSpeckNumBits) - 1);
+        // The environment selects the fast paths only: the row class stays on (0 = reference launches, same bits).
+        return ((e && e[0]) ? std::atoi(e) : ((1 << kSpeckNumBits) - 1)) | kSpeckClass;
     }();
     const int ov = g_speck_override.load(std::memory_order_relaxed);
     return (((ov < 0) ? env_mask : ov) & bit) != 0;

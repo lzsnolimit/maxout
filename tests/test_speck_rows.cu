@@ -233,7 +233,7 @@ void test_switch() {
     const int env = (e && e[0]) ? std::atoi(e) : kAllBits;
     const bool forced = reference_kernels_forced();
     for (int b = 0; b < kSpeckNumBits; ++b) {
-        const bool want = ((env >> b) & 1) != 0 && (b == 0 || !forced);
+        const bool want = b == 0 || (((env >> b) & 1) != 0 && !forced);  // the environment cannot turn the row class off
         if (speck_on(1 << b) != want) fail("switch", 0, "environment value");
     }
     set_speck_override(kAllBits);
