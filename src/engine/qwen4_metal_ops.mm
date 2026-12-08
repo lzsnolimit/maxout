@@ -1265,10 +1265,11 @@ void op_qsa_qkv_prep_paged(bf16_t* q_out, bf16_t* gate_out,
                            const float* q_norm_sc, const float* k_norm_sc, const float* iq_norm_sc,
                            int T, int pos_offset, int n_q_heads, int n_kv_heads, int head_dim,
                            int rotary_dim, int idx_q_heads, int idx_head_dim,
-                           float rope_theta, float eps) {
+                           float rope_theta, float eps, bool kv_is_q8) {
     if (T <= 0) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_qsa_qkv_prep_paged_kernel");
+    id<MTLComputePipelineState> pso = c->pipeline(
+        kv_is_q8 ? "qwen4_qsa_qkv_prep_paged_q8_kernel" : "qwen4_qsa_qkv_prep_paged_kernel");
     if (!pso) return;
 
     const int tail_prefix = pos_offset & 3;
@@ -1418,9 +1419,10 @@ void op_qsa_decode_attn_paged(bf16_t* out, const bf16_t* q_in, const bf16_t* gat
                               const int32_t* block_table, int num_bt_pages,
                               const int32_t* sel_blocks, int kv_len,
                               int n_q_heads, int n_kv_heads, int head_dim,
-                              int compress_ratio, int block_topk) {
+                              int compress_ratio, int block_topk, bool kv_is_q8) {
     auto* c = ctx();
-    id<MTLComputePipelineState> pso_sp = c->pipeline("qwen4_qsa_decode_splitk_paged_kernel");
+    id<MTLComputePipelineState> pso_sp = c->pipeline(
+        kv_is_q8 ? "qwen4_qsa_decode_splitk_paged_q8_kernel" : "qwen4_qsa_decode_splitk_paged_kernel");
     id<MTLComputePipelineState> pso_rd = c->pipeline("qwen4_qsa_decode_reduce_kernel");
     if (!pso_sp || !pso_rd) return;
 
@@ -1488,10 +1490,11 @@ void op_qsa_prefill_attn_paged(bf16_t* out, const bf16_t* q_in, const bf16_t* ga
                                const int32_t* block_table, int num_bt_pages,
                                const int32_t* sel_blocks, int T, int pos_offset,
                                int n_q_heads, int n_kv_heads, int head_dim,
-                               int compress_ratio, int block_topk, bool has_sparse) {
+                               int compress_ratio, int block_topk, bool has_sparse, bool kv_is_q8) {
     if (T <= 0) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_qsa_prefill_flash_paged_kernel");
+    id<MTLComputePipelineState> pso = c->pipeline(
+        kv_is_q8 ? "qwen4_qsa_prefill_flash_paged_q8_kernel" : "qwen4_qsa_prefill_flash_paged_kernel");
     if (!pso) return;
 
     const size_t q_bytes = static_cast<size_t>(T) * n_q_heads * head_dim * sizeof(bf16_t);
@@ -1651,10 +1654,11 @@ void op_qsa_qkv_prep_paged_multi(bf16_t* q_out, bf16_t* gate_out,
                                  bf16_t* const* idx_tails, const int* pos_arr, int W,
                                  int n_q_heads, int n_kv_heads, int head_dim,
                                  int rotary_dim, int idx_q_heads, int idx_head_dim,
-                                 float rope_theta, float eps) {
+                                 float rope_theta, float eps, bool kv_is_q8) {
     if (W <= 0 || W > 8) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_qsa_qkv_prep_paged_multi_kernel");
+    id<MTLComputePipelineState> pso = c->pipeline(
+        kv_is_q8 ? "qwen4_qsa_qkv_prep_paged_multi_q8_kernel" : "qwen4_qsa_qkv_prep_paged_multi_kernel");
     if (!pso) return;
 
     const size_t q_bytes = static_cast<size_t>(W) * n_q_heads * head_dim * sizeof(bf16_t);
@@ -1794,10 +1798,11 @@ void op_qsa_decode_attn_paged_multi(bf16_t* out, float* part_o_scratch, float* p
                                     const int32_t* sel_multi,
                                     const int* kv_len_arr, const int* use_sparse_arr, int W,
                                     int n_q_heads, int n_kv_heads, int head_dim,
-                                    int compress_ratio, int block_topk) {
+                                    int compress_ratio, int block_topk, bool kv_is_q8) {
     if (W <= 0 || W > 8) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso_sp = c->pipeline("qwen4_qsa_decode_splitk_paged_multi_kernel");
+    id<MTLComputePipelineState> pso_sp = c->pipeline(
+        kv_is_q8 ? "qwen4_qsa_decode_splitk_paged_multi_q8_kernel" : "qwen4_qsa_decode_splitk_paged_multi_kernel");
     id<MTLComputePipelineState> pso_rd = c->pipeline("qwen4_qsa_decode_reduce_multi_kernel");
     if (!pso_sp || !pso_rd) return;
 

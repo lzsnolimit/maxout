@@ -13,28 +13,39 @@
 
 namespace qwen4 {
 
+enum class KvQuantMode {
+    kBf16 = 0,
+    kQ8 = 1,
+};
+
 // =============================================================================
-// Qwen4KvPool: Lossless BF16 Paged KV + Pooled Indexer Pool (500K+ tokens!)
+// Qwen4KvPool: Lossless BF16 or Group-32 Q8 Paged KV + Pooled Indexer Pool
 // =============================================================================
 // Physical page geometry:
 //   - kPageTokens    = 16 tokens per page
 //   - kPageIdxBlocks = 4 pooled indexer blocks per page (compress_ratio = 4)
 //   - Per QSA layer (10 layers total):
-//       K_pool[layer]  : [num_pages, 16, 2, 256] BF16 (16 KiB/page/layer)
-//       V_pool[layer]  : [num_pages, 16, 2, 256] BF16 (16 KiB/page/layer)
-//       PK_pool[layer] : [num_pages,  4, 128]    BF16 ( 1 KiB/page/layer)
-//   - Total per 16-token page across all 10 QSA layers = 330 KiB = 20.625 KiB/token.
-//   - 500,000 tokens = 31,250 pages = 9.835 GiB in 100% lossless BF16!
+//       BF16 mode:
+//         K_pool[layer]  : [num_pages, 16, 2, 256] BF16 (16 KiB/page/layer)
+//         V_pool[layer]  : [num_pages, 16, 2, 256] BF16 (16 KiB/page/layer)
+//       Q8 mode (group-32 symmetric int8 + FP16 scale, 272 B/head for head_dim=256):
+//         K_pool[layer]  : [num_pages, 16, 2, 272 B]    (8.5 KiB/page/layer)
+//         V_pool[layer]  : [num_pages, 16, 2, 272 B]    (8.5 KiB/page/layer)
+//       PK_pool[layer]   : [num_pages,  4, 128] BF16    (1.0 KiB/page/layer, always lossless BF16)
+//   - BF16: 330 KiB/page = 20.625 KiB/token -> 500K tokens = 9.835 GiB.
+//   - Q8  : 180 KiB/page = 11.250 KiB/token -> 500K tokens = 5.364 GiB, 1M tokens = 10.729 GiB!
 //   - Supports Copy-on-Write (CoW) shared prefix pages via reference counting.
 struct Qwen4KvPool {
     static constexpr int kPageTokens = 16;
     static constexpr int kPageIdxBlocks = 4;  // 16 / 4
+    static constexpr size_t kQ8HeadBytes = 272;  // 256 int8 + 8 half scales (head_dim=256, 16-byte aligned)
 
     int num_qsa_layers = 0;
     int n_kv_heads = 0;
     int head_dim = 0;
     int idx_head_dim = 0;
     int num_pages = 0;
+    KvQuantMode kv_quant = KvQuantMode::kBf16;
     size_t total_bytes = 0;
 
     // Per-QSA-layer shared Metal slabs (each <= ~488 MiB even at 500K tokens).
@@ -53,8 +64,14 @@ struct Qwen4KvPool {
     Qwen4KvPool& operator=(const Qwen4KvPool&) = delete;
 
     // Initialize pool for at least `capacity_tokens` tokens (rounded up to multiple of 16).
-    bool init(const Qwen4Config& cfg, int capacity_tokens, std::string* err = nullptr);
+    bool init(const Qwen4Config& cfg, int capacity_tokens, std::string* err = nullptr) {
+        return init(cfg, capacity_tokens, KvQuantMode::kBf16, err);
+    }
+    bool init(const Qwen4Config& cfg, int capacity_tokens, KvQuantMode quant, std::string* err = nullptr);
     void shutdown();
+
+    bool is_q8() const { return kv_quant == KvQuantMode::kQ8; }
+    const char* quant_name() const { return is_q8() ? "q8" : "bf16"; }
 
     int capacity_tokens() const { return num_pages * kPageTokens; }
     int free_page_count() const;
@@ -76,12 +93,24 @@ struct Qwen4KvPool {
     // Copy all 10 QSA layers' K, V, and PK data from src_page to dst_page (CPU/shared memcpy after sync).
     bool copy_page_sync(int32_t dst_page, int32_t src_page, std::string* err = nullptr);
 
-    // Exact per-layer page byte strides.
+    // Exact per-layer page element counts and byte strides.
     size_t kv_page_elems() const {
         return static_cast<size_t>(kPageTokens) * n_kv_heads * head_dim;
     }
+    size_t kv_page_bytes() const {
+        if (kv_quant == KvQuantMode::kQ8) {
+            return static_cast<size_t>(kPageTokens) * static_cast<size_t>(n_kv_heads) * kQ8HeadBytes;
+        }
+        return kv_page_elems() * sizeof(bf16_t);
+    }
+    size_t kv_layer_bytes() const {
+        return static_cast<size_t>(num_pages) * kv_page_bytes();
+    }
     size_t pk_page_elems() const {
         return static_cast<size_t>(kPageIdxBlocks) * idx_head_dim;
+    }
+    size_t pk_layer_bytes() const {
+        return static_cast<size_t>(num_pages) * pk_page_elems() * sizeof(bf16_t);
     }
 };
 

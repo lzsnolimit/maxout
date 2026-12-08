@@ -11,10 +11,14 @@ Qwen4KvPool::~Qwen4KvPool() {
     shutdown();
 }
 
-bool Qwen4KvPool::init(const Qwen4Config& cfg, int capacity_tokens, std::string* err) {
+bool Qwen4KvPool::init(const Qwen4Config& cfg, int capacity_tokens, KvQuantMode quant, std::string* err) {
     shutdown();
     if (capacity_tokens <= 0) {
         if (err) *err = "Qwen4KvPool capacity_tokens must be > 0";
+        return false;
+    }
+    if (quant == KvQuantMode::kQ8 && cfg.head_dim != 256) {
+        if (err) *err = "Qwen4KvPool Q8 mode requires head_dim == 256";
         return false;
     }
 
@@ -23,9 +27,10 @@ bool Qwen4KvPool::init(const Qwen4Config& cfg, int capacity_tokens, std::string*
     head_dim = cfg.head_dim;
     idx_head_dim = cfg.indexer_head_dim;
     num_pages = (capacity_tokens + kPageTokens - 1) / kPageTokens;
+    kv_quant = quant;
 
-    const size_t k_bytes_per_layer = static_cast<size_t>(num_pages) * kv_page_elems() * sizeof(bf16_t);
-    const size_t pk_bytes_per_layer = static_cast<size_t>(num_pages) * pk_page_elems() * sizeof(bf16_t);
+    const size_t k_bytes_per_layer = kv_layer_bytes();
+    const size_t pk_bytes_per_layer = pk_layer_bytes();
 
     k_layers.assign(num_qsa_layers, nullptr);
     v_layers.assign(num_qsa_layers, nullptr);
@@ -129,15 +134,17 @@ bool Qwen4KvPool::copy_page_sync(int32_t dst_page, int32_t src_page, std::string
         return false;
     }
     if (!metal_sync(err)) return false;
-    const size_t kv_e = kv_page_elems();
+    const size_t kv_b = kv_page_bytes();
     const size_t pk_e = pk_page_elems();
     for (int q = 0; q < num_qsa_layers; ++q) {
-        std::memcpy(k_layers[q] + static_cast<size_t>(dst_page) * kv_e,
-                    k_layers[q] + static_cast<size_t>(src_page) * kv_e,
-                    kv_e * sizeof(bf16_t));
-        std::memcpy(v_layers[q] + static_cast<size_t>(dst_page) * kv_e,
-                    v_layers[q] + static_cast<size_t>(src_page) * kv_e,
-                    kv_e * sizeof(bf16_t));
+        auto* kb = reinterpret_cast<uint8_t*>(k_layers[q]);
+        auto* vb = reinterpret_cast<uint8_t*>(v_layers[q]);
+        std::memcpy(kb + static_cast<size_t>(dst_page) * kv_b,
+                    kb + static_cast<size_t>(src_page) * kv_b,
+                    kv_b);
+        std::memcpy(vb + static_cast<size_t>(dst_page) * kv_b,
+                    vb + static_cast<size_t>(src_page) * kv_b,
+                    kv_b);
         std::memcpy(pk_layers[q] + static_cast<size_t>(dst_page) * pk_e,
                     pk_layers[q] + static_cast<size_t>(src_page) * pk_e,
                     pk_e * sizeof(bf16_t));

@@ -217,8 +217,8 @@ bool Qwen4StreamState::init_paged(const Qwen4Config& cfg, Qwen4KvPool* pool, int
     total += align256(ple_conv_elems * sizeof(bf16_t));
     total += align256(static_cast<size_t>(cfg.hc_hidden_size()) * sizeof(bf16_t));
 
-    // Optional MTP 1-layer cache (only ~22.5 KiB/tok for 1 layer, sized for min(max_len, 32768))
-    const int mtp_cap = std::min(max_len, 32768);
+    // Optional MTP 1-layer cache (~2.3 KiB/tok -> ~37 MiB/slot at 16384 output cap)
+    const int mtp_cap = std::min(max_len, 16384);
     mtp_max_seq_len = with_mtp ? mtp_cap : 0;
     const size_t mtp_kv_elems = static_cast<size_t>(mtp_cap) * cfg.num_key_value_heads * cfg.head_dim;
     const size_t mtp_idx_elems = static_cast<size_t>(mtp_cap) * cfg.indexer_head_dim;
@@ -511,6 +511,14 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
         add(static_cast<size_t>(lin_i) * gdn_conv_elems, sizeof(bf16_t));
         add(static_cast<size_t>(lin_i) * gdn_ssm_elems, sizeof(float));
         add(static_cast<size_t>(cfg.ple_conv_state_len()) * HC, sizeof(bf16_t));
+        // Zero-backbone-replay stashes
+        add(static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.gdn_conv_dim(), sizeof(bf16_t));
+        add(static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.gdn_conv_dim(), sizeof(bf16_t));
+        add(static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.linear_num_value_heads, sizeof(float));
+        add(static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.linear_num_value_heads, sizeof(float));
+        add(static_cast<size_t>(kMaxMtpDraft) * HC, sizeof(bf16_t));
+        add(static_cast<size_t>(kMaxMtpDraft) * HC, sizeof(bf16_t));
+        add(static_cast<size_t>(qsa_i) * 8ULL * cfg.indexer_head_dim, sizeof(bf16_t));
     }
 
     scratch_slab_ = metal_alloc_shared(total);
@@ -587,6 +595,13 @@ bool Qwen4Runner::init(const Qwen4Weights& weights, const Qwen4RunnerConfig& rcf
         d_mtp_backup_gdn_conv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(lin_i) * gdn_conv_elems);
         d_mtp_backup_gdn_ssm_ = bump_alloc<float>(p, static_cast<size_t>(lin_i) * gdn_ssm_elems);
         d_mtp_backup_ple_conv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(cfg.ple_conv_state_len()) * HC);
+        d_mtp_stash_gdn_qkv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.gdn_conv_dim());
+        d_mtp_stash_gdn_conv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.gdn_conv_dim());
+        d_mtp_stash_gdn_g_ = bump_alloc<float>(p, static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.linear_num_value_heads);
+        d_mtp_stash_gdn_beta_ = bump_alloc<float>(p, static_cast<size_t>(lin_i) * kMaxMtpDraft * cfg.linear_num_value_heads);
+        d_mtp_stash_ple_gated_ = bump_alloc<bf16_t>(p, static_cast<size_t>(kMaxMtpDraft) * HC);
+        d_mtp_stash_ple_nconv_ = bump_alloc<bf16_t>(p, static_cast<size_t>(kMaxMtpDraft) * HC);
+        d_mtp_stash_qsa_ik_ = bump_alloc<bf16_t>(p, static_cast<size_t>(qsa_i) * 8ULL * cfg.indexer_head_dim);
     }
 
     return true;
@@ -711,7 +726,8 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                                        bool compute_logits,
                                        int logits_rows,
                                        bool capture_last_hidden,
-                                       std::string* err) {
+                                       std::string* err,
+                                       bool mtp_stash) {
     const auto& cfg = w_->cfg;
     if (state.seq_len + T > state.max_seq_len) {
         if (err) *err = "sequence length exceeds stream max_seq_len";
@@ -749,6 +765,7 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
 
     bool has_pending_write = false;
     const int pos0 = state.seq_len;
+    const int stash_k = (mtp_stash && T > 1 && T - 1 <= kMaxMtpDraft && d_mtp_stash_gdn_qkv_) ? (T - 1) : 0;
 
     for (int li = 0; li < cfg.num_hidden_layers; ++li) {
         const auto& lw = w_->layers[li];
@@ -764,6 +781,11 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
             op_ple_gate_norm(d_ple_gated_, d_ple_nconv_, d_ple_keys_, d_ple_vals_, d_hyper_,
                              w_->ple.norm_key_scale, w_->ple.norm_query_scale, w_->ple.norm_conv_scale,
                              T, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps);
+            if (stash_k > 0) {
+                const size_t bytes = static_cast<size_t>(stash_k) * cfg.hc_hidden_size() * sizeof(bf16_t);
+                (void)metal_copy_d2d_async(d_mtp_stash_ple_gated_, d_ple_gated_, bytes);
+                (void)metal_copy_d2d_async(d_mtp_stash_ple_nconv_, d_ple_nconv_, bytes);
+            }
             op_ple_dilated_conv_add(d_hyper_, state.ple_conv_state, d_ple_gated_, d_ple_nconv_,
                                     w_->ple.conv1d_w, T, cfg.hc_hidden_size(),
                                     cfg.ple_conv_kernel_size, cfg.ngram_size);
@@ -800,12 +822,31 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                 op_linear(d_b_or_v_, nullptr, d_mixed_, lw.gdn.in_proj_b, T, false);
             }
 
+            if (stash_k > 0) {
+                const size_t cdim = static_cast<size_t>(cfg.gdn_conv_dim());
+                (void)metal_copy_d2d_async(
+                    d_mtp_stash_gdn_qkv_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * cdim,
+                    qkv_ptr, static_cast<size_t>(stash_k) * cdim * sizeof(bf16_t));
+            }
             op_gdn_conv_silu(d_conv_out_, state.gdn_conv_state[g_idx], qkv_ptr,
                              lw.gdn.conv1d_w, T, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
             op_gdn_qk_norm_gates(d_conv_out_, d_g_, d_beta_, a_ptr, b_ptr,
                                  lw.gdn.A_log, lw.gdn.dt_bias, T,
                                  cfg.linear_num_key_heads, cfg.linear_key_head_dim,
                                  cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+            if (stash_k > 0) {
+                const size_t cdim = static_cast<size_t>(cfg.gdn_conv_dim());
+                const size_t hv = static_cast<size_t>(cfg.linear_num_value_heads);
+                (void)metal_copy_d2d_async(
+                    d_mtp_stash_gdn_conv_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * cdim,
+                    d_conv_out_, static_cast<size_t>(stash_k) * cdim * sizeof(bf16_t));
+                (void)metal_copy_d2d_async(
+                    d_mtp_stash_gdn_g_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * hv,
+                    d_g_, static_cast<size_t>(stash_k) * hv * sizeof(float));
+                (void)metal_copy_d2d_async(
+                    d_mtp_stash_gdn_beta_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * hv,
+                    d_beta_, static_cast<size_t>(stash_k) * hv * sizeof(float));
+            }
             op_gdn_recurrence(d_y_or_gate_, state.gdn_ssm_state[g_idx], d_conv_out_, d_g_, d_beta_,
                               T, cfg.linear_num_key_heads, cfg.linear_key_head_dim,
                               cfg.linear_num_value_heads, cfg.linear_value_head_dim);
@@ -846,8 +887,9 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
 
             if (state.is_paged()) {
                 auto* pool = state.kv_pool;
-                const size_t kv_pool_bytes = static_cast<size_t>(pool->num_pages) * pool->kv_page_elems() * sizeof(bf16_t);
-                const size_t pk_pool_bytes = static_cast<size_t>(pool->num_pages) * pool->pk_page_elems() * sizeof(bf16_t);
+                const size_t kv_pool_bytes = pool->kv_layer_bytes();
+                const size_t pk_pool_bytes = pool->pk_layer_bytes();
+                const bool kv_q8 = pool->is_q8();
                 const int n_bt = static_cast<int>(state.pages.size());
 
                 op_qsa_qkv_prep_paged(d_z_or_q_, d_y_or_gate_,
@@ -858,7 +900,14 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                                       lw.qsa.q_norm_scale, lw.qsa.k_norm_scale, lw.qsa.index_q_norm,
                                       T, pos0, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                                       cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
-                                      cfg.rope_theta, cfg.rms_norm_eps);
+                                      cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
+                if (stash_k > 0) {
+                    const int ik_rows = (pos0 & 3) + stash_k;
+                    (void)metal_copy_d2d_async(
+                        d_mtp_stash_qsa_ik_ + static_cast<size_t>(q_idx) * 8ULL * cfg.indexer_head_dim,
+                        d_idx_k_chunk_,
+                        static_cast<size_t>(ik_rows) * cfg.indexer_head_dim * sizeof(bf16_t));
+                }
 
                 // Always pool completed 4-token blocks & update the 4-token raw indexer tail!
                 op_qsa_pool_index_keys_paged(pool->pk_layers[q_idx], pk_pool_bytes,
@@ -884,14 +933,14 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                                              state.d_block_table, n_bt,
                                              d_sel_blocks_, new_kv_len,
                                              cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                             cfg.indexer_compress_ratio, cfg.indexer_block_topk());
+                                             cfg.indexer_compress_ratio, cfg.indexer_block_topk(), kv_q8);
                 } else {
                     op_qsa_prefill_attn_paged(d_attn_out_, d_z_or_q_, d_y_or_gate_,
                                               pool->k_layers[q_idx], pool->v_layers[q_idx], kv_pool_bytes,
                                               state.d_block_table, n_bt,
                                               d_sel_blocks_, T, pos0,
                                               cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                              cfg.indexer_compress_ratio, cfg.indexer_block_topk(), has_sparse);
+                                              cfg.indexer_compress_ratio, cfg.indexer_block_topk(), has_sparse, kv_q8);
                 }
             } else {
                 op_qsa_qkv_prep(d_z_or_q_, d_y_or_gate_,
@@ -1200,8 +1249,9 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
 
             const size_t max_blocks = static_cast<size_t>(rcfg_.max_seq_len / cfg.indexer_compress_ratio + 1);
             if (all_paged && shared_pool) {
-                const size_t kv_pool_bytes = static_cast<size_t>(shared_pool->num_pages) * shared_pool->kv_page_elems() * sizeof(bf16_t);
-                const size_t pk_pool_bytes = static_cast<size_t>(shared_pool->num_pages) * shared_pool->pk_page_elems() * sizeof(bf16_t);
+                const size_t kv_pool_bytes = shared_pool->kv_layer_bytes();
+                const size_t pk_pool_bytes = shared_pool->pk_layer_bytes();
+                const bool kv_q8 = shared_pool->is_q8();
                 bf16_t* tails[8] = {nullptr};
                 for (int s = 0; s < W; ++s) tails[s] = items[s].state->qsa_idx_tail[q_idx];
 
@@ -1215,7 +1265,7 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
                                             tails, pos_arr, W,
                                             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                                             cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
-                                            cfg.rope_theta, cfg.rms_norm_eps);
+                                            cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
 
                 int complete_blocks_arr[8] = {0};
                 for (int s = 0; s < W; ++s) {
@@ -1236,7 +1286,7 @@ bool Qwen4Runner::decode_step_multi(PlainDecodeItem* items, int num_streams, std
                                                d_bt_multi_, bt_stride_, d_sel_blocks_,
                                                kv_len_arr, use_sparse_arr, W,
                                                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                               cfg.indexer_compress_ratio, cfg.indexer_block_topk());
+                                               cfg.indexer_compress_ratio, cfg.indexer_block_topk(), kv_q8);
             } else {
                 for (int s = 0; s < W; ++s) {
                     auto* st = items[s].state;
@@ -1424,41 +1474,33 @@ bool Qwen4Runner::mtp_decode_step(Qwen4StreamState& state,
         cur_tok = drafts[d];
     }
 
-    // 2. Snapshot recurrent states BEFORE batched verify of [anchor, draft[0..K-1]] (K+1 tokens).
+    // 2. Snapshot recurrent states on GPU (parallel ~250 GB/s copy, ~0.25 ms!) BEFORE batched verify.
     const int base_seq_len = state.seq_len;
     const int64_t saved_ple_hist[2] = {state.ple_token_history[0], state.ple_token_history[1]};
-    const std::vector<int> saved_qsa_pooled = state.qsa_pooled_blocks;
     const int n_lin = cfg.num_linear_layers();
     const size_t gdn_conv_elems = static_cast<size_t>(cfg.linear_conv_kernel_dim - 1) * cfg.gdn_conv_dim();
     const size_t gdn_ssm_elems = static_cast<size_t>(cfg.linear_num_value_heads) *
                                  cfg.linear_value_head_dim * cfg.linear_key_head_dim;
     const size_t ple_conv_bytes = static_cast<size_t>(cfg.ple_conv_state_len()) * HC * sizeof(bf16_t);
 
+    metal_begin_step_batch();
     for (int i = 0; i < n_lin; ++i) {
-        std::memcpy(d_mtp_backup_gdn_conv_ + static_cast<size_t>(i) * gdn_conv_elems,
-                    state.gdn_conv_state[i], gdn_conv_elems * sizeof(bf16_t));
-        std::memcpy(d_mtp_backup_gdn_ssm_ + static_cast<size_t>(i) * gdn_ssm_elems,
-                    state.gdn_ssm_state[i], gdn_ssm_elems * sizeof(float));
+        (void)metal_copy_d2d_async(d_mtp_backup_gdn_conv_ + static_cast<size_t>(i) * gdn_conv_elems,
+                                   state.gdn_conv_state[i], gdn_conv_elems * sizeof(bf16_t));
+        (void)metal_copy_d2d_async(d_mtp_backup_gdn_ssm_ + static_cast<size_t>(i) * gdn_ssm_elems,
+                                   state.gdn_ssm_state[i], gdn_ssm_elems * sizeof(float));
     }
     if (state.ple_conv_state) {
-        std::memcpy(d_mtp_backup_ple_conv_, state.ple_conv_state, ple_conv_bytes);
+        (void)metal_copy_d2d_async(d_mtp_backup_ple_conv_, state.ple_conv_state, ple_conv_bytes);
     }
-    const size_t tail_elems = 4ULL * static_cast<size_t>(cfg.indexer_head_dim);
-    std::vector<bf16_t> saved_qsa_tails;
-    if (state.is_paged()) {
-        saved_qsa_tails.resize(state.qsa_idx_tail.size() * tail_elems);
-        for (size_t q = 0; q < state.qsa_idx_tail.size(); ++q) {
-            std::memcpy(saved_qsa_tails.data() + q * tail_elems,
-                        state.qsa_idx_tail[q], tail_elems * sizeof(bf16_t));
-        }
-    }
+    metal_end_step_batch();
 
-    // 3. Verify all K+1 tokens in ONE batched backbone sweep!
+    // 3. Verify all K+1 tokens in ONE batched backbone sweep (stashing tiny recurrent inputs for zero-backbone replay!).
     std::vector<int32_t> verify_toks(K + 1);
     verify_toks[0] = anchor_token;
     for (int d = 0; d < K; ++d) verify_toks[d + 1] = drafts[d];
 
-    if (!forward_chunk_single(state, verify_toks.data(), K + 1, true, K + 1, false, err)) return false;
+    if (!forward_chunk_single(state, verify_toks.data(), K + 1, true, K + 1, false, err, true)) return false;
     if (!metal_sync(err)) return false;
 
     // 4. Greedy / exact acceptance check on rows 0..K
@@ -1546,34 +1588,67 @@ bool Qwen4Runner::mtp_decode_step(Qwen4StreamState& state,
     (void)mtp_pooled_saved;
 
     if (retained < K + 1) {
-        // Partial rejection: restore snapshots and replay ONLY the `retained` accepted tokens on GDN/PLE!
-        // Note: QSA KV & Indexer caches are strictly append-only, so rolling back seq_len & pooled_blocks is O(1)!
-        state.seq_len = base_seq_len;
+        // Zero-Backbone-Replay exact transactional rollback (<1 ms on GPU vs ~20 ms full backbone replay!):
+        // QSA KV & pooled indexer blocks for [base_seq_len .. base_seq_len + retained - 1] are ALREADY exact!
+        // We restore only the recurrent states on GPU and replay ONLY PLE conv + 30 GDN recurrent updates + QSA tail.
+        state.seq_len = base_seq_len + retained;
         state.ple_token_history[0] = saved_ple_hist[0];
         state.ple_token_history[1] = saved_ple_hist[1];
+        for (int r = 0; r < retained; ++r) {
+            state.ple_token_history[0] = state.ple_token_history[1];
+            state.ple_token_history[1] = verify_toks[r];
+        }
         for (size_t q = 0; q < state.qsa_pooled_blocks.size(); ++q) {
-            state.qsa_pooled_blocks[q] = std::min(saved_qsa_pooled[q], (base_seq_len + retained) / cfg.indexer_compress_ratio);
+            state.qsa_pooled_blocks[q] = std::min(state.qsa_pooled_blocks[q], state.seq_len / cfg.indexer_compress_ratio);
         }
-        for (int i = 0; i < n_lin; ++i) {
-            std::memcpy(state.gdn_conv_state[i],
-                        d_mtp_backup_gdn_conv_ + static_cast<size_t>(i) * gdn_conv_elems,
-                        gdn_conv_elems * sizeof(bf16_t));
-            std::memcpy(state.gdn_ssm_state[i],
-                        d_mtp_backup_gdn_ssm_ + static_cast<size_t>(i) * gdn_ssm_elems,
-                        gdn_ssm_elems * sizeof(float));
+
+        const size_t cdim = static_cast<size_t>(cfg.gdn_conv_dim());
+        const size_t hv = static_cast<size_t>(cfg.linear_num_value_heads);
+        metal_begin_step_batch();
+        if (w_->ple.present && state.ple_conv_state) {
+            (void)metal_copy_d2d_async(state.ple_conv_state, d_mtp_backup_ple_conv_, ple_conv_bytes);
+            op_ple_dilated_conv_add(d_hyper_, state.ple_conv_state,
+                                    d_mtp_stash_ple_gated_, d_mtp_stash_ple_nconv_,
+                                    w_->ple.conv1d_w, retained, cfg.hc_hidden_size(),
+                                    cfg.ple_conv_kernel_size, cfg.ngram_size);
         }
-        if (state.ple_conv_state) {
-            std::memcpy(state.ple_conv_state, d_mtp_backup_ple_conv_, ple_conv_bytes);
+        for (int li = 0; li < cfg.num_hidden_layers; ++li) {
+            const auto& lw = w_->layers[li];
+            if (!lw.is_linear) continue;
+            const int g_idx = layer_to_linear_[li];
+            (void)metal_copy_d2d_async(state.gdn_conv_state[g_idx],
+                                       d_mtp_backup_gdn_conv_ + static_cast<size_t>(g_idx) * gdn_conv_elems,
+                                       gdn_conv_elems * sizeof(bf16_t));
+            (void)metal_copy_d2d_async(state.gdn_ssm_state[g_idx],
+                                       d_mtp_backup_gdn_ssm_ + static_cast<size_t>(g_idx) * gdn_ssm_elems,
+                                       gdn_ssm_elems * sizeof(float));
+            op_gdn_conv_silu(d_conv_out_, state.gdn_conv_state[g_idx],
+                             d_mtp_stash_gdn_qkv_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * cdim,
+                             lw.gdn.conv1d_w, retained, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
+            op_gdn_recurrence(d_y_or_gate_, state.gdn_ssm_state[g_idx],
+                              d_mtp_stash_gdn_conv_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * cdim,
+                              d_mtp_stash_gdn_g_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * hv,
+                              d_mtp_stash_gdn_beta_ + static_cast<size_t>(g_idx) * kMaxMtpDraft * hv,
+                              retained, cfg.linear_num_key_heads, cfg.linear_key_head_dim,
+                              cfg.linear_num_value_heads, cfg.linear_value_head_dim);
         }
         if (state.is_paged()) {
-            for (size_t q = 0; q < state.qsa_idx_tail.size(); ++q) {
-                std::memcpy(state.qsa_idx_tail[q],
-                            saved_qsa_tails.data() + q * tail_elems, tail_elems * sizeof(bf16_t));
+            const int total_raw = (base_seq_len & 3) + retained;
+            const int tail_start = (total_raw / 4) * 4;
+            const int new_tail_len = total_raw - tail_start;
+            if (new_tail_len > 0) {
+                const size_t idim = static_cast<size_t>(cfg.indexer_head_dim);
+                for (size_t q = 0; q < state.qsa_idx_tail.size(); ++q) {
+                    (void)metal_copy_d2d_async(
+                        state.qsa_idx_tail[q],
+                        d_mtp_stash_qsa_ik_ + (q * 8ULL + static_cast<size_t>(tail_start)) * idim,
+                        static_cast<size_t>(new_tail_len) * idim * sizeof(bf16_t));
+                }
             }
         }
-        // Clean exact replay of retained tokens (fast: retained <= K, updates GDN/PLE/QSA identically!).
-        if (!forward_chunk_single(state, verify_toks.data(), retained, false, 1, true, err)) return false;
+        metal_end_step_batch();
         if (!metal_sync(err)) return false;
+
         if (state.is_paged()) {
             const int keep_pages = (state.seq_len + Qwen4KvPool::kPageTokens - 1) / Qwen4KvPool::kPageTokens;
             if (static_cast<int>(state.pages.size()) > keep_pages) {

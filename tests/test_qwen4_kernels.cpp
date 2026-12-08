@@ -1333,6 +1333,192 @@ void test_multistream_single_dispatch() {
     }
 }
 
+void test_paged_qsa_q8_vs_bf16() {
+    Qwen4Config cfg;
+    const int n_q = cfg.num_attention_heads;     // 16
+    const int n_kv = cfg.num_key_value_heads;    // 2
+    const int D = cfg.head_dim;                  // 256
+    const int rot = cfg.rotary_dim();            // 64
+    const int idx_qh = cfg.indexer_n_heads;      // 4
+    const int idx_D = cfg.indexer_head_dim;      // 128
+    const int comp = cfg.indexer_compress_ratio; // 4
+    const int btopk = cfg.indexer_block_topk();  // 512
+
+    Qwen4KvPool pool_bf16, pool_q8;
+    std::string err;
+    if (!pool_bf16.init(cfg, 256, KvQuantMode::kBf16, &err) ||
+        !pool_q8.init(cfg, 256, KvQuantMode::kQ8, &err)) {
+        std::fprintf(stderr, "[FAIL] qsa_q8 pool init: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+    // Verify Q8 pool is ~45.5% smaller than BF16 pool (180 vs 330 KiB/page).
+    const double ratio = static_cast<double>(pool_q8.total_bytes) / static_cast<double>(pool_bf16.total_bytes);
+    if (ratio < 0.50 || ratio > 0.56) {
+        std::fprintf(stderr, "[FAIL] qsa_q8 pool compression ratio=%.4f (expected ~0.5455)\n", ratio);
+        ++g_failures;
+        return;
+    }
+
+    const int T = 67;
+    const int n_pages = (T + 16 + 15) / 16;  // room for T prefill + decode steps
+    std::vector<int32_t> pages_bf16, pages_q8;
+    pool_bf16.alloc_pages(n_pages, pages_bf16);
+    pool_q8.alloc_pages(n_pages, pages_q8);
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    auto* bt_bf16 = static_cast<int32_t*>(metal_alloc_shared(size_t(n_pages) * sizeof(int32_t)));
+    auto* bt_q8 = static_cast<int32_t*>(metal_alloc_shared(size_t(n_pages) * sizeof(int32_t)));
+    for (int i = 0; i < n_pages; ++i) {
+        bt_bf16[i] = pages_bf16[i];
+        bt_q8[i] = pages_q8[i];
+    }
+
+    const int total_T = T + 4;
+    auto* q_proj = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * n_q * 2 * D * sizeof(bf16_t)));
+    auto* k_proj = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * n_kv * D * sizeof(bf16_t)));
+    auto* v_proj = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * n_kv * D * sizeof(bf16_t)));
+    auto* iqk = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * (idx_qh + 1) * idx_D * sizeof(bf16_t)));
+    auto* q_sc = static_cast<float*>(metal_alloc_shared(size_t(D) * sizeof(float)));
+    auto* k_sc = static_cast<float*>(metal_alloc_shared(size_t(D) * sizeof(float)));
+    auto* iq_sc = static_cast<float*>(metal_alloc_shared(size_t(idx_D) * sizeof(float)));
+    auto* ik_sc = static_cast<float*>(metal_alloc_shared(size_t(idx_D) * sizeof(float)));
+    for (size_t i = 0; i < size_t(total_T) * n_q * 2 * D; ++i) q_proj[i] = f32_to_bf16(dist(rng));
+    for (size_t i = 0; i < size_t(total_T) * n_kv * D; ++i) {
+        k_proj[i] = f32_to_bf16(dist(rng));
+        v_proj[i] = f32_to_bf16(dist(rng));
+    }
+    for (size_t i = 0; i < size_t(total_T) * (idx_qh + 1) * idx_D; ++i) iqk[i] = f32_to_bf16(dist(rng));
+    for (int i = 0; i < D; ++i) { q_sc[i] = 0.8f + 0.4f * dist(rng); k_sc[i] = 0.8f + 0.4f * dist(rng); }
+    for (int i = 0; i < idx_D; ++i) { iq_sc[i] = 1.0f; ik_sc[i] = 1.0f; }
+
+    auto* q_out = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * n_q * D * sizeof(bf16_t)));
+    auto* g_out = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * n_q * D * sizeof(bf16_t)));
+    auto* iq_out = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * idx_qh * idx_D * sizeof(bf16_t)));
+    auto* ik_chunk = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T + 4) * idx_D * sizeof(bf16_t)));
+    auto* tail_bf16 = static_cast<bf16_t*>(metal_alloc_shared(4ULL * idx_D * sizeof(bf16_t)));
+    auto* tail_q8 = static_cast<bf16_t*>(metal_alloc_shared(4ULL * idx_D * sizeof(bf16_t)));
+    auto* out_bf16 = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * n_q * D * sizeof(bf16_t)));
+    auto* out_q8 = static_cast<bf16_t*>(metal_alloc_shared(size_t(total_T) * n_q * D * sizeof(bf16_t)));
+    std::memset(tail_bf16, 0, 4ULL * idx_D * sizeof(bf16_t));
+    std::memset(tail_q8, 0, 4ULL * idx_D * sizeof(bf16_t));
+
+    // 1. Prefill T=67 tokens into both BF16 and Q8 pools
+    metal_begin_step_batch();
+    op_qsa_qkv_prep_paged(q_out, g_out, pool_bf16.k_layers[0], pool_bf16.v_layers[0], pool_bf16.kv_layer_bytes(),
+                          iq_out, ik_chunk, tail_bf16, bt_bf16, n_pages, q_proj, k_proj, v_proj, iqk,
+                          q_sc, k_sc, iq_sc, T, 0, n_q, n_kv, D, rot, idx_qh, idx_D, cfg.rope_theta, cfg.rms_norm_eps, false);
+    op_qsa_prefill_attn_paged(out_bf16, q_out, g_out, pool_bf16.k_layers[0], pool_bf16.v_layers[0], pool_bf16.kv_layer_bytes(),
+                              bt_bf16, n_pages, nullptr, T, 0, n_q, n_kv, D, comp, btopk, false, false);
+    op_qsa_qkv_prep_paged(q_out, g_out, pool_q8.k_layers[0], pool_q8.v_layers[0], pool_q8.kv_layer_bytes(),
+                          iq_out, ik_chunk, tail_q8, bt_q8, n_pages, q_proj, k_proj, v_proj, iqk,
+                          q_sc, k_sc, iq_sc, T, 0, n_q, n_kv, D, rot, idx_qh, idx_D, cfg.rope_theta, cfg.rms_norm_eps, true);
+    op_qsa_prefill_attn_paged(out_q8, q_out, g_out, pool_q8.k_layers[0], pool_q8.v_layers[0], pool_q8.kv_layer_bytes(),
+                              bt_q8, n_pages, nullptr, T, 0, n_q, n_kv, D, comp, btopk, false, true);
+    metal_end_step_batch();
+    (void)metal_sync(nullptr);
+
+    std::vector<float> pf_ref(size_t(T) * n_q * D), pf_got(size_t(T) * n_q * D);
+    for (size_t i = 0; i < pf_ref.size(); ++i) {
+        pf_ref[i] = bf16_to_f32(out_bf16[i]);
+        pf_got[i] = bf16_to_f32(out_q8[i]);
+    }
+    check_close("qsa_prefill_paged_q8_vs_bf16_L67", pf_got, pf_ref, 0.02f);
+
+    // 2. Single-stream decode 4 steps + Multi-stream (W=2) decode check against single-stream Q8
+    for (int st = 0; st < 4; ++st) {
+        const int pos = T + st;
+        metal_begin_step_batch();
+        op_qsa_qkv_prep_paged(q_out, g_out, pool_bf16.k_layers[0], pool_bf16.v_layers[0], pool_bf16.kv_layer_bytes(),
+                              iq_out, ik_chunk, tail_bf16, bt_bf16, n_pages,
+                              q_proj + size_t(pos) * n_q * 2 * D, k_proj + size_t(pos) * n_kv * D,
+                              v_proj + size_t(pos) * n_kv * D, iqk + size_t(pos) * (idx_qh + 1) * idx_D,
+                              q_sc, k_sc, iq_sc, 1, pos, n_q, n_kv, D, rot, idx_qh, idx_D, cfg.rope_theta, cfg.rms_norm_eps, false);
+        op_qsa_decode_attn_paged(out_bf16, q_out, g_out, pool_bf16.k_layers[0], pool_bf16.v_layers[0], pool_bf16.kv_layer_bytes(),
+                                 bt_bf16, n_pages, nullptr, pos + 1, n_q, n_kv, D, comp, btopk, false);
+        op_qsa_qkv_prep_paged(q_out, g_out, pool_q8.k_layers[0], pool_q8.v_layers[0], pool_q8.kv_layer_bytes(),
+                              iq_out, ik_chunk, tail_q8, bt_q8, n_pages,
+                              q_proj + size_t(pos) * n_q * 2 * D, k_proj + size_t(pos) * n_kv * D,
+                              v_proj + size_t(pos) * n_kv * D, iqk + size_t(pos) * (idx_qh + 1) * idx_D,
+                              q_sc, k_sc, iq_sc, 1, pos, n_q, n_kv, D, rot, idx_qh, idx_D, cfg.rope_theta, cfg.rms_norm_eps, true);
+        op_qsa_decode_attn_paged(out_q8, q_out, g_out, pool_q8.k_layers[0], pool_q8.v_layers[0], pool_q8.kv_layer_bytes(),
+                                 bt_q8, n_pages, nullptr, pos + 1, n_q, n_kv, D, comp, btopk, true);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+    }
+    std::vector<float> dec_ref(size_t(n_q) * D), dec_got(size_t(n_q) * D);
+    for (size_t i = 0; i < dec_ref.size(); ++i) {
+        dec_ref[i] = bf16_to_f32(out_bf16[i]);
+        dec_got[i] = bf16_to_f32(out_q8[i]);
+    }
+    check_close("qsa_decode_paged_q8_vs_bf16_4steps", dec_got, dec_ref, 0.02f);
+
+    // 3. Multi-stream Q8 decode (W=2 sharing the same Q8 pages) vs single-stream Q8
+    auto* bt_m = static_cast<int32_t*>(metal_alloc_shared(2ULL * n_pages * sizeof(int32_t)));
+    for (int s = 0; s < 2; ++s) {
+        for (int i = 0; i < n_pages; ++i) bt_m[s * n_pages + i] = bt_q8[i];
+    }
+    auto* q_m = static_cast<bf16_t*>(metal_alloc_shared(2ULL * n_q * D * sizeof(bf16_t)));
+    auto* g_m = static_cast<bf16_t*>(metal_alloc_shared(2ULL * n_q * D * sizeof(bf16_t)));
+    auto* out_m = static_cast<bf16_t*>(metal_alloc_shared(2ULL * n_q * D * sizeof(bf16_t)));
+    auto* part_o = static_cast<float*>(metal_alloc_shared(2ULL * n_q * 16 * D * sizeof(float)));
+    auto* part_ml = static_cast<float*>(metal_alloc_shared(2ULL * n_q * 16 * 2 * sizeof(float)));
+    std::memcpy(q_m, q_out, size_t(n_q) * D * sizeof(bf16_t));
+    std::memcpy(q_m + size_t(n_q) * D, q_out, size_t(n_q) * D * sizeof(bf16_t));
+    std::memcpy(g_m, g_out, size_t(n_q) * D * sizeof(bf16_t));
+    std::memcpy(g_m + size_t(n_q) * D, g_out, size_t(n_q) * D * sizeof(bf16_t));
+    int kv_lens[2] = {T + 4, T + 4};
+    int use_sp[2] = {0, 0};
+    metal_begin_step_batch();
+    op_qsa_decode_attn_paged_multi(out_m, part_o, part_ml, q_m, g_m,
+                                   pool_q8.k_layers[0], pool_q8.v_layers[0], pool_q8.kv_layer_bytes(),
+                                   bt_m, n_pages, nullptr, kv_lens, use_sp, 2, n_q, n_kv, D, comp, btopk, true);
+    metal_end_step_batch();
+    (void)metal_sync(nullptr);
+    std::vector<float> dm0(size_t(n_q) * D), dm1(size_t(n_q) * D);
+    for (size_t i = 0; i < dm0.size(); ++i) {
+        dm0[i] = bf16_to_f32(out_m[i]);
+        dm1[i] = bf16_to_f32(out_m[size_t(n_q) * D + i]);
+    }
+    check_close("qsa_decode_paged_multi_q8_vs_single", dm0, dec_got, 1e-6f);
+    check_close("qsa_decode_paged_multi_q8_stream1", dm1, dec_got, 1e-6f);
+
+    // 4. Verify copy_page_sync on Q8 pool copies full 272 B/head page bit-exact!
+    std::vector<int32_t> cp_dst;
+    pool_q8.alloc_pages(1, cp_dst);
+    if (!pool_q8.copy_page_sync(cp_dst[0], pages_q8[0], &err)) {
+        std::fprintf(stderr, "[FAIL] qsa_q8 copy_page_sync: %s\n", err.c_str());
+        ++g_failures;
+    } else {
+        const size_t pb = pool_q8.kv_page_bytes();
+        const auto* src_k = reinterpret_cast<const uint8_t*>(pool_q8.k_layers[0]) + size_t(pages_q8[0]) * pb;
+        const auto* dst_k = reinterpret_cast<const uint8_t*>(pool_q8.k_layers[0]) + size_t(cp_dst[0]) * pb;
+        if (std::memcmp(src_k, dst_k, pb) != 0) {
+            std::fprintf(stderr, "[FAIL] qsa_q8 copy_page_sync byte mismatch\n");
+            ++g_failures;
+        } else {
+            std::printf("[PASS] qsa_kv_pool_q8_cow_copy: %.2f%% size of BF16 (%.3f MiB vs %.3f MiB)\n",
+                        100.0 * ratio,
+                        static_cast<double>(pool_q8.total_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(pool_bf16.total_bytes) / (1024.0 * 1024.0));
+        }
+    }
+    pool_q8.release_pages(cp_dst);
+    pool_q8.release_pages(pages_q8);
+    pool_bf16.release_pages(pages_bf16);
+
+    metal_free_shared(bt_bf16); metal_free_shared(bt_q8); metal_free_shared(bt_m);
+    metal_free_shared(q_proj); metal_free_shared(k_proj); metal_free_shared(v_proj); metal_free_shared(iqk);
+    metal_free_shared(q_sc); metal_free_shared(k_sc); metal_free_shared(iq_sc); metal_free_shared(ik_sc);
+    metal_free_shared(q_out); metal_free_shared(g_out); metal_free_shared(iq_out); metal_free_shared(ik_chunk);
+    metal_free_shared(tail_bf16); metal_free_shared(tail_q8);
+    metal_free_shared(out_bf16); metal_free_shared(out_q8);
+    metal_free_shared(q_m); metal_free_shared(g_m); metal_free_shared(out_m);
+    metal_free_shared(part_o); metal_free_shared(part_ml);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1369,6 +1555,7 @@ int main(int argc, char** argv) {
     test_kv_pool_and_prefix_cache(false);
     test_paged_qsa_vs_contiguous();
     test_multistream_single_dispatch();
+    test_paged_qsa_q8_vs_bf16();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d test(s)\n", g_failures);

@@ -1608,3 +1608,609 @@ kernel void qwen4_qsa_decode_reduce_multi_kernel(
         (acc1.x * inv_l) * fast_sigmoid(gv1.x), (acc1.y * inv_l) * fast_sigmoid(gv1.y),
         (acc1.z * inv_l) * fast_sigmoid(gv1.z), (acc1.w * inv_l) * fast_sigmoid(gv1.w)));
 }
+
+// =============================================================================
+// Group-32 Symmetric Q8 Paged KV Kernels (272 B/head = 46.9% smaller KV pool!)
+// =============================================================================
+
+struct Q8Head256 {
+    char4 q[64];    // 256 bytes: 8 groups x 32 int8 (group g = elements [g*32 .. g*32+31])
+    half scale[8];  // 16 bytes: FP16 per-group symmetric scale
+};  // 272 bytes total (16-byte aligned)
+
+static inline void store_q8_head256_simd(device Q8Head256* dst, const thread float v[8], uint lane) {
+    device char* qbytes = reinterpret_cast<device char*>(dst->q);
+    for (int i = 0; i < 8; ++i) {
+        const float amax = simd_max(fabs(v[i]));
+        const half hsc = half(min(amax / 127.0f, 65504.0f));
+        const float fsc = float(hsc);
+        const float inv_sc = (fsc > 0.0f) ? (1.0f / fsc) : 0.0f;
+        const int qi = int(rint(clamp(v[i] * inv_sc, -127.0f, 127.0f)));
+        qbytes[i * 32 + int(lane)] = char(qi);
+        if (lane == 0) dst->scale[i] = hsc;
+    }
+}
+
+// 1. Single-stream paged QKV prep -> Q8_G32 KV pool (prefill or decode)
+kernel void qwen4_qsa_qkv_prep_paged_q8_kernel(
+    device bfloat* q_out [[buffer(0)]],
+    device bfloat* gate_out [[buffer(1)]],
+    device Q8Head256* k_pool [[buffer(2)]],       // [num_pages, 16, 2] Q8Head256
+    device Q8Head256* v_pool [[buffer(3)]],       // [num_pages, 16, 2] Q8Head256
+    device bfloat* idx_q_out [[buffer(4)]],
+    device bfloat* idx_k_chunk [[buffer(5)]],
+    const device bfloat* idx_tail [[buffer(6)]],
+    const device int* block_table [[buffer(7)]],
+    const device bfloat* q_proj_in [[buffer(8)]],
+    const device bfloat* k_proj_in [[buffer(9)]],
+    const device bfloat* v_proj_in [[buffer(10)]],
+    const device bfloat* idx_qk_in [[buffer(11)]],
+    const device float* q_norm_sc [[buffer(12)]],
+    const device float* k_norm_sc [[buffer(13)]],
+    const device float* iq_norm_sc [[buffer(14)]],
+    constant QsaPrepPagedArgs& args [[buffer(15)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int blk = int(tgid.x);
+    const int t = int(tgid.y);
+    if (t >= args.T) return;
+
+    const int pos = args.pos_offset + t;
+    const int D = args.head_dim;       // 256
+    const int ID = args.idx_head_dim;  // 128
+
+    if (blk < args.n_q_heads) {
+        const int h = blk;
+        const device bfloat* src_q = q_proj_in + (size_t(t) * size_t(args.n_q_heads) + size_t(h)) * size_t(2 * D);
+        const device bfloat* src_g = src_q + D;
+        device bfloat* dst_q = q_out + (size_t(t) * size_t(args.n_q_heads) + size_t(h)) * size_t(D);
+        device bfloat* dst_g = gate_out + (size_t(t) * size_t(args.n_q_heads) + size_t(h)) * size_t(D);
+        float qv[8];
+        float sq = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            dst_g[d] = src_g[d];
+            qv[i] = float(src_q[d]);
+            sq += qv[i] * qv[i];
+        }
+        const float inv = rsqrt(simd_sum(sq) / float(D) + args.eps);
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            qv[i] = float(bfloat((qv[i] * inv) * q_norm_sc[d]));
+        }
+        float rot[2] = {qv[0], qv[1]};
+        apply_partial_rope_64_simd(rot, int(lane), pos, args.rope_theta);
+        qv[0] = rot[0]; qv[1] = rot[1];
+        for (int i = 0; i < 8; ++i) dst_q[int(lane) + i * 32] = bfloat(qv[i]);
+        return;
+    }
+
+    if (blk < args.n_q_heads + args.n_kv_heads) {
+        const int kh = blk - args.n_q_heads;
+        const int page = block_table[pos >> 4];
+        const int slot = pos & 15;
+        const size_t dst_head = (size_t(page) * 16ULL + size_t(slot)) * size_t(args.n_kv_heads) + size_t(kh);
+        const device bfloat* src_k = k_proj_in + (size_t(t) * size_t(args.n_kv_heads) + size_t(kh)) * size_t(D);
+        const device bfloat* src_v = v_proj_in + (size_t(t) * size_t(args.n_kv_heads) + size_t(kh)) * size_t(D);
+
+        float kv[8];
+        float vv[8];
+        float sq = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            vv[i] = float(src_v[d]);
+            kv[i] = float(src_k[d]);
+            sq += kv[i] * kv[i];
+        }
+        store_q8_head256_simd(v_pool + dst_head, vv, lane);
+
+        const float inv = rsqrt(simd_sum(sq) / float(D) + args.eps);
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            kv[i] = float(bfloat((kv[i] * inv) * k_norm_sc[d]));
+        }
+        float rot[2] = {kv[0], kv[1]};
+        apply_partial_rope_64_simd(rot, int(lane), pos, args.rope_theta);
+        kv[0] = rot[0]; kv[1] = rot[1];
+        store_q8_head256_simd(k_pool + dst_head, kv, lane);
+        return;
+    }
+
+    const int idx_blk = blk - (args.n_q_heads + args.n_kv_heads);
+    if (idx_blk < args.idx_q_heads) {
+        const int ih = idx_blk;
+        const device bfloat* src = idx_qk_in + (size_t(t) * size_t(args.idx_q_heads + 1) + size_t(ih)) * size_t(ID);
+        device bfloat* dst = idx_q_out + (size_t(t) * size_t(args.idx_q_heads) + size_t(ih)) * size_t(ID);
+        float qv[4];
+        float sq = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + i * 32;
+            qv[i] = float(src[d]);
+            sq += qv[i] * qv[i];
+        }
+        const float inv = rsqrt(simd_sum(sq) / float(ID) + args.eps);
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + i * 32;
+            qv[i] = float(bfloat((qv[i] * inv) * iq_norm_sc[d]));
+        }
+        float rot[2] = {qv[0], qv[1]};
+        apply_partial_rope_64_simd(rot, int(lane), pos, args.rope_theta);
+        qv[0] = rot[0]; qv[1] = rot[1];
+        for (int i = 0; i < 4; ++i) dst[int(lane) + i * 32] = bfloat(qv[i]);
+        return;
+    }
+
+    if (idx_blk == args.idx_q_heads) {
+        const int tail_prefix = args.pos_offset & 3;
+        if (t == 0 && tail_prefix > 0) {
+            for (int tp = 0; tp < tail_prefix; ++tp) {
+                for (int i = 0; i < 4; ++i) {
+                    const int d = int(lane) + i * 32;
+                    idx_k_chunk[size_t(tp) * size_t(ID) + size_t(d)] = idx_tail[size_t(tp) * size_t(ID) + size_t(d)];
+                }
+            }
+        }
+        const device bfloat* src = idx_qk_in + (size_t(t) * size_t(args.idx_q_heads + 1) + size_t(args.idx_q_heads)) * size_t(ID);
+        device bfloat* dst = idx_k_chunk + size_t(tail_prefix + t) * size_t(ID);
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + i * 32;
+            dst[d] = src[d];
+        }
+    }
+}
+
+// 2. Single-stream GQA 8:1 KV-Shared Split-K FlashDecode reading Q8_G32 KV pool
+kernel void qwen4_qsa_decode_splitk_paged_q8_kernel(
+    device float* partial_o [[buffer(0)]],
+    device float* partial_ml [[buffer(1)]],
+    const device bfloat* q_in [[buffer(2)]],
+    const device Q8Head256* k_pool [[buffer(3)]],
+    const device Q8Head256* v_pool [[buffer(4)]],
+    const device int* block_table [[buffer(5)]],
+    const device int* sel_blocks [[buffer(6)]],
+    constant QsaDecodeArgs& args [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int sp = int(tgid.x);
+    const int kh = int(tgid.y);
+    if (sp >= args.num_splits || kh >= args.n_kv_heads) return;
+
+    const int gqa_ratio = args.n_q_heads / args.n_kv_heads;
+    const int qh = kh * gqa_ratio + int(sg);
+    const bool valid_qh = (int(sg) < gqa_ratio) && (qh < args.n_q_heads);
+    const int D = args.head_dim;  // 256
+
+    const int complete_tokens = (args.kv_len / args.compress_ratio) * args.compress_ratio;
+    const int tail_tokens = args.kv_len - complete_tokens;
+    const int sparse_main = args.block_topk * args.compress_ratio;
+    const int total_attended = args.use_sparse ? (sparse_main + tail_tokens) : args.kv_len;
+
+    const int per_split = (total_attended + args.num_splits - 1) / args.num_splits;
+    const int i0 = sp * per_split;
+    const int i1 = min(total_attended, i0 + per_split);
+
+    float4 qv0 = float4(0.0f), qv1 = float4(0.0f);
+    if (valid_qh) {
+        const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(q_in + size_t(qh) * size_t(D));
+        qv0 = float4(q4[lane * 2 + 0]) * args.scale;
+        qv1 = float4(q4[lane * 2 + 1]) * args.scale;
+    }
+
+    threadgroup bfloat4 sK[4][64];
+    threadgroup bfloat4 sV[4][64];
+    const int lt = int(tid >> 6);   // 0..3
+    const int lv = int(tid & 63u);  // 0..63
+    const int g = lv >> 3;          // 0..7 (8 char4 per 32-dim group)
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+
+    for (int blk_i = i0; blk_i < i1; blk_i += 4) {
+        const int tile_len = min(4, i1 - blk_i);
+        if (lt < tile_len) {
+            const int idx = blk_i + lt;
+            int pos = idx;
+            if (args.use_sparse) {
+                if (idx < sparse_main) pos = sel_blocks[idx >> 2] * 4 + (idx & 3);
+                else pos = complete_tokens + (idx - sparse_main);
+            }
+            const int page = block_table[pos >> 4];
+            const int slot = pos & 15;
+            const size_t tok_head = (size_t(page) * 16ULL + size_t(slot)) * size_t(args.n_kv_heads) + size_t(kh);
+            const device Q8Head256* khp = k_pool + tok_head;
+            const device Q8Head256* vhp = v_pool + tok_head;
+            sK[lt][lv] = bfloat4(float4(khp->q[lv]) * float(khp->scale[g]));
+            sV[lt][lv] = bfloat4(float4(vhp->q[lv]) * float(vhp->scale[g]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_qh) {
+            for (int ti = 0; ti < tile_len; ++ti) {
+                const float4 dp = fma(qv1, float4(sK[ti][lane * 2 + 1]), qv0 * float4(sK[ti][lane * 2 + 0]));
+                const float score = simd_sum((dp.x + dp.y) + (dp.z + dp.w));
+                const float m_new = max(m_val, score);
+                const float alpha = exp(m_val - m_new);
+                const float p = exp(score - m_new);
+                l_val = l_val * alpha + p;
+                acc0 = fma(acc0, alpha, p * float4(sV[ti][lane * 2 + 0]));
+                acc1 = fma(acc1, alpha, p * float4(sV[ti][lane * 2 + 1]));
+                m_val = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_qh) {
+        device float4* po4 = reinterpret_cast<device float4*>(
+            partial_o + (size_t(qh) * size_t(args.num_splits) + size_t(sp)) * size_t(D));
+        po4[lane * 2 + 0] = acc0;
+        po4[lane * 2 + 1] = acc1;
+        if (lane == 0) {
+            const size_t ml_off = (size_t(qh) * size_t(args.num_splits) + size_t(sp)) * 2ULL;
+            partial_ml[ml_off + 0] = m_val;
+            partial_ml[ml_off + 1] = l_val;
+        }
+    }
+}
+
+// 3. Single-stream GQA 8:1 KV-Shared Paged Causal FlashAttention Prefill reading Q8_G32 KV pool
+kernel void qwen4_qsa_prefill_flash_paged_q8_kernel(
+    device bfloat* out [[buffer(0)]],
+    const device bfloat* q_in [[buffer(1)]],
+    const device bfloat* gate_in [[buffer(2)]],
+    const device Q8Head256* k_pool [[buffer(3)]],
+    const device Q8Head256* v_pool [[buffer(4)]],
+    const device int* block_table [[buffer(5)]],
+    const device int* sel_blocks [[buffer(6)]],
+    constant QsaPrefillArgs& args [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int kh = int(tgid.x);
+    const int t = int(tgid.y);
+    if (kh >= args.n_kv_heads || t >= args.T) return;
+
+    const int gqa_ratio = args.n_q_heads / args.n_kv_heads;
+    const int qh = kh * gqa_ratio + int(sg);
+    const bool valid_qh = (int(sg) < gqa_ratio) && (qh < args.n_q_heads);
+    const int D = args.head_dim;
+
+    const int kv_len = args.pos_offset + t + 1;
+    const int complete_blocks = kv_len / args.compress_ratio;
+    const bool use_sparse = (args.has_sparse != 0) && (complete_blocks > args.block_topk);
+    const int complete_tokens = complete_blocks * args.compress_ratio;
+    const int tail_tokens = kv_len - complete_tokens;
+    const int sparse_main = args.block_topk * args.compress_ratio;
+    const int total_attended = use_sparse ? (sparse_main + tail_tokens) : kv_len;
+
+    const size_t q_row = (size_t(t) * size_t(args.n_q_heads) + size_t(valid_qh ? qh : 0)) * size_t(D);
+    float4 qv0 = float4(0.0f), qv1 = float4(0.0f);
+    if (valid_qh) {
+        const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(q_in + q_row);
+        qv0 = float4(q4[lane * 2 + 0]) * args.scale;
+        qv1 = float4(q4[lane * 2 + 1]) * args.scale;
+    }
+
+    const device int* row_sel = use_sparse ? (sel_blocks + size_t(t) * size_t(args.block_topk)) : nullptr;
+
+    threadgroup bfloat4 sK[4][64];
+    threadgroup bfloat4 sV[4][64];
+    const int lt = int(tid >> 6);
+    const int lv = int(tid & 63u);
+    const int g = lv >> 3;
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+
+    for (int blk_i = 0; blk_i < total_attended; blk_i += 4) {
+        const int tile_len = min(4, total_attended - blk_i);
+        if (lt < tile_len) {
+            const int idx = blk_i + lt;
+            int pos = idx;
+            if (use_sparse) {
+                if (idx < sparse_main) pos = row_sel[idx >> 2] * 4 + (idx & 3);
+                else pos = complete_tokens + (idx - sparse_main);
+            }
+            const int page = block_table[pos >> 4];
+            const int slot = pos & 15;
+            const size_t tok_head = (size_t(page) * 16ULL + size_t(slot)) * size_t(args.n_kv_heads) + size_t(kh);
+            const device Q8Head256* khp = k_pool + tok_head;
+            const device Q8Head256* vhp = v_pool + tok_head;
+            sK[lt][lv] = bfloat4(float4(khp->q[lv]) * float(khp->scale[g]));
+            sV[lt][lv] = bfloat4(float4(vhp->q[lv]) * float(vhp->scale[g]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_qh) {
+            for (int ti = 0; ti < tile_len; ++ti) {
+                const float4 dp = fma(qv1, float4(sK[ti][lane * 2 + 1]), qv0 * float4(sK[ti][lane * 2 + 0]));
+                const float score = simd_sum((dp.x + dp.y) + (dp.z + dp.w));
+                const float m_new = max(m_val, score);
+                const float alpha = exp(m_val - m_new);
+                const float p = exp(score - m_new);
+                l_val = l_val * alpha + p;
+                acc0 = fma(acc0, alpha, p * float4(sV[ti][lane * 2 + 0]));
+                acc1 = fma(acc1, alpha, p * float4(sV[ti][lane * 2 + 1]));
+                m_val = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_qh) {
+        const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        const device bfloat4* g4 = reinterpret_cast<const device bfloat4*>(gate_in + q_row);
+        const float4 gv0 = float4(g4[lane * 2 + 0]);
+        const float4 gv1 = float4(g4[lane * 2 + 1]);
+        device bfloat4* o4 = reinterpret_cast<device bfloat4*>(out + q_row);
+        o4[lane * 2 + 0] = bfloat4(float4(
+            (acc0.x * inv_l) * fast_sigmoid(gv0.x), (acc0.y * inv_l) * fast_sigmoid(gv0.y),
+            (acc0.z * inv_l) * fast_sigmoid(gv0.z), (acc0.w * inv_l) * fast_sigmoid(gv0.w)));
+        o4[lane * 2 + 1] = bfloat4(float4(
+            (acc1.x * inv_l) * fast_sigmoid(gv1.x), (acc1.y * inv_l) * fast_sigmoid(gv1.y),
+            (acc1.z * inv_l) * fast_sigmoid(gv1.z), (acc1.w * inv_l) * fast_sigmoid(gv1.w)));
+    }
+}
+
+// 4. Multi-stream (W=1..8) paged QKV prep -> Q8_G32 KV pool + inline indexer pooling
+kernel void qwen4_qsa_qkv_prep_paged_multi_q8_kernel(
+    device bfloat* q_out [[buffer(0)]],
+    device bfloat* gate_out [[buffer(1)]],
+    device Q8Head256* k_pool [[buffer(2)]],
+    device Q8Head256* v_pool [[buffer(3)]],
+    device bfloat* pk_pool [[buffer(4)]],
+    device bfloat* idx_q_out [[buffer(5)]],
+    const device int* bt_multi [[buffer(6)]],
+    const device bfloat* q_proj_in [[buffer(7)]],
+    const device bfloat* k_proj_in [[buffer(8)]],
+    const device bfloat* v_proj_in [[buffer(9)]],
+    const device bfloat* idx_qk_in [[buffer(10)]],
+    const device float* q_norm_sc [[buffer(11)]],
+    const device float* k_norm_sc [[buffer(12)]],
+    const device float* iq_norm_sc [[buffer(13)]],
+    const device float* ik_norm_sc [[buffer(14)]],
+    device bfloat* tail0 [[buffer(15)]],
+    device bfloat* tail1 [[buffer(16)]],
+    device bfloat* tail2 [[buffer(17)]],
+    device bfloat* tail3 [[buffer(18)]],
+    device bfloat* tail4 [[buffer(19)]],
+    device bfloat* tail5 [[buffer(20)]],
+    device bfloat* tail6 [[buffer(21)]],
+    device bfloat* tail7 [[buffer(22)]],
+    constant QsaPrepMultiArgs& args [[buffer(23)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int blk = int(tgid.x);
+    const int s = int(tgid.y);
+    if (s >= args.W) return;
+
+    const int pos = args.pos[s];
+    const int D = args.head_dim;       // 256
+    const int ID = args.idx_head_dim;  // 128
+
+    if (blk < args.n_q_heads) {
+        const int h = blk;
+        const device bfloat* src_q = q_proj_in + (size_t(s) * size_t(args.n_q_heads) + size_t(h)) * size_t(2 * D);
+        const device bfloat* src_g = src_q + D;
+        device bfloat* dst_q = q_out + (size_t(s) * size_t(args.n_q_heads) + size_t(h)) * size_t(D);
+        device bfloat* dst_g = gate_out + (size_t(s) * size_t(args.n_q_heads) + size_t(h)) * size_t(D);
+        float qv[8];
+        float sq = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            dst_g[d] = src_g[d];
+            qv[i] = float(src_q[d]);
+            sq += qv[i] * qv[i];
+        }
+        const float inv = rsqrt(simd_sum(sq) / float(D) + args.eps);
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            qv[i] = float(bfloat((qv[i] * inv) * q_norm_sc[d]));
+        }
+        float rot[2] = {qv[0], qv[1]};
+        apply_partial_rope_64_simd(rot, int(lane), pos, args.rope_theta);
+        qv[0] = rot[0]; qv[1] = rot[1];
+        for (int i = 0; i < 8; ++i) dst_q[int(lane) + i * 32] = bfloat(qv[i]);
+        return;
+    }
+
+    if (blk < args.n_q_heads + args.n_kv_heads) {
+        const int kh = blk - args.n_q_heads;
+        const int page = bt_multi[s * args.bt_stride + (pos >> 4)];
+        const int slot = pos & 15;
+        const size_t dst_head = (size_t(page) * 16ULL + size_t(slot)) * size_t(args.n_kv_heads) + size_t(kh);
+        const device bfloat* src_k = k_proj_in + (size_t(s) * size_t(args.n_kv_heads) + size_t(kh)) * size_t(D);
+        const device bfloat* src_v = v_proj_in + (size_t(s) * size_t(args.n_kv_heads) + size_t(kh)) * size_t(D);
+        float kv[8];
+        float vv[8];
+        float sq = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            vv[i] = float(src_v[d]);
+            kv[i] = float(src_k[d]);
+            sq += kv[i] * kv[i];
+        }
+        store_q8_head256_simd(v_pool + dst_head, vv, lane);
+
+        const float inv = rsqrt(simd_sum(sq) / float(D) + args.eps);
+        for (int i = 0; i < 8; ++i) {
+            const int d = int(lane) + i * 32;
+            kv[i] = float(bfloat((kv[i] * inv) * k_norm_sc[d]));
+        }
+        float rot[2] = {kv[0], kv[1]};
+        apply_partial_rope_64_simd(rot, int(lane), pos, args.rope_theta);
+        kv[0] = rot[0]; kv[1] = rot[1];
+        store_q8_head256_simd(k_pool + dst_head, kv, lane);
+        return;
+    }
+
+    const int idx_blk = blk - (args.n_q_heads + args.n_kv_heads);
+    if (idx_blk < args.idx_q_heads) {
+        const int ih = idx_blk;
+        const device bfloat* src = idx_qk_in + (size_t(s) * size_t(args.idx_q_heads + 1) + size_t(ih)) * size_t(ID);
+        device bfloat* dst = idx_q_out + (size_t(s) * size_t(args.idx_q_heads) + size_t(ih)) * size_t(ID);
+        float qv[4];
+        float sq = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + i * 32;
+            qv[i] = float(src[d]);
+            sq += qv[i] * qv[i];
+        }
+        const float inv = rsqrt(simd_sum(sq) / float(ID) + args.eps);
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + i * 32;
+            qv[i] = float(bfloat((qv[i] * inv) * iq_norm_sc[d]));
+        }
+        float rot[2] = {qv[0], qv[1]};
+        apply_partial_rope_64_simd(rot, int(lane), pos, args.rope_theta);
+        qv[0] = rot[0]; qv[1] = rot[1];
+        for (int i = 0; i < 4; ++i) dst[int(lane) + i * 32] = bfloat(qv[i]);
+        return;
+    }
+
+    if (idx_blk == args.idx_q_heads) {
+        device bfloat* tail = (s == 0) ? tail0 : (s == 1) ? tail1 : (s == 2) ? tail2 : (s == 3) ? tail3
+                            : (s == 4) ? tail4 : (s == 5) ? tail5 : (s == 6) ? tail6 : tail7;
+        const device bfloat* src = idx_qk_in + (size_t(s) * size_t(args.idx_q_heads + 1) + size_t(args.idx_q_heads)) * size_t(ID);
+        const int tslot = pos & 3;
+        if (tslot < 3) {
+            device bfloat* dst = tail + size_t(tslot) * size_t(ID);
+            for (int i = 0; i < 4; ++i) {
+                const int d = int(lane) + i * 32;
+                dst[d] = src[d];
+            }
+        } else {
+            float kv[4];
+            float sq = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int d = int(lane) + i * 32;
+                const float sum = float(tail[0 * ID + d]) + float(tail[1 * ID + d]) +
+                                  float(tail[2 * ID + d]) + float(src[d]);
+                kv[i] = float(bfloat(sum * 0.25f));
+                sq += kv[i] * kv[i];
+            }
+            const float inv = rsqrt(simd_sum(sq) / float(ID) + args.eps);
+            for (int i = 0; i < 4; ++i) {
+                const int d = int(lane) + i * 32;
+                kv[i] = float(bfloat((kv[i] * inv) * ik_norm_sc[d]));
+            }
+            const int raw_pos0 = pos - 3;
+            float rot[2] = {kv[0], kv[1]};
+            apply_partial_rope_64_simd(rot, int(lane), raw_pos0, args.rope_theta);
+            kv[0] = rot[0]; kv[1] = rot[1];
+            const int blk_id = pos >> 2;
+            const int page = bt_multi[s * args.bt_stride + (blk_id >> 2)];
+            const int slot_b = blk_id & 3;
+            device bfloat* dst = pk_pool + (size_t(page) * 4ULL + size_t(slot_b)) * size_t(ID);
+            for (int i = 0; i < 4; ++i) dst[int(lane) + i * 32] = bfloat(kv[i]);
+        }
+    }
+}
+
+// 5. Multi-stream (W=1..8) GQA 8:1 KV-Shared Split-K FlashDecode reading Q8_G32 KV pool
+kernel void qwen4_qsa_decode_splitk_paged_multi_q8_kernel(
+    device float* partial_o [[buffer(0)]],
+    device float* partial_ml [[buffer(1)]],
+    const device bfloat* q_in [[buffer(2)]],
+    const device Q8Head256* k_pool [[buffer(3)]],
+    const device Q8Head256* v_pool [[buffer(4)]],
+    const device int* bt_multi [[buffer(5)]],
+    const device int* sel_multi [[buffer(6)]],
+    constant QsaDecodeMultiArgs& args [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int sp = int(tgid.x);
+    const int kh = int(tgid.y);
+    const int s = int(tgid.z);
+    if (sp >= args.num_splits || kh >= args.n_kv_heads || s >= args.W) return;
+
+    const int gqa_ratio = args.n_q_heads / args.n_kv_heads;
+    const int qh = kh * gqa_ratio + int(sg);
+    const bool valid_qh = (int(sg) < gqa_ratio) && (qh < args.n_q_heads);
+    const int D = args.head_dim;
+    const int kv_len = args.kv_len[s];
+    const int use_sparse = args.use_sparse[s];
+
+    const int complete_tokens = (kv_len / args.compress_ratio) * args.compress_ratio;
+    const int tail_tokens = kv_len - complete_tokens;
+    const int sparse_main = args.block_topk * args.compress_ratio;
+    const int total_attended = use_sparse ? (sparse_main + tail_tokens) : kv_len;
+
+    const int per_split = (total_attended + args.num_splits - 1) / args.num_splits;
+    const int i0 = sp * per_split;
+    const int i1 = min(total_attended, i0 + per_split);
+
+    float4 qv0 = float4(0.0f), qv1 = float4(0.0f);
+    if (valid_qh) {
+        const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+            q_in + (size_t(s) * size_t(args.n_q_heads) + size_t(qh)) * size_t(D));
+        qv0 = float4(q4[lane * 2 + 0]) * args.scale;
+        qv1 = float4(q4[lane * 2 + 1]) * args.scale;
+    }
+
+    const device int* bt = bt_multi + size_t(s) * size_t(args.bt_stride);
+    const device int* sel = sel_multi + size_t(s) * size_t(args.block_topk);
+
+    threadgroup bfloat4 sK[4][64];
+    threadgroup bfloat4 sV[4][64];
+    const int lt = int(tid >> 6);
+    const int lv = int(tid & 63u);
+    const int g = lv >> 3;
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+
+    for (int blk_i = i0; blk_i < i1; blk_i += 4) {
+        const int tile_len = min(4, i1 - blk_i);
+        if (lt < tile_len) {
+            const int idx = blk_i + lt;
+            int pos = idx;
+            if (use_sparse) {
+                if (idx < sparse_main) pos = sel[idx >> 2] * 4 + (idx & 3);
+                else pos = complete_tokens + (idx - sparse_main);
+            }
+            const int page = bt[pos >> 4];
+            const int slot = pos & 15;
+            const size_t tok_head = (size_t(page) * 16ULL + size_t(slot)) * size_t(args.n_kv_heads) + size_t(kh);
+            const device Q8Head256* khp = k_pool + tok_head;
+            const device Q8Head256* vhp = v_pool + tok_head;
+            sK[lt][lv] = bfloat4(float4(khp->q[lv]) * float(khp->scale[g]));
+            sV[lt][lv] = bfloat4(float4(vhp->q[lv]) * float(vhp->scale[g]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_qh) {
+            for (int ti = 0; ti < tile_len; ++ti) {
+                const float4 dp = fma(qv1, float4(sK[ti][lane * 2 + 1]), qv0 * float4(sK[ti][lane * 2 + 0]));
+                const float score = simd_sum((dp.x + dp.y) + (dp.z + dp.w));
+                const float m_new = max(m_val, score);
+                const float alpha = exp(m_val - m_new);
+                const float p = exp(score - m_new);
+                l_val = l_val * alpha + p;
+                acc0 = fma(acc0, alpha, p * float4(sV[ti][lane * 2 + 0]));
+                acc1 = fma(acc1, alpha, p * float4(sV[ti][lane * 2 + 1]));
+                m_val = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_qh) {
+        const size_t head_slot = (size_t(s) * size_t(args.n_q_heads) + size_t(qh)) * size_t(args.num_splits) + size_t(sp);
+        device float4* po4 = reinterpret_cast<device float4*>(partial_o + head_slot * size_t(D));
+        po4[lane * 2 + 0] = acc0;
+        po4[lane * 2 + 1] = acc1;
+        if (lane == 0) {
+            partial_ml[head_slot * 2ULL + 0] = m_val;
+            partial_ml[head_slot * 2ULL + 1] = l_val;
+        }
+    }
+}

@@ -116,7 +116,7 @@ void op_qsa_qkv_prep_paged(bf16_t* q_out, bf16_t* gate_out,
                            const float* q_norm_sc, const float* k_norm_sc, const float* iq_norm_sc,
                            int T, int pos_offset, int n_q_heads, int n_kv_heads, int head_dim,
                            int rotary_dim, int idx_q_heads, int idx_head_dim,
-                           float rope_theta, float eps);
+                           float rope_theta, float eps, bool kv_is_q8 = false);
 
 void op_qsa_pool_index_keys_paged(bf16_t* pk_pool, size_t pk_pool_bytes,
                                   bf16_t* idx_tail_out, const bf16_t* idx_k_chunk,
@@ -138,14 +138,14 @@ void op_qsa_decode_attn_paged(bf16_t* out, const bf16_t* q_in, const bf16_t* gat
                               const int32_t* block_table, int num_bt_pages,
                               const int32_t* sel_blocks, int kv_len,
                               int n_q_heads, int n_kv_heads, int head_dim,
-                              int compress_ratio, int block_topk);
+                              int compress_ratio, int block_topk, bool kv_is_q8 = false);
 
 void op_qsa_prefill_attn_paged(bf16_t* out, const bf16_t* q_in, const bf16_t* gate_in,
                                const bf16_t* k_pool, const bf16_t* v_pool, size_t kv_pool_bytes,
                                const int32_t* block_table, int num_bt_pages,
                                const int32_t* sel_blocks, int T, int pos_offset,
                                int n_q_heads, int n_kv_heads, int head_dim,
-                               int compress_ratio, int block_topk, bool has_sparse);
+                               int compress_ratio, int block_topk, bool has_sparse, bool kv_is_q8 = false);
 
 // Single-Dispatch Multi-Stream (W = 1..8) Decode Ops!
 void op_ple_dilated_conv_add_multi(bf16_t* hidden_io, bf16_t* const* conv_states, int W,
@@ -171,7 +171,7 @@ void op_qsa_qkv_prep_paged_multi(bf16_t* q_out, bf16_t* gate_out,
                                  bf16_t* const* idx_tails, const int* pos_arr, int W,
                                  int n_q_heads, int n_kv_heads, int head_dim,
                                  int rotary_dim, int idx_q_heads, int idx_head_dim,
-                                 float rope_theta, float eps);
+                                 float rope_theta, float eps, bool kv_is_q8 = false);
 
 void op_qsa_indexer_select_paged_multi(int32_t* sel_multi_out, float* scores_scratch, int score_stride,
                                        const bf16_t* idx_q, const bf16_t* pk_pool, size_t pk_pool_bytes,
@@ -187,7 +187,7 @@ void op_qsa_decode_attn_paged_multi(bf16_t* out, float* part_o_scratch, float* p
                                     const int32_t* sel_multi,
                                     const int* kv_len_arr, const int* use_sparse_arr, int W,
                                     int n_q_heads, int n_kv_heads, int head_dim,
-                                    int compress_ratio, int block_topk);
+                                    int compress_ratio, int block_topk, bool kv_is_q8 = false);
 
 // MoE + Shared Expert
 void op_moe_router_topk(int32_t* topk_ids, float* topk_w, const float* router_logits,

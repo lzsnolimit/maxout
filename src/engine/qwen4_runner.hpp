@@ -110,6 +110,7 @@ public:
     void set_layer_tap(LayerTapFn fn) { layer_tap_ = std::move(fn); }
     const Qwen4Config& config() const { return w_->cfg; }
     size_t scratch_bytes() const { return scratch_bytes_; }
+    bool mtp_enabled() const { return rcfg_.enable_mtp && w_ && w_->mtp.present; }
 
     // Prefill tokens[0..num_tokens-1] into state.
     // If `sp != nullptr && sp->needs_host_sampling()`, samples `*out_next_token` via `sample_logits_host`.
@@ -152,7 +153,8 @@ private:
                               bool compute_logits,
                               int logits_rows,  // 1 = last row only, T = all rows (for MTP verify)
                               bool capture_last_hidden,
-                              std::string* err);
+                              std::string* err,
+                              bool mtp_stash = false);
 
     void run_hc_block(const HyperConnectionWeights& hc,
                       bf16_t* hyper_io,
@@ -252,6 +254,15 @@ private:
     bf16_t* d_mtp_backup_gdn_conv_ = nullptr; // [30, 3, 8192]
     float* d_mtp_backup_gdn_ssm_ = nullptr;   // [30, 32, 128, 128]
     bf16_t* d_mtp_backup_ple_conv_ = nullptr; // [9, 8192]
+    // Zero-backbone-replay MTP rollback stashes (first K <= 4 rows of verify pass, ~3.9 MiB total)
+    static constexpr int kMaxMtpDraft = 4;
+    bf16_t* d_mtp_stash_gdn_qkv_ = nullptr;   // [30, 4, 8192]
+    bf16_t* d_mtp_stash_gdn_conv_ = nullptr;  // [30, 4, 8192]
+    float* d_mtp_stash_gdn_g_ = nullptr;      // [30, 4, 32]
+    float* d_mtp_stash_gdn_beta_ = nullptr;   // [30, 4, 32]
+    bf16_t* d_mtp_stash_ple_gated_ = nullptr; // [4, 8192]
+    bf16_t* d_mtp_stash_ple_nconv_ = nullptr; // [4, 8192]
+    bf16_t* d_mtp_stash_qsa_ik_ = nullptr;    // [10, 8, 128]
 };
 
 }  // namespace qwen4

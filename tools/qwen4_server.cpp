@@ -704,6 +704,7 @@ struct PendingRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<int> turn_boundaries;
     int max_tokens = 256;
+    int max_thinking_tokens = 0;  // 0 = unlimited; >0 forces </think> once thinking budget is reached
     SamplingParams sp;
     std::vector<std::string> stop_seqs;
     double enqueue_ms = 0.0;
@@ -718,6 +719,7 @@ struct PendingRequest {
     std::string finish_reason = "stop";
     std::string matched_stop_seq;
     int prompt_tokens = 0;
+    int cached_tokens = 0;
     int completion_tokens = 0;
     double ttft_ms = 0.0;
     double total_ms = 0.0;
@@ -744,6 +746,13 @@ struct ActiveSlot {
     std::string matched_stop_seq;
     bool in_thinking = false;
     bool in_tool_call = false;
+    bool thinking_budget_open = false;
+    int thinking_tokens = 0;
+    bool force_think_end = false;
+    bool mtp_ready = false;
+    int mtp_steps = 0;
+    int mtp_drafts = 0;
+    int mtp_accepted = 0;
     std::string sse_tag_buf;
     std::string tool_accum;
     bool client_alive = true;
@@ -761,6 +770,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 18090;
     int kv_tokens = 500000;
+    KvQuantMode kv_quant = KvQuantMode::kBf16;
     int max_seq_len = 131072;
     int max_active = 8;
     int chunk = 512;
@@ -768,6 +778,8 @@ struct ServerConfig {
     int decode_steps_per_chunk = 4;
     int prefix_cache_entries = 64;
     int prefix_ckpt_stride = 8192;
+    int mtp_draft = 2;            // 0 = off, 1..4 = adaptive 1-way MTP speculative draft length
+    int max_thinking_tokens = 0;  // 0 = unlimited, >0 = default soft thinking budget
     std::string default_reasoning_effort = "off";
     PleMode ple_mode = PleMode::kMmap;
 };
@@ -781,30 +793,43 @@ public:
         scfg_.prefill_interleave_chunk = std::clamp(scfg_.prefill_interleave_chunk, 16, scfg_.chunk);
         scfg_.decode_steps_per_chunk = std::clamp(scfg_.decode_steps_per_chunk, 1, 32);
         scfg_.prefix_ckpt_stride = std::max(0, (scfg_.prefix_ckpt_stride / Qwen4KvPool::kPageTokens) * Qwen4KvPool::kPageTokens);
+        scfg_.mtp_draft = std::clamp(scfg_.mtp_draft, 0, 4);
+        scfg_.max_thinking_tokens = std::max(0, scfg_.max_thinking_tokens);
 
         double t0 = now_ms();
         if (!tok_.load(scfg_.model_dir, err)) return false;
-        std::printf("[qwen4-server] Tokenizer loaded (%d vocab) in %.1f ms\n", tok_.vocab_size(), now_ms() - t0);
+        {
+            auto te = tok_.encode("</think>", true);
+            if (te.size() == 1) think_end_id_ = te[0];
+        }
+        std::printf("[qwen4-server] Tokenizer loaded (%d vocab, think_end=%d) in %.1f ms\n",
+                    tok_.vocab_size(), think_end_id_, now_ms() - t0);
 
         t0 = now_ms();
-        if (!load_qwen4_weights(scfg_.model_dir, scfg_.ple_mode, false, weights_, err)) return false;
-        std::printf("[qwen4-server] Weights loaded in %.2f s | metal_resident=%.2f GiB | ple_mmap=%.2f GiB\n",
+        const bool want_mtp = (scfg_.mtp_draft > 0);
+        if (!load_qwen4_weights(scfg_.model_dir, scfg_.ple_mode, want_mtp, weights_, err)) return false;
+        std::printf("[qwen4-server] Weights loaded in %.2f s | metal_resident=%.2f GiB | ple_mmap=%.2f GiB | mtp=%s\n",
                     (now_ms() - t0) / 1000.0,
                     static_cast<double>(weights_.resident_metal_bytes) / (1024.0 * 1024.0 * 1024.0),
-                    static_cast<double>(weights_.mmap_ple_bytes) / (1024.0 * 1024.0 * 1024.0));
+                    static_cast<double>(weights_.mmap_ple_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    weights_.mtp.present ? "loaded" : "off");
 
         Qwen4RunnerConfig rcfg;
         rcfg.max_prefill_chunk = scfg_.chunk;
         rcfg.max_seq_len = scfg_.max_seq_len;
-        rcfg.enable_mtp = false;
+        rcfg.enable_mtp = want_mtp && weights_.mtp.present;
         if (!runner_.init(weights_, rcfg, err)) return false;
-        std::printf("[qwen4-server] Runner scratch: %.1f MiB | chunk=%d (interleave=%d, dec_steps=%d) | max_seq=%d | max_active=%d | default_effort=%s\n",
+        std::printf("[qwen4-server] Runner scratch: %.1f MiB | chunk=%d (interleave=%d, dec_steps=%d) | max_seq=%d | max_active=%d | mtp_draft=%d | default_effort=%s | max_think=%d\n",
                     static_cast<double>(runner_.scratch_bytes()) / (1024.0 * 1024.0),
                     rcfg.max_prefill_chunk, scfg_.prefill_interleave_chunk, scfg_.decode_steps_per_chunk,
-                    rcfg.max_seq_len, scfg_.max_active, scfg_.default_reasoning_effort.c_str());
+                    rcfg.max_seq_len, scfg_.max_active,
+                    runner_.mtp_enabled() ? scfg_.mtp_draft : 0,
+                    scfg_.default_reasoning_effort.c_str(),
+                    scfg_.max_thinking_tokens);
 
-        if (!kv_pool_.init(weights_.cfg, scfg_.kv_tokens, err)) return false;
-        std::printf("[qwen4-server] Paged BF16 KV pool: %d tokens (%d pages, %.3f GiB)\n",
+        if (!kv_pool_.init(weights_.cfg, scfg_.kv_tokens, scfg_.kv_quant, err)) return false;
+        std::printf("[qwen4-server] Paged %s KV pool: %d tokens (%d pages, %.3f GiB)\n",
+                    kv_pool_.is_q8() ? "Q8_G32" : "BF16",
                     kv_pool_.capacity_tokens(), kv_pool_.num_pages,
                     static_cast<double>(kv_pool_.total_bytes) / (1024.0 * 1024.0 * 1024.0));
 
@@ -812,20 +837,26 @@ public:
 
         slots_.resize(scfg_.max_active);
         for (int i = 0; i < scfg_.max_active; ++i) {
-            if (!slots_[i].state.init_paged(weights_.cfg, &kv_pool_, scfg_.max_seq_len, false, err)) {
+            if (!slots_[i].state.init_paged(weights_.cfg, &kv_pool_, scfg_.max_seq_len, runner_.mtp_enabled(), err)) {
                 return false;
             }
         }
 
-        // Startup warmup: wire Metal weight slabs once so first live HTTP request gets full warm speed!
+        // Startup warmup: wire Metal weight slabs (and MTP drafter if enabled) once so first HTTP request is warm!
         {
             double tw0 = now_ms();
             std::vector<int32_t> warm_ids(16, 1000);
             int32_t tok = 0;
             if (!runner_.prefill(slots_[0].state, warm_ids.data(), 16, true, &tok, nullptr, err)) return false;
             SamplingParams sp;
-            for (int i = 0; i < 2; ++i) {
-                if (!runner_.decode_step(slots_[0].state, tok, sp, &tok, nullptr, err)) return false;
+            if (runner_.mtp_enabled()) {
+                std::vector<int32_t> emitted;
+                if (!slots_[0].state.ensure_pages_for(slots_[0].state.seq_len + scfg_.mtp_draft + 1, err)) return false;
+                if (!runner_.mtp_decode_step(slots_[0].state, tok, scfg_.mtp_draft, sp, emitted, err)) return false;
+            } else {
+                for (int i = 0; i < 2; ++i) {
+                    if (!runner_.decode_step(slots_[0].state, tok, sp, &tok, nullptr, err)) return false;
+                }
             }
             slots_[0].state.reset(weights_.cfg);
             std::printf("[qwen4-server] Startup Metal warmup complete in %.1f ms\n", now_ms() - tw0);
@@ -869,6 +900,9 @@ public:
         std::ostringstream oss;
         oss << "{\"status\":\"ok\","
             << "\"model\":\"" << json_escape(scfg_.model_name) << "\","
+            << "\"kv_quant\":\"" << kv_pool_.quant_name() << "\","
+            << "\"mtp_enabled\":" << (runner_.mtp_enabled() ? "true" : "false") << ","
+            << "\"mtp_draft\":" << (runner_.mtp_enabled() ? scfg_.mtp_draft : 0) << ","
             << "\"kv_pool_capacity_tokens\":" << kv_pool_.capacity_tokens() << ","
             << "\"kv_pool_free_tokens\":" << kv_pool_.free_token_capacity() << ","
             << "\"kv_pool_used_pages\":" << kv_pool_.used_page_count() << ","
@@ -1074,6 +1108,18 @@ private:
             }
         }
 
+        if (sl.thinking_budget_open) {
+            if ((think_end_id_ >= 0 && tok == think_end_id_) || piece == "</think>") {
+                sl.thinking_budget_open = false;
+                sl.force_think_end = false;
+            } else {
+                sl.thinking_tokens += 1;
+                if (req.max_thinking_tokens > 0 && sl.thinking_tokens >= req.max_thinking_tokens && think_end_id_ >= 0) {
+                    sl.force_think_end = true;
+                }
+            }
+        }
+
         sl.utf8_buf += piece;
         const size_t flush_len = valid_utf8_prefix_len(sl.utf8_buf);
         if (flush_len > 0) {
@@ -1188,7 +1234,8 @@ private:
                         << "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << final_reason
                         << "\"}],\"usage\":{\"prompt_tokens\":" << req->prompt_ids.size()
                         << ",\"completion_tokens\":" << sl.generated_tokens
-                        << ",\"total_tokens\":" << (req->prompt_ids.size() + sl.generated_tokens) << "}}\n\n"
+                        << ",\"total_tokens\":" << (req->prompt_ids.size() + sl.generated_tokens)
+                        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << sl.prefix_hit_tokens << "}}}\n\n"
                         << "data: [DONE]\n\n";
                     (void)send_str(req->client_fd, oss.str());
                 } else {
@@ -1221,6 +1268,7 @@ private:
             req->finish_reason = sl.finish_reason;
             req->matched_stop_seq = sl.matched_stop_seq;
             req->prompt_tokens = static_cast<int>(req->prompt_ids.size());
+            req->cached_tokens = sl.prefix_hit_tokens;
             req->completion_tokens = sl.generated_tokens;
             req->ttft_ms = ttft;
             req->total_ms = end_ms - sl.start_ms;
@@ -1228,21 +1276,43 @@ private:
             req->done_cv.notify_one();
         }
 
-        std::printf("[qwen4-req] id=%llu ok=%d ways=%d prompt=%zu hit=%d gen=%d ttft=%.1fms dec=%.2f tok/s max_tpot=%.1fms total=%.1fms fin=%s tcs=%zu kv=%d/%d\n",
-                    static_cast<unsigned long long>(req->req_id),
-                    ok ? 1 : 0,
-                    sl.peak_ways,
-                    req->prompt_ids.size(),
-                    sl.prefix_hit_tokens,
-                    sl.generated_tokens,
-                    ttft,
-                    dec_tps,
-                    sl.max_tpot_ms,
-                    total_ms,
-                    logged_fin.c_str(),
-                    tc_count,
-                    kv_pool_.used_page_count(),
-                    kv_pool_.num_pages);
+        if (sl.mtp_drafts > 0) {
+            const double acc_pct = 100.0 * static_cast<double>(sl.mtp_accepted) / static_cast<double>(sl.mtp_drafts);
+            std::printf("[qwen4-req] id=%llu ok=%d ways=%d prompt=%zu hit=%d gen=%d ttft=%.1fms dec=%.2f tok/s max_tpot=%.1fms total=%.1fms fin=%s tcs=%zu mtp=%.0f%%(%d/%d) kv=%d/%d\n",
+                        static_cast<unsigned long long>(req->req_id),
+                        ok ? 1 : 0,
+                        sl.peak_ways,
+                        req->prompt_ids.size(),
+                        sl.prefix_hit_tokens,
+                        sl.generated_tokens,
+                        ttft,
+                        dec_tps,
+                        sl.max_tpot_ms,
+                        total_ms,
+                        logged_fin.c_str(),
+                        tc_count,
+                        acc_pct,
+                        sl.mtp_accepted,
+                        sl.mtp_drafts,
+                        kv_pool_.used_page_count(),
+                        kv_pool_.num_pages);
+        } else {
+            std::printf("[qwen4-req] id=%llu ok=%d ways=%d prompt=%zu hit=%d gen=%d ttft=%.1fms dec=%.2f tok/s max_tpot=%.1fms total=%.1fms fin=%s tcs=%zu kv=%d/%d\n",
+                        static_cast<unsigned long long>(req->req_id),
+                        ok ? 1 : 0,
+                        sl.peak_ways,
+                        req->prompt_ids.size(),
+                        sl.prefix_hit_tokens,
+                        sl.generated_tokens,
+                        ttft,
+                        dec_tps,
+                        sl.max_tpot_ms,
+                        total_ms,
+                        logged_fin.c_str(),
+                        tc_count,
+                        kv_pool_.used_page_count(),
+                        kv_pool_.num_pages);
+        }
 
         sl.state.reset(weights_.cfg);
         sl.req.reset();
@@ -1260,6 +1330,13 @@ private:
         sl.tool_accum.clear();
         sl.in_thinking = false;
         sl.in_tool_call = false;
+        sl.thinking_budget_open = false;
+        sl.thinking_tokens = 0;
+        sl.force_think_end = false;
+        sl.mtp_ready = false;
+        sl.mtp_steps = 0;
+        sl.mtp_drafts = 0;
+        sl.mtp_accepted = 0;
         sl.max_stop_len = 0;
         sl.generated_tokens = 0;
         sl.client_alive = true;
@@ -1406,6 +1483,13 @@ private:
             sl.tool_accum.clear();
             sl.in_thinking = req->enable_thinking;
             sl.in_tool_call = false;
+            sl.thinking_budget_open = req->enable_thinking;
+            sl.thinking_tokens = 0;
+            sl.force_think_end = false;
+            sl.mtp_ready = false;
+            sl.mtp_steps = 0;
+            sl.mtp_drafts = 0;
+            sl.mtp_accepted = 0;
             sl.max_stop_len = 0;
             for (const auto& stp : req->stop_seqs) {
                 sl.max_stop_len = std::max(sl.max_stop_len, stp.size());
@@ -1518,6 +1602,9 @@ private:
                     finish_slot(sl, true, {});
                 } else {
                     sl.phase = SlotPhase::kDecoding;
+                    sl.state.mtp_seq_len = 0;
+                    sl.state.mtp_pooled_blocks = 0;
+                    sl.mtp_ready = (runner_.mtp_enabled() && scfg_.mtp_draft > 0 && sl.state.mtp_k_cache != nullptr);
                 }
                 return consumed;
             }
@@ -1609,17 +1696,70 @@ private:
                 std::string err;
                 if (W == 1) {
                     ActiveSlot& sl = slots_[dec_idx[0]];
-                    int32_t out_tok = 0;
-                    if (!runner_.decode_step(sl.state, sl.pending_tok, sl.req->sp, &out_tok, nullptr, &err)) {
-                        finish_slot(sl, false, err, 500);
-                    } else if (!emit_token_to_slot(sl, out_tok)) {
-                        finish_slot(sl, true, {});
+                    int draft_k = 0;
+                    if (runner_.mtp_enabled() && scfg_.mtp_draft > 0 && sl.mtp_ready &&
+                        !sl.force_think_end && sl.state.mtp_k_cache != nullptr) {
+                        draft_k = std::min(scfg_.mtp_draft, sl.req->max_tokens - sl.generated_tokens - 1);
+                        if (sl.thinking_budget_open && sl.req->max_thinking_tokens > 0) {
+                            draft_k = std::min(draft_k, std::max(0, sl.req->max_thinking_tokens - sl.thinking_tokens - 1));
+                        }
+                        if (sl.state.seq_len + draft_k + 1 >= sl.state.max_seq_len ||
+                            sl.state.mtp_seq_len + draft_k + 1 >= sl.state.mtp_max_seq_len) {
+                            draft_k = 0;
+                        }
+                        if (draft_k >= 1) {
+                            std::string perr;
+                            if (!sl.state.ensure_pages_for(sl.state.seq_len + draft_k + 1, &perr)) {
+                                prefix_cache_.evict_until_free_tokens(64);
+                                if (!sl.state.ensure_pages_for(sl.state.seq_len + draft_k + 1, &perr)) {
+                                    draft_k = 0;
+                                }
+                            }
+                        }
+                    }
+
+                    if (draft_k >= 1) {
+                        std::vector<int32_t> emitted;
+                        if (!runner_.mtp_decode_step(sl.state, sl.pending_tok, draft_k, sl.req->sp, emitted, &err)) {
+                            finish_slot(sl, false, err, 500);
+                        } else {
+                            sl.mtp_steps += 1;
+                            sl.mtp_drafts += draft_k;
+                            sl.mtp_accepted += std::max(0, static_cast<int>(emitted.size()) - 1);
+                            for (int32_t tok : emitted) {
+                                if (!emit_token_to_slot(sl, tok)) {
+                                    finish_slot(sl, true, {});
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        int32_t out_tok = 0;
+                        if (!runner_.decode_step(sl.state, sl.pending_tok, sl.req->sp, &out_tok, nullptr, &err)) {
+                            finish_slot(sl, false, err, 500);
+                        } else {
+                            if (sl.force_think_end && think_end_id_ >= 0) {
+                                out_tok = think_end_id_;
+                                sl.force_think_end = false;
+                            }
+                            if (!emit_token_to_slot(sl, out_tok)) {
+                                finish_slot(sl, true, {});
+                            } else if (!sl.mtp_ready && runner_.mtp_enabled() && scfg_.mtp_draft > 0 &&
+                                       sl.state.mtp_k_cache != nullptr) {
+                                // Re-arm MTP cleanly after transitioning back from W>=2 -> W=1:
+                                // decode_step just captured fresh last_backbone_hidden.
+                                sl.state.mtp_seq_len = 0;
+                                sl.state.mtp_pooled_blocks = 0;
+                                sl.mtp_ready = true;
+                            }
+                        }
                     }
                 } else {
                     items.resize(W);
                     next_toks.assign(W, 0);
                     for (int k = 0; k < W; ++k) {
                         ActiveSlot& sl = slots_[dec_idx[k]];
+                        sl.mtp_ready = false;
                         items[k] = PlainDecodeItem{&sl.state, sl.pending_tok, sl.req->sp, &next_toks[k]};
                     }
                     if (!runner_.decode_step_multi(items.data(), W, &err)) {
@@ -1629,7 +1769,12 @@ private:
                     } else {
                         for (int k = 0; k < W; ++k) {
                             ActiveSlot& sl = slots_[dec_idx[k]];
-                            if (!emit_token_to_slot(sl, next_toks[k])) {
+                            int32_t out_tok = next_toks[k];
+                            if (sl.force_think_end && think_end_id_ >= 0) {
+                                out_tok = think_end_id_;
+                                sl.force_think_end = false;
+                            }
+                            if (!emit_token_to_slot(sl, out_tok)) {
                                 finish_slot(sl, true, {});
                             }
                         }
@@ -1646,6 +1791,7 @@ private:
     Qwen4KvPool kv_pool_;
     Qwen4HybridPrefixCache prefix_cache_;
     std::vector<ActiveSlot> slots_;
+    int32_t think_end_id_ = -1;
 
     mutable std::mutex q_mu_;
     std::condition_variable q_cv_;
@@ -1808,6 +1954,10 @@ void handle_client(int fd, Qwen4ServerEngine* engine) {
         }
     }
     preq->enable_thinking = enable_thinking;
+    preq->max_thinking_tokens = engine->config().max_thinking_tokens;
+    if (const auto* mtt = jbody.get("max_thinking_tokens"); mtt && mtt->is_number()) {
+        preq->max_thinking_tokens = std::max(0, static_cast<int>(mtt->as_int(0)));
+    }
 
     std::vector<std::string> tool_defs_json;
     if (const auto* tools_v = jbody.get("tools"); tools_v && tools_v->is_array()) {
@@ -1939,7 +2089,8 @@ void handle_client(int fd, Qwen4ServerEngine* engine) {
         oss << "},\"finish_reason\":\"" << fin_r << "\"}],"
             << "\"usage\":{\"prompt_tokens\":" << preq->prompt_tokens
             << ",\"completion_tokens\":" << preq->completion_tokens
-            << ",\"total_tokens\":" << (preq->prompt_tokens + preq->completion_tokens) << "}}";
+            << ",\"total_tokens\":" << (preq->prompt_tokens + preq->completion_tokens)
+            << ",\"prompt_tokens_details\":{\"cached_tokens\":" << preq->cached_tokens << "}}}";
     } else {
         const char* stop_r = !preq->matched_stop_seq.empty() ? "stop_sequence" :
                              (preq->finish_reason == "length" ? "max_tokens" : "end_turn");
@@ -1951,6 +2102,7 @@ void handle_client(int fd, Qwen4ServerEngine* engine) {
         if (!preq->matched_stop_seq.empty()) oss << "\"" << json_escape(preq->matched_stop_seq) << "\"";
         else oss << "null";
         oss << ",\"usage\":{\"input_tokens\":" << preq->prompt_tokens
+            << ",\"cache_read_input_tokens\":" << preq->cached_tokens
             << ",\"output_tokens\":" << preq->completion_tokens << "}}";
     }
     send_http_json(fd, 200, "OK", oss.str());
@@ -1962,7 +2114,8 @@ void print_usage(const char* prog) {
         "Usage: %s --model <dir> [options]\n"
         "  --host <ip>                  Bind address (default: 127.0.0.1; use 0.0.0.0 for Docker)\n"
         "  --port <port>                Listen port (default: 18090)\n"
-        "  --kv-tokens <N>              Lossless BF16 paged KV pool capacity (default: 500000 = 9.835 GiB)\n"
+        "  --kv-tokens <N>              Paged KV pool capacity (default: 500000; 9.84 GiB bf16 / 5.36 GiB q8)\n"
+        "  --kv-quant <bf16|q8>         Paged KV cache format: bf16 (lossless) or q8 (group-32 int8, default: bf16)\n"
         "  --max-seq-len <N>            Max sequence length per stream (default: 131072)\n"
         "  --max-active <W>             Max concurrent batched decode streams 1..8 (default: 8)\n"
         "  --chunk <N>                      Prefill chunk size when idle (default: 512)\n"
@@ -1970,6 +2123,8 @@ void print_usage(const char* prog) {
         "  --decode-steps-per-chunk <N>     Decode steps run between interleaved prefill chunks (default: 4)\n"
         "  --prefix-cache-entries <N>       Max recurrent checkpoints in Hybrid Prefix Trie (default: 64)\n"
         "  --prefix-ckpt-stride <N>         Periodic checkpoint stride for long prompts, 0=off (default: 8192)\n"
+        "  --mtp-draft <0..4>               Adaptive 1-way MTP speculative draft tokens, 0=off (default: 2)\n"
+        "  --max-thinking-tokens <N>        Default soft thinking token budget before </think>, 0=off (default: 0)\n"
         "  --default-reasoning-effort <L>   Default reasoning effort: off|low|high|xhigh (default: off)\n"
         "  --ple-mode <mmap|resident>       PLE embedding table mode (default: mmap)\n"
         "  --model-name <id>                Model ID advertised on /v1/models (default: Qwen4-35B-A3B)\n",
@@ -1998,6 +2153,15 @@ int main(int argc, char** argv) {
         else if (a == "--host") scfg.host = need("--host");
         else if (a == "--port") scfg.port = std::atoi(need("--port"));
         else if (a == "--kv-tokens") scfg.kv_tokens = std::atoi(need("--kv-tokens"));
+        else if (a == "--kv-quant") {
+            std::string qm = need("--kv-quant");
+            if (qm == "q8" || qm == "Q8") scfg.kv_quant = KvQuantMode::kQ8;
+            else if (qm == "bf16" || qm == "BF16") scfg.kv_quant = KvQuantMode::kBf16;
+            else {
+                std::fprintf(stderr, "Invalid --kv-quant value: %s (expected bf16 or q8)\n", qm.c_str());
+                return 1;
+            }
+        }
         else if (a == "--max-seq-len") scfg.max_seq_len = std::atoi(need("--max-seq-len"));
         else if (a == "--max-active") scfg.max_active = std::atoi(need("--max-active"));
         else if (a == "--chunk") scfg.chunk = std::atoi(need("--chunk"));
@@ -2005,6 +2169,8 @@ int main(int argc, char** argv) {
         else if (a == "--decode-steps-per-chunk") scfg.decode_steps_per_chunk = std::atoi(need("--decode-steps-per-chunk"));
         else if (a == "--prefix-cache-entries") scfg.prefix_cache_entries = std::atoi(need("--prefix-cache-entries"));
         else if (a == "--prefix-ckpt-stride") scfg.prefix_ckpt_stride = std::atoi(need("--prefix-ckpt-stride"));
+        else if (a == "--mtp-draft") scfg.mtp_draft = std::atoi(need("--mtp-draft"));
+        else if (a == "--max-thinking-tokens") scfg.max_thinking_tokens = std::atoi(need("--max-thinking-tokens"));
         else if (a == "--default-reasoning-effort") scfg.default_reasoning_effort = need("--default-reasoning-effort");
         else if (a == "--model-name") scfg.model_name = need("--model-name");
         else if (a == "--ple-mode") {
