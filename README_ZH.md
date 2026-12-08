@@ -15,9 +15,9 @@
 
 </div>
 
-| `~303K tok` KV 池 | `135.3–138.7 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K 冷 Prefill（`-27.9%`） | `KLD 0.0216 / 96.9%` 保真度 |
+| `~303K tok` KV 池 | `203.3 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K 冷 Prefill（`-27.9%`） | `KLD 0.0216 / 96.9%` 保真度 |
 | :---: | :---: | :---: | :---: |
-| 线上服务，`k4v4-g3`，`--chunk 1024`（线上池 `302,176..303,280` token），`0` 专家溢出 | HTTP，4 路，全部流之和，相同 prompt，张量核 decode 注意力关闭（2026-12-07 批次之前为 `126.3–129.2`） | HTTP，4 路，`287,842` 个 prompt token，RAM 层已满（之前为 `181.3 s`）；内核逐比特一致 | 循环核心层 **100% 无损原生 NVFP4**（`k4v4` 默认配置，见[第 6 节](#6-量化精度与原版损失对比)） |
+| 线上服务，`k4v4-g3`，`--chunk 1024`（线上池 `302,160..303,280` token），`0` 专家溢出 | 线上配置（`INK4060_ATTN_TC_DECODE=7`，不逐位一致）的 HTTP 性能门禁，冷 `4 x 72K`，4 路，全部流之和（客户端），各跑 1 次：开关关闭时为 `137.9 tok/s`；fused-4 轮 `93.82 -> 63.10 ms` | HTTP，4 路，`287,842` 个 prompt token，RAM 层已满（之前为 `181.3 s`）；内核逐比特一致，开关关闭（性能门禁，各跑 1 次：关 `128.70 s`，开 `128.46 s`） | 循环核心层 **100% 无损原生 NVFP4**（`k4v4` 默认配置，见[第 6 节](#6-量化精度与原版损失对比)） |
 
 <div align="center">
   <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI 管理页 — 全显存上下文池 & 4 路联合投机解码实测" width="100%" />
@@ -44,7 +44,7 @@
 
 ## 2. 性能表现（RTX 4060 Ti 16 GB）
 
-**当前状态（2026-12-07）。** `main` 就是线上部署的服务。最新测量见 [2.4 节](#24-2026-12-07-逐位一致优化批次严格端到端-ab)：严格 HTTP A/B，4 路，回环客户端，与线上等价的参数（缓存开）：
+**当前状态（2026-12-08）。** `main` 就是线上部署的服务。最新测量见 [2.4 节](#24-2026-12-07-逐位一致优化批次严格端到端-ab)：严格 HTTP A/B，4 路，回环客户端，与线上等价的参数（缓存开）：
 
 | 指标（HTTP，4 路） | 批次之前 | `main`（线上配置） |
 |---|---|---|
@@ -53,7 +53,17 @@
 | `4 x 72K` decode，全部流之和，相同 prompt（3 对） | `126.3..129.2 tok/s` | **`135.3..138.7 tok/s`**（`+7.2..+7.4 %`） |
 | `4 路短`（4 x 1.2K prompt token）fused-4 decode 轮 | `63.85 ms` | **`57.28 ms`**（`-10.3 %`） |
 
-以上数字均在 `INK4060_ATTN_TC_DECODE` 关闭时测得。A/B 的线上启动配置见 [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)。自 2026-12-07 起，按所有者决定，线上启动配置另外开启张量核 decode 全局注意力（`INK4060_ATTN_TC_DECODE=7`）。该开关在代码中默认关闭，与单精度路径不逐位一致。对比它与默认路径的能力 A/B 已暂停且未完成（没有结论）。目前它只有 CLI 速度数字（完整模型、固定调度、`4 x 72K`、4 路、各跑 1 次）：fused-4 轮 `99.65 -> 70.90 ms`，decode `146.75 -> 194.20 tok/s`（全部流之和）。它还没有 HTTP 数字。2.1 至 2.3 节是更早的结果，作为历史保留。
+以上数字均在 `INK4060_ATTN_TC_DECODE` 关闭时测得。A/B 的线上启动配置见 [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)。自 2026-12-08 01:21 UTC 起，按所有者决定，线上启动配置另外开启张量核 decode 全局注意力（`INK4060_ATTN_TC_DECODE=7`）。该开关在代码中默认关闭，与单精度路径不逐位一致。对比它与默认路径的能力 A/B 已暂停且未完成（没有结论，不做质量结论）。线上配置的性能门禁（`scripts/perf_gate.py`，HTTP，隧道客户端，每边新启动服务进程，**各跑 1 次**，GPU 功率上限 175 W）：
+
+| 指标（HTTP 性能门禁） | 开关关闭 | `INK4060_ATTN_TC_DECODE=7`（线上） |
+|---|---|---|
+| `4 x 72K` 冷 fused-4 decode 轮（服务器循环一次） | `93.82 ms` | **`63.10 ms`**（`-32.7 %`） |
+| `4 x 72K` 冷 decode，全部流之和（客户端） | `137.9 tok/s` | **`203.3 tok/s`**（`+47.4 %`） |
+| `4 x 72K` 冷 prefill（首个请求开始 .. 最后一路的首 token） | `128.70 s` | `128.46 s`（不变） |
+| `4 路短` fused-4 decode 轮 / decode，全部流之和 | `57.01 ms` / `198.3 tok/s` | `55.95 ms` / `215.2 tok/s` |
+| `1 路短` decode | `48.1 tok/s` | `49.1 tok/s` |
+
+线上配置的第二次运行（同一进程，RAM 层部分占用）为 `63.47 ms` 与 `203.0 tok/s`。该开关更早的 CLI 数字（完整模型、固定调度、`4 x 72K`、4 路、各跑 1 次）：fused-4 轮 `99.65 -> 70.90 ms`，decode `146.75 -> 194.20 tok/s`（全部流之和）。2.1 至 2.3 节是更早的结果，作为历史保留。
 
 ### 2.1 内核与多路并发实测，历史（2026-12-05，RTX 4060 Ti）
 
@@ -163,14 +173,14 @@
 
 各节点的隔离内核数字（微基准，各自与同批次的基线比较）见节点报告与 `docs/PERF_SWITCHES.md`；它们不是端到端数字。
 
-**门禁限值（`scripts/perf_gate_baseline.json`），已按本服务器重新记录：** `short4` decode `150 -> 165 tok/s`、prefill `6 -> 5 s`、轮 `72 -> 63 ms`；`short1` decode `39 -> 40 tok/s`、prefill `3 s`（不变）；`long72` decode `86 -> 92 tok/s`、prefill `196 -> 147 s`、轮 `112 -> 107 ms`。`4 x 74.1K` 的限值仍是 2026-12-06 的（本次 A/B 没有测）。门禁客户端经隧道运行。本批部署后的生产门禁（启动命令带 `INK4060_ADMIT_WARMUP=0`；新服务进程一次，RAM 层满后再一次）：`long72`（冷 `4 x 72K`）prefill `129.05 s` 与 `132.75 s`，轮 `97.15` 与 `96.94 ms`，decode `113.0` 与 `110.6 tok/s`；`short4` prefill `3.39` 与 `3.24 s`，轮 `57.44` 与 `56.79 ms`；`long74_full`（冷 `4 x 74.1K`，RAM 层满）prefill `138.21 s`，轮 `96.08 ms`，decode `110.0 tok/s`（2026-12-06 旧服务的实测：`193.2..194.1 s`、`104.5..104.6 ms`）。
+**门禁限值（`scripts/perf_gate_baseline.json`），已按本服务器重新记录：** `short4` decode `150 -> 165 tok/s`、prefill `6 -> 5 s`、轮 `72 -> 63 ms`；`short1` decode `39 -> 40 tok/s`、prefill `3 s`（不变）；`long72` decode `86 -> 92 tok/s`、prefill `196 -> 147 s`、轮 `112 -> 107 ms`。`4 x 74.1K` 的限值仍是 2026-12-06 的（本次 A/B 没有测）。门禁客户端经隧道运行。本批部署后的生产门禁（启动命令带 `INK4060_ADMIT_WARMUP=0`；新服务进程一次，RAM 层满后再一次）：`long72`（冷 `4 x 72K`）prefill `129.05 s` 与 `132.75 s`，轮 `97.15` 与 `96.94 ms`，decode `113.0` 与 `110.6 tok/s`；`short4` prefill `3.39` 与 `3.24 s`，轮 `57.44` 与 `56.79 ms`；`long74_full`（冷 `4 x 74.1K`，RAM 层满）prefill `138.21 s`，轮 `96.08 ms`，decode `110.0 tok/s`（2026-12-06 旧服务的实测：`193.2..194.1 s`、`104.5..104.6 ms`）。自 2026-12-08 起 `long72` 的限值针对 `INK4060_ATTN_TC_DECODE=7`：decode `92 -> 150 tok/s`，轮 `107 -> 75 ms`（只有 2 次运行，所以余量比其他限值宽）；全局注意力计数检查接受 FP32 快速内核或张量核内核（`docs/PROD_CANDIDATE_CONFIG.md`）。
 
 ---
 
 ## 3. 已知问题
 
-- **张量核 decode 全局注意力已在线上开启，但质量 A/B 未完成**：`INK4060_ATTN_TC_DECODE` 在代码中默认关闭，与单精度路径不逐位一致（见 [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md) 的 "Paths that change output bits"）。按所有者决定，线上启动配置自 2026-12-07 起开启级别 `7`。对比它与默认路径的能力 A/B 已暂停且未完成（没有结论）。速度只有 CLI 测量（完整模型、固定调度、`4 x 72K`、4 路、各跑 1 次）：fused-4 轮 `99.65 -> 70.90 ms`，decode `146.75 -> 194.20 tok/s`。还没有 HTTP 数字。2.4 节的全部数字都是在该开关关闭时测得的。
-- **线上配置的物理空闲显存余量小**：MoE 成对 prefill（`INK4060_MOE_PF_BATCH=1`）多占 63 MiB scratch；`--vram-headroom-mib 152` 让 KV 池保持不变，所以这部分显存来自空闲余量。物理空闲显存：30 分钟压力测试最差状态 `113 MiB`（54 次 CUDA graph 捕获），部署检查后的线上服务 `160.5 MiB`（RAM 层已满，63 次 graph 捕获）；两者都是在 `INK4060_ATTN_TC_DECODE` 关闭时测得的。一次测量看到空闲显存将低于约 90 MiB 时出现第一次 WDDM 降级。如果出现降级（进程共享内存上升、专用显存下降），同时去掉 `INK4060_MOE_PF_BATCH=1` 和 `--vram-headroom-mib 152`（[`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md) 的 "Back to today"）。
+- **张量核 decode 全局注意力已在线上开启，但质量 A/B 未完成**：`INK4060_ATTN_TC_DECODE` 在代码中默认关闭，与单精度路径不逐位一致（见 [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md) 的 "Paths that change output bits"）。按所有者决定，线上启动配置自 2026-12-08 01:21 UTC 起开启级别 `7`。对比它与默认路径的能力 A/B 已暂停且未完成（没有结论），所以不做质量结论；对同一 prompt，线上输出文本可能与开关关闭时不同。只有速度数字：HTTP 性能门禁，各跑 1 次，`4 x 72K` fused-4 轮 `93.82 -> 63.10 ms`，decode `137.9 -> 203.3 tok/s`（第 2 节）；CLI（各跑 1 次）：轮 `99.65 -> 70.90 ms`，decode `146.75 -> 194.20 tok/s`。2.4 节的全部数字都是在该开关关闭时测得的。要关闭它，从启动命令中删去这一行，并使用提交 `fe713ae` 的 `long72` 门禁限值。
+- **线上配置的物理空闲显存余量小**：MoE 成对 prefill（`INK4060_MOE_PF_BATCH=1`）多占 63 MiB scratch；`--vram-headroom-mib 152` 让 KV 池保持不变，所以这部分显存来自空闲余量。物理空闲显存：30 分钟压力测试最差状态 `113 MiB`（54 次 CUDA graph 捕获），部署检查后的线上服务 `160.5 MiB`（RAM 层已满，63 次 graph 捕获）；两者都是在 `INK4060_ATTN_TC_DECODE` 关闭时测得的。开关打开时：性能门禁检查中负载下最低 `436.6 MiB`（最差状态未测）。一次测量看到空闲显存将低于约 90 MiB 时出现第一次 WDDM 降级。如果出现降级（进程共享内存上升、专用显存下降），同时去掉 `INK4060_MOE_PF_BATCH=1` 和 `--vram-headroom-mib 152`（[`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md) 的 "Back to today"）。
 - **`INK4060_ADMIT_WARMUP` 的代码默认值与线上不同**：代码默认开；线上启动命令设 `INK4060_ADMIT_WARMUP=0`（2.4 节）。不设该变量启动的服务会执行预热。
 - **HTTP 多路输出取决于到达时间**：同一 exe、同一参数和 prompt 下，4 路 HTTP 运行的各路输出可能在多次运行间不同。原因：融合轮的组成（fused-2/3/4 或单流步）取决于请求到达的时间，而一路流的输出位取决于它各轮的 fused 宽度。在固定调度（CLI）下内核逐位一致（2.4 节）。自 2026-12-07 批次起，一批缓存命中请求在同一轮准入，所以这类请求的输出可能与之前的服务不同。
 - **200K 大海捞针失败（2026-12-05，旧二进制，未重测）**：2026-12-05 压力测试中（`208,062` token 长上下文与 3 路短请求并发，旧版 pre-integ 生产二进制），200K 大海捞针检索**未通过**（`ok=false`，生成 64 tokens 后答案为空，耗时 `278.3 s`）。当前线上二进制上没有重跑该测试。
@@ -205,7 +215,7 @@
 
 | 分支 | 定位 / 内容 |
 | :--- | :--- |
-| **`main`** | **自 2026-12-07 起为线上部署的分支头。** 在之前全部集成之上包含 2.4 节的逐位一致批次。线上启动配置：[`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)；自 2026-12-07 起线上另设 `INK4060_ATTN_TC_DECODE=7`（所有者决定，见已知问题）。 |
+| **`main`** | **自 2026-12-07 起为线上部署的分支头。** 在之前全部集成之上包含 2.4 节的逐位一致批次。线上启动配置：[`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)；自 2026-12-08 01:21 UTC 起线上另设 `INK4060_ATTN_TC_DECODE=7`（所有者决定，见已知问题）。 |
 | **`perf/integ2`..`perf/integ4`**（内部） | 2026-12-07 批次的集成轮次。`integ2`：节点分支 `perf/node-p1`..`p4`、`perf/node-d6`、`perf/node-d10`、`perf/node-d11` 与 `fix/sched-stall`（异步 SSD 恢复、每流输出队列）。`integ3`：加入 `perf/node-mb`（两路 MoE prefill 合批，`INK4060_MOE_PF_BATCH`，默认关）与 `perf/node-d1`（张量核 decode 全局注意力，`INK4060_ATTN_TC_DECODE`，默认关）。`integ4`：加入 `perf/node-p1b`、`perf/node-p6`、`perf/node-d1b`、显存报告、准入时 GPU 时钟预热与客户端 keepalive。连同端到端 A/B 文档合入 `main`。 |
 | **`perf/node-*`、`fix/sched-stall`**（内部） | 单节点工作分支：每个只改一个内核或调度节点，只在该节点上做 A/B。经 `perf/integ2`..`perf/integ4` 合入。 |
 | **`perf/final`**（内部） | 第 2 轮集成：合并 `perf/decfix`、`perf/attn2`、`perf/prefill2`；新增总开关 `INK4060_REFERENCE_KERNELS=1` 和 decfix / 转置 tile 路径的启动计数器，转置 MoE tile 默认关闭。已在 `main` 中。 |
@@ -320,10 +330,11 @@
 set INK4060_MULTI_FUSE=31
 set INK4060_MOE_PF_BATCH=1
 set INK4060_ADMIT_WARMUP=0
+set INK4060_ATTN_TC_DECODE=7
 ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
 ```
 
-自 2026-12-07 起线上另设 `INK4060_ATTN_TC_DECODE=7`（所有者决定；见已知问题）。
+`set INK4060_ATTN_TC_DECODE=7` 自 2026-12-08 01:21 UTC 起用于线上（所有者决定；不逐位一致；见已知问题）。去掉这一行即为 2026-12-07 批次的命令。
 
 | 参数 / 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |

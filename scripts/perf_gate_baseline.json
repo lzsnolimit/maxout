@@ -2,7 +2,21 @@
  "_comment": [
   "Limits of scripts/perf_gate.py for the RTX 4060 Ti 16 GB server with the live flags: weights dq6-pi, --kv-quant k4v4-g3,",
   "--chunk 1024, --dspark-kv-window 8192, --vram-headroom-mib 152, INK4060_MULTI_FUSE=31, INK4060_MOE_PF_BATCH=1,",
-  "prefix cache on (RAM + SSD).",
+  "INK4060_ADMIT_WARMUP=0, INK4060_ATTN_TC_DECODE=7 (production since 2026-12-08 01:21 UTC), prefix cache on (RAM + SSD).",
+  "The long72 decode and fused4 round limits are for INK4060_ATTN_TC_DECODE=7. With the switch off (rollback), the",
+  "server is slower in long72 and fails these two limits: use the limits of commit fe713ae (long72 decode min 92 tok/s,",
+  "fused4 round max 107 ms). All other limits are the same for the two configurations.",
+  "Perf gate of the switch, tunnel client, GPU power limit 175 W, new server process for A (switch off) and B (switch 7),",
+  "one run each: long72 prefill 128.70 / 128.46 s, fused4 round 93.82 / 63.10 ms, decode 137.9 / 203.3 tok/s; short4",
+  "prefill 3.22 / 3.15 s, round 57.01 / 55.95 ms, decode 198.3 / 215.2 tok/s; short1 prefill 1.36 / 1.37 s, decode 48.1 /",
+  "49.1 tok/s. A second B run (not a new process, RAM tier partly used): long72 prefill 131.95 s, round 63.47 ms, decode",
+  "203.0 tok/s. Not measured with the switch on: long74_full, long74_hit (their limits stay those of 2026-12-06), and long72",
+  "with the RAM tier full.",
+  "New limits from these 2 B runs: long72 fused4 round max 75 ms (+18 % above the worst value, not the usual 8 %), decode",
+  "min 150 tok/s (-26 % below the worst value, not the usual 15 %): wider margins because there are only 2 samples, no",
+  "sample with the RAM tier full, and the client decode tok/s of long72 moves much between runs of one configuration",
+  "(switch off, 8 loopback samples below: 116.2..140.9 tok/s). Record them again when more runs exist.",
+  "Previous records (switch off) follow.",
   "short4, short1 and long72 were re-recorded 2026-12-07 from the end-to-end A/B of the 2026-12-07 batch on the test port.",
   "Client of these samples: on the server host (loopback). The gate normally runs over a network tunnel; one tunnel run of",
   "long72 in the same A/B gave prefill 133.6 s, decode 108.9 tok/s and fused4 round 96.8 ms.",
@@ -26,7 +40,7 @@
   "Margins: fused4 round about 8 % above the worst measured value. Prefill of long72: worst loopback value + the largest",
   "tunnel difference seen (4.8 s) + about 8 %. Prefill of short4 and short1: the tunnel adds 0.6..0.9 s to the loopback",
   "value (upload and round trips), so the limit is the worst tunnel value + about 1.5 s.",
-  "Decode tok/s: about 15 % below the worst value (long72: below the tunnel run).",
+  "Decode tok/s: about 15 % below the worst value (long72: below the tunnel run; for the switch on, see above).",
   "long72 has one prefill limit for all cache states (RAM tier empty or full).",
   "Record new values when the hardware, the flags or the weights change."
  ],
@@ -45,7 +59,7 @@
   "short4": {"min_decode_tps": 165, "max_prefill_s": 5, "max_fused4_round_ms": 63, "min_fused4_rounds": 50,
              "min_fused_coverage": 0.95, "max_single_decode_steps_multi": 16, "max_single_decode_steps": 60},
   "short1": {"min_decode_tps": 40, "max_prefill_s": 3},
-  "long72": {"min_decode_tps": 92, "max_prefill_s": 147, "max_fused4_round_ms": 107, "min_fused4_rounds": 200,
+  "long72": {"min_decode_tps": 150, "max_prefill_s": 147, "max_fused4_round_ms": 75, "min_fused4_rounds": 200,
              "min_fused_coverage": 0.95, "max_single_decode_steps_multi": 16, "max_single_decode_steps": 60},
   "long74_full": {"min_decode_tps": 86, "max_prefill_s": 210, "max_fused4_round_ms": 113, "min_fused4_rounds": 200,
                   "min_fused_coverage": 0.95, "max_single_decode_steps_multi": 16, "max_single_decode_steps": 60},
@@ -54,11 +68,13 @@
                  "max_cached_tokens": null, "min_cached_tokens": 290000}
  },
  "counters_gt0": [
-  "ink4060_attn_global_fast_launches_total",
   "ink4060_prefill_staged_attn_launches_total",
   "ink4060_prefill_lut_moe_launches_total",
   "ink4060_decfix_local_attn_launches_total",
   "ink4060_decfix_kv_multi_launches_total",
   "ink4060_decfix_moe_tab_launches_total"
+ ],
+ "counters_any_gt0": [
+  ["ink4060_attn_global_fast_launches_total", "ink4060_attn_tc_decode_launches_total"]
  ]
 }

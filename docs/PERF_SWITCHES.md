@@ -66,6 +66,21 @@ output bits below position 256 with the switch on. In graph mode (production) th
 the single-stream verify blocks of 2 rows or more use the tensor-core kernel at all positions; a single-stream verify
 block of 1 row runs eagerly also in production and uses the FP32 prefill kernel below position 256.
 
+**Production setting (since 2026-12-08 01:21 UTC): `INK4060_ATTN_TC_DECODE=7`.** Owner decision: the capability A/B
+against the default path is paused and has no verdict, so there is no quality claim. The code default stays off.
+Level `7` against level `1`, from the repository: largest deviation against the double-precision reference in the
+tensor-core suite on sm_89 (`tests/test_attn_global_fast.cu`, comment above `kTcTolY`) `1.4e-5` against `6.7e-3`
+(attention output) and `1.6e-5` against `1.0e-2` (max logit and log-sum); the FP32 reference kernel gives `4.6e-6`.
+Level `1` is described as the fastest; no speed of `1` against `7` is recorded in the repository. HTTP perf gate,
+level `7` against off (one run each, tunnel client): `4 x 72K` fused-4 round `93.82 -> 63.10 ms`, decode (sum of
+all streams, client) `137.9 -> 203.3 tok/s`, prefill not changed. Details: `docs/PROD_CANDIDATE_CONFIG.md`,
+"Tensor-core decode attention in production".
+
+Counters with the switch on: every global verify and decode-step launch that the tensor-core kernel takes is not
+counted in `attn_global_fast`, so `attn_global_fast` can stay 0 while `attn_tc_decode` rises. The two counters are
+alternatives of one path: `scripts/perf_gate.py` checks their sum ("counters_any_gt0" in
+`scripts/perf_gate_baseline.json`) and prints which counter moved.
+
 ## Scheduler paths (not kernel paths; the master switch does not change them)
 
 | Path | Switch (default) | Off value gives | Counter |
@@ -101,7 +116,8 @@ At start the server prints two `[VRAM-CFG]` lines, and `/api/status` has the sam
 `/metrics` has `ink4060_vram_physical_free_mib`, `ink4060_gpu_process_dedicated_mib`, `ink4060_gpu_process_shared_mib`,
 `ink4060_gpu_load_samples_total`, `ink4060_gpu_load_clock_sm_mhz`, `ink4060_gpu_load_clock_mem_mhz`.
 
-The production candidate configuration (MoE pair prefill with a lower headroom) is in `docs/PROD_CANDIDATE_CONFIG.md`.
+The production configuration (MoE pair prefill with a lower headroom, `INK4060_ADMIT_WARMUP=0`,
+`INK4060_ATTN_TC_DECODE=7`) is in `docs/PROD_CANDIDATE_CONFIG.md`.
 
 ## Older switches (not changed by the integrations)
 

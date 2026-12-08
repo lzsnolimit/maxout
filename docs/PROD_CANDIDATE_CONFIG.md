@@ -2,7 +2,9 @@
 
 This file is the one place for the start configuration that the end-to-end A/B of 2026-12-07 measured against the
 configuration of before ("today" below = before that batch). Code defaults are not changed: the candidate is two start
-settings, and production adds `INK4060_ADMIT_WARMUP=0` (see "Result of the end-to-end A/B").
+settings, and production adds `INK4060_ADMIT_WARMUP=0` (see "Result of the end-to-end A/B"). Since 2026-12-08 01:21 UTC
+production also sets `INK4060_ATTN_TC_DECODE=7` (owner decision, output bits change; see
+"Tensor-core decode attention in production").
 
 ## Today (`D:\ink4060\run-18080.cmd`)
 
@@ -93,7 +95,7 @@ Remove `set INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` together.
   0.05 s slower (1.412 s against 1.363 s, 8 hits each, ranges do not overlap); a single 72K SSD hit was 0.21..0.39 s
   faster and a short prompt was equal. The rule of the A/B was: on only if it helps or is neutral in every state.
 
-Production start command:
+Production start command of this batch (2026-12-07 .. 2026-12-08 01:21 UTC):
 
 ```
 set INK4060_MULTI_FUSE=31
@@ -102,9 +104,71 @@ set INK4060_ADMIT_WARMUP=0
 ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
 ```
 
+## Tensor-core decode attention in production (since 2026-12-08 01:21 UTC)
+
+Production start command (same exe, weights and cache as before; one added line):
+
+```
+set INK4060_MULTI_FUSE=31
+set INK4060_MOE_PF_BATCH=1
+set INK4060_ADMIT_WARMUP=0
+set INK4060_ATTN_TC_DECODE=7
+ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
+```
+
+Decision basis: **owner decision.** The capability A/B that compares the switch with the default path is paused and
+has no verdict, so there is no quality claim for this configuration. The switch stays off by default in the code. It is
+not bit-identical to the single-precision (FP32) path: Q K^T and P V run on BF16 tensor cores
+(`docs/PERF_SWITCHES.md`, "Paths that change output bits"), so production output texts can change for the same prompts.
+
+Level `7` against level `1` (repository evidence only):
+
+- Bits: `1` = bit 0 only (Q and P rounded to one BF16 value each, relative step `2^-8`); `7` = bits 0, 1 and 2 (Q
+  and P each as a BF16 pair, 16 bits). The switch description gives `1` as the fastest and `7` as the smallest
+  deviation.
+- Deviation against a double-precision CPU reference, largest values of the tensor-core suite on sm_89
+  (`tests/test_attn_global_fast.cu`, comment above `kTcTolY`): attention output `6.7e-3` (level `1`) against
+  `1.4e-5` (level `7`); max logit and log-sum `1.0e-2` against `1.6e-5`. The FP32 reference kernel gives `4.6e-6`.
+  These are kernel-level numbers, not model quality.
+- Speed of `7` against `1`: the repository has no recorded measurement (`ink4060_test_attn_fast --tc-bench` measures
+  it). The HTTP numbers below are for level `7` only.
+
+Perf gate (`scripts/perf_gate.py`, HTTP, tunnel client, 4 streams (short1: 1 stream), new server process for each
+side, **one run each**; A = start command of this batch, B = A + `INK4060_ATTN_TC_DECODE=7`; GPU power limit of the
+host 175 W, a host setting outside the repository):
+
+| Scenario | Metric | A | B | Change |
+|---|---|---|---|---|
+| long72 (cold `4 x 72K`) | prefill s (first request start .. first token of the last stream) | `128.70` | `128.46` | `-0.2 %` |
+| long72 | fused-4 round ms (server loop iteration) | `93.82` | `63.10` | `-32.7 %` |
+| long72 | decode tok/s, sum of all streams (client) | `137.9` | `203.3` | `+47.4 %` |
+| short4 | fused-4 round ms | `57.01` | `55.95` | `-1.9 %` |
+| short4 | decode tok/s, sum of all streams | `198.3` | `215.2` | `+8.5 %` |
+| short1 | decode tok/s | `48.1` | `49.1` | `+2.0 %` |
+
+- A second B run (same process, RAM tier partly used): long72 prefill `131.95 s`, round `63.47 ms`, decode
+  `203.0 tok/s`.
+- No failed request, `rr_reason_blocks` 0 in all runs. Draft acceptance `0.758` (A) and `0.734` (B), one run each with
+  other output texts: not a quality measure.
+- Pool: `303,280` (A) and `302,160` tokens (B). Starts of A alone gave `302,160..303,280`, so this is start-to-start
+  variation of the sizing. The tensor-core path allocates no VRAM of its own (computed, not measured; commit
+  `b8e5045`: "No VRAM change").
+- Physical free VRAM of B: `606.6 MiB` when ready, `448.6 MiB` after the cold gate, `436.6 MiB` lowest under load in
+  the second run. The worst state (RAM tier full, about 60 graph captures) was not measured with the switch on.
+- Not measured with the switch on: `long74_full`, `long74_hit`, `long72` with the RAM tier full, eager prefill rows
+  below position 256 (FP32 prefill kernel).
+- Gate counter: with the switch on, all global verify and decode-step launches use the tensor-core kernel, so
+  `ink4060_attn_global_fast_launches_total` can stay 0 and `ink4060_attn_tc_decode_launches_total` rises (`192` after
+  the gate of B). The gate checks the sum of the two counters and prints the counter that moved. The long72 decode
+  and round limits of `scripts/perf_gate_baseline.json` are for the switch on (see its comment).
+
+Back to the configuration of this batch: remove `set INK4060_ATTN_TC_DECODE=7` and restart the server. Then use the
+long72 gate limits of commit `fe713ae` (decode `92 tok/s`, round `107 ms`).
+
 ## Other defaults of this build (no start setting)
 
 - `INK4060_ADMIT_WARMUP` (code default on): GPU clock warm-up at admission. Production sets `INK4060_ADMIT_WARMUP=0`.
+- `INK4060_ATTN_TC_DECODE` (code default off): production sets `7` since 2026-12-08 01:21 UTC.
 - TCP keepalive on client connections and the `[CONN]` log line: always on.
 
 See `docs/PERF_SWITCHES.md` for all switches and counters.

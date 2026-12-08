@@ -23,6 +23,8 @@ class Fake:
         self.failed = 0
         self.host_blocks = 0
         self.fast_launches = 5
+        self.tc_launches = None   # INK4060_ATTN_TC_DECODE launches; None = an exe without this counter
+        self.staged_launches = 5
         self.fail_chat = False
         self.metrics_ok = True
         self.chunk = 1024
@@ -47,8 +49,10 @@ def make_handler(fk):
                                                  "max_context_tokens": 300000, "prefill_chunk": fk.chunk,
                                                  "kv_quant": "k4v4-g3"}, **fk.status_extra)).encode())
             elif self.path == "/metrics" and fk.metrics_ok:
+                tc = "" if fk.tc_launches is None else "ink4060_attn_tc_decode_launches_total %d\n" % fk.tc_launches
                 self._send(200, ("# c\nink4060_kv_host_blocks_total %d\nink4060_attn_global_fast_launches_total %d\n"
-                                 "ink4060_bad x\n" % (fk.host_blocks, fk.fast_launches)).encode(), "text/plain")
+                                 "ink4060_prefill_staged_attn_launches_total %d\n%sink4060_bad x\n"
+                                 % (fk.host_blocks, fk.fast_launches, fk.staged_launches, tc)).encode(), "text/plain")
             else:
                 self._send(404, b"{}")
 
@@ -96,7 +100,9 @@ class GateTest(unittest.TestCase):
                          "max_single_decode_steps": 0, "min_decode_tps": 0.0,
                          "max_prefill_s": 60.0},
             "scenarios": {"short4": {"min_fused_coverage": 0.95, "max_fused4_round_ms": 110, "min_fused4_rounds": 1}},
-            "counters_gt0": ["ink4060_attn_global_fast_launches_total"]}
+            "counters_gt0": ["ink4060_prefill_staged_attn_launches_total"],
+            "counters_any_gt0": [["ink4060_attn_global_fast_launches_total", "ink4060_attn_tc_decode_launches_total"]]}
+    ATTN = "ink4060_attn_global_fast_launches_total \\+ ink4060_attn_tc_decode_launches_total"
 
     def test_pass(self):
         rc, txt = self.gate(self.BASE)
@@ -106,6 +112,53 @@ class GateTest(unittest.TestCase):
         res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())
         self.assertEqual([r["name"] for r in res["results"]], perf_gate.ORDER)
         self.assertTrue(res["pass"])
+        self.assertRegex(txt, "PASS counters +%s 5 \\+ missing \\(sum > 0; served by "
+                              "ink4060_attn_global_fast_launches_total\\)" % self.ATTN)
+
+    def test_attention_path_group(self):
+        # INK4060_ATTN_TC_DECODE on: the tensor-core counter moves, the FP32 fast counter stays 0.
+        self.fk.fast_launches, self.fk.tc_launches = 0, 192
+        rc, txt = self.gate(self.BASE, "--scenarios", "short1")
+        self.assertEqual(rc, 0, txt)
+        self.assertRegex(txt, "PASS counters +%s 0 \\+ 192 \\(sum > 0; served by ink4060_attn_tc_decode_launches_total\\)" % self.ATTN)
+        self.fk.fast_launches = 3                                  # both paths ran (for example rows > 8 on FP32)
+        rc, txt = self.gate(self.BASE, "--scenarios", "short1")
+        self.assertEqual(rc, 0, txt)
+        self.assertIn("3 + 192 (sum > 0; served by ink4060_attn_global_fast_launches_total, "
+                      "ink4060_attn_tc_decode_launches_total)", txt)
+        self.fk.fast_launches, self.fk.tc_launches = 0, 0          # no path ran: reference kernels
+        rc, txt = self.gate(self.BASE, "--scenarios", "short1")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL counters +%s 0 \\+ 0 \\(sum > 0; served by none\\)" % self.ATTN)
+
+    def test_repository_baseline(self):
+        # The limits of the repository baseline against the perf gate of INK4060_ATTN_TC_DECODE (2026-12-08, tunnel
+        # client, one run each): B = switch 7 passes all checks; A = switch off fails only the two long72 limits
+        # that were recorded for the switch on.
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "perf_gate_baseline.json")) as f:
+            base = json.load(f)
+        common = {"ok": True, "failed_requests_delta": 0, "cached_tokens_total": 0, "max_context_tokens": 302160,
+                  "kv_host_blocks_total": 0.0, "rr_reason_blocks": 0, "victim_pauses": 0, "jobs_no_fused": 0,
+                  "status": {"prefill_chunk": 1024, "kv_quant": "k4v4-g3"}}
+
+        def runs(gate, fast, tc):
+            m = {n: 48.0 for n in base["counters_gt0"]}
+            m.update({"ink4060_attn_global_fast_launches_total": fast, "ink4060_attn_tc_decode_launches_total": tc})
+            out = []
+            for name, (dec, pf, rnd) in gate.items():
+                r = dict(common, name=name, decode_tps=dec, prefill_s=pf, metrics=m)
+                if rnd is not None:
+                    r.update(fused4_round_ms=rnd, fused4_rounds=300, fused_coverage=0.99, single_decode_steps_multi=3,
+                             single_decode_steps=5)
+                out.append(r)
+            return out
+        b = {"short4": (215.20, 3.15, 55.95), "short1": (49.07, 1.37, None), "long72": (203.27, 128.46, 63.10)}
+        a = {"short4": (198.34, 3.22, 57.01), "short1": (48.09, 1.36, None), "long72": (137.92, 128.70, 93.82)}
+        lines, failed = perf_gate.check(runs(b, 0.0, 192.0), base)
+        self.assertFalse(failed, "\n".join(lines))
+        lines, failed = perf_gate.check(runs(a, 120.0, 0.0), base)
+        self.assertEqual(sorted(l.split()[2] + " " + l.split()[3] for l in lines if l.startswith("FAIL")),
+                         ["decode tok/s", "fused4 round"], "\n".join(lines))
 
     def test_fallback_to_single_steps_fails(self):
         self.fk.step = {"multi_decode_tokens_single": 100, "single_decode_steps": 30, "single_decode_steps_multi": 30,
@@ -124,7 +177,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(rc, 1, txt)
         self.assertRegex(txt, "FAIL short4 +fused4 round ms +200.000")
         self.assertRegex(txt, "FAIL config +prefill_chunk +512")
-        self.assertRegex(txt, "FAIL counters +ink4060_attn_global_fast_launches_total")
+        self.assertRegex(txt, "FAIL counters +%s 0 \\+ missing \\(sum > 0; served by none\\)" % self.ATTN)
         self.assertRegex(txt, "FAIL short4 +kv_host_blocks_total")
 
     def test_missing_counter(self):
@@ -145,6 +198,7 @@ class GateTest(unittest.TestCase):
         rc, txt = self.gate(self.BASE, "--scenarios", "short1")
         self.assertEqual(rc, 1, txt)
         self.assertIn("missing in /metrics", txt)
+        self.assertRegex(txt, "FAIL counters +%s missing \\+ missing" % self.ATTN)
 
     def test_failed_request(self):
         self.fk.fail_chat = True

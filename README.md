@@ -15,9 +15,9 @@
 
 </div>
 
-| `~303K tok` KV Pool | `135.3–138.7 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K Cold Prefill (`-27.9%`) | `KLD 0.0216 / 96.9%` Fidelity |
+| `~303K tok` KV Pool | `203.3 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K Cold Prefill (`-27.9%`) | `KLD 0.0216 / 96.9%` Fidelity |
 | :---: | :---: | :---: | :---: |
-| Production server, `k4v4-g3`, `--chunk 1024` (live pool `302,176..303,280` tokens), `0` expert spill | HTTP, 4 streams, sum of all streams, same prompts, tensor-core decode attention off (`126.3–129.2` before the 2026-12-07 batch) | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels | Loop-Core **100% lossless** native NVFP4 (`k4v4` default profile, [section 6](#6-quantization-precision--loss-vs-original)) |
+| Production server, `k4v4-g3`, `--chunk 1024` (live pool `302,160..303,280` tokens), `0` expert spill | HTTP perf gate of the production configuration (`INK4060_ATTN_TC_DECODE=7`, not bit-identical), cold `4 x 72K`, 4 streams, sum of all streams (client), one run each: `137.9 tok/s` with the switch off; fused-4 round `93.82 -> 63.10 ms` | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels, switch off (perf gate, one run each: `128.70 s` off, `128.46 s` on) | Loop-Core **100% lossless** native NVFP4 (`k4v4` default profile, [section 6](#6-quantization-precision--loss-vs-original)) |
 
 <div align="center">
   <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — Full-VRAM Context Pool & 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
@@ -44,7 +44,7 @@
 
 ## 2. Performance (RTX 4060 Ti 16 GB)
 
-**Current state (2026-12-07).** `main` is the deployed production server. The newest measurements are in [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
+**Current state (2026-12-08).** `main` is the deployed production server. The newest measurements are in [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
 
 | Metric (HTTP, 4 streams) | Before the batch | `main` (production configuration) |
 |---|---|---|
@@ -53,7 +53,17 @@
 | `4 x 72K` decode, sum of all streams, same prompts (3 pairs) | `126.3..129.2 tok/s` | **`135.3..138.7 tok/s`** (`+7.2..+7.4 %`) |
 | `4 short` (4 x 1.2K prompt tokens) fused-4 decode round | `63.85 ms` | **`57.28 ms`** (`-10.3 %`) |
 
-These numbers were measured with `INK4060_ATTN_TC_DECODE` off. Production start configuration of the A/B: [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md). From 2026-12-07, by owner decision, the production start configuration also enables the tensor-core decode global attention (`INK4060_ATTN_TC_DECODE=7`). This switch is off by default in the code and is not bit-identical to the single-precision path. The capability A/B that compares it with the default path is paused and incomplete (no verdict). The only speed numbers measured for it are CLI numbers (full model, fixed schedule, `4 x 72K`, 4 streams, one run each): fused-4 round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s` (sum of all streams). There are no HTTP numbers for it yet. Sections 2.1 to 2.3 are earlier results; they are kept as history.
+These numbers were measured with `INK4060_ATTN_TC_DECODE` off. Production start configuration of the A/B: [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md). Since 2026-12-08 01:21 UTC, by owner decision, the production start configuration also enables the tensor-core decode global attention (`INK4060_ATTN_TC_DECODE=7`). This switch is off by default in the code and is not bit-identical to the single-precision path. The capability A/B that compares it with the default path is paused and incomplete (no verdict, no quality claim). Perf gate of the production configuration (`scripts/perf_gate.py`, HTTP, tunnel client, new server process for each side, **one run each**, GPU power limit 175 W):
+
+| Metric (HTTP perf gate) | Switch off | `INK4060_ATTN_TC_DECODE=7` (production) |
+|---|---|---|
+| `4 x 72K` cold fused-4 decode round (server loop iteration) | `93.82 ms` | **`63.10 ms`** (`-32.7 %`) |
+| `4 x 72K` cold decode, sum of all streams (client) | `137.9 tok/s` | **`203.3 tok/s`** (`+47.4 %`) |
+| `4 x 72K` cold prefill (first request start .. first token of the last stream) | `128.70 s` | `128.46 s` (not changed) |
+| `4 short` fused-4 decode round / decode, sum of all streams | `57.01 ms` / `198.3 tok/s` | `55.95 ms` / `215.2 tok/s` |
+| `1 short` decode | `48.1 tok/s` | `49.1 tok/s` |
+
+A second run of the production configuration (same process, RAM tier partly used) gave `63.47 ms` and `203.0 tok/s`. Earlier CLI numbers of the switch (full model, fixed schedule, `4 x 72K`, 4 streams, one run each): fused-4 round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s` (sum of all streams). Sections 2.1 to 2.3 are earlier results; they are kept as history.
 
 ### 2.1 Kernel & Multi-Stream Benchmarks, History (2026-12-05, RTX 4060 Ti)
 
@@ -163,14 +173,14 @@ This batch merges the single-node kernel work (MoE prefill wide kernel and two-p
 
 Isolated kernel numbers of the single nodes (micro-benchmarks, each against its own baseline in the same batch) are in the node reports and in `docs/PERF_SWITCHES.md`; they are not end-to-end numbers.
 
-**Gate limits (`scripts/perf_gate_baseline.json`), re-recorded for this server:** `short4` decode `150 -> 165 tok/s`, prefill `6 -> 5 s`, round `72 -> 63 ms`; `short1` decode `39 -> 40 tok/s`, prefill `3 s` (not changed); `long72` decode `86 -> 92 tok/s`, prefill `196 -> 147 s`, round `112 -> 107 ms`. The `4 x 74.1K` limits are those of 2026-12-06 (not measured in this A/B). The gate client runs over the tunnel. Production gate after the deploy of this batch (start command with `INK4060_ADMIT_WARMUP=0`; new server process, then again with the RAM tier full): `long72` (cold `4 x 72K`) prefill `129.05 s` and `132.75 s`, round `97.15` and `96.94 ms`, decode `113.0` and `110.6 tok/s`; `short4` prefill `3.39` and `3.24 s`, round `57.44` and `56.79 ms`; `long74_full` (cold `4 x 74.1K`, RAM tier full) prefill `138.21 s`, round `96.08 ms`, decode `110.0 tok/s` (limits of 2026-12-06 for the server before: `193.2..194.1 s`, `104.5..104.6 ms`).
+**Gate limits (`scripts/perf_gate_baseline.json`), re-recorded for this server:** `short4` decode `150 -> 165 tok/s`, prefill `6 -> 5 s`, round `72 -> 63 ms`; `short1` decode `39 -> 40 tok/s`, prefill `3 s` (not changed); `long72` decode `86 -> 92 tok/s`, prefill `196 -> 147 s`, round `112 -> 107 ms`. The `4 x 74.1K` limits are those of 2026-12-06 (not measured in this A/B). The gate client runs over the tunnel. Production gate after the deploy of this batch (start command with `INK4060_ADMIT_WARMUP=0`; new server process, then again with the RAM tier full): `long72` (cold `4 x 72K`) prefill `129.05 s` and `132.75 s`, round `97.15` and `96.94 ms`, decode `113.0` and `110.6 tok/s`; `short4` prefill `3.39` and `3.24 s`, round `57.44` and `56.79 ms`; `long74_full` (cold `4 x 74.1K`, RAM tier full) prefill `138.21 s`, round `96.08 ms`, decode `110.0 tok/s` (limits of 2026-12-06 for the server before: `193.2..194.1 s`, `104.5..104.6 ms`). Since 2026-12-08 the `long72` limits are for `INK4060_ATTN_TC_DECODE=7`: decode `92 -> 150 tok/s`, round `107 -> 75 ms` (from 2 runs, so with wider margins than the other limits); the global attention counter check accepts the FP32 fast kernel or the tensor-core kernel (`docs/PROD_CANDIDATE_CONFIG.md`).
 
 ---
 
 ## 3. Known Issues
 
-- **Tensor-Core Decode Global Attention Is Enabled in Production Without a Completed Quality A/B**: `INK4060_ATTN_TC_DECODE` is off by default in the code and is not bit-identical to the single-precision path (see [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md), "Paths that change output bits"). By owner decision the production start configuration enables level `7` from 2026-12-07. The capability A/B that compares it with the default path is paused and incomplete (no verdict). Speed is measured only with the CLI (full model, fixed schedule, `4 x 72K`, 4 streams, one run each): fused-4 round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s`. No HTTP numbers yet. All numbers of section 2.4 were measured with the switch off.
-- **Small Physical VRAM Margin in the Production Configuration**: the MoE pair prefill (`INK4060_MOE_PF_BATCH=1`) holds 63 MiB more scratch; `--vram-headroom-mib 152` keeps the KV pool equal, so this VRAM comes from the free margin. Physical free VRAM: `113 MiB` in the worst state of the 30-minute stress (54 CUDA graph captures), `160.5 MiB` on the production server after the deploy check (RAM tier full, 63 graph captures); both were measured with `INK4060_ATTN_TC_DECODE` off. One measurement saw the first WDDM demotion when free VRAM would fall below about 90 MiB. If a demotion occurs (process shared memory rises while dedicated memory falls), remove `INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` together ([`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md), "Back to today").
+- **Tensor-Core Decode Global Attention Is Enabled in Production Without a Completed Quality A/B**: `INK4060_ATTN_TC_DECODE` is off by default in the code and is not bit-identical to the single-precision path (see [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md), "Paths that change output bits"). By owner decision the production start configuration enables level `7` since 2026-12-08 01:21 UTC. The capability A/B that compares it with the default path is paused and incomplete (no verdict), so there is no quality claim; production output texts can differ from those of the switch off for the same prompts. Speed only: HTTP perf gate, one run each, `4 x 72K` fused-4 round `93.82 -> 63.10 ms`, decode `137.9 -> 203.3 tok/s` (section 2); CLI (one run each): round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s`. All numbers of section 2.4 were measured with the switch off. To turn it off, remove the line from the start command and use the `long72` gate limits of commit `fe713ae`.
+- **Small Physical VRAM Margin in the Production Configuration**: the MoE pair prefill (`INK4060_MOE_PF_BATCH=1`) holds 63 MiB more scratch; `--vram-headroom-mib 152` keeps the KV pool equal, so this VRAM comes from the free margin. Physical free VRAM: `113 MiB` in the worst state of the 30-minute stress (54 CUDA graph captures), `160.5 MiB` on the production server after the deploy check (RAM tier full, 63 graph captures); both were measured with `INK4060_ATTN_TC_DECODE` off. With the switch on: `436.6 MiB` lowest under load in the perf gate check (the worst state was not measured). One measurement saw the first WDDM demotion when free VRAM would fall below about 90 MiB. If a demotion occurs (process shared memory rises while dedicated memory falls), remove `INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` together ([`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md), "Back to today").
 - **`INK4060_ADMIT_WARMUP` Code Default Differs from Production**: the code default is on; the production start command sets `INK4060_ADMIT_WARMUP=0` (section 2.4). A server started without the variable runs the warm-up.
 - **HTTP Multi-Stream Output Depends on Arrival Timing**: with the same exe, flags and prompts, the per-stream output of 4-way HTTP runs can differ between runs. Cause: the composition of the fused rounds (fused-2/3/4 or single-stream steps) depends on when the requests arrive, and the bits of a stream depend on the fused width of its rounds. Under a fixed schedule (CLI) the kernels are bit-identical (section 2.4). Since the 2026-12-07 batch a burst of cache-hit requests is admitted in one pass, so the output of such a burst can differ from that of the server before.
 - **200K Needle-in-Haystack Retrieval Failure (2026-12-05, Old Binary, Not Re-Tested)**: in the 2026-12-05 stress test (`208,062`-token prompt run concurrently with 3-way short requests on the pre-integ production binary), 200K needle retrieval **failed** (`ok=false`, empty answer after 64 completion tokens, `278.3 s` wall time). The test was not run again on the current production binary.
@@ -208,7 +218,7 @@ On GitHub this project publishes `main` (and `feat/*` branches that this README 
 
 | Branch | Role / Contents |
 | :--- | :--- |
-| **`main`** | **Deployed production head since 2026-12-07.** Contains the bit-identical batch of section 2.4 on top of all earlier integrations. Production start configuration: [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md); from 2026-12-07 production also sets `INK4060_ATTN_TC_DECODE=7` (owner decision, see Known Issues). |
+| **`main`** | **Deployed production head since 2026-12-07.** Contains the bit-identical batch of section 2.4 on top of all earlier integrations. Production start configuration: [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md); since 2026-12-08 01:21 UTC production also sets `INK4060_ATTN_TC_DECODE=7` (owner decision, see Known Issues). |
 | **`perf/integ2`..`perf/integ4`** (internal) | Integration rounds of the 2026-12-07 batch. `integ2`: the node branches `perf/node-p1`..`p4`, `perf/node-d6`, `perf/node-d10`, `perf/node-d11` and `fix/sched-stall` (asynchronous SSD restore, per-stream output queue). `integ3`: adds `perf/node-mb` (batched MoE prefill of two streams, `INK4060_MOE_PF_BATCH`, off by default) and `perf/node-d1` (tensor-core decode global attention, `INK4060_ATTN_TC_DECODE`, off by default). `integ4`: adds `perf/node-p1b`, `perf/node-p6`, `perf/node-d1b`, the memory report, the GPU clock warm-up at admission and client keepalive. Merged into `main` with the end-to-end A/B documents. |
 | **`perf/node-*`, `fix/sched-stall`** (internal) | Single-node work branches: each one changes one kernel or scheduler node and is A/B tested on that node only. Merged through `perf/integ2`..`perf/integ4`. |
 | **`perf/final`** (internal) | Second integration round: merges `perf/decfix`, `perf/attn2` and `perf/prefill2`; adds the master switch `INK4060_REFERENCE_KERNELS=1`, launch counters for the decfix and transposed-tile paths, and sets the transposed MoE tile off by default. In `main`. |
@@ -323,10 +333,11 @@ Production start command ([`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_
 set INK4060_MULTI_FUSE=31
 set INK4060_MOE_PF_BATCH=1
 set INK4060_ADMIT_WARMUP=0
+set INK4060_ATTN_TC_DECODE=7
 ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
 ```
 
-From 2026-12-07 production also sets `INK4060_ATTN_TC_DECODE=7` (owner decision; see Known Issues).
+`set INK4060_ATTN_TC_DECODE=7` is in production since 2026-12-08 01:21 UTC (owner decision; not bit-identical; see Known Issues). Without this line the command is that of the 2026-12-07 batch.
 
 | Option / variable | Default | Description |
 | :--- | :--- | :--- |

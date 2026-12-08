@@ -21,7 +21,9 @@ before the run. The counters are deltas of the whole server: run the gate on a s
 
 Exit code 0 = PASS, 1 = FAIL, 2 = could not run. One line per check: PASS / FAIL / SKIP. SKIP = the server
 does not report the value; with "require_counters": true in the baseline this is a FAIL. The limits belong to
-one server configuration ("expect_status" in the baseline, for example the prefill chunk).
+one server configuration ("expect_status" in the baseline, for example the prefill chunk). "counters_gt0": each
+launch counter must be > 0 after the run. "counters_any_gt0": groups of counters of alternative kernel paths (a start
+switch selects the path); the sum of each group must be > 0, and the check line names the path that served.
 """
 import argparse, hashlib, json, os, secrets, sys, threading, time, urllib.request
 
@@ -194,6 +196,16 @@ def check(results, base):
             else:
                 good = v > 0; failed = failed or not good
                 lines.append("%s %-12s %-28s %d (> 0)" % ("PASS" if good else "FAIL", "counters", name, v))
+        # A group of alternative paths, of which a start switch selects one (for example the FP32 fast global
+        # attention kernel, or the tensor-core kernel with INK4060_ATTN_TC_DECODE on): the sum must be > 0, and the
+        # line names the counters that moved. A counter that /metrics does not have counts as 0.
+        for group in base.get("counters_any_gt0", []):
+            vals = [m.get(name) for name in group]
+            good = sum(v or 0 for v in vals) > 0; failed = failed or not good
+            served = [name for name, v in zip(group, vals) if v]
+            lines.append("%s %-12s %s %s (sum > 0; served by %s)" % (
+                "PASS" if good else "FAIL", "counters", " + ".join(group),
+                " + ".join("missing" if v is None else "%d" % v for v in vals), ", ".join(served) or "none"))
     return lines, failed
 
 
