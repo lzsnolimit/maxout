@@ -15,9 +15,9 @@
 
 </div>
 
-| `204K–322K+ tok` Context | `95–175.8 tok/s` 4-Way Decode | `1.30×` 299K Prefill Speedup | `KLD 0.0216 / 96.9%` Fidelity |
+| `~303K tok` KV Pool | `135.3–138.7 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K Cold Prefill (`-27.9%`) | `KLD 0.0216 / 96.9%` Fidelity |
 | :---: | :---: | :---: | :---: |
-| Full-VRAM `k4v4` / `k4v4-g3` pool, `0` expert spill | Adaptive `1–4` Way Joint DSpark Batching (`perf/integ`, `perf/decfix`) | `cp.async`-staged global attn + LUT MoE prefill (bit-identical) | Loop-Core **100% lossless** native NVFP4 |
+| Production server, `k4v4-g3`, `--chunk 1024` (live pool `302,176..303,280` tokens), `0` expert spill | HTTP, 4 streams, sum of all streams, same prompts, tensor-core decode attention off (`126.3–129.2` before the 2026-12-07 batch) | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels | Loop-Core **100% lossless** native NVFP4 (`k4v4` default profile, [section 6](#6-quantization-precision--loss-vs-original)) |
 
 <div align="center">
   <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — Full-VRAM Context Pool & 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
@@ -44,7 +44,18 @@
 
 ## 2. Performance (RTX 4060 Ti 16 GB)
 
-### 2.1 Latest Kernel & Multi-Stream Benchmarks (2026-12-05, RTX 4060 Ti)
+**Current state (2026-12-07).** `main` is the deployed production server. The newest measurements are in [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
+
+| Metric (HTTP, 4 streams) | Before the batch | `main` (production configuration) |
+|---|---|---|
+| `4 x 72K` cold prefill, RAM tier full (first request start .. first token of the last stream; 5 runs per side) | `181.34 s` | **`130.76 s`** (`-27.9 %`) |
+| `4 x 72K` fused-4 decode round (server loop iteration) | `102.63 ms` | **`96.32 ms`** (`-6.1 %`) |
+| `4 x 72K` decode, sum of all streams, same prompts (3 pairs) | `126.3..129.2 tok/s` | **`135.3..138.7 tok/s`** (`+7.2..+7.4 %`) |
+| `4 short` (4 x 1.2K prompt tokens) fused-4 decode round | `63.85 ms` | **`57.28 ms`** (`-10.3 %`) |
+
+These numbers were measured with `INK4060_ATTN_TC_DECODE` off. Production start configuration of the A/B: [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md). From 2026-12-07, by owner decision, the production start configuration also enables the tensor-core decode global attention (`INK4060_ATTN_TC_DECODE=7`). This switch is off by default in the code and is not bit-identical to the single-precision path. The capability A/B that compares it with the default path is paused and incomplete (no verdict). The only speed numbers measured for it are CLI numbers (full model, fixed schedule, `4 x 72K`, 4 streams, one run each): fused-4 round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s` (sum of all streams). There are no HTTP numbers for it yet. Sections 2.1 to 2.3 are earlier results; they are kept as history.
+
+### 2.1 Kernel & Multi-Stream Benchmarks, History (2026-12-05, RTX 4060 Ti)
 
 All kernel speedups below are **bit-identical** to their reference kernels (verified by FNV-1a logit/token hashes and unit test suites):
 
@@ -64,7 +75,7 @@ All kernel speedups below are **bit-identical** to their reference kernels (veri
 | **CLI Fused 4-Way × `74K` (`--multi-ctx 74000`)** | `perf/decfix` p3 (`--test-dspark --multi-ctx 74000`) | `105.00 tok/s` (`decfix` p1 CLI; `~75 tok/s` pre-integ server S4) | Prefill **`204.80 s`** (`1,445.3 tok/s`) · Decode **`115.40 tok/s`** | `128.96 ms/round`, `14.88 tok/round`, bit-identical |
 | **CLI Fused 4-Way × `2K` (`--multi-ctx 2000`)** | `perf/decfix` p3 (`INK4060_DECFIX=0` vs all) | `149.13 tok/s` (`87.99 ms/round`) | **`175.83 tok/s`** (`74.62 ms/round`) | **`1.18×`** (`177.04 tok/s` local-attn-only), bit-identical |
 
-### 2.2 Baseline Comparison (Production v1.0 / `perf/300k-150tps`)
+### 2.2 Baseline Comparison, History (Release v1.0 / former production branch `perf/300k-150tps`)
 
 Default profile on **Windows 11 WDDM**: `k4v4` AUTO-VRAM + DSpark Block-8 ON + `0 MiB`-permanent-VRAM Vision + 3-tier `VRAM ↔ 25% RAM ↔ 200 GiB SSD` cache (no fixed `--parallel` cap).
 
@@ -109,7 +120,7 @@ Strict HTTP A/B (test port, live-equivalent flags, `--chunk 1024`, cache on; A =
 | Has space, VRAM blocks go to RAM (1 run) | A / B | `186.47` / `179.89 s` | `178.97` / `176.53 s` | `7.51` / `3.36 s` | `126.7` / `126.9` | `102.5` / `102.5 ms` |
 | Empty cache, no eviction (1 run) | A / B | `179.81` / `178.33 s` | `178.12` / `176.65 s` | `1.69` / `1.69 s` | `123.3` / `124.4` | `102.5` / `102.6 ms` |
 
-Fused coverage `0.998..1.000` and `rr_reason_blocks` `0` in all runs. The two single-run rows are one sample per side: an indication, not a result. The same prompts gave the same output hashes with A and B (2 cold prompt sets, 1 cache-hit set in 13 runs). A 4 x 72K cache hit that must move 18K idle VRAM blocks to RAM (16 new tokens per stream): prefill `17.6..20.3 s` with A (37 requests) against `6.4..9.2 s` with B (65 requests); a cache hit from SSD on a new server (no eviction): `7.8..8.0 s` with both. CPU-only benchmark of the eviction calls (`ink4060_test_prefix_evict --bench`, same block counts as the server, Ryzen 5 5600G, MSVC): RAM tier full `30.1..47.2 s` -> `2.2..2.9 s` per cold 4 x 72K run (`87..136` -> `6.3..8.4 ms` per call); RAM tier with space `4.25` -> `0.29 s`; the 8 checkpoint inserts of a run `2.4..6.2` -> `0.08..0.17 s`. The gate limits for cold prefill (`scripts/perf_gate_baseline.json`) are still the empty-cache values.
+Fused coverage `0.998..1.000` and `rr_reason_blocks` `0` in all runs. The two single-run rows are one sample per side: an indication, not a result. The same prompts gave the same output hashes with A and B (2 cold prompt sets, 1 cache-hit set in 13 runs). A 4 x 72K cache hit that must move 18K idle VRAM blocks to RAM (16 new tokens per stream): prefill `17.6..20.3 s` with A (37 requests) against `6.4..9.2 s` with B (65 requests); a cache hit from SSD on a new server (no eviction): `7.8..8.0 s` with both. CPU-only benchmark of the eviction calls (`ink4060_test_prefix_evict --bench`, same block counts as the server, Ryzen 5 5600G, MSVC): RAM tier full `30.1..47.2 s` -> `2.2..2.9 s` per cold 4 x 72K run (`87..136` -> `6.3..8.4 ms` per call); RAM tier with space `4.25` -> `0.29 s`; the 8 checkpoint inserts of a run `2.4..6.2` -> `0.08..0.17 s`. On 2026-12-06 the gate limits for cold prefill (`scripts/perf_gate_baseline.json`) were still the empty-cache values; they were recorded again on 2026-12-07 (section 2.4).
 
 ### 2.4 Bit-Identical Batch of 2026-12-07: Strict End-to-End A/B
 
@@ -158,12 +169,13 @@ Isolated kernel numbers of the single nodes (micro-benchmarks, each against its 
 
 ## 3. Known Issues
 
-- **200K Needle-in-Haystack Retrieval Failure (Pre-Integ Production Binary)**: In the 2026-12-05 stress test (`208,062`-token prompt run concurrently with 3-way short requests on the old pre-integ binary), 200K needle retrieval **failed** (`ok=false`, empty answer after 64 completion tokens, `278.3 s` wall time). The newer kernels (`perf/integ`, `perf/decfix`, etc.) have not yet been merged into production `perf/300k-150tps`, and the 200K needle test has not yet been re-run on them.
-- **Optimization Kernels Not Yet Merged to Production**: The staged global prefill attention, LUT MoE prefill, fast `k3v3` global decode/verify attention, and `decfix` local SWA tile pipeline are merged in `main` (via `perf/integ`, `perf/attn2` and `perf/final`) but have not been merged into the production branch `perf/300k-150tps`, and the deployed binary does not contain them.
-- **HTTP Multi-Stream Output Is Not Repeatable Run to Run**: With the same exe, flags and prompts, the per-stream output SHA of 4-way HTTP runs can differ between runs (the composition of fused rounds depends on timing, and fused-2/3/4 and single-stream steps do not give the same tokens). Not yet investigated.
+- **Tensor-Core Decode Global Attention Is Enabled in Production Without a Completed Quality A/B**: `INK4060_ATTN_TC_DECODE` is off by default in the code and is not bit-identical to the single-precision path (see [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md), "Paths that change output bits"). By owner decision the production start configuration enables level `7` from 2026-12-07. The capability A/B that compares it with the default path is paused and incomplete (no verdict). Speed is measured only with the CLI (full model, fixed schedule, `4 x 72K`, 4 streams, one run each): fused-4 round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s`. No HTTP numbers yet. All numbers of section 2.4 were measured with the switch off.
+- **Small Physical VRAM Margin in the Production Configuration**: the MoE pair prefill (`INK4060_MOE_PF_BATCH=1`) holds 63 MiB more scratch; `--vram-headroom-mib 152` keeps the KV pool equal, so this VRAM comes from the free margin. Physical free VRAM: `113 MiB` in the worst state of the 30-minute stress (54 CUDA graph captures), `160.5 MiB` on the production server after the deploy check (RAM tier full, 63 graph captures); both were measured with `INK4060_ATTN_TC_DECODE` off. One measurement saw the first WDDM demotion when free VRAM would fall below about 90 MiB. If a demotion occurs (process shared memory rises while dedicated memory falls), remove `INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` together ([`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md), "Back to today").
+- **`INK4060_ADMIT_WARMUP` Code Default Differs from Production**: the code default is on; the production start command sets `INK4060_ADMIT_WARMUP=0` (section 2.4). A server started without the variable runs the warm-up.
+- **HTTP Multi-Stream Output Depends on Arrival Timing**: with the same exe, flags and prompts, the per-stream output of 4-way HTTP runs can differ between runs. Cause: the composition of the fused rounds (fused-2/3/4 or single-stream steps) depends on when the requests arrive, and the bits of a stream depend on the fused width of its rounds. Under a fixed schedule (CLI) the kernels are bit-identical (section 2.4). Since the 2026-12-07 batch a burst of cache-hit requests is admitted in one pass, so the output of such a burst can differ from that of the server before.
+- **200K Needle-in-Haystack Retrieval Failure (2026-12-05, Old Binary, Not Re-Tested)**: in the 2026-12-05 stress test (`208,062`-token prompt run concurrently with 3-way short requests on the pre-integ production binary), 200K needle retrieval **failed** (`ok=false`, empty answer after 64 completion tokens, `278.3 s` wall time). The test was not run again on the current production binary.
 - **Chunk 1024 Is Not Bit-Identical to Chunk 512 for Some Prompt Lengths (accepted by the owner 2026-12-06)**: for a prefill segment whose length modulo 1024 is `513..528`, `--chunk 1024` gives other logits than `--chunk 512` (all other lengths `513..1023` are bit-identical). With chunk 512 the last 1..16 rows are a separate launch on the small-row kernel path; with chunk 1024 they are part of one larger launch. Measured on 22 such lengths (0.5K, 1.5K and 33K context, real text): largest logit difference `5.47`, largest probability difference `0.134`, argmax the same in 22 of 22, top-5 order different in 10 of 22; the first token after the prefill was the same in 22 of 22, and the 16 greedy tokens after it were the same in 21 of 22 (different at length `1545`), so the greedy output can change. The two kernel paths were not compared with a full-precision reference, so it is not known which one is closer. Strict HTTP A/B (same exe, cache on, cold prompts, `A B B A A B`, 4 x 72K): prefill `207.30 s` (207.18..207.47) with chunk 512 against `179.48 s` (178.55..180.08) with chunk 1024; aggregate decode `120.2` (113.5..127.0) against `127.5` (126.5..129.5) tok/s, ranges overlap; 4 x 2K TTFT of the slowest stream `6.49 s` against `5.69 s`. Chunk 1024 uses about 12K to 17.5K tokens of the KV pool (test port, three A/B pairs; the pool also moves by about 4K between starts with the same chunk; live pool read-back `315,184` -> `303,280` tokens).
-- **CTest Failures on the Baseline**: `core_cache` and `e2e_mini` fail in the full CTest run; they fail with the same assertion on the baseline `8a7708e`, so the kernel work did not introduce them. `core_cache` stops at `tests/test_core_cache.cpp:1658` (`legacy.max_active_requests == 0`; the default of `AppSettings` is `4`), a settings test. The 9 tests after it in the same program (among them all SSD cache tests) do not run because of this stop; with that one check skipped they pass on `38404c5` and with the eviction fix. `e2e_mini`: not yet investigated.
-- **`perf/decfix` p4 In-Flight**: Follow-up `decfix` p4 experiments are queued/in-flight.
+- **CTest Failures on the Baseline**: `core_cache` and `e2e_mini` fail in the full CTest run; they fail with the same assertion on the baseline `8a7708e`, so the kernel work did not introduce them. `core_cache` stops at `tests/test_core_cache.cpp:1658` (`legacy.max_active_requests == 0`; the default of `AppSettings` is `4`), a settings test. The 9 tests after it in the same program (among them all SSD cache tests) do not run because of this stop; with that one check skipped they pass on `38404c5` and with the eviction fix. `e2e_mini` stops at its GATE 4a check, also on the base of the 2026-12-07 batch: not yet investigated.
 
 ---
 
@@ -180,7 +192,7 @@ Verified in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md):
 ### Codebase Layout
 - **`kernels/`** — Custom CUDA C++20 kernels (`sm_89;120a`, strict IEEE-754 — no `--use_fast_math`):
   - `ink4060_kernels.cu` / `ink4060_kernels.cuh`: Core Q6/Q8/NVFP4/NF3 GEMV/GEMM, paged KV read/write, norms, ShortConv, AttnRes, and kernel dispatch headers.
-  - `ink4060_phase4_kernels.cu`: High-throughput prefill, verify, and decode kernels — `cp.async`-staged global `k3v3` prefill attention, table-decode (LUT) NVFP4/NF3 MoE prefill, shared-memory staged Q6 `m16` dense linears, bit-identical fast global `k3v3` decode/verify attention, and (on `perf/decfix`) tile-pipelined local SWA verify attention.
+  - `ink4060_phase4_kernels.cu`: High-throughput prefill, verify, and decode kernels — `cp.async`-staged global `k3v3` prefill attention, table-decode (LUT) NVFP4/NF3 MoE prefill, shared-memory staged Q6 `m16` dense linears, bit-identical fast global `k3v3` decode/verify attention, and tile-pipelined local SWA verify attention (`INK4060_DECFIX`).
   - `ink4060_dspark_kernels.cu`, `ink4060_vision_kernels.cu`, `probe_sm89.cu`: DSpark drafter kernels, Vision kernels, and SM89 hardware probe.
 - **`src/engine/`** — Execution runtime: `ModelRunner` (48-visit prefill/decode/verify, WDDM CUDA Graph capture/replay, L2 persistence pinning, fused 1–4 way `verify_block_multi`), `DSparkDrafter` (`draft_block_multi`, `speculative_step_multi`), `CudaGraphCache`, `VisionEncoder` (`vision.cpp` / `vision_cpu.cpp`), `RoundProfiler`.
 - **`src/cache/`** — 3-tier KV & prefix memory hierarchy: `DynamicKvPool` (paged `k8v4` / `k4v4` / `k4v4-g3` / `k8v4-g3` VRAM slabs + optional GPU-mapped pinned Host RAM), `PrefixCache`, `SsdCacheStore`, `cuda_backend.cu`.
@@ -192,21 +204,25 @@ Verified in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md):
 
 ## 5. Branch Layout
 
+On GitHub this project publishes `main` (and `feat/*` branches that this README does not describe). The other names below are internal working branches. Their work is in the history of `main` (merge commits and commit messages name them); they are not published as separate branches.
+
 | Branch | Role / Contents |
 | :--- | :--- |
-| **`main`** | Published integration head: `perf/integ` + `perf/attn2` + `perf/final` (`perf/decfix`, `perf/prefill2`, master switch `INK4060_REFERENCE_KERNELS`). It is not the deployed production binary. |
-| **`perf/final`** | Second integration round: merges `perf/decfix`, `perf/attn2` and `perf/prefill2`; adds the master switch `INK4060_REFERENCE_KERNELS=1`, launch counters for the decfix and transposed-tile paths, and sets the transposed MoE tile off by default. Merged into `main`. |
-| **`perf/300k-150tps`** | **Production branch** (currently deployed baseline; new kernel branches not yet merged). |
-| **`perf/integ`** | **Main integration branch** — merges `perf/prefill` + `perf/longctx` attention + warp-barrier (`__syncwarp`) fix + prefill/fast-attn launch counters + CLI A/B diagnostics (`--profile-at`, `--multi-ctx`, token hashes) + the `perf/attn2` global verify rows kernel. |
-| **`perf/decfix`** | **Decode-fix multi-stream branch** — bit-identical tile-pipelined local SWA verify attention (`INK4060_DECFIX`), `tests/test_decfix_round.cu`, and expanded `MultiProf` per-class 4-way draft/verify diagnostics (p4 in-flight). |
-| **`perf/prefill`** | `cp.async`-staged global `k3v3` prefill attention, table-decode NVFP4/NF3 MoE prefill, and `--profile-at` CLI diagnostics. |
-| **`perf/longctx`** | Bit-identical fast kernels for global `k3v3` decode and verify attention + CLI diagnostics (`--profile-at`, `[CTX-HASH]`). |
-| **`perf/attn2`** | Bit-identical global `k3v3` verify attention kernel for `2..8` rows: 4 rows per dot warp, softmax / fetch / decode in the row warps, exact per-row launch bounds (`NT=128..384`). Merged into `perf/integ`. |
-| **`perf/prefill2`** | Transposed remainder tile (`1..8` trailing rows) for table-decode NVFP4/NF3 MoE prefill (`INK4060_MOE_PF_TR`). |
-| **`perf/dense-q6-smem`** | Shared-memory staged Q6 `m16` dense linears and grouped `q/k/v/rel/gate` launch. |
-| **`perf/moe-m16-cfg`** | Per-shape UF/NT defaults for `m16` verify MoE kernels. |
-| **`perf/s3-verify`** | Scratch guards, verify-graph replay compare, and multi-only diagnostic switches. |
-| **`t2/pi-adapter`** | Step 11 / 11.1 (T2) pi-adapted LoRA weight evaluation and `moe_plan_kernel` `__syncwarp` fix. |
+| **`main`** | **Deployed production head since 2026-12-07.** Contains the bit-identical batch of section 2.4 on top of all earlier integrations. Production start configuration: [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md); from 2026-12-07 production also sets `INK4060_ATTN_TC_DECODE=7` (owner decision, see Known Issues). |
+| **`perf/integ2`..`perf/integ4`** (internal) | Integration rounds of the 2026-12-07 batch. `integ2`: the node branches `perf/node-p1`..`p4`, `perf/node-d6`, `perf/node-d10`, `perf/node-d11` and `fix/sched-stall` (asynchronous SSD restore, per-stream output queue). `integ3`: adds `perf/node-mb` (batched MoE prefill of two streams, `INK4060_MOE_PF_BATCH`, off by default) and `perf/node-d1` (tensor-core decode global attention, `INK4060_ATTN_TC_DECODE`, off by default). `integ4`: adds `perf/node-p1b`, `perf/node-p6`, `perf/node-d1b`, the memory report, the GPU clock warm-up at admission and client keepalive. Merged into `main` with the end-to-end A/B documents. |
+| **`perf/node-*`, `fix/sched-stall`** (internal) | Single-node work branches: each one changes one kernel or scheduler node and is A/B tested on that node only. Merged through `perf/integ2`..`perf/integ4`. |
+| **`perf/final`** (internal) | Second integration round: merges `perf/decfix`, `perf/attn2` and `perf/prefill2`; adds the master switch `INK4060_REFERENCE_KERNELS=1`, launch counters for the decfix and transposed-tile paths, and sets the transposed MoE tile off by default. In `main`. |
+| **`perf/300k-150tps`** (internal) | Former production branch (v1.0 line). An ancestor of `main`. |
+| **`perf/integ`** (internal) | First integration branch: `perf/prefill` + `perf/longctx` attention + warp-barrier (`__syncwarp`) fix + prefill/fast-attn launch counters + CLI A/B diagnostics (`--profile-at`, `--multi-ctx`, token hashes) + the `perf/attn2` global verify rows kernel. In `main`. |
+| **`perf/decfix`** (internal) | Bit-identical tile-pipelined local SWA verify attention (`INK4060_DECFIX`), `tests/test_decfix_round.cu`, and expanded `MultiProf` per-class 4-way draft/verify diagnostics. Merged into `main` through `perf/final` (two later commits of this branch are not in `main`). |
+| **`perf/prefill`** (internal) | `cp.async`-staged global `k3v3` prefill attention, table-decode NVFP4/NF3 MoE prefill, and `--profile-at` CLI diagnostics. |
+| **`perf/longctx`** (internal) | Bit-identical fast kernels for global `k3v3` decode and verify attention + CLI diagnostics (`--profile-at`, `[CTX-HASH]`). |
+| **`perf/attn2`** (internal) | Bit-identical global `k3v3` verify attention kernel for `2..8` rows: 4 rows per dot warp, softmax / fetch / decode in the row warps, exact per-row launch bounds (`NT=128..384`). Merged into `perf/integ`. |
+| **`perf/prefill2`** (internal) | Transposed remainder tile (`1..8` trailing rows) for table-decode NVFP4/NF3 MoE prefill (`INK4060_MOE_PF_TR`, off by default). |
+| **`perf/dense-q6-smem`** (internal) | Shared-memory staged Q6 `m16` dense linears and grouped `q/k/v/rel/gate` launch. |
+| **`perf/moe-m16-cfg`** (internal) | Per-shape UF/NT defaults for `m16` verify MoE kernels. |
+| **`perf/s3-verify`** (internal) | Scratch guards, verify-graph replay compare, and multi-only diagnostic switches. |
+| **`t2/pi-adapter`** (internal) | Step 11 / 11.1 (T2) pi-adapted LoRA weight evaluation and `moe_plan_kernel` `__syncwarp` fix. |
 
 ---
 
@@ -278,7 +294,7 @@ Requires CMake ≥ 3.24, C++20 compiler (MSVC / GCC), and CUDA Toolkit (`CMAKE_C
   cmake --build build -j
   ctest --test-dir build --output-on-failure
   ```
-  Key built executables: `ink4060_server`, `ink4060_cli`, `ink4060_quantize`, `ink4060_probe`, and test suites (`ink4060_test_kernels`, `ink4060_test_attn_fast`, `ink4060_test_core_cache`, `ink4060_test_cuda_cache`, `ink4060_test_tokenizer`, `ink4060_test_server_http`, `ink4060_test_e2e_mini`; plus `ink4060_test_decfix` on `perf/decfix`).
+  Key built executables: `ink4060_server`, `ink4060_cli`, `ink4060_quantize`, `ink4060_probe`, and test suites (`ink4060_test_kernels`, `ink4060_test_attn_fast`, `ink4060_test_core_cache`, `ink4060_test_cuda_cache`, `ink4060_test_tokenizer`, `ink4060_test_server_http`, `ink4060_test_e2e_mini`; `ink4060_test_decfix`, `ink4060_test_prefix_evict`, `ink4060_test_sched_stall`, `ink4060_test_prefill_pairing`, `ink4060_test_gpu_warmup`).
 
 ### CLI Flags (`ink4060_cli`)
 Common runtime, profiling, and A/B verification flags (see [`tools/ink4060_cli.cpp`](tools/ink4060_cli.cpp)):
@@ -297,7 +313,29 @@ Common runtime, profiling, and A/B verification flags (see [`tools/ink4060_cli.c
 | `--eval-kld-dump` / `--eval-kld-ref` | Dump or compare token log-probs (supports `--kld-corpus`, `--kld-prefix`, `--kld-tokens`, `--kld-chunk-rows R`). |
 | `--round-profile` | Enable per-round DSpark timing breakdown. |
 
-Kernel A/B environment switches: `INK4060_REFERENCE_KERNELS=1` (master switch: all paths use the reference kernels), `INK4060_FUSE_EVICT=0` (scheduler: fused rounds do not free prefix-cache blocks; A/B only), `INK4060_PREFILL_REFERENCE=1` (force reference prefill kernels), `INK4060_ATTN_FAST=0` (disable fast global `k3v3` decode/verify kernels), `INK4060_ATTN_TC_DECODE=1|3|5|7` (experimental, off by default, output bits change: tensor-core global verify attention for decode rounds of 1..8 rows and for the single-token decode step; bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair), `INK4060_DISABLE_SM120_FP4=1` (disable SM120 FP4 path), and on feature branches: `INK4060_DECFIX=<mask>` (`perf/decfix`), `INK4060_MOE_PF_TR=<mask>` (`perf/prefill2`). The complete table of switches and launch counters is in [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md).
+Kernel A/B environment switches: `INK4060_REFERENCE_KERNELS=1` (master switch: all paths use the reference kernels), `INK4060_FUSE_EVICT=0` (scheduler: fused rounds do not free prefix-cache blocks; A/B only), `INK4060_PREFILL_REFERENCE=1` (force reference prefill kernels), `INK4060_ATTN_FAST=0` (disable fast global `k3v3` decode/verify kernels), `INK4060_DECFIX=<mask>` (decode-round fast paths, default all on), `INK4060_MOE_PF_TR=<mask>` (transposed MoE prefill tile, default off), `INK4060_DISABLE_SM120_FP4=1` (disable SM120 FP4 path). The complete table of switches and launch counters is in [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md).
+
+### Server Start Options of the Production Configuration (`ink4060_server`)
+
+Production start command ([`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)):
+
+```
+set INK4060_MULTI_FUSE=31
+set INK4060_MOE_PF_BATCH=1
+set INK4060_ADMIT_WARMUP=0
+ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
+```
+
+From 2026-12-07 production also sets `INK4060_ATTN_TC_DECODE=7` (owner decision; see Known Issues).
+
+| Option / variable | Default | Description |
+| :--- | :--- | :--- |
+| `--vram-headroom-mib N` (server and CLI) | `512` (means a headroom of `215 MiB` in the pool sizing) | VRAM headroom of the KV pool sizing; also part of the weight-load limit (`free VRAM - (N + 512) MiB`). Production gives `152`, so that the pool stays equal with the extra pair-prefill scratch. `/api/status` `vram_config` and the `[VRAM-CFG]` start lines show the value in force. |
+| `INK4060_MOE_PF_BATCH=1` | off | One MoE call for the prefill chunks of two prefilling streams; bit-identical; adds 63 MiB of scratch VRAM, which the sizing takes from the KV pool unless the headroom is lowered. Ignored under `INK4060_REFERENCE_KERNELS` and with a non-zero `INK4060_MOE_PF_TR`. Counters: `/api/status` `sched.prefill_pair_steps`, `sched.prefill_pair_fallbacks`. |
+| `INK4060_ADMIT_WARMUP=0` | on | `0` turns off the GPU clock warm-up at admission (no effect on output bits). Production sets `0`. |
+| `INK4060_ATTN_TC_DECODE=1\|3\|5\|7` | off | Tensor-core global verify attention for decode rounds of 1..8 rows and the single-token decode step. **Changes output bits.** Bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair (`1` fastest, `7` smallest deviation). Counter: `attn_tc_decode`. |
+| `INK4060_MULTI_FUSE=<mask>` | `31` | Fused launches of a multi-stream round; production sets `31`. |
+| `INK4060_RESTORE_ASYNC=0` | on | `0`: synchronous SSD restore on the scheduler thread (A/B only). |
 
 ---
 

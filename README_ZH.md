@@ -15,9 +15,9 @@
 
 </div>
 
-| `204K–322K+ tok` 纯显存上下文 | `95–175.8 tok/s` 4 路并发 Decode | `1.30×` 299K Prefill 加速 | `KLD 0.0216 / 96.9%` 保真度 |
+| `~303K tok` KV 池 | `135.3–138.7 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K 冷 Prefill（`-27.9%`） | `KLD 0.0216 / 96.9%` 保真度 |
 | :---: | :---: | :---: | :---: |
-| 全显存 `k4v4` / `k4v4-g3` 池、`0` 专家溢出 | `1~4` 路自适应联合投机批处理（`perf/integ`、`perf/decfix`） | `cp.async` 分级全局注意力 + LUT MoE Prefill（逐比特一致） | 循环核心层 **100% 无损原生 NVFP4** |
+| 线上服务，`k4v4-g3`，`--chunk 1024`（线上池 `302,176..303,280` token），`0` 专家溢出 | HTTP，4 路，全部流之和，相同 prompt，张量核 decode 注意力关闭（2026-12-07 批次之前为 `126.3–129.2`） | HTTP，4 路，`287,842` 个 prompt token，RAM 层已满（之前为 `181.3 s`）；内核逐比特一致 | 循环核心层 **100% 无损原生 NVFP4**（`k4v4` 默认配置，见[第 6 节](#6-量化精度与原版损失对比)） |
 
 <div align="center">
   <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI 管理页 — 全显存上下文池 & 4 路联合投机解码实测" width="100%" />
@@ -44,7 +44,18 @@
 
 ## 2. 性能表现（RTX 4060 Ti 16 GB）
 
-### 2.1 最新内核与多路并发实测（2026-12-05，RTX 4060 Ti）
+**当前状态（2026-12-07）。** `main` 就是线上部署的服务。最新测量见 [2.4 节](#24-2026-12-07-逐位一致优化批次严格端到端-ab)：严格 HTTP A/B，4 路，回环客户端，与线上等价的参数（缓存开）：
+
+| 指标（HTTP，4 路） | 批次之前 | `main`（线上配置） |
+|---|---|---|
+| `4 x 72K` 冷 prefill，RAM 层已满（首个请求开始 .. 最后一路的首 token；每边 5 次） | `181.34 s` | **`130.76 s`**（`-27.9 %`） |
+| `4 x 72K` fused-4 decode 轮（服务器循环一次） | `102.63 ms` | **`96.32 ms`**（`-6.1 %`） |
+| `4 x 72K` decode，全部流之和，相同 prompt（3 对） | `126.3..129.2 tok/s` | **`135.3..138.7 tok/s`**（`+7.2..+7.4 %`） |
+| `4 路短`（4 x 1.2K prompt token）fused-4 decode 轮 | `63.85 ms` | **`57.28 ms`**（`-10.3 %`） |
+
+以上数字均在 `INK4060_ATTN_TC_DECODE` 关闭时测得。A/B 的线上启动配置见 [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)。自 2026-12-07 起，按所有者决定，线上启动配置另外开启张量核 decode 全局注意力（`INK4060_ATTN_TC_DECODE=7`）。该开关在代码中默认关闭，与单精度路径不逐位一致。对比它与默认路径的能力 A/B 已暂停且未完成（没有结论）。目前它只有 CLI 速度数字（完整模型、固定调度、`4 x 72K`、4 路、各跑 1 次）：fused-4 轮 `99.65 -> 70.90 ms`，decode `146.75 -> 194.20 tok/s`（全部流之和）。它还没有 HTTP 数字。2.1 至 2.3 节是更早的结果，作为历史保留。
+
+### 2.1 内核与多路并发实测，历史（2026-12-05，RTX 4060 Ti）
 
 以下所有内核加速均与参考内核保持**逐比特一致（bit-identical）**（通过 FNV-1a logits/token 哈希及单元测试验证）：
 
@@ -64,7 +75,7 @@
 | **CLI 联合 4 路 × `74K`**（`--multi-ctx 74000`） | `perf/decfix` p3（`--test-dspark --multi-ctx 74000`） | `105.00 tok/s`（`decfix` p1 CLI；旧版服务 S4 约 `~75 tok/s`） | Prefill **`204.80 s`**（`1,445.3 tok/s`）· Decode **`115.40 tok/s`** | `128.96 ms/轮`，`14.88 tok/轮`，逐比特一致 |
 | **CLI 联合 4 路 × `2K`**（`--multi-ctx 2000`） | `perf/decfix` p3（`INK4060_DECFIX=0` vs 全开） | `149.13 tok/s`（`87.99 ms/轮`） | **`175.83 tok/s`**（`74.62 ms/轮`） | **`1.18×`**（仅开 local-attn 为 `177.04 tok/s`），逐比特一致 |
 
-### 2.2 生产基线对比（v1.0 / `perf/300k-150tps`）
+### 2.2 基线对比，历史（v1.0 发布版 / 原生产分支 `perf/300k-150tps`）
 
 **Windows 11 WDDM** 默认配置：`k4v4` 全显存自适应 + DSpark Block-8 投机解码 + 视觉 `0 MiB` 常驻显存 + `显存 ↔ 25% 内存 ↔ 200 GiB SSD` 三级缓存。
 
@@ -109,7 +120,7 @@
 | 有空位，VRAM 块转入 RAM（1 次） | A / B | `186.47` / `179.89 s` | `178.97` / `176.53 s` | `7.51` / `3.36 s` | `126.7` / `126.9` | `102.5` / `102.5 ms` |
 | 空缓存，无淘汰（1 次） | A / B | `179.81` / `178.33 s` | `178.12` / `176.65 s` | `1.69` / `1.69 s` | `123.3` / `124.4` | `102.5` / `102.6 ms` |
 
-所有运行的融合覆盖率为 `0.998..1.000`，`rr_reason_blocks` 为 `0`。后两行每边只有一个样本，只是迹象，不算结论。相同 prompt 在 A 和 B 上输出哈希相同（2 组冷 prompt，1 组缓存命中共 13 次）。需要把 1.8 万个空闲 VRAM 块转入 RAM 的 4 x 72K 缓存命中（每路 16 个新 token）：A 的 prefill 为 `17.6..20.3 s`（37 次请求），B 为 `6.4..9.2 s`（65 次请求）；新服务器上从 SSD 命中（无淘汰）：两者都是 `7.8..8.0 s`。淘汰调用的纯 CPU 基准（`ink4060_test_prefix_evict --bench`，块数与服务器相同，Ryzen 5 5600G，MSVC）：RAM 层已满时每次冷 4 x 72K 为 `30.1..47.2 s` -> `2.2..2.9 s`（每次调用 `87..136` -> `6.3..8.4 ms`）；RAM 层有空位时 `4.25` -> `0.29 s`；一次运行的 8 次 checkpoint 写入 `2.4..6.2` -> `0.08..0.17 s`。冷 prefill 的门禁限值（`scripts/perf_gate_baseline.json`）仍是空缓存下的值。
+所有运行的融合覆盖率为 `0.998..1.000`，`rr_reason_blocks` 为 `0`。后两行每边只有一个样本，只是迹象，不算结论。相同 prompt 在 A 和 B 上输出哈希相同（2 组冷 prompt，1 组缓存命中共 13 次）。需要把 1.8 万个空闲 VRAM 块转入 RAM 的 4 x 72K 缓存命中（每路 16 个新 token）：A 的 prefill 为 `17.6..20.3 s`（37 次请求），B 为 `6.4..9.2 s`（65 次请求）；新服务器上从 SSD 命中（无淘汰）：两者都是 `7.8..8.0 s`。淘汰调用的纯 CPU 基准（`ink4060_test_prefix_evict --bench`，块数与服务器相同，Ryzen 5 5600G，MSVC）：RAM 层已满时每次冷 4 x 72K 为 `30.1..47.2 s` -> `2.2..2.9 s`（每次调用 `87..136` -> `6.3..8.4 ms`）；RAM 层有空位时 `4.25` -> `0.29 s`；一次运行的 8 次 checkpoint 写入 `2.4..6.2` -> `0.08..0.17 s`。2026-12-06 时冷 prefill 的门禁限值（`scripts/perf_gate_baseline.json`）仍是空缓存下的值；2026-12-07 已重新记录（见 2.4 节）。
 
 ### 2.4 2026-12-07 逐位一致优化批次：严格端到端 A/B
 
@@ -158,12 +169,13 @@
 
 ## 3. 已知问题
 
-- **200K 大海捞针（Needle-in-Haystack）在旧版（pre-integ）生产二进制上失败**：2026-12-05 压力测试中（`208,062` token 长上下文与 3 路短请求并发，旧版生产二进制），200K 大海捞针检索**未通过**（`ok=false`，生成 64 tokens 后答案为空，耗时 `278.3 s`）。新内核（`perf/integ`、`perf/decfix` 等）尚未合入生产分支 `perf/300k-150tps`，也尚未在其上重跑 200K 大海捞针测试。
-- **新优化内核尚未合入生产分支**：分级全局 Prefill 注意力、LUT MoE Prefill、快速 `k3v3` 全局 Decode/Verify 注意力及 `decfix` 本地 SWA 流水线内核已全部合入 `main`（经 `perf/integ`、`perf/attn2`、`perf/final`），但尚未合入生产分支 `perf/300k-150tps`，已部署的二进制不包含它们。
-- **HTTP 多路输出在多次运行间不可重复**：同一 exe、同一参数和 prompt 下，4 路 HTTP 运行的各路输出 SHA 可能不同（融合轮的组成取决于时序，而 2/3/4 路融合步与单路步给出的 token 并不相同）。尚未排查。
+- **张量核 decode 全局注意力已在线上开启，但质量 A/B 未完成**：`INK4060_ATTN_TC_DECODE` 在代码中默认关闭，与单精度路径不逐位一致（见 [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md) 的 "Paths that change output bits"）。按所有者决定，线上启动配置自 2026-12-07 起开启级别 `7`。对比它与默认路径的能力 A/B 已暂停且未完成（没有结论）。速度只有 CLI 测量（完整模型、固定调度、`4 x 72K`、4 路、各跑 1 次）：fused-4 轮 `99.65 -> 70.90 ms`，decode `146.75 -> 194.20 tok/s`。还没有 HTTP 数字。2.4 节的全部数字都是在该开关关闭时测得的。
+- **线上配置的物理空闲显存余量小**：MoE 成对 prefill（`INK4060_MOE_PF_BATCH=1`）多占 63 MiB scratch；`--vram-headroom-mib 152` 让 KV 池保持不变，所以这部分显存来自空闲余量。物理空闲显存：30 分钟压力测试最差状态 `113 MiB`（54 次 CUDA graph 捕获），部署检查后的线上服务 `160.5 MiB`（RAM 层已满，63 次 graph 捕获）；两者都是在 `INK4060_ATTN_TC_DECODE` 关闭时测得的。一次测量看到空闲显存将低于约 90 MiB 时出现第一次 WDDM 降级。如果出现降级（进程共享内存上升、专用显存下降），同时去掉 `INK4060_MOE_PF_BATCH=1` 和 `--vram-headroom-mib 152`（[`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md) 的 "Back to today"）。
+- **`INK4060_ADMIT_WARMUP` 的代码默认值与线上不同**：代码默认开；线上启动命令设 `INK4060_ADMIT_WARMUP=0`（2.4 节）。不设该变量启动的服务会执行预热。
+- **HTTP 多路输出取决于到达时间**：同一 exe、同一参数和 prompt 下，4 路 HTTP 运行的各路输出可能在多次运行间不同。原因：融合轮的组成（fused-2/3/4 或单流步）取决于请求到达的时间，而一路流的输出位取决于它各轮的 fused 宽度。在固定调度（CLI）下内核逐位一致（2.4 节）。自 2026-12-07 批次起，一批缓存命中请求在同一轮准入，所以这类请求的输出可能与之前的服务不同。
+- **200K 大海捞针失败（2026-12-05，旧二进制，未重测）**：2026-12-05 压力测试中（`208,062` token 长上下文与 3 路短请求并发，旧版 pre-integ 生产二进制），200K 大海捞针检索**未通过**（`ok=false`，生成 64 tokens 后答案为空，耗时 `278.3 s`）。当前线上二进制上没有重跑该测试。
 - **Chunk 1024 在部分 prompt 长度上与 chunk 512 不逐位相同（所有者 2026-12-06 已接受）**：当一个 prefill 段的长度对 1024 取模为 `513..528` 时，`--chunk 1024` 的 logits 与 `--chunk 512` 不同（`513..1023` 的其他长度逐位相同）。chunk 512 下最后 1..16 行是一次单独的 launch，走小行数内核路径；chunk 1024 下它们并入一次更大的 launch。在 22 个这样的长度上实测（0.5K、1.5K、33K 上下文，真实文本）：最大 logit 差 `5.47`，最大概率差 `0.134`，argmax 22/22 相同，top-5 顺序 10/22 不同；prefill 后的第一个 token 22/22 相同，其后的 16 个贪心 token 21/22 相同（长度 `1545` 处不同），所以贪心输出可能改变。两条内核路径都没有与全精度参考对比，所以不知道哪一条更接近。严格 HTTP A/B（同一 exe、缓存开、冷 prompt、`A B B A A B`、4 x 72K）：prefill chunk 512 为 `207.30 s`（207.18..207.47），chunk 1024 为 `179.48 s`（178.55..180.08）；聚合 decode `120.2`（113.5..127.0）对 `127.5`（126.5..129.5）tok/s，区间重叠；4 x 2K 最慢一路的 TTFT `6.49 s` 对 `5.69 s`。chunk 1024 占用约 12K 到 17.5K token 的 KV 池（测试端口，三对 A/B；同一 chunk 多次启动之间池本身也有约 4K 的波动；线上池读回 `315,184` -> `303,280` token）。
-- **基线上的 CTest 失败**：完整 CTest 中 `core_cache` 与 `e2e_mini` 失败；它们在基线 `8a7708e` 上以同一断言失败，不是内核工作引入的。`core_cache` 停在 `tests/test_core_cache.cpp:1658`（`legacy.max_active_requests == 0`；`AppSettings` 的默认值是 `4`），是一个设置项测试。同一程序中它之后的 9 个测试（包括全部 SSD 缓存测试）因此不会运行；跳过这一个检查后，它们在 `38404c5` 和带淘汰修复的代码上都通过。`e2e_mini`：尚未排查。
-- **`perf/decfix` p4 队列进行中**：`decfix` p4 后续实验正在排队/运行中。
+- **基线上的 CTest 失败**：完整 CTest 中 `core_cache` 与 `e2e_mini` 失败；它们在基线 `8a7708e` 上以同一断言失败，不是内核工作引入的。`core_cache` 停在 `tests/test_core_cache.cpp:1658`（`legacy.max_active_requests == 0`；`AppSettings` 的默认值是 `4`），是一个设置项测试。同一程序中它之后的 9 个测试（包括全部 SSD 缓存测试）因此不会运行；跳过这一个检查后，它们在 `38404c5` 和带淘汰修复的代码上都通过。`e2e_mini` 停在它的 GATE 4a 检查，在 2026-12-07 批次的基线上也一样：尚未排查。
 
 ---
 
@@ -178,7 +190,7 @@
 - **按需加载视觉编码器**：BF16 视觉权重按需使用（`0 MiB` 常驻显存）。
 
 ### 代码结构
-- **`kernels/`** — 自定义 CUDA C++20 内核（`sm_89;120a`，严格 IEEE-754，禁用 `--use_fast_math`）：`ink4060_kernels.cu/.cuh`（核心量化 GEMV/GEMM、分页 KV 与基础算子）、`ink4060_phase4_kernels.cu`（`cp.async` 分级全局 `k3v3` Prefill 注意力、查表解码 NVFP4/NF3 MoE Prefill、共享内存分级 Q6 `m16` 稠密线性层、逐比特一致快速全局 `k3v3` Decode/Verify 注意力，以及 `perf/decfix` 上的本地 SWA Verify 流水线）、`ink4060_dspark_kernels.cu`、`ink4060_vision_kernels.cu`、`probe_sm89.cu`。
+- **`kernels/`** — 自定义 CUDA C++20 内核（`sm_89;120a`，严格 IEEE-754，禁用 `--use_fast_math`）：`ink4060_kernels.cu/.cuh`（核心量化 GEMV/GEMM、分页 KV 与基础算子）、`ink4060_phase4_kernels.cu`（`cp.async` 分级全局 `k3v3` Prefill 注意力、查表解码 NVFP4/NF3 MoE Prefill、共享内存分级 Q6 `m16` 稠密线性层、逐比特一致快速全局 `k3v3` Decode/Verify 注意力，以及本地 SWA Verify 流水线内核 `INK4060_DECFIX`）、`ink4060_dspark_kernels.cu`、`ink4060_vision_kernels.cu`、`probe_sm89.cu`。
 - **`src/engine/`** — 推理运行时：`ModelRunner`（48-visit 执行、WDDM CUDA Graph 捕获/回放、L2 驻留固定、1–4 路联合 `verify_block_multi`）、`DSparkDrafter`（`draft_block_multi` / `speculative_step_multi`）、`CudaGraphCache`、`VisionEncoder`、`RoundProfiler`。
 - **`src/cache/`** — 三级 KV 与前缀缓存：`DynamicKvPool`（支持 `k8v4` / `k4v4` / `k4v4-g3` / `k8v4-g3` 分页显存及可选 GPU 映射锁页内存）、`PrefixCache`、`SsdCacheStore`、`cuda_backend.cu`。
 - **`src/format/` & `src/tokenizer/`** — 严格防尾追载荷的 `.ik4060` 加载器（`ik4060_loader.cpp`）与纯 C++20 BPE 分词器/硬编码对话模板（`bpe_tokenizer.cpp`）。
@@ -189,21 +201,25 @@
 
 ## 5. 分支布局
 
+本项目在 GitHub 上发布 `main`（另有本 README 不涉及的 `feat/*` 分支）。下表其他名称是内部工作分支，它们的工作在 `main` 的历史中（合并提交和提交说明里有这些名称），没有作为单独分支发布。
+
 | 分支 | 定位 / 内容 |
 | :--- | :--- |
-| **`main`** | 已发布的集成分支头：`perf/integ` + `perf/attn2` + `perf/final`（`perf/decfix`、`perf/prefill2`、总开关 `INK4060_REFERENCE_KERNELS`）。不是已部署的生产二进制。 |
-| **`perf/final`** | 第 2 轮集成：合并 `perf/decfix`、`perf/attn2`、`perf/prefill2`；新增总开关 `INK4060_REFERENCE_KERNELS=1` 和 decfix / 转置 tile 路径的启动计数器，转置 MoE tile 默认关闭。已合入 `main`。 |
-| **`perf/300k-150tps`** | **生产分支**（当前线上部署基线，新内核分支尚未合入）。 |
-| **`perf/integ`** | **主集成分支** — 集成 `perf/prefill` + `perf/longctx` 注意力 + warp barrier（`__syncwarp`）修复 + Prefill/快速注意力启动计数器 + CLI A/B 诊断（`--profile-at`、`--multi-ctx`、token 哈希） + `perf/attn2` 全局 Verify 多行内核。 |
-| **`perf/decfix`** | **Decode 优化与多路分支** — 逐比特一致的本地 SWA Verify 流水线内核（`INK4060_DECFIX`）、`tests/test_decfix_round.cu` 及扩展后的 `MultiProf` 4 路分项耗时分析（p4 进行中）。 |
-| **`perf/prefill`** | `cp.async` 分级全局 `k3v3` Prefill 注意力、查表解码 NVFP4/NF3 MoE Prefill 与 `--profile-at` CLI 诊断。 |
-| **`perf/longctx`** | 逐比特一致的快速全局 `k3v3` Decode / Verify 注意力内核及 CLI 诊断（`--profile-at`、`[CTX-HASH]`）。 |
-| **`perf/attn2`** | 逐比特一致的全局 `k3v3` Verify 注意力内核（`2..8` 行）：每个 dot warp 处理 4 个 query 行，softmax / 取数 / 解码放在行 warp 内，精确按行启动配置（`NT=128..384`）。已合入 `perf/integ`。 |
-| **`perf/prefill2`** | 查表解码 NVFP4/NF3 MoE Prefill 的转置尾块优化（`1..8` 余行，`INK4060_MOE_PF_TR`）。 |
-| **`perf/dense-q6-smem`** | 共享内存分级 Q6 `m16` 稠密线性层与 `q/k/v/rel/gate` 分组启动。 |
-| **`perf/moe-m16-cfg`** | `m16` Verify MoE 内核的按形状 UF/NT 默认配置。 |
-| **`perf/s3-verify`** | Scratch 保护检查、Verify Graph 回放对比及多路诊断开关。 |
-| **`t2/pi-adapter`** | Step 11 / 11.1（T2）pi-adapted LoRA 权重评估与 `moe_plan_kernel` `__syncwarp` 修复。 |
+| **`main`** | **自 2026-12-07 起为线上部署的分支头。** 在之前全部集成之上包含 2.4 节的逐位一致批次。线上启动配置：[`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)；自 2026-12-07 起线上另设 `INK4060_ATTN_TC_DECODE=7`（所有者决定，见已知问题）。 |
+| **`perf/integ2`..`perf/integ4`**（内部） | 2026-12-07 批次的集成轮次。`integ2`：节点分支 `perf/node-p1`..`p4`、`perf/node-d6`、`perf/node-d10`、`perf/node-d11` 与 `fix/sched-stall`（异步 SSD 恢复、每流输出队列）。`integ3`：加入 `perf/node-mb`（两路 MoE prefill 合批，`INK4060_MOE_PF_BATCH`，默认关）与 `perf/node-d1`（张量核 decode 全局注意力，`INK4060_ATTN_TC_DECODE`，默认关）。`integ4`：加入 `perf/node-p1b`、`perf/node-p6`、`perf/node-d1b`、显存报告、准入时 GPU 时钟预热与客户端 keepalive。连同端到端 A/B 文档合入 `main`。 |
+| **`perf/node-*`、`fix/sched-stall`**（内部） | 单节点工作分支：每个只改一个内核或调度节点，只在该节点上做 A/B。经 `perf/integ2`..`perf/integ4` 合入。 |
+| **`perf/final`**（内部） | 第 2 轮集成：合并 `perf/decfix`、`perf/attn2`、`perf/prefill2`；新增总开关 `INK4060_REFERENCE_KERNELS=1` 和 decfix / 转置 tile 路径的启动计数器，转置 MoE tile 默认关闭。已在 `main` 中。 |
+| **`perf/300k-150tps`**（内部） | 原生产分支（v1.0 线）。是 `main` 的祖先。 |
+| **`perf/integ`**（内部） | 第一个集成分支 — 集成 `perf/prefill` + `perf/longctx` 注意力 + warp barrier（`__syncwarp`）修复 + Prefill/快速注意力启动计数器 + CLI A/B 诊断（`--profile-at`、`--multi-ctx`、token 哈希） + `perf/attn2` 全局 Verify 多行内核。已在 `main` 中。 |
+| **`perf/decfix`**（内部） | 逐比特一致的本地 SWA Verify 流水线内核（`INK4060_DECFIX`）、`tests/test_decfix_round.cu` 及扩展后的 `MultiProf` 4 路分项耗时分析。经 `perf/final` 合入 `main`（该分支后来的两个提交不在 `main` 中）。 |
+| **`perf/prefill`**（内部） | `cp.async` 分级全局 `k3v3` Prefill 注意力、查表解码 NVFP4/NF3 MoE Prefill 与 `--profile-at` CLI 诊断。 |
+| **`perf/longctx`**（内部） | 逐比特一致的快速全局 `k3v3` Decode / Verify 注意力内核及 CLI 诊断（`--profile-at`、`[CTX-HASH]`）。 |
+| **`perf/attn2`**（内部） | 逐比特一致的全局 `k3v3` Verify 注意力内核（`2..8` 行）：每个 dot warp 处理 4 个 query 行，softmax / 取数 / 解码放在行 warp 内，精确按行启动配置（`NT=128..384`）。已合入 `perf/integ`。 |
+| **`perf/prefill2`**（内部） | 查表解码 NVFP4/NF3 MoE Prefill 的转置尾块优化（`1..8` 余行，`INK4060_MOE_PF_TR`，默认关）。 |
+| **`perf/dense-q6-smem`**（内部） | 共享内存分级 Q6 `m16` 稠密线性层与 `q/k/v/rel/gate` 分组启动。 |
+| **`perf/moe-m16-cfg`**（内部） | `m16` Verify MoE 内核的按形状 UF/NT 默认配置。 |
+| **`perf/s3-verify`**（内部） | Scratch 保护检查、Verify Graph 回放对比及多路诊断开关。 |
+| **`t2/pi-adapter`**（内部） | Step 11 / 11.1（T2）pi-adapted LoRA 权重评估与 `moe_plan_kernel` `__syncwarp` 修复。 |
 
 ---
 
@@ -275,7 +291,7 @@
   cmake --build build -j
   ctest --test-dir build --output-on-failure
   ```
-  主要产物：`ink4060_server`、`ink4060_cli`、`ink4060_quantize`、`ink4060_probe` 及全套 CTest 单元测试（`perf/decfix` 分支额外包含 `ink4060_test_decfix`）。
+  主要产物：`ink4060_server`、`ink4060_cli`、`ink4060_quantize`、`ink4060_probe` 及全套 CTest 单元测试（含 `ink4060_test_decfix`、`ink4060_test_prefix_evict`、`ink4060_test_sched_stall`、`ink4060_test_prefill_pairing`、`ink4060_test_gpu_warmup`）。
 
 ### CLI 常用与诊断参数（`ink4060_cli`）
 详见 [`tools/ink4060_cli.cpp`](tools/ink4060_cli.cpp)：
@@ -294,7 +310,29 @@
 | `--eval-kld-dump` / `--eval-kld-ref` | 导出或对比逐 token 对数概率（支持 `--kld-corpus`、`--kld-prefix`、`--kld-tokens`、`--kld-chunk-rows R`）。 |
 | `--round-profile` | 输出每轮 DSpark 分段耗时。 |
 
-内核 A/B 环境变量：`INK4060_PREFILL_REFERENCE=1`（强制使用参考 Prefill 内核）、`INK4060_ATTN_FAST=0`（关闭快速全局 `k3v3` Decode/Verify 内核）、`INK4060_DISABLE_SM120_FP4=1`（禁用 SM120 FP4 路径）；特性分支另支持 `INK4060_DECFIX=<mask>`（`perf/decfix`）与 `INK4060_MOE_PF_TR=<mask>`（`perf/prefill2`）。
+内核 A/B 环境变量：`INK4060_REFERENCE_KERNELS=1`（总开关：所有路径使用参考内核）、`INK4060_FUSE_EVICT=0`（调度器：融合轮不释放前缀缓存块；仅用于 A/B）、`INK4060_PREFILL_REFERENCE=1`（强制使用参考 Prefill 内核）、`INK4060_ATTN_FAST=0`（关闭快速全局 `k3v3` Decode/Verify 内核）、`INK4060_DECFIX=<mask>`（decode 轮快速路径，默认全开）、`INK4060_MOE_PF_TR=<mask>`（MoE prefill 转置尾块，默认关）、`INK4060_DISABLE_SM120_FP4=1`（禁用 SM120 FP4 路径）。全部开关与启动计数器见 [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md)。
+
+### 线上配置的服务启动参数（`ink4060_server`）
+
+线上启动命令（[`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)）：
+
+```
+set INK4060_MULTI_FUSE=31
+set INK4060_MOE_PF_BATCH=1
+set INK4060_ADMIT_WARMUP=0
+ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
+```
+
+自 2026-12-07 起线上另设 `INK4060_ATTN_TC_DECODE=7`（所有者决定；见已知问题）。
+
+| 参数 / 变量 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `--vram-headroom-mib N`（服务与 CLI） | `512`（在池大小计算中表示 `215 MiB` headroom） | KV 池大小计算的显存余量；也计入权重加载上限（`空闲显存 - (N + 512) MiB`）。线上给 `152`，使池在多出成对 prefill scratch 后保持不变。`/api/status` 的 `vram_config` 与启动时的 `[VRAM-CFG]` 行显示生效值。 |
+| `INK4060_MOE_PF_BATCH=1` | 关 | 两路 prefill 的分块合成一次 MoE 调用；逐位一致；多占 63 MiB scratch 显存，除非降低 headroom，否则从 KV 池中扣除。在 `INK4060_REFERENCE_KERNELS` 下或 `INK4060_MOE_PF_TR` 非 0 时无效。计数：`/api/status` 的 `sched.prefill_pair_steps`、`sched.prefill_pair_fallbacks`。 |
+| `INK4060_ADMIT_WARMUP=0` | 开 | `0` 关闭准入时的 GPU 时钟预热（不影响输出位）。线上设 `0`。 |
+| `INK4060_ATTN_TC_DECODE=1\|3\|5\|7` | 关 | 1..8 行 decode 轮与单 token decode 步的张量核全局 verify 注意力。**会改变输出位。** bit 0 = 开，bit 1 = Q 用 BF16 对，bit 2 = P 用 BF16 对（`1` 最快，`7` 偏差最小）。计数：`attn_tc_decode`。 |
+| `INK4060_MULTI_FUSE=<mask>` | `31` | 多路轮次的融合 launch；线上设 `31`。 |
+| `INK4060_RESTORE_ASYNC=0` | 开 | `0`：在调度线程上同步做 SSD 恢复（仅用于 A/B）。 |
 
 ---
 
