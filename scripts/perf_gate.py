@@ -24,6 +24,7 @@ does not report the value; with "require_counters": true in the baseline this is
 one server configuration ("expect_status" in the baseline, for example the prefill chunk). "counters_gt0": each
 launch counter must be > 0 after the run. "counters_any_gt0": groups of counters of alternative kernel paths (a start
 switch selects the path); the sum of each group must be > 0, and the check line names the path that served.
+"counters_eq0": each counter must be 0 after the run (fallback counters); a counter that the server does not have passes.
 """
 import argparse, hashlib, json, os, secrets, sys, threading, time, urllib.request
 
@@ -206,6 +207,14 @@ def check(results, base):
             lines.append("%s %-12s %s %s (sum > 0; served by %s)" % (
                 "PASS" if good else "FAIL", "counters", " + ".join(group),
                 " + ".join("missing" if v is None else "%d" % v for v in vals), ", ".join(served) or "none"))
+        # Counters that must stay 0: fallback counters of a path that is on (for example the launches that the
+        # failed self-check of the n-tile attention kernel sent back to the row-tile kernel). A counter that
+        # /metrics does not have (older server) passes.
+        for name in base.get("counters_eq0", []):
+            v = m.get(name)
+            good = not v; failed = failed or not good
+            lines.append("%s %-12s %-28s %s (eq 0)" % ("PASS" if good else "FAIL", "counters", name,
+                                                       "missing" if v is None else "%d" % v))
     return lines, failed
 
 

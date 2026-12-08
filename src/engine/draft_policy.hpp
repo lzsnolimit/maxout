@@ -368,11 +368,13 @@ inline SpecRoundCfg spec_round_cfg(const char* alloc_text, const char* class_tex
 // Draft count of each of the n streams of one fused round. est[s] = acceptance estimate of stream s, pos0[s] = its
 // context length in tokens, ns[s] = draft count of its last allocated round on entry (0: none) and of this round
 // on return.
-// Row class kept (the default): the depth applies to rounds of kSpecMaxStreams streams only. A round of 2 or 3
-// streams keeps the draft count of today: inside its row class (2..8 rows, 9..15 rows) more rows gave no gain in
-// the full-model measurements (2 x 72K -5.0 %, 3 x 20K -1.7 %, one run each), so the shape of today stays.
+// Row class kept and allocator on (the defaults): the depth applies to rounds of kSpecMaxStreams streams only. A
+// round of 2 or 3 streams keeps the draft count of today: inside its row class (2..8 rows, 9..15 rows) more rows
+// gave no gain in the full-model measurements (2 x 72K -5.0 %, 3 x 20K -1.7 %, one run each), so the shape of
+// today stays. A fixed draft count (allocator off: INK4060_SPEC_ALLOC=0, INK4060_MULTI_NS=4..7, measurement
+// phases) is an explicit request and is honoured for every stream count, cut to the row class.
 inline void spec_plan_round(const SpecRoundCfg& c, int n, const PosAcceptEst* const* est, const int* pos0, int* ns) {
-    if (!c.class_free && n < kSpecMaxStreams) {
+    if (c.alloc && !c.class_free && n < kSpecMaxStreams) {
         for (int s = 0; s < n; ++s) ns[s] = std::min(c.depth, kSpecDefaultDrafts);
         return;
     }

@@ -158,10 +158,18 @@ class GateTest(unittest.TestCase):
         lines, failed = perf_gate.check(runs(b, 0.0, 192.0), base)
         self.assertFalse(failed, "\n".join(lines))
         # Proof that the fused round ran its fast small-kernel path: d10_fuse (rounds of 16 rows or fewer) or
-        # speck_fuse (17..32 rows). decfix_local_attn is not such a proof (single-stream verify raises it too).
-        self.assertNotIn("ink4060_decfix_local_attn_launches_total", base["counters_gt0"])
+        # speck_fuse (17..32 rows). decfix_local_attn stays a fast-path counter, but it is not such a proof
+        # (single-stream verify raises it too).
         lines, failed = perf_gate.check(runs(b, 0.0, 192.0, 0.0, 432.0), base)
         self.assertFalse(failed, "\n".join(lines))
+        self.assertTrue(any("ink4060_attn_tc_ntile_fallback_launches_total" in l and "missing (eq 0)" in l and l.startswith("PASS")
+                            for l in lines), "\n".join(lines))
+        # a fallback counter that moved fails the gate; 0 passes
+        for val, want in ((0.0, []), (5.0, ["ink4060_attn_tc_ntile_fallback_launches_total"])):
+            rr = runs(b, 0.0, 192.0)
+            rr[-1]["metrics"]["ink4060_attn_tc_ntile_fallback_launches_total"] = val
+            lines, failed = perf_gate.check(rr, base)
+            self.assertEqual([l.split()[2] for l in lines if l.startswith("FAIL")], want, "\n".join(lines))
         lines, failed = perf_gate.check(runs(b, 0.0, 192.0, 0.0, 0.0), base)
         self.assertEqual([l.split()[2] for l in lines if l.startswith("FAIL")], ["ink4060_d10_fuse_launches_total"],
                          "\n".join(lines))

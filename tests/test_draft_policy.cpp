@@ -344,14 +344,16 @@ int test_plan_round() {
     c.depth = 9;
     spec_plan_round(c, 4, est, pos0, ns);
     CHECK(ns[0] == 7 && ns[3] == 7);
-    // class kept: the depth is for 4-stream rounds only; 2 and 3 streams keep the 3 drafts of today
+    // fixed count (allocator off), class kept: cut to the row class of the round
     int n3[3] = {0, 0, 0};
-    spec_plan_round(c, 3, est, pos0, n3);
-    CHECK(n3[0] == 3 && n3[1] == 3 && n3[2] == 3);
+    spec_plan_round(c, 3, est, pos0, n3);       // 3 streams: 9..15 rows -> 4 drafts
+    CHECK(n3[0] == 4 && n3[1] == 4 && n3[2] == 4);
     int nf[2] = {0, 0};
-    spec_plan_round(c, 2, est, pos0, nf);
+    spec_plan_round(c, 2, est, pos0, nf);       // 2 streams: 2..8 rows -> 3 drafts
     CHECK(nf[0] == 3 && nf[1] == 3);
-    c.alloc = true;                             // also with the allocator, and a last shape is not kept
+    // allocator on, class kept: the depth is for 4-stream rounds only; 2 and 3 streams keep the 3 drafts of
+    // today, and a last shape is not kept
+    c.alloc = true;
     int n3a[3] = {7, 1, 5};
     spec_plan_round(c, 3, est, pos0, n3a);
     CHECK(n3a[0] == 3 && n3a[1] == 3 && n3a[2] == 3);

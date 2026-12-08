@@ -70,11 +70,15 @@
  "counters_gt0": [
   "ink4060_prefill_staged_attn_launches_total",
   "ink4060_prefill_lut_moe_launches_total",
+  "ink4060_decfix_local_attn_launches_total",
   "ink4060_decfix_kv_multi_launches_total",
   "ink4060_decfix_moe_tab_launches_total"
  ],
  "counters_any_gt0": [
   ["ink4060_attn_global_fast_launches_total", "ink4060_attn_tc_decode_launches_total"],
   ["ink4060_d10_fuse_launches_total", "ink4060_speck_fuse_launches_total"]
+ ],
+ "counters_eq0": [
+  "ink4060_attn_tc_ntile_fallback_launches_total"
  ]
 }
