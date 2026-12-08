@@ -164,6 +164,7 @@ struct SchedProfileStats {
     uint64_t short_first_steps = 0;           // prefill chunks run by the short-turn-first rule
     uint64_t pf_quantum_steps = 0;            // prefill chunks cut to INK4060_SCHED_PF_QUANTUM
     uint64_t pf_burst_steps = 0;              // prefill chunks run in the extra passes of INK4060_SCHED_PF_BURST
+    uint64_t tail_min_steps = 0;              // final chunks of 17 or more rows made by INK4060_SCHED_TAIL_MIN
     SchedPolicy policy{};                     // policy in force
     double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
     double finish_ms = 0.0;            // finish_job + re-admission after finished jobs

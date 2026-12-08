@@ -748,6 +748,7 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"short_first_steps\":" << p.short_first_steps
       << ",\"pf_quantum_steps\":" << p.pf_quantum_steps
       << ",\"pf_burst_steps\":" << p.pf_burst_steps
+      << ",\"tail_min_steps\":" << p.tail_min_steps
       << ",\"policy\":\"" << sched_policy_text(p.policy) << "\""
       << ",\"admit_ms_sum\":" << p.admit_ms
       << ",\"finish_ms_sum\":" << p.finish_ms
@@ -1520,6 +1521,10 @@ bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::
     if (pf_chunk_now_ < scfg_.prefill_chunk_tokens && chunk == pf_chunk_now_) {
         std::lock_guard<std::mutex> mlk(metrics_mu_);
         ++sched_.pf_quantum_steps;
+    }
+    if (is_final_chunk && policy_.tail_min > 0 && chunk >= policy_.tail_min) {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        ++sched_.tail_min_steps;
     }
     st.tokens = pids.data() + job.prefill_cursor;
     st.chunk = chunk;
@@ -3260,6 +3265,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_short_first_steps_total " << m.sched.short_first_steps << "\n"
         << "ink4060_sched_pf_quantum_steps_total " << m.sched.pf_quantum_steps << "\n"
         << "ink4060_sched_pf_burst_steps_total " << m.sched.pf_burst_steps << "\n"
+        << "ink4060_sched_tail_min_steps_total " << m.sched.tail_min_steps << "\n"
         << "ink4060_sched_graph_captures_total " << m.sched.graph_captures << "\n"
         << launch_counter_lines
         << "ink4060_virtual_slots_active " << m.kv_stats.active_virtual_slots << "\n"
