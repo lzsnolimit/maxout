@@ -41,6 +41,15 @@ struct RunnerConfig {
     // INK4060_MOE_PF_BATCH: scratch for prefill_pair_with_taps (two streams' chunks share each MoE expert launch).
     // Costs ModelRunner::moe_prefill_batch_extra_bytes of VRAM (63.0 MiB at chunk 1024 with DSpark).
     bool moe_prefill_batch = false;
+    // INK4060_PF_PAIR2 (needs moe_prefill_batch): the pair prefill runs the two streams on two CUDA streams.
+    // 0 = one CUDA stream; 1 = two streams; -1 = the value of ModelRunner::prefill_pair2_env(). Costs
+    // ModelRunner::prefill_pair2_extra_bytes of VRAM (second phase union for stream B). 5 (tests only) = two
+    // streams without the alternate MLP controller buffers of stream A (the event rule is used in their place).
+    int prefill_pair2 = -1;
+    // INK4060_PF_EMBED_PRE: second host-pinned embed stage for each prefill slot, so that the embed rows of the next
+    // chunk are looked up while the GPU runs the present chunk. No VRAM; B * C * 2 bytes of pinned host memory for
+    // each slot (one slot, two with moe_prefill_batch).
+    bool embed_prestage = true;
 };
 
 struct RunnerTimings {
@@ -216,8 +225,48 @@ public:
     // True when INK4060_MOE_PF_BATCH is exactly "1", the master switch INK4060_REFERENCE_KERNELS is off and
     // INK4060_MOE_PF_TR is not set to a mask.
     static bool moe_prefill_batch_env();
-    // Extra scratch VRAM of RunnerConfig::moe_prefill_batch (0 when the chunk is too small to pair).
-    static size_t moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark);
+    // Extra scratch VRAM of RunnerConfig::moe_prefill_batch (0 when the chunk is too small to pair). It includes
+    // prefill_pair2_extra_bytes when `pair2` is not 0 (default: the value of prefill_pair2_env()).
+    static size_t moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark,
+                                                int pair2 = -1);
+
+    // ---- INK4060_PF_PAIR2 (off by default): prefill_pair_with_taps on two CUDA streams ----
+    // The visits stay in lockstep and the MoE stays one batched call (the join of the two CUDA streams). Between two
+    // joins the launches of stream A go to the engine's CUDA stream and those of stream B to a second one. The
+    // launches are enqueued in the order A part 1 (.. attention), B part 1, A part 2 (Wo .. top-k), B part 2: the
+    // launches that follow an attention launch in the queue are those of the other stream, and they run on the SMs
+    // that the last wave of the attention kernel leaves idle (measured with tools/pair2/pair2_bench.cu; with A's
+    // own part 2 next in the queue nothing runs there). Each launch has the same output bytes as on one CUDA
+    // stream; stream B has its own phase union. Shared by the two streams and ordered with events:
+    //   - d_rel_tab_ (rel table, or the compact bias of the attention launch): B writes it after A's attention of
+    //     the visit ended; A writes it again in the next visit, after the join. Stream A's sub-phase A1 buffers
+    //     lie over the table: its MLP controller role (which runs beside B's attention) uses buffers of A's
+    //     union that are free at that time and are not in the table, or waits for the end of B's attention;
+    //   - d_pair_x_ / d_pair_pick_ / d_pair_wts_: each stream writes its own rows; the MoE reads them after the join;
+    //   - the 2B-row MoE work area lies over both phase unions and is used only between the join and the next visit.
+    // 1 when INK4060_PF_PAIR2 is exactly "1", INK4060_MOE_PF_BATCH is in force and the master switch is off; else 0.
+    static int prefill_pair2_env();
+    // Extra scratch VRAM of RunnerConfig::prefill_pair2 on top of the pair prefill scratch.
+    static size_t prefill_pair2_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark);
+    bool prefill_pair2_ready() const { return pair2_stream_ != nullptr; }
+    // Schedule in force (0 = one CUDA stream). set_prefill_pair2 changes it at run time when the scratch exists
+    // (tests, A/B in one process); it returns the value in force.
+    int prefill_pair2() const { return pair2_mask_; }
+    int set_prefill_pair2(int mask);
+    // Number of chunk pairs that ran on two CUDA streams (process total).
+    static uint64_t prefill_pair2_pairs();
+
+    // ---- INK4060_PF_EMBED_PRE (on by default): embed double buffer ----
+    // Tells the runner the tokens of the chunk that the NEXT prefill call will get for a slot (slot 0: the sequence
+    // of prefill_with_taps or slice `a` of prefill_pair_with_taps; slot 1: slice `b`). The next prefill call looks
+    // these rows up after its last launch and before its last synchronisation; the call after it uses them when its
+    // tokens are equal (compared id by id), else it does its own lookup. The ids are copied here. Without a hint
+    // nothing changes. A prefill call with more than one chunk does this for
+    // its own chunks without a hint.
+    void hint_next_prefill(const int32_t* tokens, int rows, int slot = 0);
+    static bool embed_prestage_env();
+    // Number of chunks whose embed rows were ready before the call (process total).
+    static uint64_t embed_prestage_hits();
     // Row rule of a pair: each chunk uses the 64-row-tile MoE prefill kernels in its own call (more than 12 rows)
     // and fits in one chunk.
     static bool prefill_pair_rows_ok(int rows_a, int rows_b, int max_prefill_chunk) {
@@ -363,6 +412,11 @@ private:
         __nv_bfloat16* x;
         int32_t* pick;
         float* wts;
+        // Two CUDA streams (INK4060_PF_PAIR2): index of this stream (0 = A, 1 = B), and pre_only = stop after the
+        // attention of the visit (the caller enqueues the rest with enqueue_post_attn).
+        int stream_idx = 0;
+        bool two_streams = false;
+        bool pre_only = false;
     };
     void enqueue_48_visits(int rows,
                            int pos0,
@@ -375,7 +429,25 @@ private:
                            bool use_verify_meta = false,
                            bool skip_embed_norm = false,
                            const PrefillPairCtx* pair = nullptr);
+    // Part of visit v after the attention up to the router top-k: Wo, attention ShortConv, pre-MLP AttnRes, MLP
+    // controller role, MLP RMSNorm, router, top-k. saved_x: ShortConv rewind buffer of the visit or nullptr.
+    void enqueue_post_attn(int v, int rows, ActiveLocalSlot* slot, cudaStream_t stream, __nv_bfloat16* saved_x,
+                           const PrefillPairCtx* pair);
+    // Two CUDA streams: cross-stream orderings at a point of a visit (no-op on one CUDA stream).
+    enum Pair2Point { kPair2Rel = 0, kPair2PostCtrl = 1 };
+    void pair2_point(const PrefillPairCtx* pair, Pair2Point point, cudaStream_t stream);
+    bool pair2_ctrl_alt(const PrefillPairCtx* pair) const;
+    void pair2_note(cudaError_t ce) {
+        if (ce != cudaSuccess && pair2_err_ == cudaSuccess) pair2_err_ = ce;
+    }
+    // Exchanges the phase union pointers (all but d_rel_tab_) with the second set of INK4060_PF_PAIR2.
+    void swap_pair2_union_bufs();
+    // Embed double buffer: rows of `tokens` into the spare host buffer of `slot`.
+    void prestage_embed(int slot, const int32_t* tokens, int rows);
+    void copy_embed_rows(__nv_bfloat16* dst, const int32_t* tokens, int rows) const;
     // MoE experts of a prefill chunk (rows > 12): plan with 64-row items, W13 + SwiGLU, W2, combine.
+    // This is the one place where the MoE prefill launchers are called, for one stream (rows of a chunk) and for a
+    // pair (rows of both chunks, on the engine's CUDA stream after the join).
     void enqueue_moe_prefill(const LayerWeights& lw, const __nv_bfloat16* x, const int32_t* pick, const float* wts,
                              int32_t* items, int32_t* members, int32_t* item_count,
                              __nv_bfloat16* act, __nv_bfloat16* w2, __nv_bfloat16* out, int rows, cudaStream_t stream);
@@ -394,7 +466,7 @@ private:
 
     bool ensure_seq_blocks(SequenceKvState& seq, int target_tokens);
     void upload_block_table(const SequenceKvState& seq, cudaStream_t stream);
-    void lookup_embed_to_device(const int32_t* tokens, int rows, cudaStream_t stream);
+    void lookup_embed_to_device(const int32_t* tokens, int rows, cudaStream_t stream, int slot = -1);
 
     const Ik4060ModelWeights* weights_ = nullptr;
     DynamicKvPool* kv_pool_ = nullptr;
@@ -526,6 +598,40 @@ private:
     __nv_bfloat16* d_pair_act_ = nullptr;        // [2B * top_k, M]
     __nv_bfloat16* d_pair_w2_ = nullptr;         // [2B * top_k, C]
     __nv_bfloat16* d_pair_out_ = nullptr;        // [2B, C] MoE output = d_pair_x_ (the combine overwrites the input)
+
+    // INK4060_PF_PAIR2: second CUDA stream, its events and the phase union of stream B (allocated only when
+    // rcfg_.prefill_pair2 and the pair prefill scratch exist)
+    struct Pair2Union {
+        __nv_bfloat16 *uq = nullptr, *uk = nullptr, *uv = nullptr;
+        float *ar_out = nullptr, *msg_single = nullptr, *gated_tmp = nullptr;
+        __nv_bfloat16 *zeta = nullptr, *ctrl_in = nullptr;
+        __nv_bfloat16 *q_raw = nullptr, *k_raw = nullptr, *v_raw = nullptr, *k_conv = nullptr, *v_conv = nullptr;
+        float *k_dyn = nullptr, *v_dyn = nullptr;
+        __nv_bfloat16 *rel_raw = nullptr, *gate_buf = nullptr, *sink_buf = nullptr, *attn_out = nullptr, *proj_out = nullptr;
+        uint8_t* swa_chunk_kv = nullptr;
+        float* router_scores = nullptr;
+    };
+    enum Pair2Event { kPair2EvAttn = 0, kPair2EvDone = 1, kPair2EvJoin = 2, kPair2Events = 3 };
+    Pair2Union pair2_union_;
+    cudaStream_t pair2_stream_ = nullptr;
+    cudaEvent_t pair2_ev_[2][kPair2Events] = {};
+    int pair2_mask_ = 0;
+    cudaError_t pair2_err_ = cudaSuccess;
+    // Layout facts of stream A's phase union against the shared d_rel_tab_ (set in alloc_scratch): the launches of
+    // enqueue_post_attn before the MLP controller role / from that role on write inside the table's bytes.
+    bool pair2_post_hits_tab_ = false;
+    bool pair2_ctrl_hits_tab_ = false;
+    // d_uq_ + d_uk_ (message), d_uv_ (zeta) and d_gate_buf_ + d_sink_buf_ + d_attn_out_ (norm-concat input) of
+    // stream A's union are large enough, contiguous and outside the table: its MLP controller role can use them.
+    bool pair2_ctrl_alt_ok_ = false;
+
+    // INK4060_PF_EMBED_PRE: spare host-pinned embed stage of each prefill slot and what it holds
+    struct EmbedSpare {
+        __nv_bfloat16* buf = nullptr;
+        std::vector<int32_t> tokens;   // ids of the rows in buf (empty: nothing ready)
+    };
+    EmbedSpare embed_spare_[2];
+    std::vector<int32_t> embed_hint_[2];   // copy of the ids given to hint_next_prefill (empty: no hint)
 };
 
 }  // namespace ink4060

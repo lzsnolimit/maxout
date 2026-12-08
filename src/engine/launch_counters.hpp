@@ -13,7 +13,7 @@ namespace ink4060 {
 
 struct LaunchCounter {
     const char* name;   // CLI: "<name>=<value>"; /metrics: "ink4060_<name>_<unit>_total <value>"
-    const char* unit;   // "launches", "rounds" or "pairs"
+    const char* unit;   // "launches", "rounds", "pairs" or "chunks"
     uint64_t value;
 };
 
@@ -44,6 +44,8 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"attn_tc_decode", "launches", attn_tc_decode_launches()},
         {"prefill_dec4_moe", "launches", prefill_dec4_moe_launches()},
         {"prefill_rel_inline", "launches", prefill_rel_inline_launches()},
+        {"pf_pair2", "pairs", ModelRunner::prefill_pair2_pairs()},
+        {"pf_embed_pre", "chunks", ModelRunner::embed_prestage_hits()},
     };
 }
 

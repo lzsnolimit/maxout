@@ -1304,18 +1304,38 @@ int main() {
     // GATE 3c (perf/node-mb, INK4060_MOE_PF_BATCH): prefill chunks of two streams in lockstep with batched MoE
     // launches (prefill_pair_with_taps) against the same chunks through prefill_with_taps. Each stream must give
     // the same tap bytes for each chunk, the same last-token logits and the same decode logits.
+    // perf/node-pair2 (INK4060_PF_PAIR2): the same pair schedule on two CUDA streams (mode 2; mode 3 = with the
+    // event rule in place of the alternate MLP controller buffers), and the embed double buffer
+    // (INK4060_PF_EMBED_PRE) with hints for the next pair call.
     {
         RunnerConfig bcfg = rcfg;
         bcfg.enable_dspark = true;
-        ModelRunner ref_runner, pair_runner;
+        ModelRunner ref_runner, pair_runner, pair2_runner;
+        bcfg.prefill_pair2 = 1;   // no effect without the pair prefill scratch
         CHECK(ref_runner.init(weights, pool, cuda_be, bcfg, &err));
-        CHECK(!ref_runner.moe_prefill_batch_ready());
+        CHECK(!ref_runner.moe_prefill_batch_ready() && !ref_runner.prefill_pair2_ready());
         bcfg.moe_prefill_batch = true;
+        bcfg.prefill_pair2 = 0;
         CHECK(pair_runner.init(weights, pool, cuda_be, bcfg, &err));
         CHECK(pair_runner.moe_prefill_batch_ready());
+        CHECK(!pair_runner.prefill_pair2_ready() && pair_runner.set_prefill_pair2(1) == 0);
         CHECK(pair_runner.scratch_vram_bytes() - ref_runner.scratch_vram_bytes() ==
-              ModelRunner::moe_prefill_batch_extra_bytes(cfg, bcfg.max_prefill_chunk, true));
+              ModelRunner::moe_prefill_batch_extra_bytes(cfg, bcfg.max_prefill_chunk, true, 0));
         CHECK(ModelRunner::moe_prefill_batch_extra_bytes(cfg, 8, true) == 0);
+        // The environment of the test has no INK4060_PF_PAIR2: -1 (the RunnerConfig default) is then "off".
+        CHECK(ModelRunner::prefill_pair2_env() == 0 && ModelRunner::embed_prestage_env());
+        CHECK(ModelRunner::moe_prefill_batch_extra_bytes(cfg, bcfg.max_prefill_chunk, true) ==
+              ModelRunner::moe_prefill_batch_extra_bytes(cfg, bcfg.max_prefill_chunk, true, 0));
+        bcfg.prefill_pair2 = 5;
+        CHECK(pair2_runner.init(weights, pool, cuda_be, bcfg, &err));
+        CHECK(pair2_runner.prefill_pair2_ready() && pair2_runner.prefill_pair2() == 5);
+        CHECK(ModelRunner::prefill_pair2_extra_bytes(cfg, bcfg.max_prefill_chunk, true) > 0 &&
+              ModelRunner::prefill_pair2_extra_bytes(cfg, 8, true) == 0);
+        CHECK(pair2_runner.scratch_vram_bytes() - pair_runner.scratch_vram_bytes() ==
+              ModelRunner::prefill_pair2_extra_bytes(cfg, bcfg.max_prefill_chunk, true));
+        CHECK(pair2_runner.scratch_vram_bytes() - ref_runner.scratch_vram_bytes() ==
+              ModelRunner::moe_prefill_batch_extra_bytes(cfg, bcfg.max_prefill_chunk, true, 1));
+        CHECK(pair2_runner.set_prefill_pair2(3) == 0 && pair2_runner.set_prefill_pair2(1) == 1);
         CHECK(ModelRunner::prefill_pair_rows_ok(13, 64, 64) && !ModelRunner::prefill_pair_rows_ok(12, 64, 64) &&
               !ModelRunner::prefill_pair_rows_ok(64, 12, 64) && !ModelRunner::prefill_pair_rows_ok(65, 64, 64) &&
               !ModelRunner::prefill_pair_rows_ok(64, 65, 64));
@@ -1333,12 +1353,18 @@ int main() {
             for (int c : chunks[s]) n += c;
             for (int i = 0; i < n; ++i) toks[s].push_back(static_cast<int32_t>((i * 37 + 11 * s + (i / 7) * 13 + 3) % 500));
         }
-        std::vector<uint8_t> taps[2][kS];
-        std::vector<float> logits[2][kS];
-        std::vector<int32_t> nexts[2][kS];
+        constexpr int kModes = 5;   // single calls; pairs on one CUDA stream; two CUDA streams: schedule 1, 5, switched off
+        std::vector<uint8_t> taps[kModes][kS];
+        std::vector<float> logits[kModes][kS];
+        std::vector<int32_t> nexts[kModes][kS];
         const uint64_t pairs0 = ModelRunner::moe_prefill_batch_pairs();
-        for (int mode = 0; mode < 2; ++mode) {
-            ModelRunner& r = (mode == 0) ? ref_runner : pair_runner;
+        const uint64_t pairs2_0 = ModelRunner::prefill_pair2_pairs();
+        uint64_t pairs2_mode[kModes] = {}, embed_hits_mode[kModes] = {};
+        for (int mode = 0; mode < kModes; ++mode) {
+            ModelRunner& r = (mode == 0) ? ref_runner : (mode == 1) ? pair_runner : pair2_runner;
+            if (mode >= 2) CHECK(pair2_runner.set_prefill_pair2(mode == 2 ? 1 : mode == 3 ? 5 : 0) == (mode == 2 ? 1 : mode == 3 ? 5 : 0));
+            const uint64_t pairs2_before = ModelRunner::prefill_pair2_pairs();
+            const uint64_t hits_before = ModelRunner::embed_prestage_hits();
             SequenceKvState sq[kS]{};
             size_t next_chunk[kS] = {};
             int done[kS] = {};
@@ -1376,11 +1402,32 @@ int main() {
                     while (next_chunk[s] < chunks[s].size()) CHECK(single(s));
                 }
             } else {
+                r.hint_next_prefill(toks[2].data(), 64, 0);
+                r.hint_next_prefill(toks[2].data(), 64, 7);   // not a slot: no effect
+                {
+                    ModelRunner::PrefillPairSlice none_a, none_b;   // no sequence: runs no chunk, drops the hint
+                    r.prefill_pair_with_taps(none_a, none_b, nullptr);
+                    CHECK(!none_a.ok && !none_b.ok);
+                }
                 for (int e = 0; e < 5; ++e) {
                     const int a = sched[e][0], b = sched[e][1];
                     ModelRunner::PrefillPairSlice xa, xb;
                     xa.seq = &sq[a]; xa.tokens = toks[a].data() + done[a]; xa.num_tokens = chunks[a][next_chunk[a]]; xa.tap_cb = tap_of(a);
                     xb.seq = &sq[b]; xb.tokens = toks[b].data() + done[b]; xb.num_tokens = chunks[b][next_chunk[b]]; xb.tap_cb = tap_of(b);
+                    if (e + 1 < 5) {
+                        // Embed double buffer: the slices of the next pair call (slot 0 = its stream a, slot 1 = b).
+                        for (int slot = 0; slot < 2; ++slot) {
+                            const int x = sched[e + 1][slot];
+                            const int adv = (x == a) ? xa.num_tokens : (x == b) ? xb.num_tokens : 0;
+                            const size_t idx = next_chunk[x] + ((x == a || x == b) ? 1 : 0);
+                            // First call, slot 1: rows of other tokens than the next call gets (shifted by one
+                            // token): the next call must do its own lookup for that slice.
+                            const int wrong = (e == 0 && slot == 1) ? 1 : 0;
+                            r.hint_next_prefill(toks[x].data() + done[x] + adv + wrong, chunks[x][idx], slot);
+                        }
+                    } else {
+                        r.hint_next_prefill(toks[0].data(), 5, 0);   // this call runs as single calls: hint dropped
+                    }
                     bool batched = !sched_batched[e];
                     r.prefill_pair_with_taps(xa, xb, &batched);
                     CHECK(xa.ok && xb.ok);
@@ -1419,21 +1466,68 @@ int main() {
                 }
                 sq[s].release_all(pool);
             }
+            pairs2_mode[mode] = ModelRunner::prefill_pair2_pairs() - pairs2_before;
+            embed_hits_mode[mode] = ModelRunner::embed_prestage_hits() - hits_before;
         }
         size_t tap_total = 0, logit_total = 0;
         for (int s = 0; s < kS; ++s) {
             CHECK(taps[0][s].size() == toks[s].size() * 4 * cfg.hidden_size * sizeof(__nv_bfloat16));
-            CHECK(taps[0][s] == taps[1][s]);
-            CHECK(nexts[0][s] == nexts[1][s]);
-            CHECK(logits[0][s].size() == logits[1][s].size() && !logits[0][s].empty());
-            CHECK(std::memcmp(logits[0][s].data(), logits[1][s].data(), logits[0][s].size() * sizeof(float)) == 0);
+            CHECK(!logits[0][s].empty());
+            for (int mode = 1; mode < kModes; ++mode) {
+                CHECK(taps[0][s] == taps[mode][s]);
+                CHECK(nexts[0][s] == nexts[mode][s]);
+                CHECK(logits[0][s].size() == logits[mode][s].size());
+                CHECK(std::memcmp(logits[0][s].data(), logits[mode][s].data(), logits[0][s].size() * sizeof(float)) == 0);
+            }
             tap_total += taps[0][s].size();
             logit_total += logits[0][s].size();
         }
-        CHECK(ModelRunner::moe_prefill_batch_pairs() - pairs0 == 4);
+        CHECK(ModelRunner::moe_prefill_batch_pairs() - pairs0 == 4 * (kModes - 1));
+        // Two CUDA streams ran in modes 2 and 3 only (4 pairs each); mode 4 is the same runner with the path off.
+        CHECK(pairs2_mode[0] == 0 && pairs2_mode[1] == 0 && pairs2_mode[2] == 4 && pairs2_mode[3] == 4 && pairs2_mode[4] == 0);
+        CHECK(ModelRunner::prefill_pair2_pairs() - pairs2_0 == 8);
+        // Embed double buffer: no hint in mode 0. In each pair mode: pair call 2 uses the hint of slot 0 only (the
+        // rows for slot 1 are of other tokens), calls 3 and 4 use both, the first single call of call 5 uses the
+        // hint of slot 0: 6 chunks.
+        CHECK(embed_hits_mode[0] == 0);
+        for (int mode = 1; mode < kModes; ++mode) CHECK(embed_hits_mode[mode] == 6);
         std::printf("[GATE 3c] batched MoE prefill pairs vs single calls: 3 streams, %zu tap bytes, %zu logit values and "
-                    "the next tokens identical; 4 pairs batched, 2 pair calls ran as single calls\n",
-                    tap_total, logit_total);
+                    "the next tokens identical in %d pair modes (one CUDA stream; two CUDA streams with schedule 1 and 5; "
+                    "two-stream runner switched off); 4 pairs batched in each, 2 pair calls ran as single calls; "
+                    "two-stream pairs %llu; embed rows ready before the call: %llu chunks in each pair mode\n",
+                    tap_total, logit_total, kModes - 1, static_cast<unsigned long long>(ModelRunner::prefill_pair2_pairs() - pairs2_0),
+                    static_cast<unsigned long long>(embed_hits_mode[1]));
+
+        // GATE 3e (perf/node-pair2, INK4060_PF_EMBED_PRE): one prefill call with 4 chunks looks the rows of chunk
+        // n + 1 up before the synchronisation of chunk n; logits and tokens equal a runner without the spare buffers.
+        {
+            RunnerConfig ncfg = rcfg;
+            ncfg.embed_prestage = false;
+            ModelRunner plain_runner;
+            CHECK(plain_runner.init(weights, pool, cuda_be, ncfg, &err));
+            std::vector<float> lg[2];
+            int32_t nt[2] = {-1, -1};
+            uint64_t hits[2] = {};
+            for (int m = 0; m < 2; ++m) {
+                ModelRunner& r = m == 0 ? plain_runner : ref_runner;
+                SequenceKvState sq{};
+                sq.seq_id = 400 + m;
+                sq.local_slot_id = pool.acquire_local_slot();
+                CHECK(sq.local_slot_id >= 0);
+                const uint64_t h0 = ModelRunner::embed_prestage_hits();
+                r.hint_next_prefill(toks[1].data(), 64, 0);   // used by the prefill call below when the runner has spare buffers
+                CHECK(r.prefill(sq, toks[0].data(), 0, false, nullptr, nullptr, &err));   // no token: drops the hint
+                CHECK(r.prefill(sq, toks[0].data(), static_cast<int>(toks[0].size()), true, &nt[m], &lg[m], &err));
+                hits[m] = ModelRunner::embed_prestage_hits() - h0;
+                sq.release_all(pool);
+            }
+            CHECK(nt[0] == nt[1] && lg[0].size() == lg[1].size() && !lg[0].empty());
+            CHECK(std::memcmp(lg[0].data(), lg[1].data(), lg[0].size() * sizeof(float)) == 0);
+            CHECK(hits[0] == 0 && hits[1] == 3);   // 200 tokens = chunks of 64, 64, 64, 8
+            std::printf("[GATE 3e] embed double buffer: prefill of %zu tokens in one call, %llu of 4 chunks had their rows ready; "
+                        "logits and next token equal to a runner without it\n",
+                        toks[0].size(), static_cast<unsigned long long>(hits[1]));
+        }
     }
 
     // -------------------------------------------------------------------------
