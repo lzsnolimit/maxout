@@ -985,6 +985,220 @@ int test_bounded_rule() {
     return 0;
 }
 
+// ---- decisions of the fused round glue (DSparkDrafter::speculative_step_multi, ink4060_cli --multi-ctx) ----
+int test_round_glue() {
+    // switch text: only "1"
+    CHECK(switch_text_on("1") && !switch_text_on(nullptr) && !switch_text_on("") && !switch_text_on("0"));
+    CHECK(!switch_text_on("11") && !switch_text_on("true") && !switch_text_on(" 1"));
+
+    // fixed draft count: 1..depth, else none
+    CHECK(spec_fixed_ns(0, 3) == 0 && spec_fixed_ns(1, 3) == 1 && spec_fixed_ns(3, 3) == 3 && spec_fixed_ns(4, 3) == 0);
+    CHECK(spec_fixed_ns(4, 7) == 4 && spec_fixed_ns(7, 7) == 7 && spec_fixed_ns(8, 7) == 0 && spec_fixed_ns(-1, 7) == 0);
+
+    // depth round: depth above 3, greedy, no fixed count of 1..3
+    CHECK(!spec_round_on(3, true, 0) && spec_round_on(4, true, 0) && spec_round_on(7, true, 0));
+    CHECK(!spec_round_on(7, false, 0) && !spec_round_on(7, false, 5));
+    CHECK(!spec_round_on(7, true, 1) && !spec_round_on(7, true, 3) && spec_round_on(7, true, 4) && spec_round_on(7, true, 7));
+
+    // settings in force: depth or fixed count, the allocator is off for a fixed count, the override replaces the text
+    SpecRoundCfg env = spec_round_cfg(nullptr, nullptr, nullptr, 16, nullptr, "0.2");
+    SpecRoundCfg rc = spec_round_cfg_in_force(env, 7, 0, -1);
+    CHECK(rc.depth == 7 && rc.alloc && rc.bounded && near(rc.fair.fair, 0.2f) && rc.moe_tc_min_rows == 16);
+    rc = spec_round_cfg_in_force(env, 7, 5, -1);
+    CHECK(rc.depth == 5 && !rc.alloc && rc.bounded);
+    rc = spec_round_cfg_in_force(env, 6, 0, 0);
+    CHECK(rc.depth == 6 && !rc.alloc);
+    rc = spec_round_cfg_in_force(env, 7, 4, 1);
+    CHECK(rc.depth == 4 && !rc.alloc);
+    SpecRoundCfg env_off = spec_round_cfg("0", nullptr, nullptr, 16, "free");
+    rc = spec_round_cfg_in_force(env_off, 7, 0, -1);
+    CHECK(rc.depth == 7 && !rc.alloc && !rc.bounded);
+    rc = spec_round_cfg_in_force(env_off, 7, 0, 1);
+    CHECK(rc.alloc && !rc.bounded);
+    CHECK(env.depth == kSpecDefaultDrafts && env.alloc);   // the environment settings stay
+
+    // shortest match of the lookup
+    CHECK(parse_lookup_min(nullptr) == kLookupMinMatch && parse_lookup_min("") == kLookupMinMatch);
+    CHECK(parse_lookup_min("1") == 1 && parse_lookup_min("8") == 8 && parse_lookup_min("32") == kLookupMaxMatch);
+    CHECK(parse_lookup_min("0") == kLookupMinMatch && parse_lookup_min("33") == kLookupMinMatch);
+    CHECK(parse_lookup_min("-3") == kLookupMinMatch && parse_lookup_min("x") == kLookupMinMatch);
+
+    // a lookup round needs the switch and no sampling stream
+    CHECK(lookup_round_on(true, true) && !lookup_round_on(true, false) && !lookup_round_on(false, true) &&
+          !lookup_round_on(false, false));
+
+    // lookup drafts of a stream: no history, empty history, history that does not end with the anchor, short history
+    const std::vector<int32_t> per = {5, 6, 7, 5, 6, 7, 5, 6};
+    const std::vector<int32_t> none;
+    int32_t out[kSpecMaxDrafts + 1];
+    auto reset_out = [&] {
+        for (int32_t& x : out) x = -9;
+    };
+    auto out_untouched = [&] {
+        for (int32_t x : out) {
+            if (x != -9) return false;
+        }
+        return true;
+    };
+    reset_out();
+    CHECK(lookup_round_propose(nullptr, 6, 7, out, 3) == 0 && out_untouched());
+    CHECK(lookup_round_propose(&none, 6, 7, out, 3) == 0 && out_untouched());
+    CHECK(lookup_round_propose(&per, 7, 7, out, 3) == 0 && out_untouched());   // the last token is 6, not the anchor
+    const std::vector<int32_t> shrt = {5, 6, 5};
+    CHECK(lookup_round_propose(&shrt, 5, 7, out, 3) == 0 && out_untouched());  // fewer than min_match + 1 tokens
+    CHECK(lookup_round_propose(&per, 6, 7, out, 6) == 0 && out_untouched());   // longest match 5 < 6
+    // a match: the depth is the draft count, cut to kSpecMaxDrafts (the size of the token buffer of the glue)
+    CHECK(lookup_round_propose(&per, 6, 3, out, 3) == 3 && out[0] == 7 && out[1] == 5 && out[2] == 6 && out[3] == -9);
+    reset_out();
+    CHECK(lookup_round_propose(&per, 6, 7, out, 3) == 7 && out[6] == 7 && out[7] == -9);
+    reset_out();
+    CHECK(lookup_round_propose(&per, 6, 9, out, 3) == kSpecMaxDrafts && out[0] == 7 && out[6] == 7 && out[7] == -9);
+    reset_out();
+    CHECK(lookup_round_propose(&per, 6, 0, out, 3) == 0 && out_untouched());
+
+    // expected tokens for the bounded rule: the better of the two sources, the lookup only with drafts and evidence
+    PosAcceptEst ds, lk_new, lk_good, lk_bad;
+    for (int r = 0; r < 20; ++r) ds.update(3, r % 2 ? 2 : 1);
+    for (int r = 0; r < kLookupMinEvidence - 1; ++r) lk_new.update(7, 7);
+    for (int r = 0; r < kLookupMinEvidence; ++r) lk_good.update(7, 7);
+    for (int r = 0; r < 20; ++r) lk_bad.update(7, 0);
+    const float ds3 = spec_est_tokens(ds, 3), ds7 = spec_est_tokens(ds, 7);
+    CHECK(spec_est_tokens(lk_good, 3) > ds3 + 0.2f && spec_est_tokens(lk_good, 7) > ds7 + 0.5f && spec_est_tokens(lk_bad, 7) < ds3);
+    float t3 = 0.0f, t7 = 0.0f;
+    spec_bounded_tokens(ds, lk_good, 0, 7, &t3, &t7);          // no lookup drafts in the round
+    CHECK(t3 == ds3 && t7 == ds7);
+    spec_bounded_tokens(ds, lk_new, 7, 7, &t3, &t7);           // 3 scored rounds: not used, also with a perfect score
+    CHECK(t3 == ds3 && t7 == ds7);
+    spec_bounded_tokens(ds, lk_good, 7, 7, &t3, &t7);
+    CHECK(t3 == spec_est_tokens(lk_good, 3) && t7 == spec_est_tokens(lk_good, 7));
+    spec_bounded_tokens(ds, lk_good, 7, 5, &t3, &t7);          // the deep count follows the depth
+    CHECK(t3 == spec_est_tokens(lk_good, 3) && t7 == spec_est_tokens(lk_good, 5));
+    spec_bounded_tokens(ds, lk_good, 2, 7, &t3, &t7);          // 2 lookup drafts: both counts are cut to 2
+    CHECK(t3 == std::max(ds3, spec_est_tokens(lk_good, 2)) && t7 == std::max(ds7, spec_est_tokens(lk_good, 2)));
+    spec_bounded_tokens(ds, lk_bad, 7, 7, &t3, &t7);           // a worse lookup estimate does not lower the value
+    CHECK(t3 == ds3 && t7 == ds7);
+    spec_bounded_tokens(ds, lk_good, 7, 3, &t3, &t7);          // depth 3: both values are those of 3 drafts
+    CHECK(t3 == t7 && t3 == spec_est_tokens(lk_good, 3));
+
+    // choice of the draft source of a stream
+    CHECK(lookup_use(lk_good, ds, 7, 3) && lookup_use(lk_good, ds, 7, 7) && lookup_use(lk_good, ds, 3, 3));
+    CHECK(!lookup_use(lk_good, ds, 0, 3));                     // no lookup drafts
+    CHECK(!lookup_use(lk_new, ds, 7, 3));                      // not enough scored rounds
+    CHECK(!lookup_use(lk_bad, ds, 7, 3));                      // fewer expected tokens
+    CHECK(!lookup_use(lk_good, lk_good, 7, 3));                // equal estimates: the DSpark drafts stay
+    PosAcceptEst ds_good;
+    for (int r = 0; r < 20; ++r) ds_good.update(7, 6);
+    CHECK(spec_est_tokens(ds_good, 7) > 2.0f);
+    CHECK(!lookup_use(lk_good, ds_good, 1, 7));                // 1 lookup draft gives 2 tokens at most
+    CHECK(lookup_use(lk_good, ds_good, 7, 7));
+
+    // lookup tokens replace the first drafts, not more than the round has
+    int32_t row[5] = {10, 11, 12, 13, 14};
+    const int32_t src[4] = {20, 21, 22, 23};
+    CHECK(draft_overlay(src, 2, 4, row) == 2 && row[0] == 20 && row[1] == 21 && row[2] == 12 && row[3] == 13 && row[4] == 14);
+    CHECK(draft_overlay(src, 4, 3, row) == 3 && row[2] == 22 && row[3] == 13 && row[4] == 14);
+    CHECK(draft_overlay(src + 3, 0, 3, row) == 0 && draft_overlay(src + 3, 1, 0, row) == 0 && draft_overlay(src + 3, -1, 3, row) == 0);
+    CHECK(row[0] == 20 && row[1] == 21 && row[2] == 22);
+
+    // estimate updates after a round
+    auto same = [](const PosAcceptEst& a, const PosAcceptEst& b) {
+        return a.rounds == b.rounds && std::memcmp(a.num, b.num, sizeof(a.num)) == 0 && std::memcmp(a.den, b.den, sizeof(a.den)) == 0;
+    };
+    const PosAcceptEst fresh;
+    const int32_t em4[4] = {4, 5, 6, 7};          // 3 accepted drafts and the token of the verifier
+    const int32_t lk7[7] = {4, 5, 6, 7, 8, 9, 10};
+    const int32_t dsd[3] = {4, 9, 6};             // DSpark drafts of the round: the second one is wrong
+    {
+        // lookup drafts used, all 3 accepted: direct result for the lookup, shadow result for DSpark
+        PosAcceptEst lk, de;
+        const LookupRoundScore r = lookup_score_round(true, lk7, 7, dsd, 3, 3, em4, 4, true, &lk, &de, 1.0f);
+        CHECK(r.used == 3 && r.accepted == 3 && lk.rounds == 1 && de.rounds == 1);
+        CHECK(lk.den[0] == 1.0f && lk.num[0] == 1.0f && lk.den[2] == 1.0f && lk.num[2] == 1.0f && lk.den[3] == 0.0f);
+        CHECK(de.den[0] == 1.0f && de.num[0] == 1.0f && de.den[1] == 1.0f && de.num[1] == 0.0f && de.den[2] == 0.0f);
+    }
+    {
+        // fewer lookup drafts than the round has; the accepted count is cut to them. score_ds has no effect here
+        PosAcceptEst lk, de;
+        LookupRoundScore r = lookup_score_round(true, lk7, 2, dsd, 3, 3, em4, 4, false, &lk, &de, 1.0f);
+        CHECK(r.used == 2 && r.accepted == 2 && lk.den[1] == 1.0f && lk.num[1] == 1.0f && lk.den[2] == 0.0f && de.rounds == 1);
+        // the second lookup draft was rejected: emitted = one draft and the token of the verifier
+        const int32_t em2[2] = {4, 99};
+        r = lookup_score_round(true, lk7, 7, dsd, 3, 1, em2, 2, false, &lk, &de, 1.0f);
+        CHECK(r.used == 3 && r.accepted == 1 && lk.rounds == 2 && lk.den[1] == 2.0f && lk.num[1] == 1.0f && lk.den[2] == 0.0f);
+        CHECK(de.rounds == 2 && de.den[1] == 2.0f && de.num[1] == 0.0f && de.num[0] == 2.0f);
+    }
+    {
+        // DSpark drafts used, no depth round and no lookup round (all switches unset): nothing changes
+        PosAcceptEst lk, de;
+        const LookupRoundScore r = lookup_score_round(false, lk7, 0, dsd, 3, 1, em4, 2, false, &lk, &de);
+        CHECK(r.used == 0 && r.accepted == 0 && same(lk, fresh) && same(de, fresh));
+    }
+    {
+        // DSpark drafts used in a depth round without lookup drafts: only the direct DSpark result
+        PosAcceptEst lk, de;
+        const LookupRoundScore r = lookup_score_round(false, lk7, 0, dsd, 3, 1, em4, 2, true, &lk, &de, 1.0f);
+        CHECK(r.used == 0 && r.accepted == 0 && same(lk, fresh) && de.rounds == 1);
+        CHECK(de.den[0] == 1.0f && de.num[0] == 1.0f && de.den[1] == 1.0f && de.num[1] == 0.0f && de.den[2] == 0.0f);
+    }
+    {
+        // DSpark drafts used, the stream had lookup drafts: they are scored against the tokens of the round, up
+        // to the token of the verifier (position 4 of a round with 3 drafts)
+        PosAcceptEst lk, de;
+        LookupRoundScore r = lookup_score_round(false, lk7, 7, em4, 3, 3, em4, 4, true, &lk, &de, 1.0f);
+        CHECK(r.used == 0 && r.accepted == 0 && de.rounds == 1 && de.num[2] == 1.0f && lk.rounds == 1);
+        CHECK(lk.den[3] == 1.0f && lk.num[3] == 1.0f && lk.den[4] == 0.0f);
+        // shadow only (score_ds off): the DSpark estimate stays
+        const int32_t lk_wrong[3] = {4, 77, 6};
+        r = lookup_score_round(false, lk_wrong, 3, em4, 3, 3, em4, 4, false, &lk, &de, 1.0f);
+        CHECK(de.rounds == 1 && lk.rounds == 2 && lk.den[1] == 2.0f && lk.num[1] == 1.0f && lk.den[2] == 1.0f);
+    }
+    {
+        // the decay reaches both estimates; the default is 0.92
+        PosAcceptEst lk, de, lk2, de2;
+        for (int r = 0; r < 2; ++r) lookup_score_round(true, lk7, 7, em4, 3, 3, em4, 4, true, &lk, &de, 0.5f);
+        CHECK(near(lk.num[0], 1.5f) && near(de.num[0], 1.5f));
+        for (int r = 0; r < 2; ++r) lookup_score_round(false, lk7, 7, em4, 3, 3, em4, 4, true, &lk2, &de2);
+        CHECK(near(lk2.num[0], 1.92f) && near(de2.num[0], 1.92f));
+    }
+    {
+        // a stream of periodic text on the glue functions, depth 3: the lookup drafts are right, the DSpark drafts
+        // have one accepted token for each round. The first kLookupMinEvidence rounds use the DSpark drafts (the
+        // lookup is scored as a shadow), the next rounds use the lookup drafts.
+        std::vector<int32_t> hist;
+        for (int i = 0; i < 40; ++i) hist.push_back(100 + i % 10);
+        PosAcceptEst lk, de;
+        uint64_t lk_rounds = 0, lk_drafted = 0, lk_accepted = 0;
+        for (int round = 0; round < 12; ++round) {
+            const int L = static_cast<int>(hist.size());
+            int32_t truth[4], lkt[kSpecMaxDrafts], verify[3];
+            for (int i = 0; i < 4; ++i) truth[i] = 100 + (L + i) % 10;
+            const int k = lookup_round_propose(&hist, hist.back(), 3, lkt, 8);
+            CHECK(k == 3 && lkt[0] == truth[0] && lkt[2] == truth[2]);
+            const int32_t dsr[3] = {truth[0], -1, -1};
+            const bool use = lookup_use(lk, de, k, 3);
+            CHECK(use == (round >= kLookupMinEvidence));
+            std::copy(dsr, dsr + 3, verify);
+            if (use) draft_overlay(lkt, k, 3, verify);
+            int acc = 0;
+            while (acc < 3 && verify[acc] == truth[acc]) ++acc;
+            CHECK(acc == (use ? 3 : 1));
+            const LookupRoundScore r = lookup_score_round(use, lkt, k, dsr, 3, acc, truth, acc + 1, true, &lk, &de);
+            if (use) {
+                ++lk_rounds;
+                lk_drafted += static_cast<uint64_t>(r.used);
+                lk_accepted += static_cast<uint64_t>(r.accepted);
+            }
+            for (int i = 0; i <= acc; ++i) hist.push_back(truth[i]);
+        }
+        CHECK(lk_rounds == 8 && lk_drafted == 24 && lk_accepted == 24 && lk.rounds == 12 && de.rounds == 12);
+        CHECK(de.q(2) < 0.2f && lk.q(3) > 0.9f);
+        CHECK(lookup_summary_line(lk_rounds, lk_drafted, lk_accepted) ==
+              "  [SPEC-LOOKUP] stream-rounds with lookup drafts=8 lookup drafts proposed=24 accepted=24");
+    }
+    CHECK(lookup_summary_line(0, 0, 0) == "  [SPEC-LOOKUP] stream-rounds with lookup drafts=0 lookup drafts proposed=0 accepted=0");
+    return 0;
+}
+
 // ---- node-spech: byte budget of the fused-round graphs ----
 int test_graph_budget() {
     CHECK(graph_bytes_estimate(0) == kGraphBytesFlatDefault && graph_bytes_estimate(5000) == kGraphBytesFlatDefault);
@@ -1086,8 +1300,9 @@ int main(int argc, char** argv) {
     if (test_scratch() != 0) return 1;
     if (test_lookup() != 0) return 1;
     if (test_bounded_rule() != 0) return 1;
+    if (test_round_glue() != 0) return 1;
     if (test_graph_budget() != 0) return 1;
     std::printf("[PASS] draft policy: depth switch, row classes, histogram, estimator, cost model, allocator, scratch sizes, "
-                "prompt lookup, bounded depth rule, graph byte budget\n");
+                "prompt lookup, bounded depth rule, fused round glue, graph byte budget\n");
     return 0;
 }

@@ -578,4 +578,113 @@ inline void spec_plan_round(const SpecRoundCfg& c, int n, const PosAcceptEst* co
     if (c.alloc) spec_allocate(c.cost, in, ns);
 }
 
+// =============================================================================
+// Decisions of the fused round glue (DSparkDrafter::speculative_step_multi). Pure functions, so that the unit
+// tests cover them without a drafter.
+// =============================================================================
+
+// Text of an opt-in switch: only "1" is on.
+inline bool switch_text_on(const char* s) { return s && s[0] == '1' && s[1] == '\0'; }
+
+// Fixed draft count for all streams of a round: `ns_req` (INK4060_MULTI_NS or the override of a measurement
+// tool) when it is in 1..depth, else 0 = none.
+inline int spec_fixed_ns(int ns_req, int depth) { return (ns_req >= 1 && ns_req <= depth) ? ns_req : 0; }
+
+// A round takes its draft counts from the depth rules (bounded rule, allocator or a fixed count above 3) when
+// the depth in force is above 3, no stream samples and no fixed count of 1..3 is set.
+inline bool spec_round_on(int depth, bool all_greedy, int fixed_ns) {
+    return depth > kSpecDefaultDrafts && all_greedy && (fixed_ns == 0 || fixed_ns > kSpecDefaultDrafts);
+}
+
+// Settings of a depth round: the environment settings `env` with the depth in force or the fixed count, and the
+// allocator off for a fixed count. alloc_override: -1 = the environment value, 0 / 1 = allocator off / on.
+inline SpecRoundCfg spec_round_cfg_in_force(const SpecRoundCfg& env, int depth, int fixed_ns, int alloc_override) {
+    SpecRoundCfg c = env;
+    c.depth = fixed_ns ? fixed_ns : depth;
+    if (alloc_override >= 0) c.alloc = alloc_override != 0;
+    c.alloc = c.alloc && fixed_ns == 0;
+    return c;
+}
+
+// INK4060_SPEC_LOOKUP_MIN: shortest match of lookup_propose, 1..kLookupMaxMatch. All other text = the default.
+inline int parse_lookup_min(const char* s) {
+    const int v = s ? std::atoi(s) : 0;
+    return (v >= 1 && v <= kLookupMaxMatch) ? v : kLookupMinMatch;
+}
+
+// Prompt-lookup drafts are prepared in a round only with the switch on and when no stream of the round samples.
+inline bool lookup_round_on(bool switch_on, bool all_greedy) { return switch_on && all_greedy; }
+
+// Lookup drafts of one stream for a round with the depth `depth`: none without a token history, with an empty
+// history or when the history does not end with the anchor token of the round. Returns the count (0 or
+// min(depth, kSpecMaxDrafts)); `out` holds kSpecMaxDrafts tokens.
+inline int lookup_round_propose(const std::vector<int32_t>* hist, int32_t anchor, int depth, int32_t* out, int min_match) {
+    if (!hist || hist->empty() || hist->back() != anchor) return 0;
+    return lookup_propose(*hist, std::min(depth, kSpecMaxDrafts), out, min_match);
+}
+
+// Expected tokens of one stream for the bounded depth rule (tok3 / tokD of spec_plan_bounded): those of its
+// DSpark estimate `ds`, or those of its lookup estimate `lk` when they are more, the stream has `lk_k` > 0
+// lookup drafts in the round and the lookup estimate has kLookupMinEvidence scored rounds.
+inline void spec_bounded_tokens(const PosAcceptEst& ds, const PosAcceptEst& lk, int lk_k, int depth, float* tok3, float* tokD) {
+    *tok3 = spec_est_tokens(ds, kSpecDefaultDrafts);
+    *tokD = spec_est_tokens(ds, depth);
+    if (lk_k > 0 && lk.rounds >= kLookupMinEvidence) {
+        *tok3 = std::max(*tok3, spec_est_tokens(lk, std::min(kSpecDefaultDrafts, lk_k)));
+        *tokD = std::max(*tokD, spec_est_tokens(lk, std::min(depth, lk_k)));
+    }
+}
+
+// A stream with `lk_k` lookup drafts and `ns` drafts in the round uses the lookup drafts when its lookup
+// estimate has kLookupMinEvidence scored rounds and gives more expected tokens than its DSpark estimate.
+inline bool lookup_use(const PosAcceptEst& lk, const PosAcceptEst& ds, int lk_k, int ns) {
+    return lk_k > 0 && lk.rounds >= kLookupMinEvidence && spec_est_tokens(lk, std::min(ns, lk_k)) > spec_est_tokens(ds, ns);
+}
+
+// Tokens of a prompt-lookup source replace the first drafts of a stream: copies min(src_k, ns) tokens of `src`
+// to `drafts` (the `ns` drafts of the stream; the rest stay). Returns the count.
+inline int draft_overlay(const int32_t* src, int src_k, int ns, int32_t* drafts) {
+    const int n = std::max(0, std::min(src_k, ns));
+    std::copy(src, src + n, drafts);
+    return n;
+}
+
+// Estimate updates of one greedy stream after a round with `ns` drafts of which `acc_drafts` were accepted
+// (`emitted` = the tokens of the round: accepted drafts and the token of the verifier after them).
+// used_lookup: the lookup drafts were the first drafts of the round. Their result is direct (min(lk_k, ns)
+// drafts used, returned with the accepted count for the lookup counters) and the DSpark drafts `ds_drafts` are
+// scored as a shadow. Else: the DSpark result is direct (only with score_ds: a depth round or a lookup round)
+// and the lookup drafts, if the stream had some, are scored as a shadow; the result is {0, 0}.
+struct LookupRoundScore {
+    int used = 0;
+    int accepted = 0;
+};
+inline LookupRoundScore lookup_score_round(bool used_lookup, const int32_t* lk_toks, int lk_k, const int32_t* ds_drafts, int ns,
+                                           int acc_drafts, const int32_t* emitted, int n_emitted, bool score_ds,
+                                           PosAcceptEst* lk_est, PosAcceptEst* ds_est, float decay = 0.92f) {
+    LookupRoundScore r;
+    int tested = 0;
+    if (used_lookup) {
+        r.used = std::min(lk_k, ns);
+        r.accepted = std::min(acc_drafts, r.used);
+        lk_est->update(r.used, r.accepted, decay);
+        const int ds_acc = shadow_accepted(ds_drafts, ns, emitted, n_emitted, &tested);
+        ds_est->update(tested, ds_acc, decay);
+        return r;
+    }
+    if (score_ds) ds_est->update(ns, acc_drafts, decay);
+    if (lk_k > 0) {
+        const int lk_acc = shadow_accepted(lk_toks, lk_k, emitted, n_emitted, &tested);
+        lk_est->update(tested, lk_acc, decay);
+    }
+    return r;
+}
+
+// Summary line of the prompt-lookup drafts of a CLI run (ink4060_cli --test-dspark --multi-ctx, printed only
+// with INK4060_SPEC_LOOKUP=1).
+inline std::string lookup_summary_line(uint64_t lookup_rounds, uint64_t drafted, uint64_t accepted) {
+    return "  [SPEC-LOOKUP] stream-rounds with lookup drafts=" + std::to_string(lookup_rounds) + " lookup drafts proposed=" +
+           std::to_string(drafted) + " accepted=" + std::to_string(accepted);
+}
+
 }  // namespace ink4060

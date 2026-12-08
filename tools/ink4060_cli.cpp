@@ -1728,6 +1728,12 @@ int main(int argc, char** argv) {
         // gen_target * (s + 1) / 4 tokens, so the rounds go from 4 to 3 to 2 active streams and end with single-stream
         // steps. Each stream passes its token history, so INK4060_ADAPT_ROWS=1 gives 2..4 verify rows per stream
         // from its own acceptance. The schedule depends on the emitted tokens only, not on timing.
+        // INK4060_SPEC_LOOKUP=1: each stream passes its token history in every fused round of this run (the tokens
+        // of its prompt window, then the generated tokens: the content that the server passes), so the prompt-lookup
+        // drafts run in the fixed schedule. With INK4060_ADAPT_ROWS=1 or INK4060_NGRAM=1 the history also starts those
+        // rules, as with --multi-mixed. Without the switch and without --multi-mixed no history is passed.
+        const bool lookup_on = switch_text_on(std::getenv("INK4060_SPEC_LOOKUP"));
+        const bool keep_hist = multi_mixed || lookup_on;
         std::vector<int32_t> hist[4];
         int tgt[4];
         int width_rounds[5] = {0, 0, 0, 0, 0};
@@ -1735,7 +1741,7 @@ int main(int argc, char** argv) {
         int mixed_row_rounds = 0;                 // fused rounds in which the streams had different row counts
         for (int s = 0; s < n_use; ++s) {
             tgt[s] = multi_mixed ? std::max(8, gen_target * (s + 1) / 4) : gen_target;
-            if (multi_mixed) {
+            if (keep_hist) {
                 hist[s] = pids[s];
                 hist[s].push_back(anchors[s]);
             }
@@ -1763,7 +1769,7 @@ int main(int argc, char** argv) {
                 items[k].sp = greedy;
                 items[k].out_emitted = &ems[k];
                 items[k].stats = &sts[s];
-                if (multi_mixed) items[k].history = &hist[s];
+                if (keep_hist) items[k].history = &hist[s];
             }
             if (!drafter->speculative_step_multi(runner, items, n_act, &err)) {
                 std::fprintf(stderr, "speculative_step_multi(%d) failed: %s\n", n_act, err.c_str());
@@ -1785,7 +1791,7 @@ int main(int argc, char** argv) {
                 for (int32_t t : ems[k]) {
                     anchors[s] = t;
                     gens[s].push_back(t);
-                    if (multi_mixed) hist[s].push_back(t);
+                    if (keep_hist) hist[s].push_back(t);
                     ++emitted;
                     if (t == cfg.eos_token_id) break;
                 }
@@ -1878,6 +1884,7 @@ int main(int argc, char** argv) {
                     items[s].sp = greedy;
                     items[s].out_emitted = &ems[s];
                     items[s].stats = &sts[s];
+                    if (keep_hist) items[s].history = &hist[s];
                 }
                 if (!drafter->speculative_step_multi(runner, items, n_use, &err)) {
                     std::fprintf(stderr, "speculative_step_multi(4) failed in the profile rounds: %s\n", err.c_str());
@@ -1887,6 +1894,7 @@ int main(int argc, char** argv) {
                     for (int32_t t : ems[s]) {
                         anchors[s] = t;
                         gens[s].push_back(t);
+                        if (keep_hist) hist[s].push_back(t);
                         if (t == cfg.eos_token_id) break;
                     }
                 }
@@ -1962,6 +1970,7 @@ int main(int argc, char** argv) {
                     items[s].sp = greedy;
                     items[s].out_emitted = &ems[s];
                     items[s].stats = &sts[s];
+                    if (keep_hist) items[s].history = &hist[s];
                     d0 += sts[s].total_drafted;
                 }
                 if (!drafter->speculative_step_multi(runner, items, n_use, &err)) {
@@ -1972,6 +1981,7 @@ int main(int argc, char** argv) {
                     for (int32_t t : ems[s]) {
                         anchors[s] = t;
                         gens[s].push_back(t);
+                        if (keep_hist) hist[s].push_back(t);
                         if (acc) ++acc->emitted;
                         if (t == cfg.eos_token_id) break;
                     }
@@ -2038,6 +2048,16 @@ int main(int argc, char** argv) {
             drafter->set_spec_round_override(-1, -1);
             print_mc_hashes("MULTI-CTX-HASH-AFTER-PHASES");
             dump_gens("S", "a");
+        }
+        if (lookup_on) {
+            uint64_t lk_r = 0, lk_d = 0, lk_a = 0;
+            for (int s = 0; s < n_use; ++s) {
+                lk_r += sts[s].lookup_rounds;
+                lk_d += sts[s].lookup_drafted;
+                lk_a += sts[s].lookup_accepted;
+            }
+            std::printf("%s\n", lookup_summary_line(lk_r, lk_d, lk_a).c_str());
+            std::fflush(stdout);
         }
         for (int s = 0; s < n_use; ++s) {
             drafter->release_seq(dseqs[s]);
