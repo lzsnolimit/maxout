@@ -67,7 +67,7 @@ struct HloConfig {
             c.use_p4_moe_down_q4vec = env_flag_raw(c.ref_mode, "QWEN4_HLO_P4_MOE_DOWN_Q4VEC", true);
             c.use_p4_idx_fast = env_flag_raw(c.ref_mode, "QWEN4_HLO_P4_IDX_FAST", true);
             c.use_p5_elem_fusions = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_ELEM_FUSIONS", true);
-            c.use_p5_gdn_wy = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_GDN_WY", true);
+            c.use_p5_gdn_wy = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_GDN_WY", false);
             c.use_p5_qsa_mq = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_QSA_MQ", true);
             c.use_p5_repack_gemm = env_flag_raw(c.ref_mode, "QWEN4_HLO_P5_REPACK_GEMM", true);
             if (c.ref_mode) {

@@ -2,6 +2,7 @@
 
 #include "cache/metal_backend.hpp"
 #include "core/json_lite.hpp"
+#include "core/qwen4_hlo_config.hpp"
 
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -480,6 +481,8 @@ bool load_qwen4_weights(const std::string& model_dir,
         }
     }
 
+    const bool do_repack = HloConfig::get().use_p5_repack_gemm;
+
     struct CopyJob {
         void* dst;
         const void* src;
@@ -487,6 +490,39 @@ bool load_qwen4_weights(const std::string& model_dir,
     };
     std::vector<CopyJob> copy_jobs;
     copy_jobs.reserve(8192);
+
+    struct RepackQ8Job {
+        void* dst_w;
+        void* dst_sb;
+        const uint32_t* src_w;
+        const bf16_t* src_s;
+        const bf16_t* src_b;
+        int N, K;
+    };
+    std::vector<RepackQ8Job> repack_q8_jobs;
+
+    struct RepackQ4GuJob {
+        void* dst_gu;
+        void* dst_sb;
+        const uint32_t* gw_src;
+        const bf16_t* gs_src;
+        const bf16_t* gb_src;
+        const uint32_t* uw_src;
+        const bf16_t* us_src;
+        const bf16_t* ub_src;
+        int e_start, e_count, N, K;
+    };
+    std::vector<RepackQ4GuJob> repack_q4_gu_jobs;
+
+    struct RepackQ4SingleJob {
+        void* dst_w;
+        void* dst_sb;
+        const uint32_t* w_src;
+        const bf16_t* s_src;
+        const bf16_t* b_src;
+        int e_start, e_count, N, K;
+    };
+    std::vector<RepackQ4SingleJob> repack_q4_single_jobs;
 
     auto enqueue_copy = [&](void* dst, const void* src, size_t nbytes) {
         constexpr size_t kChunk = 4ULL * 1024ULL * 1024ULL;
@@ -671,6 +707,22 @@ bool load_qwen4_weights(const std::string& model_dir,
         return fused_out.valid();
     };
 
+    auto enqueue_repack_q8_narrow = [&](QuantLinear& ql) {
+        if (!do_repack || ql.E != 1 || ql.bits != 8 || ql.group_size != 64 || (ql.K % 64 != 0) || ql.N > 512) {
+            return;
+        }
+        const int n_blks = (ql.N + 7) / 8;
+        const int n_grp = ql.K / 64;
+        const size_t w_bytes = static_cast<size_t>(n_blks) * n_grp * 32ULL * 16ULL;
+        const size_t sb_bytes = static_cast<size_t>(n_blks) * n_grp * 4ULL * 8ULL;
+        void* dw = storage->slabs.alloc(w_bytes);
+        void* dsb = storage->slabs.alloc(sb_bytes);
+        if (!dw || !dsb) return;
+        ql.repack_w = dw;
+        ql.repack_sb = dsb;
+        repack_q8_jobs.push_back(RepackQ8Job{dw, dsb, ql.weight, ql.scales, ql.biases, ql.N, ql.K});
+    };
+
     auto load_hc = [&](const std::string& pfx, HyperConnectionWeights& hc, bool with_inject) -> bool {
         hc.hc_norm_scale = load_f32_vec(pfx + ".hc_norm.weight", true, out.cfg.hc_hidden_size());
         if (!hc.hc_norm_scale) return false;
@@ -679,9 +731,13 @@ bool load_qwen4_weights(const std::string& model_dir,
             if (!try_load_fused_linear({pfx + ".input_mix_weight_down", pfx + ".block_inject_weight"}, hc.down_and_inject)) {
                 if (!load_linear(pfx + ".input_mix_weight_down", hc.mix_down)) return false;
                 if (!load_linear(pfx + ".block_inject_weight", hc.block_inject)) return false;
+                enqueue_repack_q8_narrow(hc.mix_down);
+            } else {
+                enqueue_repack_q8_narrow(hc.down_and_inject);
             }
         } else {
             if (!load_linear(pfx + ".input_mix_weight_down", hc.mix_down)) return false;
+            enqueue_repack_q8_narrow(hc.mix_down);
         }
         return true;
     };
@@ -971,6 +1027,57 @@ bool load_qwen4_weights(const std::string& model_dir,
                            std::memcpy(j.dst, j.src, j.nbytes);
                        });
     }
+    // Execute Pass 5 load-time repacking jobs in parallel across all P-cores (while mmaps are live!).
+    if (!repack_q8_jobs.empty()) {
+        const RepackQ8Job* jobs_ptr = repack_q8_jobs.data();
+        dispatch_apply(repack_q8_jobs.size(),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                       ^(size_t idx) {
+                           const auto& j = jobs_ptr[idx];
+                           repack_q8_g64_cpu(j.dst_w, j.dst_sb, j.src_w, j.src_s, j.src_b, j.N, j.K);
+                       });
+    }
+    if (!repack_q4_gu_jobs.empty()) {
+        const RepackQ4GuJob* jobs_ptr = repack_q4_gu_jobs.data();
+        dispatch_apply(repack_q4_gu_jobs.size(),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                       ^(size_t idx) {
+                           const auto& j = jobs_ptr[idx];
+                           const size_t nb = size_t(j.N / 8);
+                           const size_t ng = size_t(j.K / 64);
+                           const size_t pk_e = size_t(j.N) * size_t(j.K / 8);
+                           const size_t sb_e = size_t(j.N) * ng;
+                           auto* dw = static_cast<uint8_t*>(j.dst_gu) + size_t(j.e_start) * nb * ng * 32ULL * 16ULL;
+                           auto* dsb = static_cast<uint8_t*>(j.dst_sb) + size_t(j.e_start) * nb * ng * 4ULL * 2ULL * 8ULL;
+                           repack_q4_g64_gu_cpu(dw, dsb,
+                                                j.gw_src + size_t(j.e_start) * pk_e,
+                                                j.gs_src + size_t(j.e_start) * sb_e,
+                                                j.gb_src + size_t(j.e_start) * sb_e,
+                                                j.uw_src + size_t(j.e_start) * pk_e,
+                                                j.us_src + size_t(j.e_start) * sb_e,
+                                                j.ub_src + size_t(j.e_start) * sb_e,
+                                                j.e_count, j.N, j.K);
+                       });
+    }
+    if (!repack_q4_single_jobs.empty()) {
+        const RepackQ4SingleJob* jobs_ptr = repack_q4_single_jobs.data();
+        dispatch_apply(repack_q4_single_jobs.size(),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                       ^(size_t idx) {
+                           const auto& j = jobs_ptr[idx];
+                           const size_t nb = size_t(j.N / 8);
+                           const size_t ng = size_t(j.K / 64);
+                           const size_t pk_e = size_t(j.N) * size_t(j.K / 8);
+                           const size_t sb_e = size_t(j.N) * ng;
+                           auto* dw = static_cast<uint8_t*>(j.dst_w) + size_t(j.e_start) * nb * ng * 32ULL * 8ULL;
+                           auto* dsb = static_cast<uint8_t*>(j.dst_sb) + size_t(j.e_start) * nb * ng * 4ULL * 8ULL;
+                           repack_q4_g64_single_cpu(dw, dsb,
+                                                    j.w_src + size_t(j.e_start) * pk_e,
+                                                    j.s_src + size_t(j.e_start) * sb_e,
+                                                    j.b_src + size_t(j.e_start) * sb_e,
+                                                    j.e_count, j.N, j.K);
+                       });
+    }
 
     out.resident_metal_bytes = storage->slabs.total_allocated;
     // Release every safetensors mmap that is NOT backing mmap PLE shards!
@@ -1003,6 +1110,154 @@ bool load_qwen4_weights(const std::string& model_dir,
     }
     out.storage = std::move(storage);
     return true;
+}
+
+static inline uint16_t f32_to_fp16_bits(float f) {
+    __fp16 h = static_cast<__fp16>(f);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+void repack_q8_g64_cpu(void* dst_w_u4, void* dst_sb_h4,
+                       const uint32_t* src_w, const bf16_t* src_s, const bf16_t* src_b,
+                       int N, int K) {
+    const int n_blks = (N + 7) / 8;
+    const int n_grp = K / 64;
+    const auto* w_bytes = reinterpret_cast<const uint8_t*>(src_w);
+    auto* out_w = static_cast<uint8_t*>(dst_w_u4);
+    auto* out_sb = static_cast<uint16_t*>(dst_sb_h4);
+
+    for (int nb = 0; nb < n_blks; ++nb) {
+        for (int g = 0; g < n_grp; ++g) {
+            const size_t tile_idx = static_cast<size_t>(nb) * n_grp + g;
+            // Pack 4 half4 scale/bias entries (c_pair = 0..3 -> c0 = 0,2,4,6)
+            for (int cp = 0; cp < 4; ++cp) {
+                const int n0 = nb * 8 + cp * 2;
+                const int n1 = n0 + 1;
+                uint16_t* dst = out_sb + (tile_idx * 4ULL + cp) * 4ULL;
+                dst[0] = (n0 < N) ? f32_to_fp16_bits(bf16_to_f32(src_s[static_cast<size_t>(n0) * n_grp + g])) : 0;
+                dst[1] = (n1 < N) ? f32_to_fp16_bits(bf16_to_f32(src_s[static_cast<size_t>(n1) * n_grp + g])) : 0;
+                dst[2] = (n0 < N) ? f32_to_fp16_bits(bf16_to_f32(src_b[static_cast<size_t>(n0) * n_grp + g])) : 0;
+                dst[3] = (n1 < N) ? f32_to_fp16_bits(bf16_to_f32(src_b[static_cast<size_t>(n1) * n_grp + g])) : 0;
+            }
+            // Pack 32 lanes x 16 bytes (Apple9 8x8 exact lane map)
+            for (int lane = 0; lane < 32; ++lane) {
+                const int r = ((lane >> 4) << 2) | ((lane >> 1) & 3);
+                const int c0 = (((lane >> 3) & 1) << 2) | ((lane & 1) << 1);
+                const int n0 = nb * 8 + c0;
+                const int n1 = n0 + 1;
+                uint8_t* dst = out_w + (tile_idx * 32ULL + lane) * 16ULL;
+                const uint8_t* row0 = (n0 < N) ? (w_bytes + static_cast<size_t>(n0) * K + g * 64 + r) : nullptr;
+                const uint8_t* row1 = (n1 < N) ? (w_bytes + static_cast<size_t>(n1) * K + g * 64 + r) : nullptr;
+                for (int kk = 0; kk < 8; ++kk) {
+                    dst[2 * kk + 0] = row0 ? row0[kk * 8] : 0;
+                    dst[2 * kk + 1] = row1 ? row1[kk * 8] : 0;
+                }
+            }
+        }
+    }
+}
+
+void repack_q4_g64_gu_cpu(void* dst_gu_u4, void* dst_sb_h4,
+                          const uint32_t* gw_src, const bf16_t* gs_src, const bf16_t* gb_src,
+                          const uint32_t* uw_src, const bf16_t* us_src, const bf16_t* ub_src,
+                          int E, int N, int K) {
+    const int n_blks = N / 8;
+    const int n_grp = K / 64;
+    const int row_bytes = K / 2;
+    const auto* gw_b = reinterpret_cast<const uint8_t*>(gw_src);
+    const auto* uw_b = reinterpret_cast<const uint8_t*>(uw_src);
+    auto* out_w = static_cast<uint8_t*>(dst_gu_u4);
+    auto* out_sb = static_cast<uint16_t*>(dst_sb_h4);
+
+    for (int e = 0; e < E; ++e) {
+        const size_t e_row0 = static_cast<size_t>(e) * N;
+        for (int nb = 0; nb < n_blks; ++nb) {
+            for (int g = 0; g < n_grp; ++g) {
+                const size_t tile_idx = (static_cast<size_t>(e) * n_blks + nb) * n_grp + g;
+                for (int cp = 0; cp < 4; ++cp) {
+                    const size_t r0 = e_row0 + nb * 8 + cp * 2;
+                    const size_t r1 = r0 + 1;
+                    uint16_t* dst = out_sb + ((tile_idx * 4ULL + cp) * 2ULL) * 4ULL;
+                    dst[0] = f32_to_fp16_bits(bf16_to_f32(gs_src[r0 * n_grp + g]));
+                    dst[1] = f32_to_fp16_bits(bf16_to_f32(gs_src[r1 * n_grp + g]));
+                    dst[2] = f32_to_fp16_bits(bf16_to_f32(gb_src[r0 * n_grp + g]));
+                    dst[3] = f32_to_fp16_bits(bf16_to_f32(gb_src[r1 * n_grp + g]));
+                    dst[4] = f32_to_fp16_bits(bf16_to_f32(us_src[r0 * n_grp + g]));
+                    dst[5] = f32_to_fp16_bits(bf16_to_f32(us_src[r1 * n_grp + g]));
+                    dst[6] = f32_to_fp16_bits(bf16_to_f32(ub_src[r0 * n_grp + g]));
+                    dst[7] = f32_to_fp16_bits(bf16_to_f32(ub_src[r1 * n_grp + g]));
+                }
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int r = ((lane >> 4) << 2) | ((lane >> 1) & 3);
+                    const int c0 = (((lane >> 3) & 1) << 2) | ((lane & 1) << 1);
+                    const size_t r0 = e_row0 + nb * 8 + c0;
+                    const size_t r1 = r0 + 1;
+                    const int sh = (r & 1) * 4;
+                    const int b_off = g * 32 + (r >> 1);
+                    const uint8_t* gr0 = gw_b + r0 * row_bytes + b_off;
+                    const uint8_t* gr1 = gw_b + r1 * row_bytes + b_off;
+                    const uint8_t* ur0 = uw_b + r0 * row_bytes + b_off;
+                    const uint8_t* ur1 = uw_b + r1 * row_bytes + b_off;
+                    uint8_t* dst = out_w + (tile_idx * 32ULL + lane) * 16ULL;
+                    for (int kk = 0; kk < 8; ++kk) {
+                        const uint8_t g0 = (gr0[kk * 4] >> sh) & 0xFu;
+                        const uint8_t g1 = (gr1[kk * 4] >> sh) & 0xFu;
+                        const uint8_t u0 = (ur0[kk * 4] >> sh) & 0xFu;
+                        const uint8_t u1 = (ur1[kk * 4] >> sh) & 0xFu;
+                        dst[kk] = static_cast<uint8_t>(g0 | (g1 << 4));
+                        dst[8 + kk] = static_cast<uint8_t>(u0 | (u1 << 4));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void repack_q4_g64_single_cpu(void* dst_w_u2, void* dst_sb_h4,
+                              const uint32_t* w_src, const bf16_t* s_src, const bf16_t* b_src,
+                              int E, int N, int K) {
+    const int n_blks = N / 8;
+    const int n_grp = K / 64;
+    const int row_bytes = K / 2;
+    const auto* w_b = reinterpret_cast<const uint8_t*>(w_src);
+    auto* out_w = static_cast<uint8_t*>(dst_w_u2);
+    auto* out_sb = static_cast<uint16_t*>(dst_sb_h4);
+
+    for (int e = 0; e < E; ++e) {
+        const size_t e_row0 = static_cast<size_t>(e) * N;
+        for (int nb = 0; nb < n_blks; ++nb) {
+            for (int g = 0; g < n_grp; ++g) {
+                const size_t tile_idx = (static_cast<size_t>(e) * n_blks + nb) * n_grp + g;
+                for (int cp = 0; cp < 4; ++cp) {
+                    const size_t r0 = e_row0 + nb * 8 + cp * 2;
+                    const size_t r1 = r0 + 1;
+                    uint16_t* dst = out_sb + (tile_idx * 4ULL + cp) * 4ULL;
+                    dst[0] = f32_to_fp16_bits(bf16_to_f32(s_src[r0 * n_grp + g]));
+                    dst[1] = f32_to_fp16_bits(bf16_to_f32(s_src[r1 * n_grp + g]));
+                    dst[2] = f32_to_fp16_bits(bf16_to_f32(b_src[r0 * n_grp + g]));
+                    dst[3] = f32_to_fp16_bits(bf16_to_f32(b_src[r1 * n_grp + g]));
+                }
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int r = ((lane >> 4) << 2) | ((lane >> 1) & 3);
+                    const int c0 = (((lane >> 3) & 1) << 2) | ((lane & 1) << 1);
+                    const size_t r0 = e_row0 + nb * 8 + c0;
+                    const size_t r1 = r0 + 1;
+                    const int sh = (r & 1) * 4;
+                    const int b_off = g * 32 + (r >> 1);
+                    const uint8_t* wr0 = w_b + r0 * row_bytes + b_off;
+                    const uint8_t* wr1 = w_b + r1 * row_bytes + b_off;
+                    uint8_t* dst = out_w + (tile_idx * 32ULL + lane) * 8ULL;
+                    for (int kk = 0; kk < 8; ++kk) {
+                        const uint8_t d0 = (wr0[kk * 4] >> sh) & 0xFu;
+                        const uint8_t d1 = (wr1[kk * 4] >> sh) & 0xFu;
+                        dst[kk] = static_cast<uint8_t>(d0 | (d1 << 4));
+                    }
+                }
+            }
+        }
+    }
 }
 
 }  // namespace qwen4

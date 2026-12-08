@@ -30,8 +30,13 @@ struct QuantLinear {
     int packed_k_u32 = 0;    // (K * bits) / 32
     int groups_per_row = 0;  // K / group_size
 
+    // Optional Pass 5 load-time direct-register repacked layout (Apple9 8x8 lane map).
+    const void* repack_w = nullptr;
+    const void* repack_sb = nullptr;
+
     bool valid() const {
         if (N <= 0 || K <= 0 || E <= 0) return false;
+        if (repack_w != nullptr && repack_sb != nullptr) return true;
         return (bits == 0) ? (bf16_weight != nullptr) : (weight != nullptr && scales != nullptr && biases != nullptr);
     }
 };
@@ -76,6 +81,8 @@ struct MoeWeights {
     QuantLinear switch_gate;               // [256, 512, 2048] affine
     QuantLinear switch_up;                 // [256, 512, 2048] affine
     QuantLinear switch_down;               // [256, 2048, 512] affine
+    const void* switch_gu_repack_w = nullptr;   // Pass 5 zero-extra-RAM fused gate+up Q4 repack
+    const void* switch_gu_repack_sb = nullptr;  // Pass 5 fused gate+up half4 scales/biases
     QuantLinear shared_gate_proj;          // [512, 2048]
     QuantLinear shared_up_proj;            // [512, 2048]
     QuantLinear shared_gate_up;            // Fused [1024, 2048] = [gate(512), up(512)]
@@ -167,5 +174,18 @@ bool load_qwen4_weights(const std::string& model_dir,
                         bool load_mtp,
                         Qwen4Weights& out,
                         std::string* err = nullptr);
+
+// Pass 5 load-time direct-register repacking helpers (Apple9 8x8 lane map, group_size=64).
+// Also exported for deterministic unit tests in test_qwen4_kernels.cpp.
+void repack_q8_g64_cpu(void* dst_w_u4, void* dst_sb_h4,
+                       const uint32_t* src_w, const bf16_t* src_s, const bf16_t* src_b,
+                       int N, int K);
+void repack_q4_g64_gu_cpu(void* dst_gu_u4, void* dst_sb_h4,
+                          const uint32_t* gw_src, const bf16_t* gs_src, const bf16_t* gb_src,
+                          const uint32_t* uw_src, const bf16_t* us_src, const bf16_t* ub_src,
+                          int E, int N, int K);
+void repack_q4_g64_single_cpu(void* dst_w_u2, void* dst_sb_h4,
+                              const uint32_t* w_src, const bf16_t* s_src, const bf16_t* b_src,
+                              int E, int N, int K);
 
 }  // namespace qwen4

@@ -889,16 +889,19 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
             const bf16_t* z_ptr = d_z_or_q_;
             const bf16_t* a_ptr = d_a_or_k_;
             const bf16_t* b_ptr = d_b_or_v_;
+            int gdn_fused_stride = 0;
             {
                 ScopedMetalProfTag ptag("gdn_in_proj");
                 if (lw.gdn.in_proj_all.valid()) {
                     op_linear(d_proj_fused_, nullptr, d_mixed_, lw.gdn.in_proj_all, T, false);
-                    if (T == 1) {
-                        // Zero-copy slice! [1, 12352] = [qkv(8192), z(4096), a(32), b(32)]
+                    const int fused_cols = cfg.gdn_conv_dim() + cfg.gdn_value_dim() + 2 * cfg.linear_num_value_heads;
+                    if (T == 1 || (HloConfig::get().use_p5_elem_fusions && stash_k == 0)) {
+                        // Zero-copy strided slice! [T, 12352] = [qkv(8192), z(4096), a(32), b(32)]
                         qkv_ptr = d_proj_fused_;
                         z_ptr = d_proj_fused_ + cfg.gdn_conv_dim();
                         a_ptr = z_ptr + cfg.gdn_value_dim();
                         b_ptr = a_ptr + cfg.linear_num_value_heads;
+                        gdn_fused_stride = (T > 1) ? fused_cols : 0;
                     } else {
                         op_split4_rows(d_qkv_, d_z_or_q_, d_a_or_k_, d_b_or_v_, d_proj_fused_, T,
                                        cfg.gdn_conv_dim(), cfg.gdn_value_dim(),
@@ -921,11 +924,13 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
             {
                 ScopedMetalProfTag ptag("gdn_conv_prep");
                 op_gdn_conv_silu(d_conv_out_, state.gdn_conv_state[g_idx], qkv_ptr,
-                                 lw.gdn.conv1d_w, T, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim);
+                                 lw.gdn.conv1d_w, T, cfg.gdn_conv_dim(), cfg.linear_conv_kernel_dim,
+                                 gdn_fused_stride);
                 op_gdn_qk_norm_gates(d_conv_out_, d_g_, d_beta_, a_ptr, b_ptr,
                                      lw.gdn.A_log, lw.gdn.dt_bias, T,
                                      cfg.linear_num_key_heads, cfg.linear_key_head_dim,
-                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+                                     cfg.linear_num_value_heads, cfg.linear_value_head_dim,
+                                     gdn_fused_stride);
             }
             if (stash_k > 0) {
                 const size_t cdim = static_cast<size_t>(cfg.gdn_conv_dim());
@@ -950,7 +955,7 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                 ScopedMetalProfTag ptag("gdn_norm_out");
                 op_gdn_gated_rmsnorm(d_y_or_gate_, z_ptr, lw.gdn.norm_w, T,
                                      cfg.linear_num_value_heads, cfg.linear_value_head_dim,
-                                     cfg.output_gate_sigmoid, cfg.rms_norm_eps);
+                                     cfg.output_gate_sigmoid, cfg.rms_norm_eps, gdn_fused_stride);
                 op_linear(d_branch_, nullptr, d_y_or_gate_, lw.gdn.out_proj, T, false);
             }
         } else {
@@ -962,15 +967,18 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
             const int q_cols = 2 * cfg.num_attention_heads * cfg.head_dim;
             const int kv_cols = cfg.num_key_value_heads * cfg.head_dim;
             const int idx_cols = (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim;
+            int qsa_fused_stride = 0;
             {
                 ScopedMetalProfTag ptag("qsa_qkv_proj");
                 if (lw.qsa.qkv_idx_proj.valid()) {
                     op_linear(d_proj_fused_, nullptr, d_mixed_, lw.qsa.qkv_idx_proj, T, false);
-                    if (T == 1) {
+                    const int fused_cols = q_cols + kv_cols + kv_cols + idx_cols;
+                    if (T == 1 || HloConfig::get().use_p5_elem_fusions) {
                         qp_ptr = d_proj_fused_;
                         kp_ptr = qp_ptr + q_cols;
                         vp_ptr = kp_ptr + kv_cols;
                         ip_ptr = vp_ptr + kv_cols;
+                        qsa_fused_stride = (T > 1) ? fused_cols : 0;
                     } else {
                         op_split4_rows(d_qkv_, d_a_or_k_, d_b_or_v_, d_idx_qk_, d_proj_fused_, T,
                                        q_cols, kv_cols, kv_cols, idx_cols);
@@ -1004,7 +1012,7 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                                           lw.qsa.q_norm_scale, lw.qsa.k_norm_scale, lw.qsa.index_q_norm,
                                           T, pos0, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                                           cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
-                                          cfg.rope_theta, cfg.rms_norm_eps, kv_q8);
+                                          cfg.rope_theta, cfg.rms_norm_eps, kv_q8, qsa_fused_stride);
                     if (stash_k > 0) {
                         const int ik_rows = (pos0 & 3) + stash_k;
                         (void)metal_copy_d2d_async(
@@ -1059,7 +1067,7 @@ bool Qwen4Runner::forward_chunk_single(Qwen4StreamState& state,
                                 lw.qsa.q_norm_scale, lw.qsa.k_norm_scale, lw.qsa.index_q_norm,
                                 T, pos0, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                                 cfg.rotary_dim(), cfg.indexer_n_heads, cfg.indexer_head_dim,
-                                cfg.rope_theta, cfg.rms_norm_eps);
+                                cfg.rope_theta, cfg.rms_norm_eps, qsa_fused_stride);
 
                 if (has_sparse) {
                     const int start_blk = state.qsa_pooled_blocks[q_idx];

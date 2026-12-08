@@ -542,3 +542,98 @@ kernel void qwen4_ple_dilated_conv_add_multi_verify2_kernel(
     acc1 += cur1 * w[K - 1];
     hidden_states[idx1] = bfloat(float(hidden_states[idx1]) + float(gated_val[idx1]) + fast_silu(float(bfloat(acc1))));
 }
+
+// =============================================================================
+// Pass 5 HLO Vectorized (bfloat4 / float4) Hyper-Connection Kernels
+// =============================================================================
+
+// Vectorized deferred residual writeback + RMSNorm (4x fewer memory transactions vs scalar!).
+// Requires hidden_size % 4 == 0 (D = 2048 -> 2 x bfloat4 per thread across 256 threads).
+// Grid: (hc_count, M, 1), TG: (256, 1, 1)
+kernel void qwen4_hc_write_and_norm_vec4_kernel(
+    device bfloat* hyper_in [[buffer(0)]],
+    device bfloat* normed_out [[buffer(1)]],
+    const device bfloat* branch [[buffer(2)]],
+    const device float* inj_w [[buffer(3)]],
+    const device float* norm_scale [[buffer(4)]],
+    constant HcWriteNormArgs& args [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int s = int(tgid.x);
+    const int m = int(tgid.y);
+    if (s >= args.hc_count || m >= args.M) return;
+
+    const int D = args.hidden_size;
+    const int D4 = D >> 2;
+    const size_t base4 = ((size_t(m) * size_t(args.hc_count) + size_t(s)) * size_t(D)) >> 2;
+    device bfloat4* h4 = reinterpret_cast<device bfloat4*>(hyper_in) + base4;
+    device bfloat4* n4 = reinterpret_cast<device bfloat4*>(normed_out) + base4;
+    const device bfloat4* b4 = reinterpret_cast<const device bfloat4*>(branch) + (size_t(m) * size_t(D4));
+    const device float4* sc4 = reinterpret_cast<const device float4*>(norm_scale) + (size_t(s) * size_t(D4));
+
+    const float iw = args.has_write ? inj_w[m * args.hc_count + s] : 0.0f;
+
+    float4 vals[4];
+    float sq = 0.0f;
+    int n_it = 0;
+    for (int d4 = int(tid); d4 < D4; d4 += 256) {
+        float4 v = float4(h4[d4]);
+        if (args.has_write) {
+            bfloat4 bv = bfloat4(v + float4(b4[d4]) * iw);
+            h4[d4] = bv;
+            v = float4(bv);
+        }
+        if (n_it < 4) vals[n_it] = v;
+        ++n_it;
+        sq += dot(v, v);
+    }
+
+    threadgroup float sg_sum[8];
+    const float ssum = simd_sum(sq);
+    if (lane == 0) sg_sum[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float t = (lane < 8) ? sg_sum[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) sg_sum[0] = rsqrt(t / float(D) + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sum[0];
+
+    int k = 0;
+    for (int d4 = int(tid); d4 < D4; d4 += 256) {
+        const float4 v = (k < 4) ? vals[k] : float4(h4[d4]);
+        ++k;
+        n4[d4] = bfloat4((v * inv_rms) * sc4[d4]);
+    }
+}
+
+// Vectorized stream mixing: mixed_out[m, d] = mean_s(sigmoid(mix_up[m, s, d]) * normed[m, s, d]).
+// Grid: ((hidden_size / 4 + 255) / 256, M, 1), TG: (256, 1, 1)
+kernel void qwen4_hc_mix_streams_vec4_kernel(
+    device bfloat* mixed_out [[buffer(0)]],
+    const device bfloat* normed [[buffer(1)]],
+    const device bfloat* mix_up [[buffer(2)]],
+    constant HcMixArgs& args [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const int D4 = args.hidden_size >> 2;
+    const int d4 = int(gid.x);
+    const int m = int(gid.y);
+    if (d4 >= D4 || m >= args.M) return;
+
+    const device bfloat4* n4 = reinterpret_cast<const device bfloat4*>(normed);
+    const device bfloat4* mu4 = reinterpret_cast<const device bfloat4*>(mix_up);
+    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(mixed_out);
+
+    const size_t row_base4 = size_t(m) * size_t(args.hc_count * D4);
+    float4 sum = float4(0.0f);
+    for (int s = 0; s < args.hc_count; ++s) {
+        const size_t idx4 = row_base4 + size_t(s * D4 + d4);
+        const float4 mv = float4(mu4[idx4]);
+        const float4 g = 1.0f / (1.0f + exp(-mv));
+        sum = fma(g, float4(n4[idx4]), sum);
+    }
+    out4[size_t(m) * size_t(D4) + size_t(d4)] = bfloat4(sum * (1.0f / float(args.hc_count)));
+}

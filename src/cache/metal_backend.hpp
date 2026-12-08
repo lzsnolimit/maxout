@@ -95,6 +95,15 @@ public:
         return s;
     }
 
+    struct PrivateScratch {
+        id<MTLBuffer> buf = nil;
+        const void* hazard_key = nullptr;
+        size_t bytes = 0;
+        explicit operator bool() const { return buf != nil; }
+    };
+    // GPU-private scratch buffers (slot 0: GDN WY, slot 1: QSA multi-query union).
+    PrivateScratch ensure_private_scratch(int slot, size_t min_bytes);
+
     void commit_active();
     bool sync(std::string* err = nullptr);
 
@@ -140,6 +149,8 @@ private:
     id<MTLBuffer> dummy_buf_ = nil;
     id<MTLBuffer> qsa_split_o_buf_ = nil;
     id<MTLBuffer> qsa_split_ml_buf_ = nil;
+    id<MTLBuffer> priv_scratch_buf_[4] = {nil, nil, nil, nil};
+    size_t priv_scratch_bytes_[4] = {0, 0, 0, 0};
 
     mutable std::recursive_mutex stream_mu_;
     id<MTLCommandBuffer> active_cmd_ = nil;

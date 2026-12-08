@@ -35,6 +35,20 @@ foreach(msrc ${QWEN4_METAL_SOURCES})
     list(APPEND QWEN4_AIR_FILES ${mair})
 endforeach()
 
+# Metal 4.0 MPP matmul2d shaders (linked cleanly into qwen4.metallib alongside Metal 3.1)
+set(QWEN4_M4_SRC "${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/qwen4_m4_mpp.metal")
+set(QWEN4_M4_AIR "${CMAKE_CURRENT_BINARY_DIR}/qwen4_m4_mpp.air")
+add_custom_command(
+    OUTPUT ${QWEN4_M4_AIR}
+    COMMAND xcrun -sdk macosx metal -std=metal4.0 -O3 -ffast-math
+            -I ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal
+            -c ${QWEN4_M4_SRC} -o ${QWEN4_M4_AIR}
+    DEPENDS ${QWEN4_M4_SRC}
+    COMMENT "Compiling Metal 4.0 MPP shader qwen4_m4_mpp.metal"
+    VERBATIM
+)
+list(APPEND QWEN4_AIR_FILES ${QWEN4_M4_AIR})
+
 set(QWEN4_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/qwen4.metallib")
 add_custom_command(
     OUTPUT ${QWEN4_METALLIB}

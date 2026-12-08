@@ -79,21 +79,26 @@ struct RmsNormArgs {
     float eps;
 };
 struct GdnConvArgs {
-    int T, C, K;
+    int T, C, K, in_stride;
 };
 struct GdnPrepArgs {
-    int M, Hk, Dk, Hv, Dv, C;
+    int M, Hk, Dk, Hv, Dv, C, ab_stride;
 };
 struct GdnRecurArgs {
     int T, Hk, Dk, Hv, Dv, C;
 };
+struct GdnWyArgs {
+    int T, Hk, Dk, Hv, Dv, C, num_chunks, pad;
+};
 struct GdnGatedNormArgs {
     int M, Hv, Dv, use_sigmoid;
     float eps;
+    int z_stride;
 };
 struct QsaPrepArgs {
     int T, pos_offset, n_q_heads, n_kv_heads, head_dim, rotary_dim, idx_q_heads, idx_head_dim;
     float rope_theta, eps;
+    int q_stride, k_stride, v_stride, idx_stride;
 };
 struct PoolIndexArgs {
     int start_block, num_blocks, compress_ratio, idx_head_dim;
@@ -279,6 +284,29 @@ void op_linear(bf16_t* out_bf16, float* out_f32, const bf16_t* x, const QuantLin
                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
+    // Pass 5 HLO Blueprint B: Direct-Register Repacked Narrow-N Q8_g64 (BM=32 x BN=64 x BK=64, 4.6 KiB SRAM)
+    // Faster on hc.down_and_inject [260, 8192] at M >= 384 (-3.1 ms vs 64x32, -6.5 ms vs v2; bit-exact 0.000000).
+    // Gated to M >= 384 to avoid T=256 wave under-occupancy (where 32x32 wins by 5.9 ms).
+    if (!use_gemv && w.bits == 8 && w.repack_w && w.repack_sb && hlo.use_p5_repack_gemm &&
+        M >= 384 && w.group_size == 64 && (w.K % 64 == 0)) {
+        id<MTLComputePipelineState> pso = c->pipeline("qwen4_gemm_mma_q8_rp_32x64_k64_kernel");
+        if (pso) {
+            auto se = c->acquire_encoder_concurrent(r, 1, wr, 1);
+            if (!se) return;
+            [se.enc setComputePipelineState:pso];
+            set_buf(se.enc, out_bf16, 0);
+            set_buf(se.enc, out_f32, 1);
+            set_buf(se.enc, x, 2);
+            set_buf(se.enc, w.repack_w, 3);
+            set_buf(se.enc, w.repack_sb, 4);
+            [se.enc setBytes:&args length:sizeof(args) atIndex:5];
+            const NSUInteger gx = static_cast<NSUInteger>((w.N + 63) / 64);
+            const NSUInteger gy = static_cast<NSUInteger>((M + 31) / 32);
+            [se.enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            HloCounters::get().p5_repack_gemm_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     // HLO Track 4 / P4: Narrow-N Q8 Prefill MMA for N <= 1024 (hc_down_inj, moe_shared_gu)
     //   - BM=64 x BN=32 x BK=64 for M >= 384 (halves weight reads, avoids T=256 wave under-occupancy)
     //   - BM=32 x BN=32 x BK=64 for M < 384
@@ -304,6 +332,25 @@ void op_linear(bf16_t* out_bf16, float* out_f32, const bf16_t* x, const QuantLin
             [se.enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (use_64x32) HloCounters::get().p4_gemm_64x32_hits.fetch_add(1, std::memory_order_relaxed);
             else HloCounters::get().gemm_q8_32x32_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    // Pass 5 HLO: Metal 4.0 MPP BF16xBF16->FP32 GEMM (7.57 TF!) for BF16 moe_gate router (M >= 64)
+    if (!use_gemv && w.bits == 0 && write_f32 && hlo.use_p5_repack_gemm && M >= 64 && w.N >= 64 && w.K >= 64) {
+        id<MTLComputePipelineState> pso = c->pipeline("qwen4_gemm_bf16_mpp_f32_kernel");
+        if (pso) {
+            auto se = c->acquire_encoder_concurrent(r, 1, wr, 1);
+            if (!se) return;
+            int32_t dims[4] = {M, w.N, w.K, 0};
+            [se.enc setComputePipelineState:pso];
+            set_buf(se.enc, out_f32, 0);
+            set_buf(se.enc, x, 1);
+            set_buf(se.enc, w.bf16_weight, 2);
+            [se.enc setBytes:dims length:sizeof(dims) atIndex:3];
+            const NSUInteger gx = static_cast<NSUInteger>((w.N + 63) / 64);
+            const NSUInteger gy = static_cast<NSUInteger>((M + 63) / 64);
+            [se.enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            HloCounters::get().p5_repack_gemm_hits.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
@@ -461,8 +508,11 @@ void op_hc_write_and_norm(bf16_t* hyper_io, bf16_t* normed_out,
                           bool has_write, float eps) {
     if (M <= 0) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_hc_write_and_norm_kernel");
+    const bool use_vec4 = HloConfig::get().use_p5_elem_fusions && ((hidden_size & 3) == 0);
+    id<MTLComputePipelineState> pso = c->pipeline(
+        use_vec4 ? "qwen4_hc_write_and_norm_vec4_kernel" : "qwen4_hc_write_and_norm_kernel");
     if (!pso) return;
+    if (use_vec4) HloCounters::get().p5_elem_fusions_hits.fetch_add(1, std::memory_order_relaxed);
 
     const size_t h_bytes = static_cast<size_t>(M) * hc_count * hidden_size * sizeof(bf16_t);
     MetalMemRange r[3] = {
@@ -573,8 +623,11 @@ void op_hc_mix_streams(bf16_t* mixed_out, const bf16_t* normed, const bf16_t* mi
                        int M, int hc_count, int hidden_size) {
     if (M <= 0) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_hc_mix_streams_kernel");
+    const bool use_vec4 = HloConfig::get().use_p5_elem_fusions && ((hidden_size & 3) == 0);
+    id<MTLComputePipelineState> pso = c->pipeline(
+        use_vec4 ? "qwen4_hc_mix_streams_vec4_kernel" : "qwen4_hc_mix_streams_kernel");
     if (!pso) return;
+    if (use_vec4) HloCounters::get().p5_elem_fusions_hits.fetch_add(1, std::memory_order_relaxed);
 
     const size_t h_bytes = static_cast<size_t>(M) * hc_count * hidden_size * sizeof(bf16_t);
     MetalMemRange r[2] = {MetalMemRange::make(normed, h_bytes), MetalMemRange::make(mix_up, h_bytes)};
@@ -588,7 +641,8 @@ void op_hc_mix_streams(bf16_t* mixed_out, const bf16_t* normed, const bf16_t* mi
     set_buf(se.enc, normed, 1);
     set_buf(se.enc, mix_up, 2);
     [se.enc setBytes:&args length:sizeof(args) atIndex:3];
-    const NSUInteger gx = static_cast<NSUInteger>((hidden_size + 255) / 256);
+    const int width = use_vec4 ? (hidden_size >> 2) : hidden_size;
+    const NSUInteger gx = static_cast<NSUInteger>((width + 255) / 256);
     [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M), 1)
            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
@@ -711,20 +765,61 @@ void op_mtp_fuse_add(bf16_t* out, const bf16_t* proj_emb, const bf16_t* proj_hid
 
 void op_gdn_conv_silu(bf16_t* conv_out, bf16_t* conv_state_io,
                       const bf16_t* mixed_qkv, const bf16_t* conv_w,
-                      int T, int C, int K) {
+                      int T, int C, int K, int in_stride) {
     if (T <= 0) return;
     auto* c = ctx();
+    const int eff_stride = (in_stride > 0) ? in_stride : C;
+    const size_t in_bytes = static_cast<size_t>(T) * eff_stride * sizeof(bf16_t);
+    const size_t out_bytes = static_cast<size_t>(T) * C * sizeof(bf16_t);
+    const size_t s_bytes = static_cast<size_t>(K - 1) * C * sizeof(bf16_t);
+    GdnConvArgs args{T, C, K, eff_stride};
+
+    const bool use_par = HloConfig::get().use_p5_elem_fusions && T >= 16 && K == 4 &&
+                         ((C & 3) == 0) && ((eff_stride & 3) == 0);
+    if (use_par) {
+        id<MTLComputePipelineState> pso_conv = c->pipeline("qwen4_gdn_conv_silu_par_vec4_kernel");
+        id<MTLComputePipelineState> pso_save = c->pipeline("qwen4_gdn_conv_state_save_vec4_kernel");
+        if (pso_conv && pso_save) {
+            HloCounters::get().p5_elem_fusions_hits.fetch_add(1, std::memory_order_relaxed);
+            {
+                MetalMemRange r[2] = {MetalMemRange::make(mixed_qkv, in_bytes), MetalMemRange::make(conv_state_io, s_bytes)};
+                MetalMemRange w[1] = {MetalMemRange::make(conv_out, out_bytes)};
+                auto se = c->acquire_encoder_concurrent(r, 2, w, 1);
+                if (!se) return;
+                [se.enc setComputePipelineState:pso_conv];
+                set_buf(se.enc, conv_out, 0);
+                set_buf(se.enc, conv_state_io, 1);
+                set_buf(se.enc, mixed_qkv, 2);
+                set_buf(se.enc, conv_w, 3);
+                [se.enc setBytes:&args length:sizeof(args) atIndex:4];
+                const NSUInteger gx = static_cast<NSUInteger>(((C >> 2) + 63) / 64);
+                const NSUInteger gy = static_cast<NSUInteger>((T + 15) / 16);
+                [se.enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            {
+                MetalMemRange r[1] = {MetalMemRange::make(mixed_qkv, in_bytes)};
+                MetalMemRange w[1] = {MetalMemRange::make(conv_state_io, s_bytes)};
+                auto se = c->acquire_encoder_concurrent(r, 1, w, 1);
+                if (!se) return;
+                [se.enc setComputePipelineState:pso_save];
+                set_buf(se.enc, conv_state_io, 0);
+                set_buf(se.enc, mixed_qkv, 1);
+                [se.enc setBytes:&args length:sizeof(args) atIndex:2];
+                const NSUInteger gx = static_cast<NSUInteger>(((C >> 2) + 63) / 64);
+                [se.enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            return;
+        }
+    }
+
     id<MTLComputePipelineState> pso = c->pipeline("qwen4_gdn_conv_silu_kernel");
     if (!pso) return;
 
-    const size_t x_bytes = static_cast<size_t>(T) * C * sizeof(bf16_t);
-    const size_t s_bytes = static_cast<size_t>(K - 1) * C * sizeof(bf16_t);
-    MetalMemRange r[2] = {MetalMemRange::make(mixed_qkv, x_bytes), MetalMemRange::make(conv_state_io, s_bytes)};
-    MetalMemRange w[2] = {MetalMemRange::make(conv_out, x_bytes), MetalMemRange::make(conv_state_io, s_bytes)};
+    MetalMemRange r[2] = {MetalMemRange::make(mixed_qkv, in_bytes), MetalMemRange::make(conv_state_io, s_bytes)};
+    MetalMemRange w[2] = {MetalMemRange::make(conv_out, out_bytes), MetalMemRange::make(conv_state_io, s_bytes)};
     auto se = c->acquire_encoder_concurrent(r, 2, w, 2);
     if (!se) return;
 
-    GdnConvArgs args{T, C, K};
     [se.enc setComputePipelineState:pso];
     set_buf(se.enc, conv_out, 0);
     set_buf(se.enc, conv_state_io, 1);
@@ -738,15 +833,16 @@ void op_gdn_conv_silu(bf16_t* conv_out, bf16_t* conv_state_io,
 void op_gdn_qk_norm_gates(bf16_t* conv_io, float* g_out, float* beta_out,
                           const bf16_t* a_in, const bf16_t* b_in,
                           const float* A_log, const float* dt_bias,
-                          int M, int Hk, int Dk, int Hv, int Dv) {
+                          int M, int Hk, int Dk, int Hv, int Dv, int ab_stride) {
     if (M <= 0) return;
     auto* c = ctx();
     id<MTLComputePipelineState> pso = c->pipeline("qwen4_gdn_qk_norm_gates_kernel");
     if (!pso) return;
 
     const int C = 2 * Hk * Dk + Hv * Dv;
+    const int eff_ab = (ab_stride > 0) ? ab_stride : Hv;
     const size_t c_bytes = static_cast<size_t>(M) * C * sizeof(bf16_t);
-    const size_t ab_bytes = static_cast<size_t>(M) * Hv * sizeof(bf16_t);
+    const size_t ab_bytes = (static_cast<size_t>(M - 1) * eff_ab + Hv) * sizeof(bf16_t);
     const size_t gb_bytes = static_cast<size_t>(M) * Hv * sizeof(float);
     MetalMemRange r[3] = {MetalMemRange::make(conv_io, c_bytes),
                           MetalMemRange::make(a_in, ab_bytes),
@@ -757,7 +853,7 @@ void op_gdn_qk_norm_gates(bf16_t* conv_io, float* g_out, float* beta_out,
     auto se = c->acquire_encoder_concurrent(r, 3, w, 3);
     if (!se) return;
 
-    GdnPrepArgs args{M, Hk, Dk, Hv, Dv, C};
+    GdnPrepArgs args{M, Hk, Dk, Hv, Dv, C, eff_ab};
     [se.enc setComputePipelineState:pso];
     set_buf(se.enc, conv_io, 0);
     set_buf(se.enc, g_out, 1);
@@ -776,11 +872,16 @@ void op_gdn_recurrence(bf16_t* y_out, float* state_io,
                        int T, int Hk, int Dk, int Hv, int Dv) {
     if (T <= 0) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_gdn_recurrence_kernel");
-    if (!pso) return;
-
     const int C = 2 * Hk * Dk + Hv * Dv;
     const size_t st_bytes = static_cast<size_t>(Hv) * Dv * Dk * sizeof(float);
+
+    // Pass 5 HLO: Zero-SRAM, Zero-Barrier Vectorized (bfloat4/float4) GDN Recurrence (T >= 16, Dk=Dv=128)
+    const bool use_vec4_nosram = HloConfig::get().use_p5_gdn_wy && T >= 16 &&
+                                 Dk == 128 && Dv == 128 && Hk > 0 && ((Hv % Hk) == 0);
+    id<MTLComputePipelineState> pso = c->pipeline(
+        use_vec4_nosram ? "qwen4_gdn_recurrence_vec4_nosram_kernel" : "qwen4_gdn_recurrence_kernel");
+    if (!pso) return;
+    if (use_vec4_nosram) HloCounters::get().p5_gdn_wy_hits.fetch_add(1, std::memory_order_relaxed);
     MetalMemRange r[4] = {
         MetalMemRange::make(state_io, st_bytes),
         MetalMemRange::make(conv_out, static_cast<size_t>(T) * C * sizeof(bf16_t)),
@@ -809,19 +910,21 @@ void op_gdn_recurrence(bf16_t* y_out, float* state_io,
 }
 
 void op_gdn_gated_rmsnorm(bf16_t* y_io, const bf16_t* z_in, const float* norm_w,
-                          int M, int Hv, int Dv, bool use_sigmoid, float eps) {
+                          int M, int Hv, int Dv, bool use_sigmoid, float eps, int z_stride) {
     if (M <= 0) return;
     auto* c = ctx();
     id<MTLComputePipelineState> pso = c->pipeline("qwen4_gdn_gated_rmsnorm_kernel");
     if (!pso) return;
 
-    const size_t bytes = static_cast<size_t>(M) * Hv * Dv * sizeof(bf16_t);
-    MetalMemRange r[2] = {MetalMemRange::make(y_io, bytes), MetalMemRange::make(z_in, bytes)};
-    MetalMemRange w[1] = {MetalMemRange::make(y_io, bytes)};
+    const int eff_zs = (z_stride > 0) ? z_stride : (Hv * Dv);
+    const size_t y_bytes = static_cast<size_t>(M) * Hv * Dv * sizeof(bf16_t);
+    const size_t z_bytes = (static_cast<size_t>(M - 1) * eff_zs + Hv * Dv) * sizeof(bf16_t);
+    MetalMemRange r[2] = {MetalMemRange::make(y_io, y_bytes), MetalMemRange::make(z_in, z_bytes)};
+    MetalMemRange w[1] = {MetalMemRange::make(y_io, y_bytes)};
     auto se = c->acquire_encoder_concurrent(r, 2, w, 1);
     if (!se) return;
 
-    GdnGatedNormArgs args{M, Hv, Dv, use_sigmoid ? 1 : 0, eps};
+    GdnGatedNormArgs args{M, Hv, Dv, use_sigmoid ? 1 : 0, eps, eff_zs};
     [se.enc setComputePipelineState:pso];
     set_buf(se.enc, y_io, 0);
     set_buf(se.enc, z_in, 1);
@@ -839,7 +942,7 @@ void op_qsa_qkv_prep(bf16_t* q_out, bf16_t* gate_out,
                      const float* q_norm_sc, const float* k_norm_sc, const float* iq_norm_sc,
                      int T, int pos_offset, int n_q_heads, int n_kv_heads, int head_dim,
                      int rotary_dim, int idx_q_heads, int idx_head_dim,
-                     float rope_theta, float eps) {
+                     float rope_theta, float eps, int src_stride) {
     if (T <= 0) return;
     auto* c = ctx();
     id<MTLComputePipelineState> pso = c->pipeline("qwen4_qsa_qkv_prep_kernel");
@@ -849,12 +952,16 @@ void op_qsa_qkv_prep(bf16_t* q_out, bf16_t* gate_out,
     const size_t kv_stride = static_cast<size_t>(n_kv_heads) * head_dim * sizeof(bf16_t);
     const size_t iq_bytes = static_cast<size_t>(T) * idx_q_heads * idx_head_dim * sizeof(bf16_t);
     const size_t ik_stride = static_cast<size_t>(idx_head_dim) * sizeof(bf16_t);
+    const int qs = (src_stride > 0) ? src_stride : (n_q_heads * 2 * head_dim);
+    const int ks = (src_stride > 0) ? src_stride : (n_kv_heads * head_dim);
+    const int vs = (src_stride > 0) ? src_stride : (n_kv_heads * head_dim);
+    const int is = (src_stride > 0) ? src_stride : ((idx_q_heads + 1) * idx_head_dim);
 
     MetalMemRange r[4] = {
-        MetalMemRange::make(q_proj_in, q_bytes * 2),
-        MetalMemRange::make(k_proj_in, static_cast<size_t>(T) * kv_stride),
-        MetalMemRange::make(v_proj_in, static_cast<size_t>(T) * kv_stride),
-        MetalMemRange::make(idx_qk_in, static_cast<size_t>(T) * (idx_q_heads + 1) * ik_stride),
+        MetalMemRange::make(q_proj_in, (static_cast<size_t>(T - 1) * qs + n_q_heads * 2 * head_dim) * sizeof(bf16_t)),
+        MetalMemRange::make(k_proj_in, (static_cast<size_t>(T - 1) * ks + n_kv_heads * head_dim) * sizeof(bf16_t)),
+        MetalMemRange::make(v_proj_in, (static_cast<size_t>(T - 1) * vs + n_kv_heads * head_dim) * sizeof(bf16_t)),
+        MetalMemRange::make(idx_qk_in, (static_cast<size_t>(T - 1) * is + (idx_q_heads + 1) * idx_head_dim) * sizeof(bf16_t)),
     };
     MetalMemRange w[6] = {
         MetalMemRange::make(q_out, q_bytes),
@@ -868,7 +975,7 @@ void op_qsa_qkv_prep(bf16_t* q_out, bf16_t* gate_out,
     if (!se) return;
 
     QsaPrepArgs args{T, pos_offset, n_q_heads, n_kv_heads, head_dim, rotary_dim,
-                     idx_q_heads, idx_head_dim, rope_theta, eps};
+                     idx_q_heads, idx_head_dim, rope_theta, eps, qs, ks, vs, is};
     [se.enc setComputePipelineState:pso];
     set_buf(se.enc, q_out, 0);
     set_buf(se.enc, gate_out, 1);
@@ -1098,7 +1205,9 @@ void op_moe_gate_up_swiglu(bf16_t* inter_out, const bf16_t* x, const int32_t* to
                            int M, int top_k) {
     if (M <= 0) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_moe_gate_up_swiglu_kernel");
+    const bool use_rp = (switch_gate.repack_w != nullptr && switch_gate.repack_sb != nullptr);
+    id<MTLComputePipelineState> pso = c->pipeline(
+        use_rp ? "qwen4_moe_gate_up_swiglu_repack_kernel" : "qwen4_moe_gate_up_swiglu_kernel");
     if (!pso) return;
 
     MetalMemRange r[2] = {
@@ -1117,16 +1226,25 @@ void op_moe_gate_up_swiglu(bf16_t* inter_out, const bf16_t* x, const int32_t* to
     set_buf(se.enc, inter_out, 0);
     set_buf(se.enc, x, 1);
     set_buf(se.enc, topk_ids, 2);
-    set_buf(se.enc, switch_gate.weight, 3);
-    set_buf(se.enc, switch_gate.scales, 4);
-    set_buf(se.enc, switch_gate.biases, 5);
-    set_buf(se.enc, switch_up.weight, 6);
-    set_buf(se.enc, switch_up.scales, 7);
-    set_buf(se.enc, switch_up.biases, 8);
-    [se.enc setBytes:&args length:sizeof(args) atIndex:9];
-    const NSUInteger gx = static_cast<NSUInteger>((switch_gate.N + 3) / 4);
-    [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M * top_k), 1)
-           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (use_rp) {
+        set_buf(se.enc, switch_gate.repack_w, 3);
+        set_buf(se.enc, switch_gate.repack_sb, 4);
+        [se.enc setBytes:&args length:sizeof(args) atIndex:5];
+        const NSUInteger gx = static_cast<NSUInteger>((switch_gate.N + 31) / 32);
+        [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M * top_k), 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        set_buf(se.enc, switch_gate.weight, 3);
+        set_buf(se.enc, switch_gate.scales, 4);
+        set_buf(se.enc, switch_gate.biases, 5);
+        set_buf(se.enc, switch_up.weight, 6);
+        set_buf(se.enc, switch_up.scales, 7);
+        set_buf(se.enc, switch_up.biases, 8);
+        [se.enc setBytes:&args length:sizeof(args) atIndex:9];
+        const NSUInteger gx = static_cast<NSUInteger>((switch_gate.N + 3) / 4);
+        [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M * top_k), 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
 }
 
 void op_moe_down_combine(bf16_t* out, const bf16_t* inter_in,
@@ -1136,7 +1254,9 @@ void op_moe_down_combine(bf16_t* out, const bf16_t* inter_in,
                          int M, int top_k) {
     if (M <= 0) return;
     auto* c = ctx();
-    id<MTLComputePipelineState> pso = c->pipeline("qwen4_moe_down_combine_kernel");
+    const bool use_rp = (switch_down.repack_w != nullptr && switch_down.repack_sb != nullptr);
+    id<MTLComputePipelineState> pso = c->pipeline(
+        use_rp ? "qwen4_moe_down_combine_repack_kernel" : "qwen4_moe_down_combine_kernel");
     if (!pso) return;
 
     MetalMemRange r[5] = {
@@ -1159,15 +1279,26 @@ void op_moe_down_combine(bf16_t* out, const bf16_t* inter_in,
     set_buf(se.enc, inter_in, 1);
     set_buf(se.enc, topk_ids, 2);
     set_buf(se.enc, topk_w, 3);
-    set_buf(se.enc, switch_down.weight, 4);
-    set_buf(se.enc, switch_down.scales, 5);
-    set_buf(se.enc, switch_down.biases, 6);
-    set_buf(se.enc, shared_out, 7);
-    set_buf(se.enc, shared_gate, 8);
-    [se.enc setBytes:&args length:sizeof(args) atIndex:9];
-    const NSUInteger gx = static_cast<NSUInteger>((switch_down.N + 3) / 4);
-    [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M), 1)
-           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (use_rp) {
+        set_buf(se.enc, switch_down.repack_w, 4);
+        set_buf(se.enc, switch_down.repack_sb, 5);
+        set_buf(se.enc, shared_out, 6);
+        set_buf(se.enc, shared_gate, 7);
+        [se.enc setBytes:&args length:sizeof(args) atIndex:8];
+        const NSUInteger gx = static_cast<NSUInteger>((switch_down.N + 31) / 32);
+        [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M), 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        set_buf(se.enc, switch_down.weight, 4);
+        set_buf(se.enc, switch_down.scales, 5);
+        set_buf(se.enc, switch_down.biases, 6);
+        set_buf(se.enc, shared_out, 7);
+        set_buf(se.enc, shared_gate, 8);
+        [se.enc setBytes:&args length:sizeof(args) atIndex:9];
+        const NSUInteger gx = static_cast<NSUInteger>((switch_down.N + 3) / 4);
+        [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M), 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
 }
 
 void op_moe_prefill_grouped(bf16_t* out,
@@ -1235,17 +1366,22 @@ void op_moe_prefill_grouped(bf16_t* out,
         [se.enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // 2. Grouped Gate+Up+SwiGLU (MMA for M>=13, expert-coalesced GEMV for M=2..12)
+    // 2. Grouped Gate+Up+SwiGLU (repacked if present, else proven v2/base; uchar4 unpack regresses gate_up)
     {
+        const bool use_gu_rp = (switch_gate.repack_w != nullptr && switch_gate.repack_sb != nullptr);
         const bool use_gu_v2 = use_pf32 && hlo.use_p3_moe_pf_v2;
         id<MTLComputePipelineState> pso_gu = c->pipeline(
-            use_mma
-                ? (use_gu_v2 ? "qwen4_moe_grouped_gate_up_mma_32x64_v2_kernel"
-                             : (use_pf32 ? "qwen4_moe_grouped_gate_up_mma_32x64_kernel"
-                                         : "qwen4_moe_grouped_gate_up_mma_kernel"))
-                : "qwen4_moe_grouped_decode_gate_up_kernel");
+            use_gu_rp
+                ? (use_mma ? "qwen4_moe_grouped_gate_up_repack_32x64_k64_kernel"
+                           : "qwen4_moe_grouped_decode_gate_up_repack_kernel")
+                : (use_mma
+                       ? (use_gu_v2 ? "qwen4_moe_grouped_gate_up_mma_32x64_v2_kernel"
+                                    : (use_pf32 ? "qwen4_moe_grouped_gate_up_mma_32x64_kernel"
+                                                : "qwen4_moe_grouped_gate_up_mma_kernel"))
+                       : "qwen4_moe_grouped_decode_gate_up_kernel"));
         if (!pso_gu) return;
-        if (use_gu_v2) HloCounters::get().p3_moe_pf_v2_hits.fetch_add(1, std::memory_order_relaxed);
+        if (use_gu_rp) HloCounters::get().p5_repack_gemm_hits.fetch_add(1, std::memory_order_relaxed);
+        else if (use_gu_v2) HloCounters::get().p3_moe_pf_v2_hits.fetch_add(1, std::memory_order_relaxed);
         else if (use_pf32) HloCounters::get().moe_pf_16x64_hits.fetch_add(1, std::memory_order_relaxed);
         MetalMemRange r[4] = {
             MetalMemRange::make(x, static_cast<size_t>(M) * switch_gate.K * sizeof(bf16_t)),
@@ -1265,34 +1401,50 @@ void op_moe_prefill_grouped(bf16_t* out,
         set_buf(se.enc, sorted_pairs, 2);
         set_buf(se.enc, tile_meta, 3);
         set_buf(se.enc, tile_count, 4);
-        set_buf(se.enc, switch_gate.weight, 5);
-        set_buf(se.enc, switch_gate.scales, 6);
-        set_buf(se.enc, switch_gate.biases, 7);
-        set_buf(se.enc, switch_up.weight, 8);
-        set_buf(se.enc, switch_up.scales, 9);
-        set_buf(se.enc, switch_up.biases, 10);
-        [se.enc setBytes:&gargs length:sizeof(gargs) atIndex:11];
-        const NSUInteger gx = use_mma
-            ? static_cast<NSUInteger>(use_pf32 ? ((switch_gate.N + 63) / 64)
-                                               : ((switch_gate.N + 31) / 32))
-            : static_cast<NSUInteger>((switch_gate.N + 3) / 4);
-        [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(max_tiles), 1)
-               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_gu_rp) {
+            set_buf(se.enc, switch_gate.repack_w, 5);
+            set_buf(se.enc, switch_gate.repack_sb, 6);
+            [se.enc setBytes:&gargs length:sizeof(gargs) atIndex:7];
+            const NSUInteger gx = use_mma
+                ? static_cast<NSUInteger>((switch_gate.N + 63) / 64)
+                : static_cast<NSUInteger>((switch_gate.N + 31) / 32);
+            [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(max_tiles), 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            set_buf(se.enc, switch_gate.weight, 5);
+            set_buf(se.enc, switch_gate.scales, 6);
+            set_buf(se.enc, switch_gate.biases, 7);
+            set_buf(se.enc, switch_up.weight, 8);
+            set_buf(se.enc, switch_up.scales, 9);
+            set_buf(se.enc, switch_up.biases, 10);
+            [se.enc setBytes:&gargs length:sizeof(gargs) atIndex:11];
+            const NSUInteger gx = use_mma
+                ? static_cast<NSUInteger>(use_pf32 ? ((switch_gate.N + 63) / 64)
+                                                   : ((switch_gate.N + 31) / 32))
+                : static_cast<NSUInteger>((switch_gate.N + 3) / 4);
+            [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(max_tiles), 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     }
 
-    // 3. Grouped Down (MMA for M>=13, peak-BW 16-lane uint4 GEMV for M=2..12 K=512 Q4)
+    // 3. Grouped Down (Pass 4 uchar4 SIMD unpack + named accumulators + coalesced bfloat4 epilogue!)
     {
+        const bool use_dn_rp = (switch_down.repack_w != nullptr && switch_down.repack_sb != nullptr);
         const bool use_dn_p4 = use_pf32 && hlo.use_p4_moe_down_q4vec && (switch_down.group_size >= 32);
         const bool use_dn_v2 = use_pf32 && hlo.use_p3_moe_pf_v2;
         id<MTLComputePipelineState> pso_dn = c->pipeline(
-            use_mma
-                ? (use_dn_p4 ? "qwen4_moe_grouped_down_mma_32x64_k64_p4_kernel"
-                             : (use_dn_v2 ? "qwen4_moe_grouped_down_mma_32x64_k64_v2_kernel"
-                                          : (use_pf32 ? "qwen4_moe_grouped_down_mma_32x64_k64_kernel"
-                                                      : "qwen4_moe_grouped_down_mma_kernel")))
-                : (use_dec_dn_fast ? "qwen4_moe_grouped_decode_down_q4_k512_kernel" : "qwen4_moe_grouped_decode_down_kernel"));
+            use_dn_rp
+                ? (use_mma ? "qwen4_moe_grouped_down_repack_32x64_k64_kernel"
+                           : "qwen4_moe_grouped_decode_down_repack_kernel")
+                : (use_mma
+                       ? (use_dn_p4 ? "qwen4_moe_grouped_down_mma_32x64_k64_p4_kernel"
+                                    : (use_dn_v2 ? "qwen4_moe_grouped_down_mma_32x64_k64_v2_kernel"
+                                                 : (use_pf32 ? "qwen4_moe_grouped_down_mma_32x64_k64_kernel"
+                                                             : "qwen4_moe_grouped_down_mma_kernel")))
+                       : (use_dec_dn_fast ? "qwen4_moe_grouped_decode_down_q4_k512_kernel" : "qwen4_moe_grouped_decode_down_kernel")));
         if (!pso_dn) return;
-        if (use_dn_p4) HloCounters::get().p4_moe_down_q4vec_hits.fetch_add(1, std::memory_order_relaxed);
+        if (use_dn_rp) HloCounters::get().p5_repack_gemm_hits.fetch_add(1, std::memory_order_relaxed);
+        else if (use_dn_p4) HloCounters::get().p4_moe_down_q4vec_hits.fetch_add(1, std::memory_order_relaxed);
         else if (use_dec_dn_fast) HloCounters::get().moe_dec_down_fast_hits.fetch_add(1, std::memory_order_relaxed);
         MetalMemRange r[4] = {
             MetalMemRange::make(inter_scratch, inter_bytes),
@@ -1312,21 +1464,35 @@ void op_moe_prefill_grouped(bf16_t* out,
         set_buf(se.enc, sorted_pairs, 2);
         set_buf(se.enc, tile_meta, 3);
         set_buf(se.enc, tile_count, 4);
-        set_buf(se.enc, switch_down.weight, 5);
-        set_buf(se.enc, switch_down.scales, 6);
-        set_buf(se.enc, switch_down.biases, 7);
-        [se.enc setBytes:&dargs length:sizeof(dargs) atIndex:8];
-        const NSUInteger gx = use_mma
-            ? static_cast<NSUInteger>((switch_down.N + 63) / 64)
-            : static_cast<NSUInteger>(use_dec_dn_fast ? ((switch_down.N + 15) / 16) : ((switch_down.N + 3) / 4));
-        [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(max_tiles), 1)
-               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (use_dn_rp) {
+            set_buf(se.enc, switch_down.repack_w, 5);
+            set_buf(se.enc, switch_down.repack_sb, 6);
+            [se.enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
+            const NSUInteger gx = use_mma
+                ? static_cast<NSUInteger>((switch_down.N + 63) / 64)
+                : static_cast<NSUInteger>((switch_down.N + 31) / 32);
+            [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(max_tiles), 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            set_buf(se.enc, switch_down.weight, 5);
+            set_buf(se.enc, switch_down.scales, 6);
+            set_buf(se.enc, switch_down.biases, 7);
+            [se.enc setBytes:&dargs length:sizeof(dargs) atIndex:8];
+            const NSUInteger gx = use_mma
+                ? static_cast<NSUInteger>((switch_down.N + 63) / 64)
+                : static_cast<NSUInteger>(use_dec_dn_fast ? ((switch_down.N + 15) / 16) : ((switch_down.N + 3) / 4));
+            [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(max_tiles), 1)
+                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     }
 
     // 4. Deterministic top-8 combine + shared expert residual
     {
-        id<MTLComputePipelineState> pso_rd = c->pipeline("qwen4_moe_reduce_combine_kernel");
+        const bool use_vec4 = hlo.use_p5_elem_fusions && ((switch_down.N & 3) == 0);
+        id<MTLComputePipelineState> pso_rd = c->pipeline(
+            use_vec4 ? "qwen4_moe_reduce_combine_vec4_kernel" : "qwen4_moe_reduce_combine_kernel");
         if (!pso_rd) return;
+        if (use_vec4) HloCounters::get().p5_elem_fusions_hits.fetch_add(1, std::memory_order_relaxed);
         MetalMemRange r[4] = {
             MetalMemRange::make(down_scratch, down_bytes),
             MetalMemRange::make(topk_w, static_cast<size_t>(total_pairs) * sizeof(float)),
@@ -1344,7 +1510,8 @@ void op_moe_prefill_grouped(bf16_t* out,
         set_buf(se.enc, shared_out, 3);
         set_buf(se.enc, shared_gate, 4);
         [se.enc setBytes:&rargs length:sizeof(rargs) atIndex:5];
-        const NSUInteger gx = static_cast<NSUInteger>((switch_down.N + 255) / 256);
+        const int width = use_vec4 ? (switch_down.N >> 2) : switch_down.N;
+        const NSUInteger gx = static_cast<NSUInteger>((width + 255) / 256);
         [se.enc dispatchThreadgroups:MTLSizeMake(gx, static_cast<NSUInteger>(M), 1)
                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -1403,7 +1570,7 @@ void op_qsa_qkv_prep_paged(bf16_t* q_out, bf16_t* gate_out,
                            const float* q_norm_sc, const float* k_norm_sc, const float* iq_norm_sc,
                            int T, int pos_offset, int n_q_heads, int n_kv_heads, int head_dim,
                            int rotary_dim, int idx_q_heads, int idx_head_dim,
-                           float rope_theta, float eps, bool kv_is_q8) {
+                           float rope_theta, float eps, bool kv_is_q8, int src_stride) {
     if (T <= 0) return;
     auto* c = ctx();
     id<MTLComputePipelineState> pso = c->pipeline(
@@ -1412,16 +1579,19 @@ void op_qsa_qkv_prep_paged(bf16_t* q_out, bf16_t* gate_out,
 
     const int tail_prefix = pos_offset & 3;
     const size_t q_bytes = static_cast<size_t>(T) * n_q_heads * head_dim * sizeof(bf16_t);
-    const size_t kv_in_bytes = static_cast<size_t>(T) * n_kv_heads * head_dim * sizeof(bf16_t);
     const size_t iq_bytes = static_cast<size_t>(T) * idx_q_heads * idx_head_dim * sizeof(bf16_t);
     const size_t ik_chunk_bytes = static_cast<size_t>(tail_prefix + T) * idx_head_dim * sizeof(bf16_t);
     const size_t tail_bytes = 4ULL * static_cast<size_t>(idx_head_dim) * sizeof(bf16_t);
+    const int qs = (src_stride > 0) ? src_stride : (n_q_heads * 2 * head_dim);
+    const int ks = (src_stride > 0) ? src_stride : (n_kv_heads * head_dim);
+    const int vs = (src_stride > 0) ? src_stride : (n_kv_heads * head_dim);
+    const int is = (src_stride > 0) ? src_stride : ((idx_q_heads + 1) * idx_head_dim);
 
     MetalMemRange r[6] = {
-        MetalMemRange::make(q_proj_in, 2 * q_bytes),
-        MetalMemRange::make(k_proj_in, kv_in_bytes),
-        MetalMemRange::make(v_proj_in, kv_in_bytes),
-        MetalMemRange::make(idx_qk_in, static_cast<size_t>(T) * (idx_q_heads + 1) * idx_head_dim * sizeof(bf16_t)),
+        MetalMemRange::make(q_proj_in, (static_cast<size_t>(T - 1) * qs + n_q_heads * 2 * head_dim) * sizeof(bf16_t)),
+        MetalMemRange::make(k_proj_in, (static_cast<size_t>(T - 1) * ks + n_kv_heads * head_dim) * sizeof(bf16_t)),
+        MetalMemRange::make(v_proj_in, (static_cast<size_t>(T - 1) * vs + n_kv_heads * head_dim) * sizeof(bf16_t)),
+        MetalMemRange::make(idx_qk_in, (static_cast<size_t>(T - 1) * is + (idx_q_heads + 1) * idx_head_dim) * sizeof(bf16_t)),
         MetalMemRange::make(idx_tail, tail_bytes),
         MetalMemRange::make(block_table, static_cast<size_t>(num_bt_pages) * sizeof(int32_t)),
     };
@@ -1437,7 +1607,7 @@ void op_qsa_qkv_prep_paged(bf16_t* q_out, bf16_t* gate_out,
     if (!se) return;
 
     QsaPrepArgs args{T, pos_offset, n_q_heads, n_kv_heads, head_dim, rotary_dim,
-                     idx_q_heads, idx_head_dim, rope_theta, eps};
+                     idx_q_heads, idx_head_dim, rope_theta, eps, qs, ks, vs, is};
     [se.enc setComputePipelineState:pso];
     set_buf(se.enc, q_out, 0);
     set_buf(se.enc, gate_out, 1);
@@ -1518,13 +1688,15 @@ void op_qsa_indexer_select_paged(int32_t* sel_blocks_out, float* scores_scratch,
     {
         const bool use_idx_mma = HloConfig::get().use_qsa_indexer_mma &&
                                  T >= 16 && idx_q_heads == 4 && idx_head_dim == 128;
+        const bool use_idx_regred = use_idx_mma && HloConfig::get().use_p4_idx_fast && HloConfig::get().use_p5_repack_gemm;
         const bool use_idx_p4 = use_idx_mma && HloConfig::get().use_p4_idx_fast;
         id<MTLComputePipelineState> pso_sc = c->pipeline(
-            use_idx_p4 ? "qwen4_qsa_indexer_scores_paged_mma_v2_kernel"
-                       : (use_idx_mma ? "qwen4_qsa_indexer_scores_paged_mma_kernel"
-                                      : "qwen4_qsa_indexer_scores_paged_kernel"));
+            use_idx_regred ? "qwen4_qsa_indexer_scores_paged_regred_kernel"
+                           : (use_idx_p4 ? "qwen4_qsa_indexer_scores_paged_mma_v2_kernel"
+                                         : (use_idx_mma ? "qwen4_qsa_indexer_scores_paged_mma_kernel"
+                                                        : "qwen4_qsa_indexer_scores_paged_kernel")));
         if (!pso_sc) return;
-        if (use_idx_p4) HloCounters::get().p4_idx_fast_hits.fetch_add(1, std::memory_order_relaxed);
+        if (use_idx_regred || use_idx_p4) HloCounters::get().p4_idx_fast_hits.fetch_add(1, std::memory_order_relaxed);
         else if (use_idx_mma) HloCounters::get().qsa_indexer_mma_hits.fetch_add(1, std::memory_order_relaxed);
         MetalMemRange r[3] = {
             MetalMemRange::make(idx_q, static_cast<size_t>(T) * idx_q_heads * idx_head_dim * sizeof(bf16_t)),
@@ -1671,16 +1843,83 @@ void op_qsa_prefill_attn_paged(bf16_t* out, const bf16_t* q_in, const bf16_t* ga
                                int compress_ratio, int block_topk, bool has_sparse, bool kv_is_q8) {
     if (T <= 0) return;
     auto* c = ctx();
-    const bool use_pf_mma = kv_is_q8 && HloConfig::get().use_qsa_prefill_mma &&
+    const auto& hlo = HloConfig::get();
+    const size_t q_bytes = static_cast<size_t>(T) * n_q_heads * head_dim * sizeof(bf16_t);
+    QsaPrefillArgs args{T, pos_offset, n_q_heads, n_kv_heads, head_dim, block_topk,
+                        compress_ratio, has_sparse ? 1 : 0,
+                        1.0f / std::sqrt(static_cast<float>(head_dim))};
+
+    // Pass 5 HLO Hybrid BF16-MMA QSA Prefill:
+    //   - Pure dense (!has_sparse || max_complete_blocks <= block_topk): MQ4 (BM_Q=4, 12.3 KiB SRAM -> ~2x faster!)
+    //   - Sparse (pos >= 2048): Single-Query P5 (ZERO union bloat, ZERO myDiag 8x FP32 MMA/tile, ZERO sC epilogue!)
+    const bool pure_dense = (!has_sparse) || (((pos_offset + T) / compress_ratio) <= block_topk);
+    const bool use_mq4 = kv_is_q8 && pure_dense && hlo.use_p5_qsa_mq && hlo.use_qsa_prefill_mma &&
+                         T >= 4 && head_dim == 256 && compress_ratio == 4 && block_topk == 512 &&
+                         n_kv_heads > 0 && (n_q_heads / n_kv_heads == 8) && (n_q_heads % n_kv_heads == 0);
+    if (use_mq4) {
+        const int num_groups = (T + 3) / 4;
+        const size_t entries_bytes = static_cast<size_t>(num_groups) * 4ULL * static_cast<size_t>(block_topk) * sizeof(uint32_t);
+        const size_t counts_off = (entries_bytes + 255ULL) & ~255ULL;
+        const size_t counts_bytes = static_cast<size_t>(num_groups) * sizeof(int32_t);
+        const size_t total_union = counts_off + counts_bytes;
+        auto scratch = c->ensure_private_scratch(1, total_union);
+        id<MTLComputePipelineState> pso_u4 = c->pipeline("qwen4_qsa_block_union4_kernel");
+        id<MTLComputePipelineState> pso_mq = c->pipeline("qwen4_qsa_prefill_mq4_paged_q8_mma_kernel");
+        if (scratch && pso_u4 && pso_mq) {
+            HloCounters::get().p5_qsa_mq_hits.fetch_add(1, std::memory_order_relaxed);
+            if (has_sparse) {
+                MetalMemRange r[1] = {
+                    MetalMemRange::make(sel_blocks, static_cast<size_t>(T) * block_topk * sizeof(int32_t)),
+                };
+                MetalMemRange w[1] = {MetalMemRange::make(scratch.hazard_key, total_union)};
+                auto se = c->acquire_encoder_concurrent(r, 1, w, 1);
+                if (!se) return;
+                [se.enc setComputePipelineState:pso_u4];
+                [se.enc setBuffer:scratch.buf offset:0 atIndex:0];
+                [se.enc setBuffer:scratch.buf offset:counts_off atIndex:1];
+                set_buf(se.enc, sel_blocks, 2);
+                [se.enc setBytes:&args length:sizeof(args) atIndex:3];
+                [se.enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(num_groups), 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+            {
+                MetalMemRange r[6] = {
+                    MetalMemRange::make(q_in, q_bytes),
+                    MetalMemRange::make(gate_in, q_bytes),
+                    MetalMemRange::make(k_pool, kv_pool_bytes),
+                    MetalMemRange::make(v_pool, kv_pool_bytes),
+                    MetalMemRange::make(block_table, static_cast<size_t>(num_bt_pages) * sizeof(int32_t)),
+                    has_sparse ? MetalMemRange::make(scratch.hazard_key, total_union) : MetalMemRange{},
+                };
+                MetalMemRange w[1] = {MetalMemRange::make(out, q_bytes)};
+                auto se = c->acquire_encoder_concurrent(r, has_sparse ? 6 : 5, w, 1);
+                if (!se) return;
+                [se.enc setComputePipelineState:pso_mq];
+                set_buf(se.enc, out, 0);
+                set_buf(se.enc, q_in, 1);
+                set_buf(se.enc, gate_in, 2);
+                set_buf(se.enc, k_pool, 3);
+                set_buf(se.enc, v_pool, 4);
+                set_buf(se.enc, block_table, 5);
+                [se.enc setBuffer:scratch.buf offset:0 atIndex:6];
+                [se.enc setBuffer:scratch.buf offset:counts_off atIndex:7];
+                [se.enc setBytes:&args length:sizeof(args) atIndex:8];
+                [se.enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_kv_heads),
+                                                         static_cast<NSUInteger>(num_groups), 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            return;
+        }
+    }
+
+    const bool use_pf_mma = kv_is_q8 && hlo.use_qsa_prefill_mma &&
                             head_dim == 256 && n_kv_heads > 0 && (n_q_heads / n_kv_heads == 8) && (n_q_heads % n_kv_heads == 0);
     id<MTLComputePipelineState> pso = c->pipeline(
-        use_pf_mma
-            ? "qwen4_qsa_prefill_flash_paged_q8_mma_kernel"
-            : (kv_is_q8 ? "qwen4_qsa_prefill_flash_paged_q8_kernel" : "qwen4_qsa_prefill_flash_paged_kernel"));
+        use_pf_mma ? "qwen4_qsa_prefill_flash_paged_q8_mma_kernel"
+                   : (kv_is_q8 ? "qwen4_qsa_prefill_flash_paged_q8_kernel" : "qwen4_qsa_prefill_flash_paged_kernel"));
     if (!pso) return;
     if (use_pf_mma) HloCounters::get().qsa_prefill_mma_hits.fetch_add(1, std::memory_order_relaxed);
 
-    const size_t q_bytes = static_cast<size_t>(T) * n_q_heads * head_dim * sizeof(bf16_t);
     MetalMemRange r[6] = {
         MetalMemRange::make(q_in, q_bytes),
         MetalMemRange::make(gate_in, q_bytes),
@@ -1693,9 +1932,6 @@ void op_qsa_prefill_attn_paged(bf16_t* out, const bf16_t* q_in, const bf16_t* ga
     auto se = c->acquire_encoder_concurrent(r, has_sparse ? 6 : 5, w, 1);
     if (!se) return;
 
-    QsaPrefillArgs args{T, pos_offset, n_q_heads, n_kv_heads, head_dim, block_topk,
-                        compress_ratio, has_sparse ? 1 : 0,
-                        1.0f / std::sqrt(static_cast<float>(head_dim))};
     [se.enc setComputePipelineState:pso];
     set_buf(se.enc, out, 0);
     set_buf(se.enc, q_in, 1);

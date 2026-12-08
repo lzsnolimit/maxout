@@ -186,6 +186,28 @@ MetalStreamContext::SplitKSlot MetalStreamContext::qsa_split_slot(int slot) {
     return res;
 }
 
+MetalStreamContext::PrivateScratch MetalStreamContext::ensure_private_scratch(int slot, size_t min_bytes) {
+    PrivateScratch out{};
+    if (!device_ || slot < 0 || slot >= 4 || min_bytes == 0) return out;
+    std::lock_guard<std::recursive_mutex> lk(stream_mu_);
+    if (!priv_scratch_buf_[slot] || priv_scratch_bytes_[slot] < min_bytes) {
+        const size_t alloc_bytes = (min_bytes + 4095ULL) & ~4095ULL;
+        @autoreleasepool {
+            id<MTLBuffer> nb = [device_ newBufferWithLength:alloc_bytes
+                                                    options:MTLResourceStorageModePrivate];
+            if (!nb) return out;
+            priv_scratch_buf_[slot] = nb;
+            priv_scratch_bytes_[slot] = alloc_bytes;
+        }
+    }
+    out.buf = priv_scratch_buf_[slot];
+    // Synthetic non-overlapping hazard key far outside user VA space.
+    out.hazard_key = reinterpret_cast<const void*>(
+        0xE000000000000000ULL + (static_cast<uintptr_t>(slot) << 36));
+    out.bytes = priv_scratch_bytes_[slot];
+    return out;
+}
+
 id<MTLComputePipelineState> MetalStreamContext::pipeline(const char* name) {
     if (!device_ || !library_ || !name) return nil;
     if (__builtin_expect(prof_armed_ || prof_step_target_ >= 0, 0)) {

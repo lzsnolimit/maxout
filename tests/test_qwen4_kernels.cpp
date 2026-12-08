@@ -1,6 +1,7 @@
 #include "cache/metal_backend.hpp"
 #include "cache/qwen4_kv_pool.hpp"
 #include "core/qwen4_config.hpp"
+#include "core/qwen4_hlo_config.hpp"
 #include "engine/qwen4_ops.hpp"
 
 #include <algorithm>
@@ -1854,6 +1855,698 @@ void test_pass3_hlo_kernels() {
     }
 }
 
+void test_pass5_prefill_kernels() {
+    // 1. P3A: Strided GDN conv_silu + qk_norm_gates + gated_rmsnorm + HC vec4 kernels
+    {
+        const int T = 64, Hk = 16, Dk = 128, Hv = 32, Dv = 128, K = 4;
+        const int C = 2 * Hk * Dk + Hv * Dv;  // 8192
+        const int fused_stride = C + Hv * Dv + 2 * Hv;  // 12352
+        std::mt19937 rng(5001);
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+        auto* fused = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * fused_stride * sizeof(bf16_t)));
+        auto* conv_w = static_cast<bf16_t*>(metal_alloc_shared(size_t(C) * K * sizeof(bf16_t)));
+        auto* conv_st = static_cast<bf16_t*>(metal_alloc_shared(size_t(K - 1) * C * sizeof(bf16_t)));
+        auto* conv_out = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * C * sizeof(bf16_t)));
+        auto* g_out = static_cast<float*>(metal_alloc_shared(size_t(T) * Hv * sizeof(float)));
+        auto* b_out = static_cast<float*>(metal_alloc_shared(size_t(T) * Hv * sizeof(float)));
+        auto* A_log = static_cast<float*>(metal_alloc_shared(size_t(Hv) * sizeof(float)));
+        auto* dt_bias = static_cast<float*>(metal_alloc_shared(size_t(Hv) * sizeof(float)));
+        auto* y_io = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * Hv * Dv * sizeof(bf16_t)));
+        auto* norm_w = static_cast<float*>(metal_alloc_shared(size_t(Dv) * sizeof(float)));
+
+        for (size_t i = 0; i < size_t(T) * fused_stride; ++i) fused[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(C) * K; ++i) conv_w[i] = f32_to_bf16(dist(rng));
+        std::vector<bf16_t> st_init(size_t(K - 1) * C);
+        for (size_t i = 0; i < st_init.size(); ++i) { st_init[i] = f32_to_bf16(dist(rng)); conv_st[i] = st_init[i]; }
+        for (int i = 0; i < Hv; ++i) { A_log[i] = -1.5f + 0.2f * dist(rng); dt_bias[i] = 0.3f * dist(rng); }
+        for (size_t i = 0; i < size_t(T) * Hv * Dv; ++i) y_io[i] = f32_to_bf16(dist(rng));
+        for (int i = 0; i < Dv; ++i) norm_w[i] = 0.8f + 0.3f * dist(rng);
+
+        // Save y_init for gated_rmsnorm ref
+        std::vector<float> y_init(size_t(T) * Hv * Dv);
+        for (size_t i = 0; i < y_init.size(); ++i) y_init[i] = bf16_to_f32(y_io[i]);
+
+        metal_begin_step_batch();
+        op_gdn_conv_silu(conv_out, conv_st, fused, conv_w, T, C, K, fused_stride);
+        op_gdn_qk_norm_gates(conv_out, g_out, b_out, fused + C + Hv * Dv, fused + C + Hv * Dv + Hv,
+                             A_log, dt_bias, T, Hk, Dk, Hv, Dv, fused_stride);
+        op_gdn_gated_rmsnorm(y_io, fused + C, norm_w, T, Hv, Dv, false, 1e-6f, fused_stride);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        // CPU ref for strided conv_silu + state save
+        std::vector<float> conv_ref(size_t(T) * C, 0.0f);
+        auto get_in = [&](int t, int c) -> float {
+            if (t < 0) return bf16_to_f32(st_init[size_t(t + (K - 1)) * C + c]);
+            return bf16_to_f32(fused[size_t(t) * fused_stride + c]);
+        };
+        for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < C; ++c) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) acc += get_in(t - (K - 1) + k, c) * bf16_to_f32(conv_w[size_t(c) * K + k]);
+                conv_ref[size_t(t) * C + c] = acc / (1.0f + std::exp(-acc));
+            }
+        }
+        // Check conv_st matches last K-1 rows of fused[:, 0:C]
+        std::vector<float> st_ref(size_t(K - 1) * C), st_got(size_t(K - 1) * C);
+        for (int s = 0; s < K - 1; ++s) {
+            for (int c = 0; c < C; ++c) {
+                st_ref[size_t(s) * C + c] = get_in(T - (K - 1) + s, c);
+                st_got[size_t(s) * C + c] = bf16_to_f32(conv_st[size_t(s) * C + c]);
+            }
+        }
+        check_close("p5_strided_gdn_conv_state", st_got, st_ref, 1e-5f);
+
+        // Check V slice of conv_out (untouched by qk_norm_gates)
+        std::vector<float> v_got(size_t(T) * Hv * Dv), v_ref(size_t(T) * Hv * Dv);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < Hv * Dv; ++i) {
+                v_got[size_t(t) * Hv * Dv + i] = bf16_to_f32(conv_out[size_t(t) * C + 2 * Hk * Dk + i]);
+                v_ref[size_t(t) * Hv * Dv + i] = conv_ref[size_t(t) * C + 2 * Hk * Dk + i];
+            }
+        }
+        check_close("p5_strided_gdn_conv_silu_v", v_got, v_ref, 1e-2f);
+
+        // Check g_out / b_out from strided a/b
+        std::vector<float> g_ref(size_t(T) * Hv), b_ref(size_t(T) * Hv);
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < Hv; ++h) {
+                float a = bf16_to_f32(fused[size_t(t) * fused_stride + C + Hv * Dv + h]);
+                float b = bf16_to_f32(fused[size_t(t) * fused_stride + C + Hv * Dv + Hv + h]);
+                float sp = std::log1p(std::exp(a + dt_bias[h]));
+                g_ref[size_t(t) * Hv + h] = std::exp(-std::exp(A_log[h]) * sp);
+                b_ref[size_t(t) * Hv + h] = 1.0f / (1.0f + std::exp(-b));
+            }
+        }
+        check_close("p5_strided_gdn_gates_g", std::vector<float>(g_out, g_out + size_t(T) * Hv), g_ref, 1e-4f);
+        check_close("p5_strided_gdn_gates_b", std::vector<float>(b_out, b_out + size_t(T) * Hv), b_ref, 1e-4f);
+
+        // Check gated_rmsnorm from strided z
+        std::vector<float> gn_ref(size_t(T) * Hv * Dv), gn_got(size_t(T) * Hv * Dv);
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < Hv; ++h) {
+                float ss = 0.0f;
+                for (int d = 0; d < Dv; ++d) { float v = y_init[(size_t(t) * Hv + h) * Dv + d]; ss += v * v; }
+                float inv = 1.0f / std::sqrt(ss / float(Dv) + 1e-6f);
+                for (int d = 0; d < Dv; ++d) {
+                    float z = bf16_to_f32(fused[size_t(t) * fused_stride + C + h * Dv + d]);
+                    float silu_z = z / (1.0f + std::exp(-z));
+                    gn_ref[(size_t(t) * Hv + h) * Dv + d] = y_init[(size_t(t) * Hv + h) * Dv + d] * inv * norm_w[d] * silu_z;
+                    gn_got[(size_t(t) * Hv + h) * Dv + d] = bf16_to_f32(y_io[(size_t(t) * Hv + h) * Dv + d]);
+                }
+            }
+        }
+        check_close("p5_strided_gdn_gated_rmsnorm", gn_got, gn_ref, 1e-2f);
+
+        metal_free_shared(fused); metal_free_shared(conv_w); metal_free_shared(conv_st);
+        metal_free_shared(conv_out); metal_free_shared(g_out); metal_free_shared(b_out);
+        metal_free_shared(A_log); metal_free_shared(dt_bias); metal_free_shared(y_io); metal_free_shared(norm_w);
+    }
+
+    // 2. P3A: HC write_and_norm vec4 + mix_streams vec4
+    {
+        const int M = 64, HC = 4, H = 2048;
+        std::mt19937 rng(5002);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        auto* hyper = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * HC * H * sizeof(bf16_t)));
+        auto* normed = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * HC * H * sizeof(bf16_t)));
+        auto* branch = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * H * sizeof(bf16_t)));
+        auto* inj_w = static_cast<float*>(metal_alloc_shared(size_t(M) * HC * sizeof(float)));
+        auto* nsc = static_cast<float*>(metal_alloc_shared(size_t(HC) * H * sizeof(float)));
+        auto* mix_up = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * HC * H * sizeof(bf16_t)));
+        auto* mixed = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * H * sizeof(bf16_t)));
+
+        std::vector<float> h_init(size_t(M) * HC * H);
+        for (size_t i = 0; i < h_init.size(); ++i) { hyper[i] = f32_to_bf16(dist(rng)); h_init[i] = bf16_to_f32(hyper[i]); }
+        for (size_t i = 0; i < size_t(M) * H; ++i) branch[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(M) * HC; ++i) inj_w[i] = dist(rng);
+        for (int i = 0; i < HC * H; ++i) nsc[i] = 0.8f + 0.4f * dist(rng);
+        for (size_t i = 0; i < size_t(M) * HC * H; ++i) mix_up[i] = f32_to_bf16(dist(rng));
+
+        metal_begin_step_batch();
+        op_hc_write_and_norm(hyper, normed, branch, inj_w, nsc, M, HC, H, true, 1e-6f);
+        op_hc_mix_streams(mixed, normed, mix_up, M, HC, H);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        std::vector<float> h_ref(size_t(M) * HC * H), n_ref(size_t(M) * HC * H), m_ref(size_t(M) * H, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < HC; ++c) {
+                float ss = 0.0f;
+                for (int h = 0; h < H; ++h) {
+                    float v = bf16_to_f32(f32_to_bf16(h_init[(size_t(m) * HC + c) * H + h] + bf16_to_f32(branch[size_t(m) * H + h]) * inj_w[m * HC + c]));
+                    h_ref[(size_t(m) * HC + c) * H + h] = v;
+                    ss += v * v;
+                }
+                float inv = 1.0f / std::sqrt(ss / float(H) + 1e-6f);
+                for (int h = 0; h < H; ++h) {
+                    float nv = h_ref[(size_t(m) * HC + c) * H + h] * inv * nsc[size_t(c) * H + h];
+                    n_ref[(size_t(m) * HC + c) * H + h] = nv;
+                    float g = 1.0f / (1.0f + std::exp(-bf16_to_f32(mix_up[(size_t(m) * HC + c) * H + h])));
+                    m_ref[size_t(m) * H + h] += (g * bf16_to_f32(f32_to_bf16(nv))) / float(HC);
+                }
+            }
+        }
+        std::vector<float> h_got(h_ref.size()), n_got(n_ref.size()), m_got(m_ref.size());
+        for (size_t i = 0; i < h_got.size(); ++i) { h_got[i] = bf16_to_f32(hyper[i]); n_got[i] = bf16_to_f32(normed[i]); }
+        for (size_t i = 0; i < m_got.size(); ++i) m_got[i] = bf16_to_f32(mixed[i]);
+        check_close("p5_hc_write_vec4", h_got, h_ref, 1e-2f);
+        check_close("p5_hc_norm_vec4", n_got, n_ref, 1.5e-2f);
+        check_close("p5_hc_mix_vec4", m_got, m_ref, 2e-2f);
+
+        metal_free_shared(hyper); metal_free_shared(normed); metal_free_shared(branch);
+        metal_free_shared(inj_w); metal_free_shared(nsc); metal_free_shared(mix_up); metal_free_shared(mixed);
+    }
+
+    // 3. P3B: Chunkwise Parallel WY GDN (T=32, T=73 non-multiple tail, T=512 full chunk + timing!)
+    for (int T : {32, 73, 512}) {
+        const int Hk = 16, Dk = 128, Hv = 32, Dv = 128;
+        const int C = 2 * Hk * Dk + Hv * Dv;
+        std::mt19937 rng(5100 + T);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::uniform_real_distribution<float> gdist(0.65f, 0.99f);
+        std::uniform_real_distribution<float> bdist(0.05f, 0.85f);
+
+        auto* conv = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * C * sizeof(bf16_t)));
+        auto* g_dev = static_cast<float*>(metal_alloc_shared(size_t(T) * Hv * sizeof(float)));
+        auto* b_dev = static_cast<float*>(metal_alloc_shared(size_t(T) * Hv * sizeof(float)));
+        auto* st_dev = static_cast<float*>(metal_alloc_shared(size_t(Hv) * Dv * Dk * sizeof(float)));
+        auto* y_dev = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * Hv * Dv * sizeof(bf16_t)));
+
+        // Realistic L2-normalized Q/K (as produced by op_gdn_qk_norm_gates) + random V
+        const float q_scale = 1.0f / std::sqrt(float(Dk));
+        for (int t = 0; t < T; ++t) {
+            bf16_t* row = conv + size_t(t) * C;
+            for (int hk = 0; hk < Hk; ++hk) {
+                float sq = 0.0f, sk = 0.0f;
+                float qtmp[128], ktmp[128];
+                for (int d = 0; d < Dk; ++d) {
+                    qtmp[d] = dist(rng); ktmp[d] = dist(rng);
+                    sq += qtmp[d] * qtmp[d]; sk += ktmp[d] * ktmp[d];
+                }
+                float iq = q_scale / std::sqrt(sq + 1e-6f);
+                float ik = 1.0f / std::sqrt(sk + 1e-6f);
+                for (int d = 0; d < Dk; ++d) {
+                    row[hk * Dk + d] = f32_to_bf16(qtmp[d] * iq);
+                    row[Hk * Dk + hk * Dk + d] = f32_to_bf16(ktmp[d] * ik);
+                }
+            }
+            for (int i = 0; i < Hv * Dv; ++i) row[2 * Hk * Dk + i] = f32_to_bf16(dist(rng));
+        }
+        for (int i = 0; i < T * Hv; ++i) { g_dev[i] = gdist(rng); b_dev[i] = bdist(rng); }
+        std::vector<float> st_init(size_t(Hv) * Dv * Dk);
+        for (size_t i = 0; i < st_init.size(); ++i) { st_init[i] = dist(rng) * 0.2f; st_dev[i] = st_init[i]; }
+
+        auto t0 = std::chrono::steady_clock::now();
+        metal_begin_step_batch();
+        op_gdn_recurrence(y_dev, st_dev, conv, g_dev, b_dev, T, Hk, Dk, Hv, Dv);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+        double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        // Check first 4 Hv heads (sufficient & fast on CPU for T=512!) against exact FP32 recurrent reference
+        const int check_hv = (T == 512) ? 4 : Hv;
+        std::vector<float> y_got, y_ref, st_got, st_ref;
+        y_got.reserve(size_t(T) * check_hv * Dv);
+        y_ref.reserve(size_t(T) * check_hv * Dv);
+        st_got.reserve(size_t(check_hv) * Dv * Dk);
+        st_ref.reserve(size_t(check_hv) * Dv * Dk);
+        for (int hv = 0; hv < check_hv; ++hv) {
+            int hk = hv / (Hv / Hk);
+            std::vector<float> S(st_init.begin() + size_t(hv) * Dv * Dk,
+                                 st_init.begin() + size_t(hv + 1) * Dv * Dk);
+            for (int t = 0; t < T; ++t) {
+                const bf16_t* row = conv + size_t(t) * C;
+                const bf16_t* qp = row + hk * Dk;
+                const bf16_t* kp = row + Hk * Dk + hk * Dk;
+                const bf16_t* vp = row + 2 * Hk * Dk + hv * Dv;
+                float gt = g_dev[t * Hv + hv];
+                float bt = b_dev[t * Hv + hv];
+                for (int dv = 0; dv < Dv; ++dv) {
+                    float* sp = S.data() + size_t(dv) * Dk;
+                    float kv_mem = 0.0f;
+                    for (int dk = 0; dk < Dk; ++dk) {
+                        sp[dk] *= gt;
+                        kv_mem += sp[dk] * bf16_to_f32(kp[dk]);
+                    }
+                    float delta = (bf16_to_f32(vp[dv]) - kv_mem) * bt;
+                    float out = 0.0f;
+                    for (int dk = 0; dk < Dk; ++dk) {
+                        sp[dk] += bf16_to_f32(kp[dk]) * delta;
+                        out += sp[dk] * bf16_to_f32(qp[dk]);
+                    }
+                    y_ref.push_back(out);
+                    y_got.push_back(bf16_to_f32(y_dev[size_t(t) * Hv * Dv + hv * Dv + dv]));
+                }
+            }
+            for (size_t i = 0; i < size_t(Dv) * Dk; ++i) {
+                st_ref.push_back(S[i]);
+                st_got.push_back(st_dev[size_t(hv) * Dv * Dk + i]);
+            }
+        }
+        char lbl_y[64], lbl_s[64];
+        std::snprintf(lbl_y, sizeof(lbl_y), "p5_gdn_wy_T%d_y", T);
+        std::snprintf(lbl_s, sizeof(lbl_s), "p5_gdn_wy_T%d_state", T);
+        check_close(lbl_y, y_got, y_ref, 5e-3f);
+        check_close(lbl_s, st_got, st_ref, 2e-3f);
+        if (T == 512) {
+            // Timed 30-layer steady-state burst for T=512
+            auto tb0 = std::chrono::steady_clock::now();
+            metal_begin_step_batch();
+            for (int r = 0; r < 30; ++r) {
+                op_gdn_recurrence(y_dev, st_dev, conv, g_dev, b_dev, T, Hk, Dk, Hv, Dv);
+            }
+            metal_end_step_batch();
+            (void)metal_sync(nullptr);
+            double burst30_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+            std::printf("[BENCH] p5_gdn_wy_T512: 1-layer=%.3f ms, 30-layer=%.3f ms\n", elapsed_ms, burst30_ms);
+        }
+
+        metal_free_shared(conv); metal_free_shared(g_dev); metal_free_shared(b_dev);
+        metal_free_shared(st_dev); metal_free_shared(y_dev);
+    }
+
+    // 4. P2: Multi-Query Tiled BF16 QSA Prefill (dense, sparse odd-T, 0%-overlap sparse, mixed 2051->2052 boundary, attention-sink!)
+    {
+        Qwen4Config cfg{};
+        const int n_q = cfg.num_attention_heads;      // 16
+        const int n_kv = cfg.num_key_value_heads;     // 2
+        const int D = cfg.head_dim;                   // 256
+        const int comp = cfg.indexer_compress_ratio;  // 4
+        const int btopk = cfg.indexer_block_topk();   // 512
+        const int max_pos = 4200;
+        const int n_pages = (max_pos + 15) / 16;
+
+        Qwen4KvPool pool_q8;
+        std::string err;
+        if (!pool_q8.init(cfg, (n_pages + 16) * 16, KvQuantMode::kQ8, &err)) {
+            std::fprintf(stderr, "[FAIL] p5_qsa_mq2 pool init: %s\n", err.c_str());
+            ++g_failures;
+            return;
+        }
+        std::vector<int32_t> pages;
+        if (!pool_q8.alloc_pages(n_pages, pages) || int(pages.size()) < n_pages) {
+            std::fprintf(stderr, "[FAIL] p5_qsa_mq2 alloc_pages(%d) failed\n", n_pages);
+            ++g_failures;
+            return;
+        }
+        auto* bt = static_cast<int32_t*>(metal_alloc_shared(size_t(n_pages) * sizeof(int32_t)));
+        for (int i = 0; i < n_pages; ++i) bt[i] = pages[i];
+
+        std::mt19937 rng(5200);
+        std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+
+        // Populate Q8 K/V pages directly with realistic values + attention-sink spikes at pos 0..3!
+        struct Q8Head256Host {
+            int8_t q[256];
+            uint16_t scale[8];  // fp16 (matches kernels/metal/qwen4_qsa.metal Q8Head256!)
+        };
+        static_assert(sizeof(Q8Head256Host) == 272, "Q8Head256 size");
+        auto f32_to_fp16_bits = [](float f) -> uint16_t {
+            __fp16 h = static_cast<__fp16>(f);
+            uint16_t bits = 0;
+            std::memcpy(&bits, &h, 2);
+            return bits;
+        };
+        auto fp16_bits_to_f32 = [](uint16_t bits) -> float {
+            __fp16 h;
+            std::memcpy(&h, &bits, 2);
+            return static_cast<float>(h);
+        };
+        auto* k_pool = reinterpret_cast<Q8Head256Host*>(pool_q8.k_layers[0]);
+        auto* v_pool = reinterpret_cast<Q8Head256Host*>(pool_q8.v_layers[0]);
+        for (int p = 0; p < max_pos; ++p) {
+            const size_t phys_tok = size_t(bt[p >> 4]) * 16ULL + size_t(p & 15);
+            const float amp = (p < 4) ? 12.0f : 1.0f;  // realistic attention-sink spike (BF16-safe!)
+            for (int kh = 0; kh < n_kv; ++kh) {
+                auto& khp = k_pool[phys_tok * n_kv + kh];
+                auto& vhp = v_pool[phys_tok * n_kv + kh];
+                for (int g = 0; g < 8; ++g) {
+                    khp.scale[g] = f32_to_fp16_bits(amp * (0.005f + 0.004f * std::fabs(dist(rng))));
+                    vhp.scale[g] = f32_to_fp16_bits((p < 4 ? 10.0f : 1.0f) * (0.005f + 0.004f * std::fabs(dist(rng))));
+                }
+                for (int d = 0; d < D; ++d) {
+                    khp.q[d] = static_cast<int8_t>(int(rng() % 255) - 127);
+                    vhp.q[d] = static_cast<int8_t>(int(rng() % 255) - 127);
+                }
+            }
+        }
+
+        auto run_case = [&](const char* label, int T, int pos_offset, bool has_sparse, int overlap_mode) {
+            auto* q_in = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * n_q * D * sizeof(bf16_t)));
+            auto* g_in = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * n_q * D * sizeof(bf16_t)));
+            auto* out = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * n_q * D * sizeof(bf16_t)));
+            auto* sel = static_cast<int32_t*>(metal_alloc_shared(size_t(T) * btopk * sizeof(int32_t)));
+
+            for (size_t i = 0; i < size_t(T) * n_q * D; ++i) {
+                q_in[i] = f32_to_bf16((i % 256 < 4) ? (2.0f * dist(rng)) : dist(rng));
+                g_in[i] = f32_to_bf16(dist(rng));
+            }
+            for (int t = 0; t < T; ++t) {
+                const int cb = (pos_offset + t + 1) / comp;
+                std::vector<int> blks;
+                if (cb > btopk) {
+                    if (overlap_mode == 0) {
+                        // ~85% realistic overlap: always include 0..449 + token-varying 62 blocks
+                        for (int b = 0; b < 450; ++b) blks.push_back(b);
+                        int start = 450 + (t * 7) % std::max(1, cb - 450 - 62);
+                        for (int i = 0; i < 62; ++i) blks.push_back(start + i);
+                    } else {
+                        // Adversarial 0% overlap between even & odd tokens (cb >= 1024)
+                        int base = (t & 1) ? 512 : 0;
+                        for (int i = 0; i < btopk; ++i) blks.push_back(base + i);
+                    }
+                    std::sort(blks.begin(), blks.end());
+                    for (int i = 0; i < btopk; ++i) sel[size_t(t) * btopk + i] = blks[i];
+                } else {
+                    for (int i = 0; i < btopk; ++i) sel[size_t(t) * btopk + i] = i;
+                }
+            }
+
+            metal_begin_step_batch();
+            op_qsa_prefill_attn_paged(out, q_in, g_in, pool_q8.k_layers[0], pool_q8.v_layers[0],
+                                      pool_q8.kv_layer_bytes(), bt, n_pages, has_sparse ? sel : nullptr,
+                                      T, pos_offset, n_q, n_kv, D, comp, btopk, has_sparse, true);
+            metal_end_step_batch();
+            (void)metal_sync(nullptr);
+
+            // Exact CPU FP32 reference on sampled rows (first 4, middle 2, last 2)
+            std::vector<int> check_rows;
+            for (int t = 0; t < std::min(T, 4); ++t) check_rows.push_back(t);
+            if (T > 6) { check_rows.push_back(T / 2); check_rows.push_back(T / 2 + 1); }
+            if (T > 4) { check_rows.push_back(T - 2); check_rows.push_back(T - 1); }
+            const float scale = 1.0f / std::sqrt(float(D));
+            std::vector<float> ref, got;
+            for (int t : check_rows) {
+                const int kv_len = pos_offset + t + 1;
+                const int cb = kv_len / comp;
+                const bool use_sp = has_sparse && (cb > btopk);
+                std::vector<int> pos_list;
+                if (use_sp) {
+                    for (int i = 0; i < btopk; ++i) {
+                        int b = sel[size_t(t) * btopk + i];
+                        for (int r = 0; r < comp; ++r) pos_list.push_back(b * comp + r);
+                    }
+                    for (int p = cb * comp; p < kv_len; ++p) pos_list.push_back(p);
+                } else {
+                    for (int p = 0; p < kv_len; ++p) pos_list.push_back(p);
+                }
+                for (int qh = 0; qh < n_q; ++qh) {
+                    const int kh = qh / (n_q / n_kv);
+                    const bf16_t* qp = q_in + (size_t(t) * n_q + qh) * D;
+                    const bf16_t* gp = g_in + (size_t(t) * n_q + qh) * D;
+                    const bf16_t* op = out + (size_t(t) * n_q + qh) * D;
+                    std::vector<float> scores(pos_list.size());
+                    float mx = -1e30f;
+                    for (size_t i = 0; i < pos_list.size(); ++i) {
+                        int p = pos_list[i];
+                        const size_t phys_tok = size_t(bt[p >> 4]) * 16ULL + size_t(p & 15);
+                        const auto& khp = k_pool[phys_tok * n_kv + kh];
+                        float dot = 0.0f;
+                        for (int d = 0; d < D; ++d) {
+                            float kv = float(khp.q[d]) * fp16_bits_to_f32(khp.scale[d >> 5]);
+                            dot += bf16_to_f32(qp[d]) * kv;
+                        }
+                        scores[i] = dot * scale;
+                        if (scores[i] > mx) mx = scores[i];
+                    }
+                    float lsum = 0.0f;
+                    std::vector<float> probs(pos_list.size());
+                    for (size_t i = 0; i < pos_list.size(); ++i) {
+                        probs[i] = std::exp(scores[i] - mx);
+                        lsum += probs[i];
+                    }
+                    float inv_l = 1.0f / lsum;
+                    for (int d = 0; d < D; ++d) {
+                        float acc = 0.0f;
+                        for (size_t i = 0; i < pos_list.size(); ++i) {
+                            int p = pos_list[i];
+                            const size_t phys_tok = size_t(bt[p >> 4]) * 16ULL + size_t(p & 15);
+                            const auto& vhp = v_pool[phys_tok * n_kv + kh];
+                            float vv = float(vhp.q[d]) * fp16_bits_to_f32(vhp.scale[d >> 5]);
+                            acc += probs[i] * vv;
+                        }
+                        float gate = 1.0f / (1.0f + std::exp(-bf16_to_f32(gp[d])));
+                        ref.push_back(acc * inv_l * gate);
+                        got.push_back(bf16_to_f32(op[d]));
+                    }
+                }
+            }
+            check_close(label, got, ref, 0.06f);
+            metal_free_shared(q_in); metal_free_shared(g_in); metal_free_shared(out); metal_free_shared(sel);
+        };
+
+        run_case("p5_qsa_mq4_dense_T64", 64, 0, false, 0);
+        run_case("p5_qsa_mq4_sparse_odd_T65", 65, 4096, true, 0);
+        run_case("p5_qsa_mq4_sparse_0pct_overlap_T16", 16, 4096, true, 1);
+        run_case("p5_qsa_mq4_mixed_boundary_2044_T16", 16, 2044, true, 0);
+
+        // Quick isolated timing for T=512 sparse QSA (x10 layers) with realistic 85% overlap!
+        {
+            const int Tb = 512, pos_b = 3584;
+            auto* q_b = static_cast<bf16_t*>(metal_alloc_shared(size_t(Tb) * n_q * D * sizeof(bf16_t)));
+            auto* g_b = static_cast<bf16_t*>(metal_alloc_shared(size_t(Tb) * n_q * D * sizeof(bf16_t)));
+            auto* o_b = static_cast<bf16_t*>(metal_alloc_shared(size_t(Tb) * n_q * D * sizeof(bf16_t)));
+            auto* s_b = static_cast<int32_t*>(metal_alloc_shared(size_t(Tb) * btopk * sizeof(int32_t)));
+            for (size_t i = 0; i < size_t(Tb) * n_q * D; ++i) { q_b[i] = f32_to_bf16(0.1f); g_b[i] = f32_to_bf16(0.1f); }
+            for (int t = 0; t < Tb; ++t) {
+                const int cb = (pos_b + t + 1) / comp;
+                for (int i = 0; i < 450; ++i) s_b[size_t(t) * btopk + i] = i;
+                int st = 450 + (t * 3) % std::max(1, cb - 450 - 62);
+                for (int i = 0; i < 62; ++i) s_b[size_t(t) * btopk + 450 + i] = st + i;
+            }
+            // Warmup 1 layer, then time 10 layers
+            metal_begin_step_batch();
+            op_qsa_prefill_attn_paged(o_b, q_b, g_b, pool_q8.k_layers[0], pool_q8.v_layers[0],
+                                      pool_q8.kv_layer_bytes(), bt, n_pages, s_b, Tb, pos_b,
+                                      n_q, n_kv, D, comp, btopk, true, true);
+            metal_end_step_batch();
+            (void)metal_sync(nullptr);
+            auto tq0 = std::chrono::steady_clock::now();
+            metal_begin_step_batch();
+            for (int l = 0; l < 10; ++l) {
+                op_qsa_prefill_attn_paged(o_b, q_b, g_b, pool_q8.k_layers[0], pool_q8.v_layers[0],
+                                          pool_q8.kv_layer_bytes(), bt, n_pages, s_b, Tb, pos_b,
+                                          n_q, n_kv, D, comp, btopk, true, true);
+            }
+            metal_end_step_batch();
+            (void)metal_sync(nullptr);
+            double qsa10_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq0).count();
+            std::printf("[BENCH] p5_qsa_mq4_T512_sparse_85pct: 10-layer=%.3f ms\n", qsa10_ms);
+            metal_free_shared(q_b); metal_free_shared(g_b); metal_free_shared(o_b); metal_free_shared(s_b);
+        }
+
+        pool_q8.release_pages(pages);
+        metal_free_shared(bt);
+    }
+
+    // 5. P1B: Direct-Register Repacked Narrow-N Q8_g64 (N=260 non-multiple-of-8, K=2048, M=64)
+    {
+        const int M = 384, N = 260, K = 2048;
+        const int pk = K / 4, gpr = K / 64, n_blks = (N + 7) / 8;
+        std::mt19937 rng(5301);
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+        auto* x = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * K * sizeof(bf16_t)));
+        auto* w = static_cast<uint32_t*>(metal_alloc_shared(size_t(N) * pk * sizeof(uint32_t)));
+        auto* s = static_cast<bf16_t*>(metal_alloc_shared(size_t(N) * gpr * sizeof(bf16_t)));
+        auto* b = static_cast<bf16_t*>(metal_alloc_shared(size_t(N) * gpr * sizeof(bf16_t)));
+        auto* y_raw = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * N * sizeof(bf16_t)));
+        auto* y_rp = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * N * sizeof(bf16_t)));
+        void* rw = metal_alloc_shared(size_t(n_blks) * gpr * 32ULL * 16ULL);
+        void* rsb = metal_alloc_shared(size_t(n_blks) * gpr * 4ULL * 8ULL);
+
+        for (size_t i = 0; i < size_t(M) * K; ++i) x[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(N) * pk; ++i) w[i] = rng();
+        for (size_t i = 0; i < size_t(N) * gpr; ++i) {
+            s[i] = f32_to_bf16(0.005f + 0.004f * std::fabs(dist(rng)));
+            b[i] = f32_to_bf16(-0.5f * std::fabs(dist(rng)));
+        }
+        repack_q8_g64_cpu(rw, rsb, w, s, b, N, K);
+
+        QuantLinear ql_raw{};
+        ql_raw.weight = w; ql_raw.scales = s; ql_raw.biases = b;
+        ql_raw.E = 1; ql_raw.N = N; ql_raw.K = K; ql_raw.bits = 8; ql_raw.group_size = 64;
+        ql_raw.packed_k_u32 = pk; ql_raw.groups_per_row = gpr;
+
+        QuantLinear ql_rp = ql_raw;
+        ql_rp.repack_w = rw; ql_rp.repack_sb = rsb;
+
+        metal_begin_step_batch();
+        op_linear(y_raw, nullptr, x, ql_raw, M, false);
+        op_linear(y_rp, nullptr, x, ql_rp, M, false);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        std::vector<float> ref(size_t(M) * N), got(size_t(M) * N);
+        for (size_t i = 0; i < ref.size(); ++i) { ref[i] = bf16_to_f32(y_raw[i]); got[i] = bf16_to_f32(y_rp[i]); }
+        check_close("p5_q8_repack_32x64_k64_N260_vs_raw", got, ref, 1e-4f);
+
+        metal_free_shared(x); metal_free_shared(w); metal_free_shared(s); metal_free_shared(b);
+        metal_free_shared(y_raw); metal_free_shared(y_rp); metal_free_shared(rw); metal_free_shared(rsb);
+    }
+
+    // 6. P1A: Zero-Extra-RAM Repacked Q4_g64 MoE (M=1 decode, M=4 grouped decode, M=32 prefill MMA!)
+    {
+        const int E = 8, N_inter = 512, N_hid = 256, top_k = 4;
+        const int pk_gu = N_hid / 8, gpr_gu = N_hid / 64;
+        const int pk_dn = N_inter / 8, gpr_dn = N_inter / 64;
+        std::mt19937 rng(5302);
+        std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+        auto* gw = static_cast<uint32_t*>(metal_alloc_shared(size_t(E) * N_inter * pk_gu * sizeof(uint32_t)));
+        auto* gs = static_cast<bf16_t*>(metal_alloc_shared(size_t(E) * N_inter * gpr_gu * sizeof(bf16_t)));
+        auto* gb = static_cast<bf16_t*>(metal_alloc_shared(size_t(E) * N_inter * gpr_gu * sizeof(bf16_t)));
+        auto* uw = static_cast<uint32_t*>(metal_alloc_shared(size_t(E) * N_inter * pk_gu * sizeof(uint32_t)));
+        auto* us = static_cast<bf16_t*>(metal_alloc_shared(size_t(E) * N_inter * gpr_gu * sizeof(bf16_t)));
+        auto* ub = static_cast<bf16_t*>(metal_alloc_shared(size_t(E) * N_inter * gpr_gu * sizeof(bf16_t)));
+        auto* dw = static_cast<uint32_t*>(metal_alloc_shared(size_t(E) * N_hid * pk_dn * sizeof(uint32_t)));
+        auto* ds = static_cast<bf16_t*>(metal_alloc_shared(size_t(E) * N_hid * gpr_dn * sizeof(bf16_t)));
+        auto* db = static_cast<bf16_t*>(metal_alloc_shared(size_t(E) * N_hid * gpr_dn * sizeof(bf16_t)));
+
+        for (size_t i = 0; i < size_t(E) * N_inter * pk_gu; ++i) { gw[i] = rng(); uw[i] = rng(); }
+        for (size_t i = 0; i < size_t(E) * N_inter * gpr_gu; ++i) {
+            gs[i] = f32_to_bf16(0.02f + 0.01f * std::fabs(dist(rng))); gb[i] = f32_to_bf16(-0.15f);
+            us[i] = f32_to_bf16(0.02f + 0.01f * std::fabs(dist(rng))); ub[i] = f32_to_bf16(-0.15f);
+        }
+        for (size_t i = 0; i < size_t(E) * N_hid * pk_dn; ++i) dw[i] = rng();
+        for (size_t i = 0; i < size_t(E) * N_hid * gpr_dn; ++i) {
+            ds[i] = f32_to_bf16(0.02f + 0.01f * std::fabs(dist(rng))); db[i] = f32_to_bf16(-0.15f);
+        }
+
+        void* gu_rw = metal_alloc_shared(size_t(E) * (N_inter / 8) * gpr_gu * 32ULL * 16ULL);
+        void* gu_rsb = metal_alloc_shared(size_t(E) * (N_inter / 8) * gpr_gu * 4ULL * 2ULL * 8ULL);
+        void* dn_rw = metal_alloc_shared(size_t(E) * (N_hid / 8) * gpr_dn * 32ULL * 8ULL);
+        void* dn_rsb = metal_alloc_shared(size_t(E) * (N_hid / 8) * gpr_dn * 4ULL * 8ULL);
+        repack_q4_g64_gu_cpu(gu_rw, gu_rsb, gw, gs, gb, uw, us, ub, E, N_inter, N_hid);
+        repack_q4_g64_single_cpu(dn_rw, dn_rsb, dw, ds, db, E, N_hid, N_inter);
+
+        QuantLinear sg_raw{}, su_raw{}, sd_raw{};
+        sg_raw.weight = gw; sg_raw.scales = gs; sg_raw.biases = gb;
+        sg_raw.E = E; sg_raw.N = N_inter; sg_raw.K = N_hid; sg_raw.bits = 4; sg_raw.group_size = 64;
+        sg_raw.packed_k_u32 = pk_gu; sg_raw.groups_per_row = gpr_gu;
+        su_raw = sg_raw; su_raw.weight = uw; su_raw.scales = us; su_raw.biases = ub;
+        sd_raw.weight = dw; sd_raw.scales = ds; sd_raw.biases = db;
+        sd_raw.E = E; sd_raw.N = N_hid; sd_raw.K = N_inter; sd_raw.bits = 4; sd_raw.group_size = 64;
+        sd_raw.packed_k_u32 = pk_dn; sd_raw.groups_per_row = gpr_dn;
+
+        QuantLinear sg_rp = sg_raw, su_rp = su_raw, sd_rp = sd_raw;
+        sg_rp.weight = nullptr; sg_rp.scales = nullptr; sg_rp.biases = nullptr;
+        sg_rp.repack_w = gu_rw; sg_rp.repack_sb = gu_rsb;
+        su_rp.weight = nullptr; su_rp.scales = nullptr; su_rp.biases = nullptr;
+        su_rp.repack_w = gu_rw; su_rp.repack_sb = gu_rsb;
+        sd_rp.weight = nullptr; sd_rp.scales = nullptr; sd_rp.biases = nullptr;
+        sd_rp.repack_w = dn_rw; sd_rp.repack_sb = dn_rsb;
+
+        for (int M : {1, 4, 32}) {
+            const int pairs = M * top_k;
+            const int max_tiles = pairs + E;
+            auto* x = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * N_hid * sizeof(bf16_t)));
+            auto* ids = static_cast<int32_t*>(metal_alloc_shared(size_t(pairs) * sizeof(int32_t)));
+            auto* tw = static_cast<float*>(metal_alloc_shared(size_t(pairs) * sizeof(float)));
+            auto* sh_o = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * N_hid * sizeof(bf16_t)));
+            auto* sh_g = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * sizeof(bf16_t)));
+            auto* inter1 = static_cast<bf16_t*>(metal_alloc_shared(size_t(pairs) * N_inter * sizeof(bf16_t)));
+            auto* inter2 = static_cast<bf16_t*>(metal_alloc_shared(size_t(pairs) * N_inter * sizeof(bf16_t)));
+            auto* dn1 = static_cast<bf16_t*>(metal_alloc_shared(size_t(pairs) * N_hid * sizeof(bf16_t)));
+            auto* dn2 = static_cast<bf16_t*>(metal_alloc_shared(size_t(pairs) * N_hid * sizeof(bf16_t)));
+            auto* sp = static_cast<int32_t*>(metal_alloc_shared(size_t(pairs) * sizeof(int32_t)));
+            auto* eo = static_cast<int32_t*>(metal_alloc_shared(size_t(E + 1) * sizeof(int32_t)));
+            auto* tm = static_cast<int32_t*>(metal_alloc_shared(size_t(max_tiles) * 3 * sizeof(int32_t)));
+            auto* tc = static_cast<int32_t*>(metal_alloc_shared(sizeof(int32_t)));
+            auto* out_raw = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * N_hid * sizeof(bf16_t)));
+            auto* out_rp = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * N_hid * sizeof(bf16_t)));
+
+            for (size_t i = 0; i < size_t(M) * N_hid; ++i) { x[i] = f32_to_bf16(dist(rng)); sh_o[i] = f32_to_bf16(dist(rng)); }
+            for (int m = 0; m < M; ++m) {
+                sh_g[m] = f32_to_bf16(dist(rng));
+                for (int k = 0; k < top_k; ++k) {
+                    ids[m * top_k + k] = (m * 3 + k * 2) % E;
+                    tw[m * top_k + k] = 1.0f / float(top_k);
+                }
+            }
+
+            metal_begin_step_batch();
+            if (M == 1) {
+                op_moe_gate_up_swiglu(inter1, x, ids, sg_raw, su_raw, M, top_k);
+                op_moe_down_combine(out_raw, inter1, ids, tw, sd_raw, sh_o, sh_g, M, top_k);
+                op_moe_gate_up_swiglu(inter2, x, ids, sg_rp, su_rp, M, top_k);
+                op_moe_down_combine(out_rp, inter2, ids, tw, sd_rp, sh_o, sh_g, M, top_k);
+            } else {
+                op_moe_prefill_grouped(out_raw, inter1, dn1, sp, eo, tm, tc, x, ids, tw, sg_raw, su_raw, sd_raw, sh_o, sh_g, M, E, top_k);
+                op_moe_prefill_grouped(out_rp, inter2, dn2, sp, eo, tm, tc, x, ids, tw, sg_rp, su_rp, sd_rp, sh_o, sh_g, M, E, top_k);
+            }
+            metal_end_step_batch();
+            (void)metal_sync(nullptr);
+
+            std::vector<float> ref(size_t(M) * N_hid), got(size_t(M) * N_hid);
+            for (size_t i = 0; i < ref.size(); ++i) { ref[i] = bf16_to_f32(out_raw[i]); got[i] = bf16_to_f32(out_rp[i]); }
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "p5_moe_q4_repack_M%d_vs_raw", M);
+            check_close(lbl, got, ref, (M >= 13) ? 0.03f : 0.015f);
+
+            metal_free_shared(x); metal_free_shared(ids); metal_free_shared(tw);
+            metal_free_shared(sh_o); metal_free_shared(sh_g);
+            metal_free_shared(inter1); metal_free_shared(inter2);
+            metal_free_shared(dn1); metal_free_shared(dn2);
+            metal_free_shared(sp); metal_free_shared(eo); metal_free_shared(tm); metal_free_shared(tc);
+            metal_free_shared(out_raw); metal_free_shared(out_rp);
+        }
+        metal_free_shared(gw); metal_free_shared(gs); metal_free_shared(gb);
+        metal_free_shared(uw); metal_free_shared(us); metal_free_shared(ub);
+        metal_free_shared(dw); metal_free_shared(ds); metal_free_shared(db);
+        metal_free_shared(gu_rw); metal_free_shared(gu_rsb); metal_free_shared(dn_rw); metal_free_shared(dn_rsb);
+    }
+
+    // 7. P1C: Metal 4.0 MPP 300K QSA Indexer Scores (T=33 non-mult-16, max_blocks=4100 non-mult-64!)
+    {
+        const int T = 33, max_blocks = 4100, idx_qh = 4, idx_D = 128, comp = 4, btopk = 512;
+        const int num_pages = (max_blocks + 3) / 4;
+        const int pos_offset = max_blocks * comp - T;
+        std::mt19937 rng(5303);
+        std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+        auto* pk_pool = static_cast<bf16_t*>(metal_alloc_shared(size_t(num_pages) * 4ULL * idx_D * sizeof(bf16_t)));
+        auto* bt = static_cast<int32_t*>(metal_alloc_shared(size_t(num_pages) * sizeof(int32_t)));
+        auto* iq = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * idx_qh * idx_D * sizeof(bf16_t)));
+        auto* sc = static_cast<float*>(metal_alloc_shared(size_t(T) * max_blocks * sizeof(float)));
+        auto* sel = static_cast<int32_t*>(metal_alloc_shared(size_t(T) * btopk * sizeof(int32_t)));
+        for (int p = 0; p < num_pages; ++p) bt[p] = (p * 17) % num_pages;  // scrambled page table!
+        for (size_t i = 0; i < size_t(num_pages) * 4ULL * idx_D; ++i) pk_pool[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(T) * idx_qh * idx_D; ++i) iq[i] = f32_to_bf16(dist(rng));
+
+        metal_begin_step_batch();
+        op_qsa_indexer_select_paged(sel, sc, iq, pk_pool, size_t(num_pages) * 4ULL * idx_D * sizeof(bf16_t),
+                                    bt, num_pages, T, pos_offset, max_blocks, idx_qh, idx_D, comp, btopk);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        // Verify exact scores for rows 0, 16, and 32 (tail!) against CPU FP32 reference!
+        const float inv_s = 1.0f / std::sqrt(float(idx_D));
+        std::vector<float> ref, got;
+        for (int t : {0, 16, 32}) {
+            const int valid_b = (pos_offset + t + 1) / comp;
+            for (int b = 0; b < valid_b; ++b) {
+                const int pg = bt[b >> 2], sub = b & 3;
+                const bf16_t* kp = pk_pool + (size_t(pg) * 4ULL + sub) * idx_D;
+                float tot = 0.0f;
+                for (int h = 0; h < idx_qh; ++h) {
+                    const bf16_t* qp = iq + (size_t(t) * idx_qh + h) * idx_D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < idx_D; ++d) dot += bf16_to_f32(qp[d]) * bf16_to_f32(kp[d]);
+                    if (dot > 0.0f) tot += dot;
+                }
+                ref.push_back(tot * inv_s);
+                got.push_back(sc[size_t(t) * max_blocks + b]);
+            }
+        }
+        check_close("p5_m4_mpp_indexer_scores_T33_B4100", got, ref, 2e-2f);
+        metal_free_shared(pk_pool); metal_free_shared(bt); metal_free_shared(iq);
+        metal_free_shared(sc); metal_free_shared(sel);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1894,6 +2587,7 @@ int main(int argc, char** argv) {
     test_multi_mtp_verify2_exact();
     test_qsa_indexer_300k_streaming_topk();
     test_pass3_hlo_kernels();
+    test_pass5_prefill_kernels();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d test(s)\n", g_failures);
