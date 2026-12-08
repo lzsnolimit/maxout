@@ -1,48 +1,29 @@
-# Build outputs & binaries
+# Build artifacts
 build/
 build-*/
-dist/
-*.exe
-*.dll
-*.lib
-*.exp
-*.obj
+*.air
+*.metallib
 *.o
+*.obj
 *.a
-*.so
-*.dylib
+*.lib
+*.exe
 *.pdb
-*.ilk
-*.dSYM/
 
-# Weights, caches, logs & runtime artifacts
+# Model weights, local paths, and runtime caches
 weights/
 kv_cache/
-kv_cache_*/
 logs/
-v1_e2e_tmp/
 *.ik4060
 *.safetensors
-*.part
-*.log
-*.err
-ink4060.config.json
-test_mini_roundtrip.ik4060
-test_cuda_loader.ik4060
+*.gguf
+*.bin
+engine.local.json
 
-# Third-party reference code & dev-only remote sync scripts
-docs/ref/
-scripts/sync_win.sh
-
-# OS / IDE metadata
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.pytest_cache/
 .DS_Store
-Thumbs.db
 .vscode/
 .idea/
-*.swp
-*.swo
-
-# Python bytecode
-__pycache__/
-scripts/__pycache__/
-*.pyc

@@ -1,0 +1,29 @@
+{
+  "apple-m4-pro-48g": {
+    "name": "Apple M4 Pro (20-core GPU, 48 GiB Unified RAM)",
+    "arch": "Apple9",
+    "os": "macOS 26.4",
+    "backend": "metal",
+    "nominal_bw_gbs": 273.0,
+    "measured_dram_peak_gbs": 265.4,
+    "measured_compute_peak_tflops_fp16": 8.0,
+    "measured_compute_peak_tflops_bf16": 8.0,
+    "measured_mpp_peak_tflops": 7.68,
+    "measured_mps_peak_tflops": 7.19,
+    "sram_occupancy_cliff_kib": 16,
+    "slc_mib": 24,
+    "doc": "docs/hardware/apple-m4pro-macos.md"
+  },
+  "nvidia-rtx4060ti-16g": {
+    "name": "NVIDIA GeForce RTX 4060 Ti 16 GB",
+    "arch": "sm_89 (Ada Lovelace)",
+    "os": "Windows 11 x64 WDDM",
+    "backend": "cuda",
+    "nominal_bw_gbs": 288.0,
+    "measured_dram_peak_gbs": 255.0,
+    "measured_compute_peak_tflops_fp16": 88.2,
+    "vram_gib": 16.0,
+    "l2_mib": 32,
+    "doc": "docs/hardware/nvidia-rtx4060ti-win.md"
+  }
+}
