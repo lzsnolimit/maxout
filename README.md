@@ -15,9 +15,9 @@
 
 </div>
 
-| `~303K tok` KV Pool | `203.3 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K Cold Prefill (`-27.9%`) | `KLD 0.0216 / 96.9%` Fidelity |
+| `~295K tok` KV Pool | `203.3 tok/s` 4 x 72K Decode | `130.8 s` 4 x 72K Cold Prefill (`-27.9%`) | `KLD 0.0216 / 96.9%` Fidelity |
 | :---: | :---: | :---: | :---: |
-| Production server, `k4v4-g3`, `--chunk 1024` (live pool `302,160..303,280` tokens), `0` expert spill | HTTP perf gate of the production configuration (`INK4060_ATTN_TC_DECODE=7`, not bit-identical), cold `4 x 72K`, 4 streams, sum of all streams (client), one run each: `137.9 tok/s` with the switch off; fused-4 round `93.82 -> 63.10 ms` | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels, switch off (perf gate, one run each: `128.70 s` off, `128.46 s` on) | Loop-Core **100% lossless** native NVFP4 (`k4v4` default profile, [section 6](#6-quantization-precision--loss-vs-original)) |
+| Production server, `k4v4-g3`, `--chunk 1024` (live pool about `295,100..296,200` tokens with `--dspark-kv-window 16384`; `302,160..303,280` with `8192`), `0` expert spill | HTTP perf gate of the production configuration (`INK4060_ATTN_TC_DECODE=7`, not bit-identical), cold `4 x 72K`, 4 streams, sum of all streams (client), one run each: `137.9 tok/s` with the switch off; fused-4 round `93.82 -> 63.10 ms` | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels, switch off (perf gate, one run each: `128.70 s` off, `128.46 s` on) | Loop-Core **100% lossless** native NVFP4 (`k4v4` default profile, [section 6](#6-quantization-precision--loss-vs-original)) |
 
 <div align="center">
   <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — Full-VRAM Context Pool & 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
@@ -44,7 +44,7 @@
 
 ## 2. Performance (RTX 4060 Ti 16 GB)
 
-**Current state (2026-12-08).** `main` is the deployed production server. The newest measurements are in [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
+**Current state (2026-12-08).** `main` is the deployed production server. The newest measurements are in section 2.5 (batch of 2026-12-08). The table below is the batch of 2026-12-07, [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
 
 | Metric (HTTP, 4 streams) | Before the batch | `main` (production configuration) |
 |---|---|---|
@@ -220,11 +220,13 @@ Measured with exe B and the window 8192 (one pair each, output identical to A in
   (`118.44` -> `118.24 s`). The tokens are the same for all windows over the common length of each stream (577..890
   tokens, fixed 4-stream schedule).
 - **Pool cost.** The drafter KV grows from 50.9 to 95.9 MiB: about 7,090 tokens of the KV pool at equal free VRAM
-  (12288: about 3,545). The production pool becomes about `295,100..296,200` tokens (calculated).
+  (12288: about 3,545). The production pool becomes about `295,100..296,200` tokens (calculated). `4 x 74.1K` + 1,024 new
+  tokens for each stream (300,583 tokens) fitted the pool of the window 8192 and does not fit this pool: the capacity
+  floor is `4 x 72K`.
 - **Capacity.** Server with a pool of 299,072 tokens: cold `4 x 72K` + 1,024 new tokens for each stream completes with
   `rr_reason_blocks` 0 (291,000 tokens in use). With 4,096 new tokens for each stream the pool fills: the server pauses
   one stream (`victim_pauses` 1, `rr_reason_blocks` 2) and all four requests complete; no error.
-- **Output.** With the window 8192 exe B gave the same text as A in all 78 stream pairs. With the window 16384 a
+- **Known item: HTTP text can differ after a stream-count change; fixed-schedule tokens are equal.** With the window 8192 exe B gave the same text as A in all 78 stream pairs. With the window 16384 a
   stream ends in another round, so over HTTP the text of the other streams can differ from that point (the bits of a
   token depend on the number of streams in its round): 43 of 67 stream pairs of the temperature 0 cells are equal
   to the end, the others have the same text up to a point at or after the first change of the stream count.
@@ -396,7 +398,7 @@ set INK4060_ATTN_TC_DECODE=7
 ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
 ```
 
-`set INK4060_ATTN_TC_DECODE=7` is in production since 2026-12-08 01:21 UTC (owner decision; not bit-identical; see Known Issues). Without this line the command is that of the 2026-12-07 batch.
+`set INK4060_ATTN_TC_DECODE=7` is in production since 2026-12-08 01:21 UTC (owner decision; not bit-identical; see Known Issues). Without this line and with `--dspark-kv-window 8192` the command is that of the 2026-12-07 batch.
 
 | Option / variable | Default | Description |
 | :--- | :--- | :--- |

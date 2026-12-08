@@ -9,7 +9,8 @@ ON); the order of the scenarios is part of the test:
   short4          4 streams, short prompts
   short1          1 stream, short prompt
   long72          4 x ~72K tokens (after the short runs)
-  long74_full     4 x ~74.1K tokens, other prompts: the prefix cache holds the pool (the case that failed);
+  long74_full     (not in the default list: needs the pool of --dspark-kv-window 8192)
+                  4 x ~74.1K tokens, other prompts: the prefix cache holds the pool (the case that failed);
                   the baseline limit max_cached_tokens proves that it was a cache miss
   long74_hit      the same 4 prompts again: prefix-cache hit path (min_cached_tokens)
 
@@ -41,6 +42,9 @@ SCENARIOS = {
     "long74_hit": (4, 296000, 5060, 1024),
 }
 ORDER = ["short4", "short1", "long72", "long74_full", "long74_hit"]
+# Default: the scenarios that fit the production pool. With --dspark-kv-window 16384 the pool is about 295,000 tokens and
+# 4 x 74.1K + 4 x 1,024 new tokens (300,600) does not fit: ask for long74_full,long74_hit only with the window 8192.
+DEFAULT_ORDER = ["short4", "short1", "long72"]
 
 
 def get(url, path, api_key=None, timeout=10):
@@ -222,7 +226,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", required=True, help="server base URL, for example http://127.0.0.1:18081")
     ap.add_argument("--baseline", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "perf_gate_baseline.json"))
-    ap.add_argument("--scenarios", default=",".join(ORDER), help="comma list, run in the fixed order")
+    ap.add_argument("--scenarios", default=",".join(DEFAULT_ORDER), help="comma list, run in the fixed order (default: %s; all: %s)" % (",".join(DEFAULT_ORDER), ",".join(ORDER)))
     ap.add_argument("--api-key", default=os.environ.get("INK4060_API_KEY"))
     ap.add_argument("--out", default=None, help="write all measured values as JSON")
     ap.add_argument("--nonce", default=None, help="text in the first prompt line (default: new random text per gate run; '' = none)")

@@ -110,6 +110,13 @@ class GateTest(unittest.TestCase):
         self.assertIn("PERF GATE: PASS", txt)
         self.assertNotIn("FAIL", txt)
         res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())
+        self.assertEqual([r["name"] for r in res["results"]], perf_gate.DEFAULT_ORDER)
+        self.assertEqual(perf_gate.DEFAULT_ORDER, ["short4", "short1", "long72"])   # what fits the production pool
+
+    def test_pass_all_scenarios_on_request(self):
+        rc, txt = self.gate(self.BASE, "--scenarios", ",".join(perf_gate.ORDER))
+        self.assertEqual(rc, 0, txt)
+        res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())
         self.assertEqual([r["name"] for r in res["results"]], perf_gate.ORDER)
         self.assertTrue(res["pass"])
         self.assertRegex(txt, "PASS counters +%s 5 \\+ missing \\(sum > 0; served by "

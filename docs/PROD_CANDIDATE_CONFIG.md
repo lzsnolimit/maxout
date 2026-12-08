@@ -191,12 +191,16 @@ start setting changes; `INK4060_SPEC_DEPTH` is not set.
   which these two texts do not show. If the pool margin is more important, `12288` gives back about 3,545 tokens; it is
   a start setting only.
 - Pool: production has 302,160..303,280 tokens with 8192, so about 295,100..296,200 with 16384 (calculated). The
-  capacity floor `4 x 72K` + 1,024 new tokens for each stream needs about 291,640 tokens: margin about 3,500..4,600
-  tokens in total, about 860..1,140 more new tokens for each stream. Beyond the margin the server pauses one stream
-  (`victim_pauses`) until blocks are free; the requests complete (measured with 4,096 new tokens for each stream).
+  capacity floor `4 x 72K` + 1,024 new tokens for each stream needs about 291,640 tokens, and a fused round keeps a
+  reserve of 64 blocks (1,024 tokens): margin about 2,150..3,280 tokens in total, about 540..820 more new tokens for
+  each stream. Beyond the margin the server pauses one stream (`victim_pauses`) until blocks are free; the requests
+  complete (measured with 4,096 new tokens for each stream on a pool of 299,072 tokens). `4 x 74.1K` + 1,024 new tokens
+  for each stream (300,583 tokens) fitted the pool of the window 8192 and does not fit this pool.
 - Cache: the drafter checkpoints of the prefix cache hold the KV of their window. A checkpoint made with 8192 loads with
   16384 (the context of the drafter then starts 8,192 tokens back and grows); a checkpoint made with 16384 loads with
   8192 (the newest blocks only). Measured: `4 x 72K` hits from an SSD cache that was written with 8192 give the same
   cached token count (287,312) and the same output with 16384. No entry must be deleted.
-- Output: the tokens do not depend on the window in a fixed schedule. Over HTTP a stream can end in another round, and
+- Follow-up option: `12288` (same measured gain on the two texts, pool cost about 3,545 tokens; not measured over HTTP).
+- Known item: HTTP text can differ after a stream-count change; fixed-schedule tokens are equal. The tokens do not
+  depend on the window in a fixed schedule. Over HTTP a stream can end in another round, and
   the text of the other streams can differ from that point (see README 2.5).

@@ -5,7 +5,8 @@
 #   gate FAIL      -> "POSTCHECK: ROLLBACK NEEDED (perf gate FAIL ...)", exit 1
 #   gate not run   -> "POSTCHECK REVIEW: FAIL perf gate did not run ...", exit 2 (a person decides; no rollback marker)
 # Run it before the server gets traffic: the counters are server totals, and the run takes about 10 minutes of GPU.
-# PERF_GATE_SCENARIOS=<comma list> runs a part of the scenarios (default: all).
+# PERF_GATE_SCENARIOS=<comma list> selects the scenarios (default: short4,short1,long72; long74_full and long74_hit need
+# the pool of --dspark-kv-window 8192).
 set -u
 U=${1:?url}; O=${2:?out dir}; B=${3:-$(dirname "$0")/perf_gate_baseline.json}
 mkdir -p "$O"
