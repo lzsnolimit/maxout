@@ -358,7 +358,8 @@ public:
     // Depth in force from the environment: INK4060_SPEC_DEPTH=4..7, else 3; 3 with INK4060_REFERENCE_KERNELS=1.
     static int spec_depth_env();
     // Byte limit of the CUDA graphs of the fused rounds (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
-    // 64 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool.
+    // 24 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool
+    // unless INK4060_GRAPH_CACHE_CHARGE=0.
     // The depth in force follows the chunk rule (a prefill chunk below 64 rows keeps depth 3); without DSpark or
     // without CUDA graphs there are no fused-round graphs and the limit is 0.
     static size_t graph_cache_limit_bytes(int max_prefill_chunk, bool fused_graphs);

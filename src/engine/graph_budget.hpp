@@ -15,25 +15,35 @@ namespace ink4060 {
 // the process grew about 5.3 MiB for each capture). The budget keeps the estimated bytes of all budgeted graphs
 // below a limit; the server takes the same limit out of the KV pool, so the graphs are inside the VRAM reserve.
 
-// Estimated device bytes of one captured graph.
-constexpr size_t kGraphBytesPerNodeDefault = 2600;     // estimate until calibrated (INK4060_GRAPH_NODE_BYTES)
-constexpr size_t kGraphBytesFixed = 256 * 1024;        // for each graph
-inline size_t graph_bytes_estimate(size_t nodes, size_t bytes_per_node = kGraphBytesPerNodeDefault) {
-    return kGraphBytesFixed + nodes * bytes_per_node;
+// Estimated device bytes of one captured graph. The only full-model measurement is the growth of the dedicated
+// memory of the server for each capture, verify and draft graphs together: 5.26 MiB (105 captures, 552 MiB, HTTP A/B
+// of perf/integ5). So the default is a flat 5.5 MiB for each graph. INK4060_GRAPH_NODE_BYTES=<n> changes the
+// estimate to 256 KiB + nodes x n (for a calibration by graph kind; mini model: about 1,130 nodes for a verify graph).
+constexpr size_t kGraphBytesFlatDefault = 5767168;     // 5.5 MiB
+constexpr size_t kGraphBytesFixed = 256 * 1024;        // for each graph, with a node estimate
+inline size_t graph_bytes_estimate(size_t nodes, size_t bytes_per_node = 0) {
+    return bytes_per_node == 0 ? kGraphBytesFlatDefault : kGraphBytesFixed + nodes * bytes_per_node;
 }
 
-// INK4060_GRAPH_NODE_BYTES: positive integer, else the default.
+// INK4060_GRAPH_NODE_BYTES: positive integer, else 0 = the flat estimate.
 inline size_t parse_graph_node_bytes(const char* s) {
-    if (!s || !*s) return kGraphBytesPerNodeDefault;
+    if (!s || !*s) return 0;
     char* end = nullptr;
     const long v = std::strtol(s, &end, 10);
-    return (end != s && *end == '\0' && v > 0 && v < (1L << 30)) ? static_cast<size_t>(v) : kGraphBytesPerNodeDefault;
+    return (end != s && *end == '\0' && v > 0 && v < (1L << 30)) ? static_cast<size_t>(v) : 0;
 }
+
+// INK4060_GRAPH_CACHE_CHARGE=0: the byte budget still limits the graphs, but it is not taken out of the KV pool
+// (the graphs then use the VRAM headroom, as all graphs do without a budget). Default: charged.
+inline bool graph_cache_charged(const char* s) { return !(s && s[0] == '0' && s[1] == '\0'); }
 
 // Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 0..4096 sets it (0 = none). Without the variable: `default_deep_mib` when
 // deeper speculation is on (`spec_drafts` above `default_drafts`), else 0 = no byte budget (the count limit of
 // each cache stays, the pool is not changed).
-constexpr size_t kGraphCacheDeepMibDefault = 64;
+// Default with the depth on: the two shapes of a 4-stream round (bounded depth rule) = 2 verify + 2 draft graphs =
+// 22 MiB by the flat estimate. The shapes of 3 and 2 streams take the place of one of them when the stream count
+// changes (one capture of 3.8 ms for each graph).
+constexpr size_t kGraphCacheDeepMibDefault = 24;
 // `fused_graphs` = the fused rounds exist and use CUDA graphs (DSpark on, graphs on); without them there is nothing
 // to budget and the pool keeps its size. `spec_drafts` = the depth in force (after the chunk rule).
 inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, bool fused_graphs = true, int default_drafts = 3,

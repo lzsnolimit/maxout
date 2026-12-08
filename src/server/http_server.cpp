@@ -584,7 +584,8 @@ AutoContextBudget compute_auto_context_budget(
                                            resident_local_slots, max_prefill_chunk, explicit_max_total_tokens,
                                            explicit_kv_mib, wddm_headroom_mib, use_k4v4, host_kv_mib, global_k3v3,
                                            dspark_kv_window, dspark_window_seqs, ModelRunner::spec_depth_env(),
-                                           ModelRunner::graph_cache_limit_bytes(max_prefill_chunk, enable_dspark));
+                                           graph_cache_charged(std::getenv("INK4060_GRAPH_CACHE_CHARGE"))
+                                               ? ModelRunner::graph_cache_limit_bytes(max_prefill_chunk, enable_dspark) : 0);
 }
 
 AutoContextBudget compute_auto_context_budget_for(

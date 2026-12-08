@@ -62,7 +62,7 @@ public:
     // after each launch). budget_info() can be called from any thread (the counts are under a mutex).
     void set_budgeted(bool on) { budgeted_ = on; }
     void touch() const;                      // most recently used (call at each launch of a budgeted graph)
-    static void set_budget_limit(size_t bytes, size_t bytes_per_node);   // bytes_per_node 0 = the default estimate
+    static void set_budget_limit(size_t bytes, size_t bytes_per_node);   // bytes_per_node 0 = the flat estimate
     struct BudgetInfo {
         size_t limit_bytes = 0, used_bytes = 0, peak_bytes = 0, graphs = 0;
         uint64_t evictions = 0;

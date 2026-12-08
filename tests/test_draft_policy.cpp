@@ -987,15 +987,18 @@ int test_bounded_rule() {
 
 // ---- node-spech: byte budget of the fused-round graphs ----
 int test_graph_budget() {
-    CHECK(graph_bytes_estimate(0) == kGraphBytesFixed && graph_bytes_estimate(1000, 100) == kGraphBytesFixed + 100000);
-    CHECK(parse_graph_node_bytes(nullptr) == kGraphBytesPerNodeDefault && parse_graph_node_bytes("") == kGraphBytesPerNodeDefault);
-    CHECK(parse_graph_node_bytes("4096") == 4096 && parse_graph_node_bytes("0") == kGraphBytesPerNodeDefault);
-    CHECK(parse_graph_node_bytes("12x") == kGraphBytesPerNodeDefault && parse_graph_node_bytes("-5") == kGraphBytesPerNodeDefault);
-    // limit in force: the variable, else 64 MiB with a depth above 3, else none
+    CHECK(graph_bytes_estimate(0) == kGraphBytesFlatDefault && graph_bytes_estimate(5000) == kGraphBytesFlatDefault);
+    CHECK(graph_bytes_estimate(1000, 100) == kGraphBytesFixed + 100000);
+    CHECK(parse_graph_node_bytes(nullptr) == 0 && parse_graph_node_bytes("") == 0);
+    CHECK(parse_graph_node_bytes("4096") == 4096 && parse_graph_node_bytes("0") == 0);
+    CHECK(parse_graph_node_bytes("12x") == 0 && parse_graph_node_bytes("-5") == 0);
+    CHECK(graph_cache_charged(nullptr) && graph_cache_charged("1") && graph_cache_charged("00") && !graph_cache_charged("0"));
+    CHECK(4 * kGraphBytesFlatDefault <= kGraphCacheDeepMibDefault * 1024 * 1024);   // 2 shapes: 2 verify + 2 draft graphs
+    // limit in force: the variable, else 24 MiB with a depth above 3, else none
     CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force("", 3) == 0);
-    CHECK(graph_cache_mib_in_force(nullptr, 7) == kGraphCacheDeepMibDefault && graph_cache_mib_in_force(nullptr, 4) == 64);
+    CHECK(graph_cache_mib_in_force(nullptr, 7) == kGraphCacheDeepMibDefault && graph_cache_mib_in_force(nullptr, 4) == 24);
     CHECK(graph_cache_mib_in_force("96", 3) == 96 && graph_cache_mib_in_force("0", 7) == 0);
-    CHECK(graph_cache_mib_in_force("x", 7) == 64 && graph_cache_mib_in_force("99999", 3) == 0 && graph_cache_mib_in_force("-1", 7) == 64);
+    CHECK(graph_cache_mib_in_force("x", 7) == 24 && graph_cache_mib_in_force("99999", 3) == 0 && graph_cache_mib_in_force("-1", 7) == 24);
     // no fused-round graphs (DSpark off or graphs off): no budget, also with the variable
     CHECK(graph_cache_mib_in_force(nullptr, 7, false) == 0 && graph_cache_mib_in_force("96", 7, false) == 0);
 
@@ -1040,7 +1043,7 @@ int test_graph_budget() {
     CHECK(b.remove(6) && !b.remove(6) && b.used() == 0 && b.count() == 0);
     // a session with 2 shapes for each of 3 slot tuples and a limit of 4 graphs: the used bytes stay inside
     GraphBudget s;
-    const size_t g = graph_bytes_estimate(4000);
+    const size_t g = graph_bytes_estimate(4000, 2600);
     s.set_limit(4 * g);
     for (int r = 0; r < 300; ++r) {
         const uint64_t id = 10 + static_cast<uint64_t>((r / 50) % 3) * 2 + static_cast<uint64_t>((r / 7) % 2);

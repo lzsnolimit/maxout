@@ -1395,7 +1395,7 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
         cudaMemGetInfo(&free1, &vram_total);
         const DecodeCudaGraph::BudgetInfo i1 = DecodeCudaGraph::budget_info();
         CHECK(i1.graphs == 5 && i1.evictions == i0.evictions && DecodeCudaGraph::total_captures() == cap0 + 5);
-        CHECK(i1.used_bytes > 5 * kGraphBytesFixed && i1.alive_graphs >= 5 && i1.alive_nodes > 0);
+        CHECK(i1.used_bytes == 5 * kGraphBytesFlatDefault && i1.alive_graphs >= 5 && i1.alive_nodes > 0);
         // a limit of two fifths of the 5 graphs: the lower limit applies at once (3 or more graphs go)
         const size_t limit = i1.used_bytes * 2 / 5 + kGraphBytesFixed;
         DecodeCudaGraph::set_budget_limit(limit, 0);

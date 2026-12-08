@@ -310,8 +310,8 @@ static int test_context_budget_rule(const std::string& cfg_path) {
             const int lost = without.max_total_context_tokens - with.max_total_context_tokens;
             CHECK(lost >= static_cast<int>(g64 / blk) * kKvBlockTokens && lost <= static_cast<int>(g64 / blk + 1) * kKvBlockTokens);
         }
-        // the limit in force: none at the default depth, 64 MiB with a depth above 3, the variable wins
-        CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force(nullptr, 7) == 64 && graph_cache_mib_in_force("32", 7) == 32);
+        // the limit in force: none at the default depth, 24 MiB with a depth above 3, the variable wins
+        CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force(nullptr, 7) == 24 && graph_cache_mib_in_force("32", 7) == 32);
         // the environment of this test has no depth switch: no budget for any chunk, and none without DSpark
         if (!std::getenv("INK4060_SPEC_DEPTH") && !std::getenv("INK4060_GRAPH_CACHE_MIB")) {
             CHECK(ModelRunner::graph_cache_limit_bytes(1024, true) == 0 && ModelRunner::graph_cache_limit_bytes(8, true) == 0);

@@ -22,7 +22,7 @@ namespace {
 struct BudgetState {
     std::mutex mu;   // budget_info() is read by the HTTP threads while the scheduler thread captures and resets
     GraphBudget budget;
-    size_t bytes_per_node = kGraphBytesPerNodeDefault;
+    size_t bytes_per_node = 0;   // 0: flat estimate
 };
 BudgetState& budget_state() {
     static BudgetState* s = new BudgetState;   // never destroyed: graphs with static storage reset after exit begins
@@ -49,7 +49,7 @@ void DecodeCudaGraph::set_budget_limit(size_t bytes, size_t bytes_per_node) {
     {
         std::lock_guard<std::mutex> lock(st.mu);
         st.budget.set_limit(bytes);
-        st.bytes_per_node = bytes_per_node > 0 ? bytes_per_node : kGraphBytesPerNodeDefault;
+        st.bytes_per_node = bytes_per_node;
         // A lower limit applies at once (call only when no graph is in flight: runner start, tests).
         drop = take_victims(st.budget, 0);
     }
