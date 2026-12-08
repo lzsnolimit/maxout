@@ -49,7 +49,9 @@
   "value (upload and round trips), so the limit is the worst tunnel value + about 1.5 s.",
   "Decode tok/s: about 15 % below the worst value (long72: below the tunnel run; for the switch on, see above).",
   "long72 has one prefill limit for all cache states (RAM tier empty or full).",
-  "Record new values when the hardware, the flags or the weights change."
+  "Record new values when the hardware, the flags or the weights change.",
+  "rewrite24 (4 x about 24,000 prompt tokens, each stream prints one file of the prompt again): its limits are placeholders",
+  "that cannot fail until the first production run. Then record decode, prefill, round and min_tokens_per_fused_round."
  ],
  "require_counters": true,
  "expect_status": {"prefill_chunk": 1024, "kv_quant": "k4v4-g3"},
@@ -66,6 +68,7 @@
   "short4": {"min_decode_tps": 165, "max_prefill_s": 5, "max_fused4_round_ms": 63, "min_fused4_rounds": 50,
              "min_fused_coverage": 0.95, "max_single_decode_steps_multi": 16, "max_single_decode_steps": 60},
   "short1": {"min_decode_tps": 40, "max_prefill_s": 3},
+  "rewrite24": {"min_decode_tps": 1, "max_prefill_s": 600},
   "long72": {"min_decode_tps": 150, "max_prefill_s": 147, "max_fused4_round_ms": 75, "min_fused4_rounds": 200,
              "min_fused_coverage": 0.95, "max_single_decode_steps_multi": 16, "max_single_decode_steps": 60},
   "long74_full": {"min_decode_tps": 86, "max_prefill_s": 210, "max_fused4_round_ms": 113, "min_fused4_rounds": 200,

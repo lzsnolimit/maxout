@@ -8,6 +8,10 @@ ON); the order of the scenarios is part of the test:
 
   short4          4 streams, short prompts
   short1          1 stream, short prompt
+  rewrite24       4 x ~24K tokens, "print this file again with one change": the file to copy is about 13K tokens
+                  before the end of the prompt (a drafter that sees only the last 8,192 tokens cannot see it);
+                  tokens_per_fused_round (baseline limit min_tokens_per_fused_round) shows that drafts from
+                  that far source are accepted
   long72          4 x ~72K tokens (after the short runs)
   long74_full     (not in the default list: needs the pool of --dspark-kv-window 8192)
                   4 x ~74.1K tokens, other prompts: the prefix cache holds the pool (the case that failed);
@@ -27,24 +31,100 @@ launch counter must be > 0 after the run. "counters_any_gt0": groups of counters
 switch selects the path); the sum of each group must be > 0, and the check line names the path that served.
 "counters_eq0": each counter must be 0 after the run (fallback counters); a counter that the server does not have passes.
 """
-import argparse, hashlib, json, os, secrets, sys, threading, time, urllib.request
+import argparse, hashlib, json, os, random, secrets, sys, threading, time, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bench_realistic import build_long_code  # noqa: E402
+from bench_realistic import _code_function, build_long_code  # noqa: E402
 
 CPT = 2.8437  # characters per token of build_long_code text with this tokenizer (measured with count_tokens)
 SCENARIOS = {
     # name: (streams, total prompt tokens, first seed, max_tokens)
     "short4": (4, 4000, 9100, 256),
     "short1": (1, 1000, 9200, 256),
+    "rewrite24": (4, 96000, 6060, 1536),
     "long72": (4, 287500, 4060, 1024),
     "long74_full": (4, 296000, 5060, 1024),
     "long74_hit": (4, 296000, 5060, 1024),
 }
-ORDER = ["short4", "short1", "long72", "long74_full", "long74_hit"]
+ORDER = ["short4", "short1", "rewrite24", "long72", "long74_full", "long74_hit"]
 # Default: the scenarios that fit the production pool. With --dspark-kv-window 16384 the pool is about 295,000 tokens and
 # 4 x 74.1K + 4 x 1,024 new tokens (300,600) does not fit: ask for long74_full,long74_hit only with the window 8192.
-DEFAULT_ORDER = ["short4", "short1", "long72"]
+# The long scenarios stay last because of their cache state.
+DEFAULT_ORDER = ["short4", "short1", "rewrite24", "long72"]
+# Scenarios of the "rewrite" class: build_rewrite_prompt makes their prompts.
+REWRITE_SCENARIOS = ("rewrite24",)
+# Layout of a rewrite prompt as parts of its token count. For 24,000 tokens: about 7,000 tokens of other files,
+# the file to rewrite (4,000 tokens), then about 13,000 tokens of other files and the instruction.
+REWRITE_FILE_PART = 4000 / 24000
+REWRITE_TAIL_PART = 13000 / 24000
+REWRITE_CONTEXT_FILE_TOKENS = 4400   # largest size of one file of the other code text
+REWRITE_PATH = "billing/settlement_rules.py"
+REWRITE_CONSTANT = "SETTLEMENT_WINDOW_SECONDS"
+
+
+def rewrite_markers(path):
+    """The begin line and the end line of a file in a rewrite prompt."""
+    return "=== BEGIN FILE %s ===" % path, "=== END FILE %s ===" % path
+
+
+def _rewrite_file(path, chars, rng, used, extra=""):
+    """One marked Python file of about `chars` characters (markers included) from the code generator."""
+    begin, end = rewrite_markers(path)
+    parts = ['"""%s - internal helpers for the billing and logistics service."""\n' % path,
+             "import logging\n\nlog = logging.getLogger(__name__)\n" + extra]
+    size = len(begin) + len(end) + 3 + sum(len(p) for p in parts) + 2
+    while size < chars:
+        fn = _code_function(rng, used)
+        if size + len(fn) + 2 - chars > chars - size:   # nearer to the size without this function
+            break
+        parts.append(fn)
+        size += len(fn) + 2
+    return "%s\n%s%s\n" % (begin, "\n\n".join(parts), end)
+
+
+def rewrite_spec(seed):
+    """(path, constant name, old value, new value) of the rewrite prompt of a seed."""
+    rng = random.Random("rewrite-spec-%d" % seed)
+    old = rng.randrange(1000, 9000)
+    return REWRITE_PATH, REWRITE_CONSTANT, old, old + rng.randrange(1, 1000)
+
+
+def build_rewrite_prompt(target_tokens, seed, head=""):
+    """A prompt of about target_tokens (estimate: CPT) that asks for one file again with one changed constant.
+
+    Order: head (nonce line), a short introduction, files of other code, the file to rewrite, files of other code
+    (REWRITE_TAIL_PART of the prompt), the instruction. The same seed and head give the same text; the function
+    names are unique in the whole prompt.
+    """
+    path, const, old, new = rewrite_spec(seed)
+    begin, end = rewrite_markers(path)
+    rng = random.Random(seed)
+    used = set()
+    intro = ("You are working on the Python project below. Each file is between a line "
+             "\"=== BEGIN FILE <path> ===\" and a line \"=== END FILE <path> ===\".\n\n")
+    task = ("\nTask: print the complete file %s again, from the line \"%s\" to the line \"%s\" (print these two "
+            "marker lines too). Make exactly one change: the constant %s has the value %d now, set it to %d (the line "
+            "\"%s = %d\" becomes \"%s = %d\"). Copy all other lines of the file without a change. Do not print other "
+            "files. Do not print an explanation, a comment about the change, a code fence or reasoning text. The first "
+            "line of your answer is \"%s\".") % (path, begin, end, const, old, new, const, old, const, new, begin)
+    total = int(target_tokens * CPT)
+    file_chars = int(total * REWRITE_FILE_PART)
+    tail_chars = int(total * REWRITE_TAIL_PART) - len(task)
+    lead_chars = total - len(head) - len(intro) - file_chars - len(task) - tail_chars
+    step = int(REWRITE_CONTEXT_FILE_TOKENS * CPT)
+    n = [0]
+
+    def context(chars):   # files of equal size, each not larger than `step`; a size error goes to the next file
+        out = []
+        for left in range(-(-max(chars, 0) // step), 0, -1):
+            n[0] += 1
+            out.append(_rewrite_file("billing/helpers_%02d.py" % n[0], chars // left, rng, used) + "\n")
+            chars -= len(out[-1])
+        return "".join(out)
+
+    lead = context(lead_chars)
+    target = _rewrite_file(path, file_chars, rng, used, "\n%s = %d\n" % (const, old))
+    return head + intro + lead + target + "\n" + context(tail_chars) + task
 
 
 def get(url, path, api_key=None, timeout=10):
@@ -114,7 +194,10 @@ def run_scenario(url, api_key, name, nonce=""):
     # The nonce line makes the prompts of this gate run new for the prefix cache (a second gate run on the same
     # server, or a cache that comes back from SSD, must not turn the miss scenarios into hits).
     head = ("# gate run %s\n" % nonce) if nonce else ""
-    prompts = [head + build_long_code(total // ways, seed0 + 17 * i, chars_per_token=CPT) for i in range(ways)]
+    if name in REWRITE_SCENARIOS:
+        prompts = [build_rewrite_prompt(total // ways, seed0 + 17 * i, head) for i in range(ways)]
+    else:
+        prompts = [head + build_long_code(total // ways, seed0 + 17 * i, chars_per_token=CPT) for i in range(ways)]
     s0 = json.loads(get(url, "/api/status", api_key))
     res = run_streams(url, api_key, prompts, max_tok)
     time.sleep(0.3)  # the server publishes the counters of its last loop iteration up to 50 ms later
@@ -145,6 +228,11 @@ def run_scenario(url, api_key, name, nonce=""):
     out["fused_tokens"], out["single_tokens_multi"] = fu, si
     # No multi-stream decode token at all (for example the streams ran one after the other): coverage 0, not "absent".
     out["fused_coverage"] = None if (fu is None or si is None) else ((fu / (fu + si)) if fu + si > 0 else 0.0)
+    # Tokens that one fused round gives to its streams, all widths. Without accepted draft tokens this is the
+    # number of streams in the round (4 or less); accepted draft tokens make it larger.
+    widths = [v for v in (d("fused%d_rounds" % w) for w in (2, 3, 4)) if v is not None]
+    out["fused_rounds"] = sum(widths) if widths else None
+    out["tokens_per_fused_round"] = None if (fu is None or not widths) else ((fu / sum(widths)) if sum(widths) > 0 else 0.0)
     for k in ("rr_reason_blocks", "rr_reason_prefill", "rr_reason_ineligible", "rr_reason_width", "single_decode_steps",
               "single_decode_steps_multi", "victim_pauses", "fused_evict_calls", "fused_evict_blocks",
               "headroom_evict_calls", "graph_captures", "prefill_steps", "prefill_steps_interleaved",
@@ -180,6 +268,7 @@ def check(results, base):
         add(sc, "fused4 round ms", r.get("fused4_round_ms"), "max", lim.get("max_fused4_round_ms"))
         add(sc, "fused4 rounds", r.get("fused4_rounds"), "min", lim.get("min_fused4_rounds"))
         add(sc, "fused coverage", r.get("fused_coverage"), "min", lim.get("min_fused_coverage"))
+        add(sc, "tokens per fused round", r.get("tokens_per_fused_round"), "min", lim.get("min_tokens_per_fused_round"))
         add(sc, "rr_reason_blocks", r.get("rr_reason_blocks"), "max", lim.get("max_rr_reason_blocks"))
         add(sc, "single_decode_steps_multi", r.get("single_decode_steps_multi"), "max", lim.get("max_single_decode_steps_multi"))
         add(sc, "single_decode_steps", r.get("single_decode_steps"), "max", lim.get("max_single_decode_steps"))
@@ -252,10 +341,11 @@ def main(argv=None):
             print("[gate] run %s ..." % name, flush=True)
             r = run_scenario(args.url.rstrip("/"), args.api_key, name, nonce)
             results.append(r)
-            print("[gate] %s: decode %s tok/s, prefill %s s, fused4 %s x %s ms, coverage %s, rr_blocks %s, single steps %s" % (
+            print("[gate] %s: decode %s tok/s, prefill %s s, fused4 %s x %s ms, coverage %s, rr_blocks %s, single steps %s, tokens per fused round %s" % (
                 name, *[("%.2f" % v) if isinstance(v, float) else v for v in (
                     r.get("decode_tps"), r.get("prefill_s"), r.get("fused4_rounds"), r.get("fused4_round_ms"),
-                    r.get("fused_coverage"), r.get("rr_reason_blocks"), r.get("single_decode_steps"))]), flush=True)
+                    r.get("fused_coverage"), r.get("rr_reason_blocks"), r.get("single_decode_steps"),
+                    r.get("tokens_per_fused_round"))]), flush=True)
     except Exception as e:
         print("PERF GATE: ERROR %r" % (e,)); return 2
     lines, failed = check(results, base)

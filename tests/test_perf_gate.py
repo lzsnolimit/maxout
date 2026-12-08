@@ -111,7 +111,9 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("FAIL", txt)
         res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())
         self.assertEqual([r["name"] for r in res["results"]], perf_gate.DEFAULT_ORDER)
-        self.assertEqual(perf_gate.DEFAULT_ORDER, ["short4", "short1", "long72"])   # what fits the production pool
+        # what fits the production pool; the long scenario is last because of its cache state
+        self.assertEqual(perf_gate.DEFAULT_ORDER, ["short4", "short1", "rewrite24", "long72"])
+        self.assertEqual(perf_gate.ORDER, ["short4", "short1", "rewrite24", "long72", "long74_full", "long74_hit"])
 
     def test_pass_all_scenarios_on_request(self):
         rc, txt = self.gate(self.BASE, "--scenarios", ",".join(perf_gate.ORDER))
@@ -183,6 +185,128 @@ class GateTest(unittest.TestCase):
         lines, failed = perf_gate.check(runs(a, 120.0, 0.0), base)
         self.assertEqual(sorted(l.split()[2] + " " + l.split()[3] for l in lines if l.startswith("FAIL")),
                          ["decode tok/s", "fused4 round"], "\n".join(lines))
+
+    def test_rewrite_scenario_definition(self):
+        self.assertEqual(self.saved["rewrite24"][0], 4)             # streams
+        self.assertEqual(self.saved["rewrite24"][1], 4 * 24000)     # prompt tokens of all streams
+        self.assertEqual(self.saved["rewrite24"][3], 1536)          # max_tokens
+        self.assertEqual(perf_gate.REWRITE_SCENARIOS, ("rewrite24",))
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "perf_gate_baseline.json")) as f:
+            base = json.load(f)
+        # placeholders until the first production run: limits that cannot fail, no round limit
+        self.assertEqual(base["scenarios"]["rewrite24"], {"min_decode_tps": 1, "max_prefill_s": 600})
+        self.assertEqual(len([c for c in base["_comment"] if "rewrite24" in c and "placeholder" in c]), 1)
+        r = {"name": "rewrite24", "ok": True, "failed_requests_delta": 0, "cached_tokens_total": 0, "decode_tps": 1.0,
+             "prefill_s": 600.0, "max_context_tokens": 302160, "kv_host_blocks_total": 0.0, "rr_reason_blocks": 0,
+             "victim_pauses": 0, "jobs_no_fused": 0, "tokens_per_fused_round": 0.0, "status": {}, "metrics": {}}
+        lines, _ = perf_gate.check([r], dict(base, expect_status={}, counters_gt0=[], counters_any_gt0=[]))
+        self.assertEqual([l for l in lines if not l.startswith("PASS")], [], "\n".join(lines))
+        self.assertFalse(any("tokens per fused round" in l for l in lines))
+
+    def test_rewrite_prompt_builder(self):
+        cpt, target = perf_gate.CPT, 24000
+        seeds = [self.saved["rewrite24"][2] + 17 * i for i in range(4)]
+        head = "# gate run n1\n"
+        prompts = [perf_gate.build_rewrite_prompt(target, s, head) for s in seeds]
+        self.assertEqual(len(set(prompts)), 4)
+        self.assertEqual(prompts, [perf_gate.build_rewrite_prompt(target, s, head) for s in seeds])   # same nonce
+        other = perf_gate.build_rewrite_prompt(target, seeds[0], "# gate run n2\n")
+        self.assertNotEqual(other, prompts[0])
+        self.assertEqual(other.split("\n", 1)[1], prompts[0].split("\n", 1)[1])   # only the nonce line differs
+        for seed, p in zip(seeds, prompts):
+            self.assertTrue(p.startswith(head))
+            self.assertTrue(p.isascii())
+            path, const, old, new = perf_gate.rewrite_spec(seed)
+            self.assertNotEqual(old, new)
+            begin, end = perf_gate.rewrite_markers(path)
+            self.assertIn(path, begin); self.assertIn(path, end)
+            lines = p.split("\n")
+            self.assertEqual(lines.count(begin), 1); self.assertEqual(lines.count(end), 1)
+            self.assertLess(abs(len(p) / cpt - target), 0.10 * target)             # length by the estimate of the script
+            b, e = p.index(begin + "\n"), p.index("\n" + end + "\n") + len(end) + 2
+            self.assertTrue(3500 <= (e - b) / cpt <= 4500, (e - b) / cpt)          # the file to rewrite
+            tail = (len(p) - e) / cpt                                              # after the file: other code + task
+            self.assertLess(abs(tail - 13000), 0.05 * 13000)
+            self.assertGreater(tail, 8192 * 1.4)                                   # out of a window of 8,192 tokens
+            body = p[b:e].split("\n", 1)[1].rsplit("\n", 2)[0]
+            self.assertEqual(body.split("\n").count("%s = %d" % (const, old)), 1)  # the constant: one line in the file
+            self.assertEqual(p.count(const), 4)                                    # and nowhere else but in the task
+            compile(body, path, "exec")                                            # the file is Python source
+            # the other code text: marked files with other paths, no function name occurs two times
+            self.assertEqual(p[e:].count("=== BEGIN FILE billing/helpers_"), 3)
+            self.assertEqual(p[:b].count("=== BEGIN FILE billing/helpers_"), 2)
+            names = [l.split("(")[0] for l in lines if l.startswith(("def ", "class "))]
+            self.assertEqual(len(names), len(set(names)))
+            # the instruction is the end of the prompt and names the file, the markers, the constant and both values
+            task = p[p.rindex("\nTask: "):]
+            self.assertLess(len(task), 1000)
+            for want in (path, '"%s"' % begin, '"%s"' % end, "exactly one change", "%s has the value %d now, set it to %d" % (const, old, new),
+                         '"%s = %d" becomes "%s = %d"' % (const, old, const, new), "explanation", "reasoning text"):
+                self.assertIn(want, task)
+            self.assertTrue(task.endswith('The first line of your answer is "%s".' % begin))
+        self.assertEqual(len({perf_gate.rewrite_spec(s)[2:] for s in seeds}), 4)   # other values in each stream
+        # a small target (as in the fake-server runs) gives a complete prompt too
+        small = perf_gate.build_rewrite_prompt(40, 1)
+        self.assertIn("%s = %d\n" % perf_gate.rewrite_spec(1)[1:3], small)
+        self.assertNotIn("billing/helpers_", small)
+
+    def test_rewrite_scenario_run(self):
+        seen = []
+        orig = perf_gate.run_streams
+        perf_gate.run_streams = lambda url, key, prompts, mt: (seen.append((prompts, mt)), orig(url, key, prompts, mt))[1]
+        try:
+            rc, txt = self.gate(self.BASE, "--scenarios", "rewrite24", "--nonce", "n1")
+            self.assertEqual(rc, 0, txt)
+            self.gate(self.BASE, "--scenarios", "rewrite24,short1", "--nonce", "n1")
+            self.gate(self.BASE, "--scenarios", "rewrite24")
+        finally:
+            perf_gate.run_streams = orig
+        ways, total, seed0, max_tok = perf_gate.SCENARIOS["rewrite24"]
+        self.assertEqual(seen[0], ([perf_gate.build_rewrite_prompt(total // ways, seed0 + 17 * i, "# gate run n1\n")
+                                    for i in range(4)], max_tok))
+        self.assertEqual(len(set(seen[0][0])), 4)
+        self.assertNotIn("=== BEGIN FILE", seen[1][0][0])           # short1 before it: the usual prompt
+        self.assertEqual(seen[2], seen[0])                          # same nonce: same prompts
+        self.assertNotEqual(seen[3][0], seen[0][0])                 # new nonce: new prompts
+        self.assertEqual([p.split("\n", 1)[1] for p in seen[3][0]], [p.split("\n", 1)[1] for p in seen[0][0]])
+        self.assertIn("[gate] rewrite24: ", txt)
+        self.assertIn("tokens per fused round 10.00", txt)
+
+    def test_tokens_per_fused_round_limit(self):
+        def base(lim):
+            sc = dict(self.BASE["scenarios"], rewrite24=({} if lim is None else {"min_tokens_per_fused_round": lim}))
+            return dict(self.BASE, scenarios=sc)
+        # each request of the fake server: 100 fused tokens in 10 fused4 rounds
+        rc, txt = self.gate(base(10.0), "--scenarios", "rewrite24")
+        self.assertEqual(rc, 0, txt)
+        self.assertRegex(txt, "PASS rewrite24 +tokens per fused round +10.000 \\(min 10.0\\)")
+        res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())["results"][0]
+        self.assertEqual((res["tokens_per_fused_round"], res["fused_rounds"], res["fused_tokens"]), (10.0, 40, 400))
+        rc, txt = self.gate(base(10.5), "--scenarios", "rewrite24")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL rewrite24 +tokens per fused round +10.000 \\(min 10.5\\)")
+        rc, txt = self.gate(base(None), "--scenarios", "short4,rewrite24")     # no limit: no check
+        self.assertEqual(rc, 0, txt)
+        self.assertNotIn("tokens per fused round", "".join(l for l in txt.splitlines() if not l.startswith("[gate]")))
+        # rounds of all widths count: 100 tokens in 10 + 6 + 4 rounds
+        self.fk.sched.update(fused2_rounds=0, fused3_rounds=0)
+        self.fk.step.update(fused2_rounds=6, fused3_rounds=4)
+        rc, txt = self.gate(base(5.0), "--scenarios", "rewrite24")
+        self.assertEqual(rc, 0, txt)
+        self.assertRegex(txt, "PASS rewrite24 +tokens per fused round +5.000 \\(min 5.0\\)")
+        # no fused round at all: 0, a FAIL
+        self.fk.step = {"multi_decode_tokens_single": 100}
+        rc, txt = self.gate(base(5.0), "--scenarios", "rewrite24")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL rewrite24 +tokens per fused round +0.000 \\(min 5.0\\)")
+        # a server without the round counters: no value (FAIL with require_counters, else SKIP)
+        self.fk.drop = ("fused2_rounds", "fused3_rounds", "fused4_rounds")
+        rc, txt = self.gate(base(5.0), "--scenarios", "rewrite24")
+        self.assertEqual(rc, 1, txt)
+        self.assertRegex(txt, "FAIL rewrite24 +tokens per fused round +\\(the server does not report it\\)")
+        rc, txt = self.gate(dict(base(5.0), require_counters=False), "--scenarios", "rewrite24")
+        self.assertEqual(rc, 0, txt)
+        self.assertRegex(txt, "SKIP rewrite24 +tokens per fused round")
 
     def test_fallback_to_single_steps_fails(self):
         self.fk.step = {"multi_decode_tokens_single": 100, "single_decode_steps": 30, "single_decode_steps_multi": 30,
