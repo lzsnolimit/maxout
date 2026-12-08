@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Tests of scripts/perf_gate.py and scripts/fused_watch.py against a fake server (no GPU, standard library only).
+"""Tests of scripts/perf_gate.py, scripts/fused_watch.py and scripts/pi_session_pack.py against a fake server (no GPU, standard library only).
 
   python3 tests/test_perf_gate.py
 """
-import http.server, io, json, pathlib, os, shutil, subprocess, sys, tempfile, threading, unittest
+import hashlib, http.server, io, json, pathlib, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import fused_watch  # noqa: E402
 import perf_gate  # noqa: E402
+import pi_session_pack  # noqa: E402
 
 
 class Fake:
@@ -31,6 +32,9 @@ class Fake:
         self.drop = ()   # scheduler keys that this server does not report
         self.no_text = False
         self.status_extra = {}   # more /api/status fields (GPU clocks and memory)
+        self.posts = []          # (arrival time, request body, headers) of each chat request
+        self.post_delay = 0.0    # seconds before the answer of a chat request
+        self.tool_calls = False  # stream a tool call (arguments text) too
 
 
 def make_handler(fk):
@@ -57,7 +61,9 @@ def make_handler(fk):
                 self._send(404, b"{}")
 
         def do_POST(self):
-            n = int(self.headers.get("Content-Length", "0")); self.rfile.read(n)
+            n = int(self.headers.get("Content-Length", "0"))
+            fk.posts.append((time.time(), json.loads(self.rfile.read(n)), dict(self.headers)))
+            time.sleep(fk.post_delay)
             if fk.fail_chat:
                 fk.failed += 1
                 return self._send(500, b"{}")
@@ -65,6 +71,10 @@ def make_handler(fk):
                 fk.sched[k] += v
             ev = [] if fk.no_text else [{"choices": [{"delta": {"reasoning_content": "a"}}]}, {"choices": [{"delta": {"content": "b"}}]},
                   {"choices": [{"delta": {"content": "c"}}]}]
+            if fk.tool_calls:
+                ev += [{"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "read"}}]}}]},
+                       {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}}]}]
+            ev += [{"choices": [{"delta": {}, "finish_reason": "tool_calls" if fk.tool_calls else "stop"}]}]
             ev += [{"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 3,
                                             "prompt_tokens_details": {"cached_tokens": 16}}}]
             body = "".join("data: %s\n\n" % json.dumps(e) for e in ev) + ": note\n\ndata: [DONE]\n\n"
@@ -81,9 +91,14 @@ class GateTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.saved = dict(perf_gate.SCENARIOS)
         perf_gate.SCENARIOS.update({k: (v[0], 40 * v[0], v[2], 8) for k, v in self.saved.items()})
+        self.saved_sessions = dict(perf_gate.SESSION_SCENARIOS)
+        self.sess_path = os.path.join(self.tmp, "session.json")
+        pathlib.Path(self.sess_path).write_text(json.dumps(self.SESSION))
+        perf_gate.SESSION_SCENARIOS["pisub"] = self.sess_path   # the 6-minute file only in the structure test
 
     def tearDown(self):
         perf_gate.SCENARIOS.update(self.saved)
+        perf_gate.SESSION_SCENARIOS.update(self.saved_sessions)
         self.srv.shutdown(); self.srv.server_close()
 
     def gate(self, base, *extra):
@@ -113,10 +128,11 @@ class GateTest(unittest.TestCase):
         self.assertEqual([r["name"] for r in res["results"]], perf_gate.DEFAULT_ORDER)
         # what fits the production pool; the long scenario is last because of its cache state
         self.assertEqual(perf_gate.DEFAULT_ORDER, ["short4", "short1", "rewrite24", "long72"])
-        self.assertEqual(perf_gate.ORDER, ["short4", "short1", "rewrite24", "long72", "long74_full", "long74_hit"])
+        self.assertEqual(perf_gate.ORDER, ["short4", "short1", "rewrite24", "long72", "long74_full", "long74_hit", "pisub"])
 
     def test_pass_all_scenarios_on_request(self):
-        rc, txt = self.gate(self.BASE, "--scenarios", ",".join(perf_gate.ORDER))
+        base = dict(self.BASE, scenarios=dict(self.BASE["scenarios"], pisub=self.SESSION_LIMITS))
+        rc, txt = self.gate(base, "--scenarios", ",".join(perf_gate.ORDER))
         self.assertEqual(rc, 0, txt)
         res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())
         self.assertEqual([r["name"] for r in res["results"]], perf_gate.ORDER)
@@ -193,15 +209,19 @@ class GateTest(unittest.TestCase):
         self.assertEqual(perf_gate.REWRITE_SCENARIOS, ("rewrite24",))
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "perf_gate_baseline.json")) as f:
             base = json.load(f)
-        # placeholders until the first production run: limits that cannot fail, no round limit
-        self.assertEqual(base["scenarios"]["rewrite24"], {"min_decode_tps": 1, "max_prefill_s": 600})
-        self.assertEqual(len([c for c in base["_comment"] if "rewrite24" in c and "placeholder" in c]), 1)
-        r = {"name": "rewrite24", "ok": True, "failed_requests_delta": 0, "cached_tokens_total": 0, "decode_tps": 1.0,
-             "prefill_s": 600.0, "max_context_tokens": 302160, "kv_host_blocks_total": 0.0, "rr_reason_blocks": 0,
-             "victim_pauses": 0, "jobs_no_fused": 0, "tokens_per_fused_round": 0.0, "status": {}, "metrics": {}}
+        # limits from the production run of 2026-12-08; the measured values pass, a run without far-source drafts fails
+        self.assertEqual(base["scenarios"]["rewrite24"], {"min_decode_tps": 200, "max_prefill_s": 45, "min_tokens_per_fused_round": 12})
+        self.assertEqual(len([c for c in base["_comment"] if c.startswith("rewrite24") and "production run" in c]), 1)
+        r = {"name": "rewrite24", "ok": True, "failed_requests_delta": 0, "cached_tokens_total": 0, "decode_tps": 240.25,
+             "prefill_s": 35.43, "max_context_tokens": 296208, "kv_host_blocks_total": 0.0, "rr_reason_blocks": 0,
+             "victim_pauses": 0, "jobs_no_fused": 0, "tokens_per_fused_round": 14.57, "status": {}, "metrics": {}}
         lines, _ = perf_gate.check([r], dict(base, expect_status={}, counters_gt0=[], counters_any_gt0=[]))
         self.assertEqual([l for l in lines if not l.startswith("PASS")], [], "\n".join(lines))
-        self.assertFalse(any("tokens per fused round" in l for l in lines))
+        self.assertTrue(any(l.startswith("PASS") and "tokens per fused round" in l for l in lines))
+        lines, failed = perf_gate.check([dict(r, tokens_per_fused_round=9.0, decode_tps=150.0)],
+                                        dict(base, expect_status={}, counters_gt0=[], counters_any_gt0=[]))
+        self.assertTrue(failed)
+        self.assertEqual(len([l for l in lines if l.startswith("FAIL")]), 2)
 
     def test_rewrite_prompt_builder(self):
         cpt, target = perf_gate.CPT, 24000
@@ -307,6 +327,154 @@ class GateTest(unittest.TestCase):
         rc, txt = self.gate(dict(base(5.0), require_counters=False), "--scenarios", "rewrite24")
         self.assertEqual(rc, 0, txt)
         self.assertRegex(txt, "SKIP rewrite24 +tokens per fused round")
+
+    # A tiny session in the form of tests/data/pi_session/pisub.json: main chain m, subagents s1 and s2 with the
+    # same system prompt. gs1_00 and gs2_00 wait for gm_00; gm_01 waits for gs1_01.
+    SESSION = {"format": "pi-session-1", "chains": {
+        "m": {"params": {"model": "ink4060-inkling-2-mini", "stream": True, "max_tokens": 2048, "prompt_cache_key": "pisub-m"},
+              "tools": [{"type": "function", "function": {"name": "Agent"}}],
+              "messages": [{"role": "system", "content": "main prompt"}, {"role": "user", "content": "u1"},
+                           {"role": "assistant", "content": "a1"}, {"role": "tool", "content": "t1"},
+                           {"role": "assistant", "content": "a2"}]},
+        "s1": {"params": {"model": "ink4060-inkling-2-mini", "stream": True, "prompt_cache_key": "pisub-s1"},
+               "tools": [{"type": "function", "function": {"name": "read"}}],
+               "messages": [{"role": "system", "content": "sub prompt"}, {"role": "user", "content": "x1"},
+                            {"role": "assistant", "content": "y1"}, {"role": "tool", "content": "z1"}]},
+        "s2": {"params": {"model": "ink4060-inkling-2-mini", "stream": True, "prompt_cache_key": "pisub-s2"},
+               "tools": [{"type": "function", "function": {"name": "read"}}],
+               "messages": [{"role": "system", "content": "sub prompt"}, {"role": "user", "content": "x2"}]}},
+        "plan": [{"tag": "gm_00", "chain": "m", "pred": "-", "delay_ms": 0, "cut": 2},
+                 {"tag": "gs1_00", "chain": "s1", "pred": "gm_00", "delay_ms": 300, "cut": 2},
+                 {"tag": "gs2_00", "chain": "s2", "pred": "gm_00", "delay_ms": 0, "cut": 2},
+                 {"tag": "gs1_01", "chain": "s1", "pred": "gs1_00", "delay_ms": 100, "cut": 4},
+                 {"tag": "gm_01", "chain": "m", "pred": "gs1_01", "delay_ms": 50, "cut": 4}]}
+    # Each fake request gives 16 cached tokens and no prefill time: no cached-token or prefill limit for the session.
+    SESSION_LIMITS = {"max_cached_tokens": None, "max_prefill_s": None}
+
+    def test_session_bodies(self):
+        sess = json.loads(json.dumps(self.SESSION))
+        bodies = perf_gate.session_bodies(sess)
+        self.assertEqual(bodies[0], {"model": "ink4060-inkling-2-mini", "stream": True, "max_tokens": 2048,
+                                     "prompt_cache_key": "pisub-m", "tools": [{"type": "function", "function": {"name": "Agent"}}],
+                                     "messages": self.SESSION["chains"]["m"]["messages"][:2]})
+        self.assertEqual([len(b["messages"]) for b in bodies], [2, 2, 2, 4, 4])
+        self.assertEqual(bodies[3]["messages"], self.SESSION["chains"]["s1"]["messages"])
+        # a head (nonce line) goes before the system prompt of every chain; the subagents keep one shared prefix
+        hb = perf_gate.session_bodies(sess, "# gate run n1\n")
+        self.assertEqual([b["messages"][0]["content"] for b in hb],
+                         ["# gate run n1\nmain prompt"] + ["# gate run n1\nsub prompt"] * 3 + ["# gate run n1\nmain prompt"])
+        self.assertEqual([b["messages"][1:] for b in hb], [b["messages"][1:] for b in bodies])
+        self.assertEqual(sess, self.SESSION)                             # the session itself does not change
+        sess["chains"]["s2"]["messages"][0]["role"] = "user"             # no system message: no head
+        self.assertEqual(perf_gate.session_bodies(sess, "# h\n")[2]["messages"][0]["content"], "sub prompt")
+
+    def test_session_scenario_run(self):
+        self.fk.post_delay, self.fk.no_text, self.fk.tool_calls = 0.2, True, True
+        base = dict(self.BASE, scenarios=dict(self.BASE["scenarios"], pisub=self.SESSION_LIMITS))
+        rc, txt = self.gate(base, "--scenarios", "pisub", "--nonce", "n1", "--api-key", "k1")
+        self.assertEqual(rc, 0, txt)
+        self.assertIn("[gate] pisub: wall ", txt)
+        self.assertEqual({(h["Authorization"], h["Connection"]) for _, _, h in self.fk.posts}, {("Bearer k1", "close")})
+        self.assertNotIn("FAIL", txt)
+        got = sorted(json.dumps(b, sort_keys=True) for _, b, _ in self.fk.posts)
+        want = sorted(json.dumps(b, sort_keys=True) for b in perf_gate.session_bodies(self.SESSION, "# gate run n1\n"))
+        self.assertEqual(got, want)                                      # the nonce is in the system prompts only
+        res = json.loads(pathlib.Path(self.tmp, "o.json").read_text())["results"][0]
+        turns = {t["tag"]: t for t in res["turns"]}
+        self.assertEqual(list(turns), [p["tag"] for p in self.SESSION["plan"]])
+        for p in self.SESSION["plan"]:
+            t = turns[p["tag"]]
+            self.assertEqual((t["finish"], t["completion_tokens"], t["err"]), ("tool_calls", 3, None))
+            self.assertIsNotNone(t["first_token_s"])                     # tool-call arguments are streamed pieces
+            ready = 0.0 if p["pred"] == "-" else turns[p["pred"]]["start_s"] + turns[p["pred"]]["turn_s"]
+            self.assertGreaterEqual(t["start_s"] + 0.005, ready + p["delay_ms"] / 1000.0, p["tag"])
+            self.assertLess(t["start_s"], ready + p["delay_ms"] / 1000.0 + 0.15, p["tag"])
+            self.assertGreaterEqual(t["turn_s"], 0.2)
+        # gm_01 waits for the chain gm_00 -> gs1_00 -> gs1_01: 3 answers of 0.2 s and 0.45 s of delays
+        self.assertGreaterEqual(turns["gm_01"]["start_s"], 3 * 0.2 + 0.45)
+        self.assertGreaterEqual(res["wall_s"], 4 * 0.2 + 0.45)
+        self.assertEqual((res["ok"], res["output_tokens"], res["decode_tps"], res["cached_tokens_total"]), (True, 15, 0.0, 80))
+        for k in ("sum_first_token_s", "sum_decode_s", "max_first_token_s", "max_turn_s", "rr_reason_blocks", "victim_pauses",
+                  "failed_requests_delta", "fused_coverage"):
+            self.assertIn(k, res)
+
+    def test_session_scenario_failed_request(self):
+        self.fk.fail_chat = True
+        rc, txt = self.gate(dict(self.BASE, scenarios={"pisub": self.SESSION_LIMITS}), "--scenarios", "pisub")
+        self.assertEqual(rc, 1, txt)
+        self.assertEqual(len(self.fk.posts), 5)                          # a failed request still starts the next ones
+        self.assertRegex(txt, "FAIL pisub +requests ok")
+        self.assertRegex(txt, "FAIL pisub +failed_requests_delta +5")
+
+    def test_session_values(self):
+        def r(t0, first, last, end, n):
+            return {"tag": "t%d" % t0, "chain": "m", "t0": t0, "first": first, "last": last, "end": end, "completion_tokens": n,
+                    "prompt_tokens": 10, "cached_tokens": 0, "finish": "stop", "err": None}
+        res = [r(10, 11, 13, 13.5, 101), r(12, 12.5, 12.5, 12.6, 1), r(14, 16, 17, 17.25, 64), r(15, None, None, 15.5, None),
+               r(16, 16.5, 17.5, 18, 63)]
+        v = perf_gate.session_values(res, 9.0)
+        self.assertEqual((v["wall_s"], v["sum_first_token_s"], v["sum_decode_s"], v["output_tokens"]), (9.0, 4.0, 4.0, 229))
+        self.assertEqual(v["decode_tps"], (100 + 63) / 3.0)             # only the turns with 64 tokens or more
+        self.assertEqual((v["max_first_token_s"], v["max_turn_s"]), (2.0, 3.5))
+        self.assertEqual(v["turns"][3], {"tag": "t15", "chain": "m", "start_s": 6.0, "first_token_s": None, "decode_s": None,
+                                         "turn_s": 0.5, "completion_tokens": None, "prompt_tokens": 10, "cached_tokens": 0,
+                                         "finish": "stop", "err": None})
+        self.assertEqual(v["turns"][0]["decode_s"], 2.0)
+        v = perf_gate.session_values([r(10, None, None, 11, 0)], 10.0)  # no streamed piece at all
+        self.assertEqual((v["decode_tps"], v["max_first_token_s"], v["sum_first_token_s"]), (0.0, None, 0))
+
+    def test_session_limits(self):
+        r = {"name": "pisub", "ok": True, "failed_requests_delta": 0, "wall_s": 400.0, "sum_first_token_s": 90.0,
+             "max_turn_s": 30.0, "decode_tps": 50.0, "status": {}, "metrics": {}}
+        lim = {"max_wall_s": 400, "max_sum_first_token_s": 90, "max_max_turn_s": 30, "min_decode_tps": 50}
+        base = {"scenarios": {"pisub": lim}}
+        lines, failed = perf_gate.check([r], base)
+        self.assertFalse(failed, "\n".join(lines))
+        for what in ("wall s", "sum first token s", "max turn s", "decode tok/s"):
+            self.assertTrue(any(l.startswith("PASS pisub") and what in l for l in lines), what)
+        lines, failed = perf_gate.check([dict(r, wall_s=400.5, sum_first_token_s=91.0, max_turn_s=31.0, decode_tps=49.0)], base)
+        self.assertTrue(failed)
+        self.assertEqual(sorted(l[len("FAIL pisub"):].strip().split("  ")[0] for l in lines if l.startswith("FAIL")),
+                         ["decode tok/s (aggregate)", "max turn s", "sum first token s", "wall s"])
+        lines, failed = perf_gate.check([r], {"scenarios": {}})          # absent limits: no check
+        self.assertFalse(failed)
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], "^PASS pisub +requests ok +1 \\(eq 1\\)$")
+
+    def test_repository_session_file(self):
+        path = self.saved_sessions["pisub"]
+        self.assertEqual(os.path.normpath(path), os.path.normpath(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "data", "pi_session", "pisub.json")))
+        text = pathlib.Path(path).read_text()
+        self.assertTrue(text.isascii())
+        self.assertEqual(pi_session_pack.scan(text), [])
+        self.assertLess(len(text), 1500000)
+        sess = json.loads(text)
+        self.assertEqual(sess["format"], "pi-session-1")
+        plan, chains = sess["plan"], sess["chains"]
+        self.assertEqual(len(plan), 67)
+        self.assertEqual(sorted(chains), ["m"] + ["s%d" % i for i in range(1, 10)])
+        seen = set()
+        for p in plan:
+            self.assertTrue(p["pred"] == "-" or p["pred"] in seen, p)       # every pred exists and comes first
+            seen.add(p["tag"])
+            self.assertGreaterEqual(p["delay_ms"], 0)
+        for name, ch in chains.items():
+            cuts = [p["cut"] for p in plan if p["chain"] == name]
+            self.assertEqual(cuts, sorted(set(cuts)), name)                  # the cut index rises inside a chain
+            self.assertEqual(cuts[-1], len(ch["messages"]), name)
+            self.assertEqual(ch["params"]["model"], "ink4060-inkling-2-mini")
+            self.assertEqual(ch["params"]["max_tokens"], 2048)
+            self.assertEqual(ch["params"]["prompt_cache_key"], "pisub-" + name)
+            self.assertEqual(ch["messages"][0]["role"], "system")
+        subs = {chains[c]["messages"][0]["content"] for c in chains if c != "m"}
+        self.assertEqual(len(subs), 1)                                     # one shared subagent system prompt
+        self.assertNotIn("pisub", perf_gate.DEFAULT_ORDER)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "perf_gate_baseline.json")) as f:
+            base = json.load(f)
+        self.assertEqual(base["scenarios"]["pisub"], {"max_wall_s": 430, "min_decode_tps": 46, "max_sum_first_token_s": 270,
+                                                      "max_max_turn_s": 70, "max_cached_tokens": None})
+        self.assertEqual(len([c for c in base["_comment"] if c.startswith("pisub") and "2026-12-08" in c]), 1)
 
     def test_fallback_to_single_steps_fails(self):
         self.fk.step = {"multi_decode_tokens_single": 100, "single_decode_steps": 30, "single_decode_steps_multi": 30,
@@ -589,6 +757,127 @@ class GateTest(unittest.TestCase):
         d = os.path.join(self.tmp, "w2")
         fused_watch.main(["--url", self.url, "--dir", d, *extra])
         return pathlib.Path(d, "watch.log").read_text()
+
+
+class PackTest(unittest.TestCase):
+    """scripts/pi_session_pack.py on a tiny recorded session (two bodies of a main chain, one of each subagent)."""
+    WORK = "/Users/someone/tmp/work/g"
+    SUB = "<active_agent/>\nWorking directory: %s\nPRIVATE LINE\n<skills>\n%s\n</skills>\n\n<cwd>\n%s\n</cwd>" % (WORK, "s" * 900, WORK)
+    MAIN = "Preamble.\n\n<rules>\n- rule\n</rules>\n\n<docs>\n%s\n</docs>\n\n<skills>\n%s\n</skills>\n\n<cwd>\n%s\n</cwd>\n" % (
+        "/Users/someone/.nvm/docs " * 20, "k" * 2000, WORK)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.bodies = os.path.join(self.tmp, "bodies")
+        os.makedirs(self.bodies)
+        params = {"model": "private-model", "stream": True, "max_tokens": 32768, "prompt_cache_key": "01a2-uuid",
+                  "reasoning_effort": "medium"}
+        tools = [{"type": "function", "function": {"name": "Agent", "description": "worker of PRIVATE TOOL, see /home/someone/.agents"}}]
+        main0 = [{"role": "system", "content": self.MAIN}, {"role": "user", "content": "read %s/scripts/a.py" % self.WORK}]
+        main1 = main0 + [{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "read",
+                         "arguments": json.dumps({"path": self.WORK + "/scripts/a.py"})}}]},
+                         {"role": "tool", "content": "drwxr-xr-x 2 someone staff 64 ."}]
+        sub = [{"role": "system", "content": self.SUB}, {"role": "user", "content": "x"}]
+        self.files = {"PIg-m-00": dict(params, messages=main0, tools=tools), "PIg-m-01": dict(params, messages=main1, tools=tools),
+                      "PIg-s1-00": dict(params, messages=sub, tools=tools[:0]), "PIg-s2-00": dict(params, messages=sub, tools=tools[:0]),
+                      "PIo-m-00": dict(params, messages=main0, tools=tools)}
+        for name, body in self.files.items():
+            pathlib.Path(self.bodies, name + ".json").write_text(json.dumps(body))
+        self.reqs = [{"t": "g", "tag": "gm_00", "chain": "m", "pred": "-", "delay": 0, "name": "PIg-m-00"},
+                     {"t": "g", "tag": "gs1_00", "chain": "s1", "pred": "gm_00", "delay": 3838, "name": "PIg-s1-00"},
+                     {"t": "g", "tag": "gs2_00", "chain": "s2", "pred": "gm_00", "delay": 3967.0, "name": "PIg-s2-00"},
+                     {"t": "g", "tag": "gm_01", "chain": "m", "pred": "gs2_00", "delay": 12, "name": "PIg-m-01"},
+                     {"t": "o", "tag": "om_00", "chain": "m", "pred": "-", "delay": 0, "name": "PIo-m-00"}]
+        self.out = os.path.join(self.tmp, "out", "s.json")
+
+    def pack(self, *extra, reqs=None):
+        rp = os.path.join(self.tmp, "requests.json")
+        pathlib.Path(rp).write_text(json.dumps(self.reqs if reqs is None else reqs))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = pi_session_pack.main(["--requests", rp, "--bodies", self.bodies, "--out", self.out, "--home", "/Users/someone",
+                                       "--work-dir", self.WORK + "/", *extra])
+        return rc, buf.getvalue()
+
+    def test_pack(self):
+        rc, txt = self.pack("--select", "t=g", "--drop-line", "PRIVATE LINE", "--replace", "PRIVATE TOOL=general tasks")
+        self.assertEqual(rc, 0, txt)
+        self.assertIn("PACK: OK", txt)
+        self.assertIn("4 requests", txt)
+        text = pathlib.Path(self.out).read_text()
+        self.assertTrue(text.isascii())
+        sess = json.loads(text)
+        self.assertEqual(sess["plan"], [{"tag": "gm_00", "chain": "m", "pred": "-", "delay_ms": 0, "cut": 2},
+                                        {"tag": "gs1_00", "chain": "s1", "pred": "gm_00", "delay_ms": 3838, "cut": 2},
+                                        {"tag": "gs2_00", "chain": "s2", "pred": "gm_00", "delay_ms": 3967, "cut": 2},
+                                        {"tag": "gm_01", "chain": "m", "pred": "gs2_00", "delay_ms": 12, "cut": 4}])
+        m, s1, s2 = (sess["chains"][c] for c in ("m", "s1", "s2"))
+        self.assertEqual(m["params"], {"model": "ink4060-inkling-2-mini", "stream": True, "max_tokens": 2048,
+                                       "prompt_cache_key": "pisub-m", "reasoning_effort": "medium"})
+        self.assertEqual(s2["params"]["prompt_cache_key"], "pisub-s2")
+        self.assertEqual(m["tools"][0]["function"]["description"], "worker of general tasks, see /home/user/.agents")
+        self.assertEqual(len(m["messages"]), 4)                          # the last body of the chain, one time
+        self.assertEqual(m["messages"][1]["content"], "read /work/repo/scripts/a.py")
+        self.assertEqual(json.loads(m["messages"][2]["tool_calls"][0]["function"]["arguments"]), {"path": "/work/repo/scripts/a.py"})
+        self.assertEqual(m["messages"][3]["content"], "drwxr-xr-x 2 user staff 64 .")
+        self.assertEqual(pi_session_pack.Cleaner(user="someone")("Someone someones"), "user someones")   # whole words
+        sysm, syss = m["messages"][0]["content"], s1["messages"][0]["content"]
+        self.assertEqual(syss, s2["messages"][0]["content"])
+        for new, old in ((sysm, self.MAIN), (syss, self.SUB)):
+            self.assertLess(abs(len(new) - len(old)), 0.05 * len(old))
+            self.assertIn("<guidelines>\nWork in small steps.", new)
+            self.assertTrue(new.rstrip().endswith("<cwd>\n/work/repo\n</cwd>"))
+            self.assertNotIn("someone", new)
+        self.assertTrue(sysm.startswith("Preamble.\n\n<rules>\n- rule\n</rules>\n\n<guidelines>\n"))
+        self.assertNotIn("<docs>", sysm); self.assertNotIn("<skills>", sysm); self.assertNotIn("PRIVATE", syss)
+
+    def test_padding_place(self):
+        clean = pi_session_pack.Cleaner()
+        text = "A\nDROP %s\n<cwd>\n/x\n</cwd>" % ("x" * 600)
+        out = pi_session_pack.neutral_system(text, clean, drop_lines=("DROP",))              # no block to drop: before <cwd>
+        self.assertTrue(out.startswith("A\n<guidelines>\n"))
+        self.assertTrue(out.endswith("</guidelines>\n\n<cwd>\n/x\n</cwd>"))
+        self.assertLess(abs(len(out) - len(text)), 0.05 * len(text))
+        out = pi_session_pack.neutral_system("A\n" + "DROP\n" * 200, clean, drop_lines=("DROP",))  # no <cwd>: at the end
+        self.assertTrue(out.startswith("A\n\n\n<guidelines>\n"))
+        self.assertEqual(pi_session_pack.neutral_system("short", clean), "short\n\n")       # no room: no guidance block
+        long = pi_session_pack.neutral_system("<skills>x</skills>" + "B" * 30000, clean)
+        self.assertLess(abs(len(long) - 30018), 0.05 * 30018)                                # the text repeats when needed
+
+    def test_errors(self):
+        self.files["PIg-m-01"]["messages"][0] = {"role": "system", "content": "other"}
+        pathlib.Path(self.bodies, "PIg-m-01.json").write_text(json.dumps(self.files["PIg-m-01"]))
+        rc, txt = self.pack("--select", "t=g")
+        self.assertEqual(rc, 2); self.assertIn("PACK: ERROR chain m: the messages of gm_01 do not extend", txt)
+        self.files["PIg-m-01"]["messages"][0] = self.files["PIg-m-00"]["messages"][0]
+        self.files["PIg-m-01"]["max_tokens"] = 7
+        pathlib.Path(self.bodies, "PIg-m-01.json").write_text(json.dumps(self.files["PIg-m-01"]))
+        rc, txt = self.pack("--select", "t=g")
+        self.assertEqual(rc, 2); self.assertIn("parameters or tools of gm_01 differ", txt)
+        rc, txt = self.pack(reqs=[dict(self.reqs[1], pred="gm_09")])
+        self.assertEqual(rc, 2); self.assertIn("gs1_00: pred gm_09 is not in the plan", txt)
+        rc, txt = self.pack(reqs=[dict(self.reqs[1], name="none")])
+        self.assertEqual(rc, 2); self.assertIn("PACK: ERROR", txt)
+
+    def test_scan(self):
+        rc, txt = self.pack("--select", "t=o", "--user", "", "--forbid", "preamble")
+        self.assertEqual(rc, 1, txt)
+        self.assertIn("PACK: FOUND text 'preamble'", txt)
+        self.assertIn("PACK: FAIL", txt)
+        scan = pi_session_pack.scan
+        self.assertEqual(scan('"127.0.0.1:80 0.0.0.0 v22.20.0 1.2.3.4.5 \\n@pytest.fixture a/@scope/pkg"'), [])
+        self.assertEqual(scan("10.1.2.3 x 192.168.0.9 a.b@mail.example.org /Users/x AGENTS.md"),
+                         ["text '/Users/'", "text 'AGENTS.md'", "address 10.1.2.3", "address 192.168.0.9",
+                          "e-mail a.b@mail.example.org"])
+        self.assertEqual(scan("Some Name here", ["name"]), ["text 'name'"])
+        word = "examplehost"
+        saved = pi_session_pack.FORBIDDEN_WORD_SHA256
+        pi_session_pack.FORBIDDEN_WORD_SHA256 = saved | {hashlib.sha256(word.encode()).hexdigest()}
+        try:
+            self.assertEqual(scan("ssh ExampleHost-2 or examplehosts"), ["word sha256 " + hashlib.sha256(word.encode()).hexdigest()])
+        finally:
+            pi_session_pack.FORBIDDEN_WORD_SHA256 = saved
+        self.assertEqual(len(saved), 10)
 
 
 if __name__ == "__main__":
