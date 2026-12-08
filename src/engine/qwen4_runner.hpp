@@ -192,6 +192,26 @@ private:
                               bool mtp_stash = false,
                               bool zero_backup_verify = false);
 
+    bool forward_tree_single(Qwen4StreamState& state,
+                             const int32_t* tree_toks,
+                             int T,
+                             const int* parent,
+                             const int* depth,
+                             const int (*tree_anc_slots)[4],
+                             std::string* err);
+
+    bool mtp_decode_step_tree(Qwen4StreamState& state,
+                              int32_t anchor_token,
+                              int tree_mode,
+                              std::vector<int32_t>& out_emitted_tokens,
+                              std::string* err);
+
+    bool mtp_decode_step_multi_suffix_k(MultiMtpDecodeItem* items,
+                                        int num_streams,
+                                        int K,
+                                        const int32_t drafts[][8],
+                                        std::string* err);
+
     void run_hc_block(const HyperConnectionWeights& hc,
                       bf16_t* hyper_io,
                       const bf16_t* pending_branch,
@@ -309,14 +329,15 @@ private:
     bf16_t* d_mtp_stash_ple_gated_ = nullptr; // [8, 8192]
     bf16_t* d_mtp_stash_ple_nconv_ = nullptr; // [8, 8192]
     bf16_t* d_mtp_stash_qsa_ik_ = nullptr;    // [10, 16, 128]
-    // Multi-way batched MTP (W <= 8, draft_k = 1) tiny draft-only commit stashes (~8.3 MiB total, ZERO GDN backup!)
-    bf16_t* d_multi_mtp_gdn_qkv_ = nullptr;   // [30, 8, 8192]
-    bf16_t* d_multi_mtp_gdn_conv_ = nullptr;  // [30, 8, 8192]
-    float* d_multi_mtp_gdn_g_ = nullptr;      // [30, 8, 32]
-    float* d_multi_mtp_gdn_beta_ = nullptr;   // [30, 8, 32]
-    bf16_t* d_multi_mtp_ple_gated_ = nullptr; // [8, 8192]
-    bf16_t* d_multi_mtp_ple_nconv_ = nullptr; // [8, 8192]
-    bf16_t* d_multi_mtp_qsa_tail_ = nullptr;  // [10, 8, 4, 128]
+    bf16_t* d_tree_pk_new_ = nullptr;         // [8, 128] (per-node new indexer block for Tree QSA)
+    // Multi-way batched MTP / Multi-Suffix-K (M <= 16) commit stashes (~16 MiB total, ZERO GDN backup!)
+    bf16_t* d_multi_mtp_gdn_qkv_ = nullptr;   // [30, 16, 8192]
+    bf16_t* d_multi_mtp_gdn_conv_ = nullptr;  // [30, 16, 8192]
+    float* d_multi_mtp_gdn_g_ = nullptr;      // [30, 16, 32]
+    float* d_multi_mtp_gdn_beta_ = nullptr;   // [30, 16, 32]
+    bf16_t* d_multi_mtp_ple_gated_ = nullptr; // [16, 8192]
+    bf16_t* d_multi_mtp_ple_nconv_ = nullptr; // [16, 8192]
+    bf16_t* d_multi_mtp_qsa_tail_ = nullptr;  // [10, 8, 12, 128]
     bf16_t* d_multi_mtp_hyper_ = nullptr;     // [8, 8192]
 };
 
