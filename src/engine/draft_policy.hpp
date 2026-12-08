@@ -368,7 +368,14 @@ inline SpecRoundCfg spec_round_cfg(const char* alloc_text, const char* class_tex
 // Draft count of each of the n streams of one fused round. est[s] = acceptance estimate of stream s, pos0[s] = its
 // context length in tokens, ns[s] = draft count of its last allocated round on entry (0: none) and of this round
 // on return.
+// Row class kept (the default): the depth applies to rounds of kSpecMaxStreams streams only. A round of 2 or 3
+// streams keeps the draft count of today: inside its row class (2..8 rows, 9..15 rows) more rows gave no gain in
+// the full-model measurements (2 x 72K -5.0 %, 3 x 20K -1.7 %, one run each), so the shape of today stays.
 inline void spec_plan_round(const SpecRoundCfg& c, int n, const PosAcceptEst* const* est, const int* pos0, int* ns) {
+    if (!c.class_free && n < kSpecMaxStreams) {
+        for (int s = 0; s < n; ++s) ns[s] = std::min(c.depth, kSpecDefaultDrafts);
+        return;
+    }
     SpecAllocIn in;
     in.num_streams = n;
     in.max_drafts = c.depth;

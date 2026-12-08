@@ -344,12 +344,22 @@ int test_plan_round() {
     c.depth = 9;
     spec_plan_round(c, 4, est, pos0, ns);
     CHECK(ns[0] == 7 && ns[3] == 7);
+    // class kept: the depth is for 4-stream rounds only; 2 and 3 streams keep the 3 drafts of today
     int n3[3] = {0, 0, 0};
-    spec_plan_round(c, 3, est, pos0, n3);       // 3 streams: 9..15 rows -> 4 drafts
-    CHECK(n3[0] == 4 && n3[1] == 4 && n3[2] == 4);
+    spec_plan_round(c, 3, est, pos0, n3);
+    CHECK(n3[0] == 3 && n3[1] == 3 && n3[2] == 3);
     int nf[2] = {0, 0};
-    spec_plan_round(c, 2, est, pos0, nf);       // 2 streams: 2..8 rows -> 3 drafts
+    spec_plan_round(c, 2, est, pos0, nf);
     CHECK(nf[0] == 3 && nf[1] == 3);
+    c.alloc = true;                             // also with the allocator, and a last shape is not kept
+    int n3a[3] = {7, 1, 5};
+    spec_plan_round(c, 3, est, pos0, n3a);
+    CHECK(n3a[0] == 3 && n3a[1] == 3 && n3a[2] == 3);
+    c.depth = 2;                                // a depth below the default is the limit
+    spec_plan_round(c, 3, est, pos0, n3a);
+    CHECK(n3a[0] == 2 && n3a[2] == 2);
+    c.alloc = false;
+    c.depth = 9;
     c.class_free = true;
     spec_plan_round(c, 3, est, pos0, n3);
     CHECK(n3[0] == 7 && n3[2] == 7);
@@ -361,7 +371,7 @@ int test_plan_round() {
     c.depth = 7;
     int n2[2] = {0, 0};
     spec_plan_round(c, 2, est, pos0, n2);
-    CHECK(n2[0] + n2[1] + 2 <= 8);
+    CHECK(n2[0] == 3 && n2[1] == 3);
     c.class_free = true;
     n2[0] = n2[1] = 0;
     spec_plan_round(c, 2, est, pos0, n2);
@@ -560,7 +570,10 @@ int run_replay(const char* path) {
                 std::printf("\n");
                 // The allocator learns the acceptance from the rounds (36 to 400 rounds here): it must stay near the
                 // best fixed draft count of its row class, which is known only after the run.
-                CHECK(alloc_keep >= 0.95 * best_fixed_in_class);
+                // Fewer than 4 streams with the class kept: the planner keeps the 3 drafts of today (the model is not
+                // used there: its gain for 3 streams was not found in the full-model runs).
+                if (n == kSpecMaxStreams) CHECK(alloc_keep >= 0.95 * best_fixed_in_class);
+                else CHECK(keep.shapes == 1 && std::fabs(alloc_keep - fixed3) < 1e-6 * fixed3);
             }
         }
     }
