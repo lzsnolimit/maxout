@@ -11250,6 +11250,73 @@ __global__ void __launch_bounds__(128) rel_table_v8_kernel(
     }
 }
 
+// ---- Rel table, 8 distances per thread, one stream without verify meta (perf/node-p7a) ----
+// The text of rel_table_v8_kernel with the position of row 0 as a scalar argument: no copy of RelMultiArgs to the
+// local-memory stack of each thread (72 B, 9 stores) and no 64-bit division. Same arithmetic per element.
+__global__ void __launch_bounds__(128) rel_table_v8s_kernel(
+    const __nv_bfloat16* __restrict__ rel_raw,
+    const __nv_bfloat16* __restrict__ rel_scale,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    int pos_row0,
+    __nv_bfloat16* __restrict__ rel_tab,
+    int heads, int d_rel, int rel_extent,
+    int is_global, float rel_clip, float floor_pos, float alpha) {
+    __shared__ float r_sh[32];
+    const int tl = static_cast<int>(threadIdx.x);
+    const unsigned rh_u = blockIdx.x;
+    const size_t rh = rh_u;
+    const int row = static_cast<int>(rh_u / static_cast<unsigned>(heads));
+    const int h = static_cast<int>(rh_u % static_cast<unsigned>(heads));
+    const int pos = pos_row0 + row;
+    const int max_d = min(rel_extent, pos + 1);
+
+    if (tl < 32) {
+        const int lane = tl;
+        float r = (lane < d_rel)
+                      ? (bf_f(rel_raw[rh * d_rel + lane]) * bf_f(rel_scale[h * d_rel + lane]))
+                      : 0.0f;
+        const float norm = sqrtf(warp_sum(r * r));
+        r *= fminf(rel_clip / (norm + 1e-6f), 1.0f);
+        if (lane < d_rel) {
+            const float tau = is_global
+                                  ? (1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)))
+                                  : 1.0f;
+            const float rf = is_global ? bf_round(bf_round(r) * tau) : bf_round(r);
+            r_sh[lane] = rf;
+        }
+    }
+    __syncthreads();
+
+    float r[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) r[j] = (j < d_rel) ? r_sh[j] : 0.0f;
+    __nv_bfloat16* dst = rel_tab + rh * rel_extent;
+    for (int d0 = tl * 8; d0 < max_d; d0 += 1024) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (j < d_rel) {
+                const uint4 pv = __ldg(reinterpret_cast<const uint4*>(rel_proj + static_cast<size_t>(j) * rel_extent + d0));
+                const uint32_t ps[4] = {pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    acc[2 * k] = __fmaf_rn(r[j], bf_u16(static_cast<uint16_t>(ps[k] & 0xffffu)), acc[2 * k]);
+                    acc[2 * k + 1] = __fmaf_rn(r[j], bf_u16(static_cast<uint16_t>(ps[k] >> 16)), acc[2 * k + 1]);
+                }
+            }
+        }
+        if (d0 + 8 <= max_d) {
+            *reinterpret_cast<uint4*>(dst + d0) = make_uint4(pack_bf16_pair(acc[0], acc[1]), pack_bf16_pair(acc[2], acc[3]),
+                                                             pack_bf16_pair(acc[4], acc[5]), pack_bf16_pair(acc[6], acc[7]));
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (d0 + e < max_d) dst[d0 + e] = to_bf(acc[e]);
+            }
+        }
+    }
+}
+
 // ---- Router top-k in one warp per row (E <= 128, K <= 32): no shared memory, no block barrier ----
 // Each round takes the best (value, id) pair of the row under the order of moe_topk_kernel (larger value, then
 // smaller id; a NaN value is never a candidate), which is a total order, so the layout of the reduction does not
@@ -12303,7 +12370,451 @@ __global__ void __launch_bounds__(128) loop_gate_up_tc_staged_kernel(
     }
 }
 
+// =============================================================================
+// 15. perf/node-p7a: prefill loop controller of one role and one 16-row tile in one block
+// =============================================================================
+// Replaces, per role, launch_loop_messages_role + launch_loop_gate (rows > 16) + launch_rms_norm_bf16 (fp32 input).
+// The message, the norm-concat input of the gate down GEMM and the gate output are not written to global memory:
+// the block reads the two banks and h three times (per-row scalars, gate down, gate up) and writes the RMSNorm
+// output. Every output element is made by the fp32 operations of the reference kernels in the same order:
+//   stage A  loop_messages_role_kernel (C <= 2304 path) and the sums of loop_gate_norm_concat_kernel: a group of
+//            256 threads is the block of the reference kernel for one row (4 rows per pass, 4 passes);
+//   stage B  gemm_bf16_staged_kernel: warp w (0..7) has the accumulator of the 8-column tile w of the reference
+//            (same A / B fragments at the same lanes, lo then hi for each 32 columns in rising column order).
+//            Threads 256..1023 stage 256 columns per step into one of two buffers and make the bf16 input of
+//            loop_gate_norm_concat_kernel on the way; warps 0..7 read the other buffer with ldmatrix;
+//   stage C  loop_gate_up_tc_staged_kernel in 36 rounds of 64 channels: warps 0..15 have the accumulators of the
+//            8 channel tiles for forget and gain (same fragments at the same lanes, same mma order), each thread
+//            then makes one gate output; then rms_norm_bf16_kernel (fp32, C % 8 == 0 path) on the gated rows from
+//            shared memory (group of 256 threads = block of the reference kernel).
+// The stages in shared memory keep the 16 B pieces of a row rotated by the row number (cpf_swz), so that ldmatrix
+// has no bank conflict. C = 2304, rank = 64. Shared memory (dynamic, 100,864 B): arena 73,728 B (stage A: 4 message
+// rows; stage C: 8 gated rows), tail 24,576 B (sums; forget / gain stages; with the arena: the two buffers of stage
+// B), zeta tile 2,048 B, row scalars 512 B. One block per SM (1,024 threads, 64 registers).
+constexpr int kCpfC = 2304;
+constexpr int kCpfRank = 64;
+constexpr int kCpfK = 2 * kCpfC;
+constexpr int kCpfBK = 256;
+constexpr int kCpfSteps = kCpfK / kCpfBK;          // 18
+constexpr int kCpfHSteps = kCpfC / kCpfBK;         // 9: steps of the h half
+constexpr int kCpfArenaBytes = 8 * kCpfC * 4;      // 73,728
+constexpr int kCpfZtBytes = 16 * kCpfRank * 2;     // 2,048
+constexpr int kCpfScBytes = 16 * 8 * 4;            // 512
+constexpr int kCpfTailBytes = 3 * 8192;           // stage A and RMSNorm: sums (320 floats); gate up rounds: 2 stages + sums
+constexpr int kCpfSmemBytes = kCpfArenaBytes + kCpfZtBytes + kCpfScBytes + kCpfTailBytes;   // 100,864
+
+// Place of the 16 B piece `piece` of row `row` in a shared-memory stage: the pieces are rotated by the row inside
+// each group of 8 pieces (128 B), so that the 8 rows of an ldmatrix matrix are in different banks.
+__device__ __forceinline__ int cpf_swz(int piece, int row) { return (piece & ~7) | ((piece + row) & 7); }
+
+// block_sums for a group of 256 threads (8 warps) of a larger block: the same additions in the same order.
+// sh8: N x 8 floats that no thread reads or writes between this call and the block barrier before it.
+template <int N>
+__device__ __forceinline__ void cpf_group_sums(float (&v)[N], float* sh8) {
+    const int lane = threadIdx.x & 31;
+    const int w = (threadIdx.x >> 5) & 7;
+#pragma unroll
+    for (int i = 0; i < N; ++i) v[i] = warp_sum(v[i]);
+    if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < N; ++i) sh8[i * 8 + w] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float t = (lane < 8) ? sh8[i * 8 + lane] : 0.0f;
+        v[i] = __shfl_sync(0xffffffffu, warp_sum(t), 0);
+    }
+}
+
+__global__ void __launch_bounds__(1024, 1) ctrl_pf_kernel(
+    const __nv_bfloat16* __restrict__ bank0,
+    const __nv_bfloat16* __restrict__ bank1,
+    CtrlPfArgs a, int rows, float eps) {
+    extern __shared__ __align__(16) uint8_t cpf_sm[];
+    float* const arena = reinterpret_cast<float*>(cpf_sm);
+    float* const shs = reinterpret_cast<float*>(cpf_sm + kCpfArenaBytes);                             // tail: 320 floats of sums
+    uint16_t* const zt = reinterpret_cast<uint16_t*>(cpf_sm + kCpfArenaBytes + kCpfTailBytes);        // [16][64]
+    float* const sc = reinterpret_cast<float*>(cpf_sm + kCpfArenaBytes + kCpfTailBytes + kCpfZtBytes);  // [16][8]
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int role = static_cast<int>(blockIdx.x);
+    const int t0 = static_cast<int>(blockIdx.y) * 16;
+    const int grp = tid >> 8;
+    const int lt = tid & 255;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const float* const hrole = a.h[role];
+    const float cf = static_cast<float>(kCpfC);
+
+    // ---------------- stage A: per-row scalars (message norms and weights, gate input norms) ----------------
+    {
+        const float* const query = a.query[role];
+        float* const m_st = arena + grp * kCpfC;
+#pragma unroll 1
+        for (int p = 0; p < 4; ++p) {
+            const int rl = 4 * p + grp;
+            const size_t ro = static_cast<size_t>(min(t0 + rl, rows - 1)) * kCpfC;
+            const __nv_bfloat16* b0_ptr = bank0 + ro;
+            const __nv_bfloat16* b1_ptr = bank1 + ro;
+            float x0[9], x1[9];
+            float ss[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                const int i = lt + k * 256;
+                const float v0 = bf_f(__ldg(b0_ptr + i));
+                const float v1 = bf_f(__ldg(b1_ptr + i));
+                x0[k] = v0;
+                x1[k] = v1;
+                ss[0] = __fmaf_rn(v0, v0, ss[0]);
+                ss[1] = __fmaf_rn(v1, v1, ss[1]);
+            }
+            cpf_group_sums<2>(ss, shs + grp * 16);
+            const float i0 = rsqrtf(__fadd_rn(__fdiv_rn(ss[0], cf), eps));
+            const float i1 = rsqrtf(__fadd_rn(__fdiv_rn(ss[1], cf), eps));
+            float dots[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                const float q = __ldg(query + lt + k * 256);
+                x0[k] = __fmul_rn(x0[k], i0);
+                x1[k] = __fmul_rn(x1[k], i1);
+                dots[0] = __fmaf_rn(q, x0[k], dots[0]);
+                dots[1] = __fmaf_rn(q, x1[k], dots[1]);
+            }
+            cpf_group_sums<2>(dots, shs + 64 + grp * 16);
+            const float qsc = query_scale(kCpfC);
+            float w[2];
+            softmax2(__fmul_rn(dots[0], qsc), __fmul_rn(dots[1], qsc), w);
+            const float w0 = w[0], w1 = w[1];
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                m_st[lt + k * 256] = __fadd_rn(__fmul_rn(w0, x0[k]), __fmul_rn(w1, x1[k]));
+            }
+            __syncthreads();
+            const float4* h4 = reinterpret_cast<const float4*>(hrole + ro);
+            const float4* m4 = reinterpret_cast<const float4*>(m_st);
+            float s2[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int e = 0; e < 3; ++e) {
+                const int i = lt + e * 256;
+                if (i < (kCpfC >> 2)) {
+                    const float4 hq = h4[i];
+                    const float4 mq = m4[i];
+                    s2[0] = __fmaf_rn(hq.x, hq.x, __fmaf_rn(hq.y, hq.y, __fmaf_rn(hq.z, hq.z, __fmaf_rn(hq.w, hq.w, s2[0]))));
+                    s2[1] = __fmaf_rn(mq.x, mq.x, __fmaf_rn(mq.y, mq.y, __fmaf_rn(mq.z, mq.z, __fmaf_rn(mq.w, mq.w, s2[1]))));
+                }
+            }
+            cpf_group_sums<2>(s2, shs + 128 + grp * 16);
+            if (lt == 0) {
+                float* const scr = sc + rl * 8;
+                scr[0] = i0;
+                scr[1] = i1;
+                scr[2] = w0;
+                scr[3] = w1;
+                scr[4] = rsqrtf(__fadd_rn(__fdiv_rn(s2[0], cf), eps));
+                scr[5] = rsqrtf(__fadd_rn(__fdiv_rn(s2[1], cf), eps));
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---------------- stage B: gate down GEMM, zeta tile [16][64] ----------------
+    // 18 steps of 256 columns. Threads 256..1023 stage step s into buffer s & 1 (arena and tail: 2 x 40,960 B) while
+    // warps 0..7 run the mma of step s - 1 from the other buffer: one barrier per step.
+    {
+        constexpr int kBuf = (16 + 64) * kCpfBK;                      // uint16 elements of one buffer: x [16][256], w [64][256]
+        uint16_t* const sx = reinterpret_cast<uint16_t*>(arena);
+        uint16_t* const sw = sx + 16 * kCpfBK;
+        const __nv_bfloat16* const down = a.down[role];
+        const bool prod = tid >= 256;
+        const int p = tid - 256;                                       // 0..767
+        // x units (4 columns of one row): p and, for p < 256, 768 + p. w pieces (8 columns of one w row): p, 768 + p
+        // and, for p >= 256, 1536 + p - 256.
+        const int xu[2] = {p, 768 + (p & 255)};
+        const int wu[3] = {p, 768 + p, 1536 + ((p - 256) & 511)};
+        const bool x2 = p < 256;
+        size_t xoff[2];
+        uint16_t* xdst[2];
+        uint16_t* wdst[3];
+        const __nv_bfloat16* wsrc[3];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int row = xu[q] >> 6, bj = xu[q] & 63;
+            xoff[q] = static_cast<size_t>(min(t0 + row, rows - 1)) * kCpfC + 4 * bj;
+            xdst[q] = sx + row * kCpfBK + 8 * cpf_swz(bj >> 1, row) + 4 * (bj & 1);
+        }
+#pragma unroll
+        for (int q = 0; q < 3; ++q) {
+            const int row = wu[q] >> 5, piece = wu[q] & 31;
+            wdst[q] = sw + row * kCpfBK + 8 * cpf_swz(piece, row);
+            wsrc[q] = down + static_cast<size_t>(row) * kCpfK + 8 * piece;
+        }
+        // warps 0..7: accumulators of the 8-column tile `warp` (reference: warp = warp >> 1, nt = warp & 1; same lanes).
+        // ldmatrix lane: 8-element row r8 of matrix mi. A: (rows 0..7 | 8..15) x (columns 0..7 | 8..15) of 16 columns;
+        // B: w rows 8 warp + r8, columns 8 mi of 32 columns.
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int r8 = lane & 7, mi = lane >> 3;
+        const int xrow = r8 + 8 * (mi & 1), wrow = (warp & 7) * 8 + r8;
+        const uint32_t xa_base = smem_u32(sx + xrow * kCpfBK), wb_base = smem_u32(sw + wrow * kCpfBK);
+        // byte offsets inside a 128 B group for the pieces of 32 columns that start at piece 0 or 4 of the group
+        uint32_t xo_lo[2], xo_hi[2], wo[2];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            xo_lo[q] = 16u * static_cast<uint32_t>(cpf_swz(4 * q + (mi >> 1), xrow));
+            xo_hi[q] = 16u * static_cast<uint32_t>(cpf_swz(4 * q + 2 + (mi >> 1), xrow));
+            wo[q] = 16u * static_cast<uint32_t>(cpf_swz(4 * q + mi, wrow));
+        }
+
+        // the loads of step s are issued one step early
+        float4 hv[2];
+        uint2 xa[2], xb[2];
+        uint4 wv[3];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            xa[q] = make_uint2(0u, 0u);
+            xb[q] = make_uint2(0u, 0u);
+            hv[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (prod && (q == 0 || x2)) hv[q] = *reinterpret_cast<const float4*>(hrole + xoff[q]);
+        }
+#pragma unroll
+        for (int q = 0; q < 3; ++q) {
+            wv[q] = make_uint4(0u, 0u, 0u, 0u);
+            if (prod && (q < 2 || !x2)) wv[q] = __ldg(reinterpret_cast<const uint4*>(wsrc[q]));
+        }
+#pragma unroll 1
+        for (int s = 0; s < kCpfSteps; ++s) {
+            const int bo = (s & 1) * kBuf;
+            if (prod) {
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    if (q == 0 || x2) {
+                        const float4 s4 = *reinterpret_cast<const float4*>(sc + (xu[q] >> 6) * 8);        // i0, i1, w0, w1
+                        const float2 s2 = *reinterpret_cast<const float2*>(sc + (xu[q] >> 6) * 8 + 4);    // ih, im
+                        uint2 xo;
+                        if (s < kCpfHSteps) {
+                            xo = make_uint2(pack_bf16_pair(__fmul_rn(hv[q].x, s2.x), __fmul_rn(hv[q].y, s2.x)),
+                                            pack_bf16_pair(__fmul_rn(hv[q].z, s2.x), __fmul_rn(hv[q].w, s2.x)));
+                        } else {
+                            const float m0 = __fadd_rn(__fmul_rn(s4.z, __fmul_rn(bf_u16(static_cast<uint16_t>(xa[q].x & 0xffffu)), s4.x)),
+                                                       __fmul_rn(s4.w, __fmul_rn(bf_u16(static_cast<uint16_t>(xb[q].x & 0xffffu)), s4.y)));
+                            const float m1 = __fadd_rn(__fmul_rn(s4.z, __fmul_rn(bf_u16(static_cast<uint16_t>(xa[q].x >> 16)), s4.x)),
+                                                       __fmul_rn(s4.w, __fmul_rn(bf_u16(static_cast<uint16_t>(xb[q].x >> 16)), s4.y)));
+                            const float m2 = __fadd_rn(__fmul_rn(s4.z, __fmul_rn(bf_u16(static_cast<uint16_t>(xa[q].y & 0xffffu)), s4.x)),
+                                                       __fmul_rn(s4.w, __fmul_rn(bf_u16(static_cast<uint16_t>(xb[q].y & 0xffffu)), s4.y)));
+                            const float m3 = __fadd_rn(__fmul_rn(s4.z, __fmul_rn(bf_u16(static_cast<uint16_t>(xa[q].y >> 16)), s4.x)),
+                                                       __fmul_rn(s4.w, __fmul_rn(bf_u16(static_cast<uint16_t>(xb[q].y >> 16)), s4.y)));
+                            xo = make_uint2(pack_bf16_pair(__fmul_rn(m0, s2.y), __fmul_rn(m1, s2.y)),
+                                            pack_bf16_pair(__fmul_rn(m2, s2.y), __fmul_rn(m3, s2.y)));
+                        }
+                        *reinterpret_cast<uint2*>(xdst[q] + bo) = xo;
+                    }
+                }
+#pragma unroll
+                for (int q = 0; q < 3; ++q) {
+                    if (q < 2 || !x2) *reinterpret_cast<uint4*>(wdst[q] + bo) = wv[q];
+                }
+                if (s + 1 < kCpfSteps) {
+                    const int k1 = (s + 1) * kCpfBK;
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        if (q == 0 || x2) {
+                            if (s + 1 < kCpfHSteps) {
+                                hv[q] = *reinterpret_cast<const float4*>(hrole + xoff[q] + k1);
+                            } else {
+                                xa[q] = __ldg(reinterpret_cast<const uint2*>(bank0 + xoff[q] + (k1 - kCpfC)));
+                                xb[q] = __ldg(reinterpret_cast<const uint2*>(bank1 + xoff[q] + (k1 - kCpfC)));
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int q = 0; q < 3; ++q) {
+                        if (q < 2 || !x2) wv[q] = __ldg(reinterpret_cast<const uint4*>(wsrc[q] + k1));
+                    }
+                }
+            }
+            __syncthreads();
+            if (!prod) {
+                const uint32_t bb = 2u * static_cast<uint32_t>(bo);
+#pragma unroll
+                for (int kk = 0; kk < kCpfBK; kk += 32) {
+                    uint32_t a_lo[4], a_hi[4], b[4];
+                    ldmatrix4(a_lo, xa_base + bb + 128 * (kk / 64) + xo_lo[(kk / 32) & 1]);
+                    ldmatrix4(a_hi, xa_base + bb + 128 * (kk / 64) + xo_hi[(kk / 32) & 1]);
+                    ldmatrix4(b, wb_base + bb + 128 * (kk / 64) + wo[(kk / 32) & 1]);
+                    mma_bf16_m16n8k16(acc, a_lo[0], a_lo[1], a_lo[2], a_lo[3], b[0], b[1]);
+                    mma_bf16_m16n8k16(acc, a_hi[0], a_hi[1], a_hi[2], a_hi[3], b[2], b[3]);
+                }
+            }
+        }
+        __syncthreads();
+        if (!prod) {
+            __nv_bfloat16* const zg = a.zeta[role];
+            const int c0 = warp * 8 + 2 * t;
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(acc[0], acc[1]);
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(acc[2], acc[3]);
+            *reinterpret_cast<__nv_bfloat162*>(&zt[g * kCpfRank + 8 * cpf_swz(c0 >> 3, g) + (c0 & 7)]) = p0;
+            *reinterpret_cast<__nv_bfloat162*>(&zt[(g + 8) * kCpfRank + 8 * cpf_swz(c0 >> 3, g + 8) + (c0 & 7)]) = p1;
+            if (zg) {
+                if (t0 + g < rows) *reinterpret_cast<__nv_bfloat162*>(zg + static_cast<size_t>(t0 + g) * kCpfRank + c0) = p0;
+                if (t0 + g + 8 < rows) *reinterpret_cast<__nv_bfloat162*>(zg + static_cast<size_t>(t0 + g + 8) * kCpfRank + c0) = p1;
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---------------- stage C: gate up in 36 rounds of 64 channels, then RMSNorm ----------------
+    {
+        // tail area in the rounds: forget and gain stages [64][64] bf16 (2 x 8,192 B), sums [2][16][64] fp32 (8,192 B)
+        uint16_t* const sfm = reinterpret_cast<uint16_t*>(shs);
+        float* const sacc = shs + 4096;
+        float* const gs = arena;                                       // [8][2304] gated rows (rows 0..7, then rows 8..15)
+        // This thread makes one gate output per round: channel 64 r + cp of row cq in the even rounds and of row
+        // cq ^ 8 in the odd rounds. Rows 0..7 go to shared memory at once, rows 8..15 stay in registers until the
+        // RMSNorm of rows 0..7 is done (18 values per thread).
+        const int cq = tid >> 6;
+        const int cp = tid & 63;
+        const uint32_t cro_e = static_cast<uint32_t>(min(t0 + cq, rows - 1)) * kCpfC + cp;      // rows * C < 2^32
+        const uint32_t cro_o = static_cast<uint32_t>(min(t0 + (cq ^ 8), rows - 1)) * kCpfC + cp;
+        // stage unit: 8 rank columns of forget (threads 0..511) or gain (threads 512..1023)
+        const __nv_bfloat16* const wsrc = ((tid < 512) ? a.forget[role] : a.gain[role]) + static_cast<size_t>(tid & 511) * 8;
+        // mma job of warps 0..15: 8-channel tile warp >> 1 of the round, forget (even warp) or gain (odd warp).
+        // Reference: the accumulator of that tile (same fragments at the same lanes; lo, hi of rank columns 0..31,
+        // then lo, hi of 32..63).
+        const int r8 = lane & 7, mi = lane >> 3;
+        const int jw = warp & 15;
+        const int zrow = r8 + 8 * (mi & 1), frow = (jw >> 1) * 8 + r8;
+        const uint32_t za_base = smem_u32(zt + zrow * kCpfRank);
+        const uint32_t wb_base = smem_u32(sfm + (jw & 1) * (64 * kCpfRank) + frow * kCpfRank);
+        float* const so = sacc + (jw & 1) * (16 * 64) + (jw >> 1) * 8 + 2 * t;
+        float hold[18];
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(wsrc));
+#pragma unroll
+        for (int r = 0; r < 36; ++r) {
+            const int crow = (r & 1) ? (cq ^ 8) : cq;
+            const uint32_t cro = ((r & 1) ? cro_o : cro_e) + 64 * r;
+            *reinterpret_cast<uint4*>(sfm + (tid >> 3) * kCpfRank + 8 * cpf_swz(tid & 7, (tid >> 3) & 63)) = wv;
+            const float hval = hrole[cro];
+            const float x0v = bf_f(__ldg(bank0 + cro));
+            const float x1v = bf_f(__ldg(bank1 + cro));
+            if (r + 1 < 36) wv = __ldg(reinterpret_cast<const uint4*>(wsrc + (r + 1) * 64 * kCpfRank));
+            __syncthreads();
+            if (tid < 512) {
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int kk = 0; kk < kCpfRank; kk += 32) {
+                    uint32_t a_lo[4], a_hi[4], b[4];
+                    ldmatrix4(a_lo, za_base + 16u * static_cast<uint32_t>(cpf_swz(kk / 8 + (mi >> 1), zrow)));
+                    ldmatrix4(a_hi, za_base + 16u * static_cast<uint32_t>(cpf_swz(kk / 8 + 2 + (mi >> 1), zrow)));
+                    ldmatrix4(b, wb_base + 16u * static_cast<uint32_t>(cpf_swz(kk / 8 + mi, frow)));
+                    mma_bf16_m16n8k16(acc, a_lo[0], a_lo[1], a_lo[2], a_lo[3], b[0], b[1]);
+                    mma_bf16_m16n8k16(acc, a_hi[0], a_hi[1], a_hi[2], a_hi[3], b[2], b[3]);
+                }
+                *reinterpret_cast<float2*>(so + g * 64) = make_float2(acc[0], acc[1]);
+                *reinterpret_cast<float2*>(so + (g + 8) * 64) = make_float2(acc[2], acc[3]);
+            }
+            __syncthreads();
+            const float sf = sacc[crow * 64 + cp];
+            const float sg = sacc[16 * 64 + crow * 64 + cp];
+            const float4 s4 = *reinterpret_cast<const float4*>(sc + crow * 8);   // i0, i1, w0, w1 of the row
+            const float mval = __fadd_rn(__fmul_rn(s4.z, __fmul_rn(x0v, s4.x)), __fmul_rn(s4.w, __fmul_rn(x1v, s4.y)));
+            const float fg = tanhf(sf);
+            const float gg = tanhf(sg);
+            const float ov = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, fg), hval), __fmul_rn(gg, mval));
+            if (crow < 8) {
+                gs[crow * kCpfC + 64 * r + cp] = ov;
+            } else {
+                hold[r >> 1] = ov;
+            }
+        }
+
+        const uint4* const w8 = reinterpret_cast<const uint4*>(a.norm_w[role]);
+        __nv_bfloat16* const uo = a.u[role];
+        float* const go = a.gated[role];
+        const float4* const x4 = reinterpret_cast<const float4*>(gs + grp * kCpfC);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            __syncthreads();
+            if (e == 1) {
+                // rows 8..15 of the tile: from the registers to shared memory (row cq of the odd rounds for cq < 8,
+                // row cq of the even rounds for cq >= 8)
+#pragma unroll
+                for (int k = 0; k < 18; ++k) {
+                    const int r = 2 * k + ((cq < 8) ? 1 : 0);
+                    gs[(cq & 7) * kCpfC + 64 * r + cp] = hold[k];
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int pp = 0; pp < 2; ++pp) {
+                // group grp has gated row 4 * pp + grp of this half (shared memory row grp of the pass: see below)
+                const int rr = t0 + 8 * e + 4 * pp + grp;
+                const float4* const xr = x4 + pp * 4 * (kCpfC >> 2);
+                float s[1] = {0.0f};
+#pragma unroll
+                for (int q = 0; q < 3; ++q) {
+                    const int i = lt + q * 256;
+                    if (i < (kCpfC >> 2)) {
+                        const float4 v = xr[i];
+                        s[0] = __fmaf_rn(v.x, v.x, s[0]);
+                        s[0] = __fmaf_rn(v.y, v.y, s[0]);
+                        s[0] = __fmaf_rn(v.z, v.z, s[0]);
+                        s[0] = __fmaf_rn(v.w, v.w, s[0]);
+                    }
+                }
+                cpf_group_sums<1>(s, shs + 192 + (2 * e + pp) * 32 + grp * 8);
+                const float r = rsqrtf(__fadd_rn(__fdiv_rn(s[0], cf), eps));
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    const int i = lt + b * 256;
+                    if (i < (kCpfC >> 3)) {
+                        const float4 xa4 = xr[2 * i];
+                        const float4 xb4 = xr[2 * i + 1];
+                        const uint4 wv = __ldg(w8 + i);
+                        const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+                        const float xv[8] = {xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w};
+                        uint32_t os[4];
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const float o0 = __fmul_rn(bf_u16(static_cast<uint16_t>(ws[k] & 0xffffu)), __fmul_rn(xv[2 * k], r));
+                            const float o1 = __fmul_rn(bf_u16(static_cast<uint16_t>(ws[k] >> 16)), __fmul_rn(xv[2 * k + 1], r));
+                            os[k] = pack_bf16_pair(o0, o1);
+                        }
+                        if (rr < rows) {
+                            const size_t oo = static_cast<size_t>(rr) * kCpfC;
+                            *reinterpret_cast<uint4*>(uo + oo + 8 * i) = make_uint4(os[0], os[1], os[2], os[3]);
+                            if (go) {
+                                float4* const g4o = reinterpret_cast<float4*>(go + oo);
+                                g4o[2 * i] = xa4;
+                                g4o[2 * i + 1] = xb4;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
+
+// perf/node-p7a: rel table of one stream without verify meta by the kernel that has no stack frame
+// (rel_table_v8s_kernel). INK4060_REL_NOSTACK=0 gives rel_table_v8_kernel again (default on);
+// set_rel_nostack_override: -1 = environment, 0 = off, 1 = on. The path is a part of bit 0 of INK4060_D10 (off when
+// that bit is off or under INK4060_REFERENCE_KERNELS=1). rel_nostack_launches() counts its launches.
+static std::atomic<int> g_rel_nostack_override{-1};
+static std::atomic<uint64_t> g_rel_nostack_launches{0};
+void set_rel_nostack_override(int mode) { g_rel_nostack_override.store(mode); }
+uint64_t rel_nostack_launches() { return g_rel_nostack_launches.load(); }
+static bool rel_nostack_on() {
+    static const bool env_on = [] {
+        const char* e = std::getenv("INK4060_REL_NOSTACK");
+        return !(e && e[0]) || std::atoi(e) != 0;
+    }();
+    const int ov = g_rel_nostack_override.load(std::memory_order_relaxed);
+    return ov < 0 ? env_on : ov != 0;
+}
 
 static bool d10_try_rel_table(
     const __nv_bfloat16* rel_raw, const __nv_bfloat16* rel_scale, const __nv_bfloat16* rel_proj,
@@ -12314,6 +12825,12 @@ static bool d10_try_rel_table(
         return false;
     }
     d10_count(kD10Rel);
+    if (a.num_streams == 1 && !a.meta[0] && rel_nostack_on()) {
+        g_rel_nostack_launches.fetch_add(1, std::memory_order_relaxed);
+        rel_table_v8s_kernel<<<total_rows * heads, 128, 0, stream>>>(
+            rel_raw, rel_scale, rel_proj, a.pos0[0] - a.row_off[0], rel_tab, heads, d_rel, rel_extent, is_global, rel_clip, floor_pos, alpha);
+        return true;
+    }
     rel_table_v8_kernel<<<total_rows * heads, 128, 0, stream>>>(
         rel_raw, rel_scale, rel_proj, a, rel_tab, heads, d_rel, rel_extent, is_global, rel_clip, floor_pos, alpha);
     return true;
@@ -12386,6 +12903,49 @@ bool launch_loop_ctrl_multi(
     else ctrl_down_kernel<16><<<dg, 128, 0, stream>>>(a, rows, C, rank);
     ctrl_up_kernel<<<dim3((C + 63) / 64, (rows + 7) / 8, roles), 64, 0, stream>>>(a, rows, C, rank);
     if (a.t.norm_w[0]) ctrl_tail_kernel<<<rows, 1024, 0, stream>>>(a, roles, C, eps);
+    return true;
+}
+
+// ---- perf/node-p7a: fused prefill loop controller (section 15) ----
+// INK4060_CTRL_PF=0 switches the path off (default on); set_ctrl_pf_override: -1 = environment, 0 = off, 1 = on.
+// INK4060_REFERENCE_KERNELS=1 forces the reference launches. ctrl_pf_launches() counts the fused launches.
+static std::atomic<int> g_ctrl_pf_override{-1};
+static std::atomic<uint64_t> g_ctrl_pf_launches{0};
+void set_ctrl_pf_override(int mode) { g_ctrl_pf_override.store(mode); }
+uint64_t ctrl_pf_launches() { return g_ctrl_pf_launches.load(); }
+static bool ctrl_pf_on() {
+    if (reference_kernels_forced()) return false;
+    static const bool env_on = [] {
+        const char* e = std::getenv("INK4060_CTRL_PF");
+        return !(e && e[0]) || std::atoi(e) != 0;
+    }();
+    const int ov = g_ctrl_pf_override.load(std::memory_order_relaxed);
+    return ov < 0 ? env_on : ov != 0;
+}
+// The kernel needs 100,864 B of dynamic shared memory: one cudaFuncSetAttribute per process.
+static bool ctrl_pf_smem_ready() {
+    static const bool ok = cudaFuncSetAttribute(ctrl_pf_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kCpfSmemBytes) == cudaSuccess;
+    return ok;
+}
+
+bool launch_loop_ctrl_prefill(
+    const __nv_bfloat16* bank0, const __nv_bfloat16* bank1, const CtrlPfArgs& a, int roles,
+    int rows, int C, int rank, float eps, cudaStream_t stream) {
+    if (!ctrl_pf_on() || roles < 1 || roles > 3 || rows <= 16 || C != kCpfC || rank != kCpfRank || !attn_fast_arch_ok()) return false;
+    if (!bank0 || !bank1 || !d10_aligned16(bank0) || !d10_aligned16(bank1)) return false;
+    for (int r = 0; r < roles; ++r) {
+        if (!a.query[r] || !a.h[r] || !a.down[r] || !a.forget[r] || !a.gain[r] || !a.norm_w[r] || !a.u[r]) return false;
+        if (!d10_aligned16(a.query[r]) || !d10_aligned16(a.h[r]) || !d10_aligned16(a.down[r]) || !d10_aligned16(a.forget[r]) ||
+            !d10_aligned16(a.gain[r]) || !d10_aligned16(a.norm_w[r]) || !d10_aligned16(a.u[r]) || !d10_aligned16(a.gated[r]) ||
+            !d10_aligned16(a.zeta[r])) {
+            return false;
+        }
+        // the optional outputs are scratch buffers of a single role
+        if (roles > 1 && (a.gated[r] || a.zeta[r])) return false;
+    }
+    if (!ctrl_pf_smem_ready()) return false;
+    g_ctrl_pf_launches.fetch_add(1, std::memory_order_relaxed);
+    ctrl_pf_kernel<<<dim3(roles, (rows + 15) / 16), 1024, kCpfSmemBytes, stream>>>(bank0, bank1, a, rows, eps);
     return true;
 }
 
