@@ -44,6 +44,9 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"attn_tc_decode", "launches", attn_tc_decode_launches()},
         {"prefill_dec4_moe", "launches", prefill_dec4_moe_launches()},
         {"prefill_rel_inline", "launches", prefill_rel_inline_launches()},
+        {"speck_class", "launches", speck_launches(0)},
+        {"speck_fuse", "launches", speck_launches(1)},
+        {"speck_dense", "launches", speck_launches(2)},
     };
 }
 

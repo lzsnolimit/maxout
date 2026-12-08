@@ -8458,6 +8458,12 @@ static bool d10_try_gate_down_tc(const __nv_bfloat16* x_2c, const __nv_bfloat16*
                                  int rows, int rank, int K, cudaStream_t stream);
 static bool d10_try_gate_up_tc(const float* h, const float* m, const __nv_bfloat16* zeta, const __nv_bfloat16* forget,
                                const __nv_bfloat16* gain, float* out, int rows, int C, int rank, cudaStream_t stream);
+// perf/node-speck routing (section 15 at the end of this file). speck_class_rows: this launch of 17..32 rows is a
+// row of a fused verify round and must use the kernels of the 16-row launch class. speck_fused_rows: the fused
+// small-kernel launches (perf/node-d10) may also take it.
+static bool speck_class_rows(int rows);
+static bool speck_fused_rows(int rows);
+static void speck_count(int bit);
 
 void launch_rms_norm_bf16(
     const __nv_bfloat16* in_bf16, const float* in_fp32, const __nv_bfloat16* w_bf16,
@@ -8502,6 +8508,21 @@ void launch_loop_gate(
     int rows, int C, int rank, float eps, cudaStream_t stream,
     __nv_bfloat16* norm_concat_2c_scratch) {
     if (rows <= 0 || C <= 0 || rank <= 0) return;
+    if (speck_class_rows(rows) && norm_concat_2c_scratch != nullptr && ((C & 7) == 0) && ((rank & 7) == 0) && rank <= 128) {
+        // perf/node-speck: 17..32 rows of a fused verify round. Above 16 rows the code below uses the tensor-core
+        // kernels of the prefill (other output bits). Here each row tile gets the launch sequence of a round of
+        // <= 16 rows (the batch kernels: a row's output does not depend on the other rows of the launch). No part
+        // has 1 row (a 1-row launch uses the single-row kernels).
+        speck_count(kSpeckClass);
+        const int n0 = (rows == 17) ? 15 : 16;
+        const size_t c0 = static_cast<size_t>(n0) * C;
+        launch_loop_gate(h_fp32, m_fp32, down_bf16, forget_bf16, gain_bf16, zeta_bf16, out_fp32, n0, C, rank, eps, stream,
+                         norm_concat_2c_scratch);
+        launch_loop_gate(h_fp32 + c0, m_fp32 + c0, down_bf16, forget_bf16, gain_bf16,
+                         zeta_bf16 + static_cast<size_t>(n0) * rank, out_fp32 + c0, rows - n0, C, rank, eps, stream,
+                         norm_concat_2c_scratch + 2 * c0);
+        return;
+    }
     if (rows >= 2 && rows <= 16 && norm_concat_2c_scratch != nullptr && ((C & 7) == 0) && ((rank & 7) == 0) && rank <= 128) {
         loop_gate_norm_concat_kernel<<<rows, 256, 0, stream>>>(h_fp32, m_fp32, norm_concat_2c_scratch, C, eps);
         const unsigned up_blocks = static_cast<unsigned>((C + 63) / 64);
@@ -8557,9 +8578,14 @@ void launch_rowdot_bf16(
     int rows, int J, int C, int act_mode, cudaStream_t stream) {
     if (rows <= 0 || J <= 0 || C <= 0) return;
     if (rows > 16 && (C % 32 == 0)) {
-        dim3 grid((J + 63) / 64, (rows + 63) / 64);
-        rowdot_bf16_tc_kernel<<<grid, 128, 0, stream>>>(x, W, out_bf16, out_fp32, rows, J, C, act_mode);
-        return;
+        if (!speck_class_rows(rows)) {
+            dim3 grid((J + 63) / 64, (rows + 63) / 64);
+            rowdot_bf16_tc_kernel<<<grid, 128, 0, stream>>>(x, W, out_bf16, out_fp32, rows, J, C, act_mode);
+            return;
+        }
+        // perf/node-speck: 17..32 rows of a fused verify round keep the kernel of a round of <= 16 rows (the
+        // tensor-core kernel gives other output bits); one block per (row, 8 outputs), so rows are independent.
+        speck_count(kSpeckClass);
     }
     dim3 grid(rows, (J + 7) / 8);
     rowdot_bf16_kernel<<<grid, 256, 0, stream>>>(x, W, out_bf16, out_fp32, J, C, act_mode);
@@ -10331,6 +10357,54 @@ static void q6_pf_wide_launch(const Q6LinearDesc* d, int n, int rows, int K, cud
     g_dense_pf_launches.fetch_add(1, std::memory_order_relaxed);
 }
 
+// perf/node-speck: dense Q6 linears of a fused verify round with 17..32 rows (inside a VerifyRows32Scope, bit
+// kSpeckDense). The wide-tile kernel with 2 row tiles (same output bits as every other instantiation), small column
+// tiles and few blocks per SM. Measured isolated, 48 launches (one round), cold weights, RTX 4060 Ti, 32 rows:
+//   q/k/v/rel/gate group: 128 x 128 tiles (the route without this path) 5.87 ms; 32-column tiles, 4 stages,
+//     48 KiB of shared memory per block (2 blocks per SM) 3.89 ms; the 16-row m16 launch 3.25 ms;
+//   Wo (N 2304, K 3072): 64 x 128 tiles 2.10 ms; 64-column tiles, 2 stages 1.85 ms; 16 rows 1.44 ms;
+//   unembed (N > 16384): wide tiles 2.98 ms, the 64x64-tile kernel 1.59 ms (launch_gemm_q6_g32_prefill keeps
+//     that kernel in the scope); 16 rows 1.51 ms.
+// More blocks per SM are slower for the group (8 per SM: 6.06 ms), so the launch asks for more shared memory
+// than the stages need. smem_min: dynamic shared memory per block (0 = what the stages need).
+static bool speck_class_rows(int rows);
+static void speck_count(int bit);
+static bool speck_dense_rows(int rows, int K) {
+    return speck_class_rows(rows) && speck_on(kSpeckDense) && K > 0 && (K & 63) == 0 && attn_fast_arch_ok();
+}
+template <int NW, int S, int MINB>
+static bool speck_dense_launch(const Q6LinearDesc* d, int n, int rows, int K, int smem_min, cudaStream_t stream) {
+    using C = Q6PfCfg<NW, 2>;
+    constexpr int need = C::STAGE * S;
+    static_assert(need <= 48 * 1024, "the stages fit without opt-in shared memory");
+    const int smem = smem_min > need ? smem_min : need;
+    static const bool ok = [] {
+        const bool r = cudaFuncSetAttribute(gemm_q6_g32_pf_wide_kernel<NW, 2, S, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            48 * 1024) == cudaSuccess;
+        if (!r) (void)cudaGetLastError();
+        (void)cudaFuncSetAttribute(gemm_q6_g32_pf_wide_kernel<NW, 2, S, MINB>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaGetLastError();
+        return r;
+    }();
+    if (!ok) return false;
+    for (int i = 0; i < n; ++i)
+        if (!q6_pf_wide_desc_ok(d[i])) return false;
+    Q6PfGroup G{};
+    int tiles = 0;
+    for (int i = 0; i < n; ++i) {
+        G.d[i] = d[i];
+        G.tile0[i] = tiles;
+        tiles += (d[i].N + C::BN - 1) / C::BN;   // one row tile block (17..32 rows = 2 mma row tiles)
+    }
+    for (int i = n; i <= kQ6GroupMax; ++i) G.tile0[i] = tiles;
+    G.n = n;
+    G.rows = rows;
+    G.K = K;
+    gemm_q6_g32_pf_wide_kernel<NW, 2, S, MINB><<<tiles, NW * 32, smem, stream>>>(G);
+    speck_count(kSpeckDense);
+    return true;
+}
+
 bool launch_gemm_q6_g32_prefill_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream) {
     if (n < 1 || n > kQ6GroupMax || rows <= 16 || !dense_pf_wide_on(K)) return false;
     for (int i = 0; i < n; ++i)
@@ -10356,6 +10430,18 @@ void launch_gemm_q6_g32_prefill(
         gemm_q6_g32_m16_kernel<8><<<(tiles + 3) / 4, 128, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
         return;
     }
+    if (speck_dense_rows(rows, K)) {
+        // perf/node-speck (see speck_dense_launch): N <= 16384 (Wo) 64-column tiles; above (the unembed) the 64x64 kernel
+        if (N <= 16384) {
+            const Q6LinearDesc d{x, lo4, hi2, scales, out_bf16, out_fp32, N};
+            if (speck_dense_launch<4, 2, 4>(&d, 1, rows, K, 0, stream)) return;
+        } else {
+            speck_count(kSpeckDense);
+            dim3 grid((N + 63) / 64, (rows + 63) / 64);
+            gemm_q6_g32_prefill_kernel<<<grid, 128, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
+            return;
+        }
+    }
     // rows <= 16 (INK4060_DENSE_M16=0, N > 16384) and few rows with many columns keep the 64x64 kernel
     if (rows > 16 && !q6_pf_wide_few_rows(rows, N) && dense_pf_wide_on(K)) {
         const Q6LinearDesc d{x, lo4, hi2, scales, out_bf16, out_fp32, N};
@@ -10371,6 +10457,8 @@ void launch_gemm_q6_g32_prefill(
 bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream) {
     // Only where launch_gemm_q6_g32_prefill would run the m16 tile for every matrix (rows 9..16; rows 2..8 go to the
     // batched GEMV in ModelRunner::launch_linear), so the outputs equal the separate launches bit for bit.
+    // perf/node-speck: 17..32 rows of a fused verify round (same bits per row, see speck_dense_launch).
+    if (n >= 1 && n <= kQ6GroupMax && speck_dense_rows(rows, K) && speck_dense_launch<2, 4, 8>(d, n, rows, K, 48 * 1024, stream)) return true;
     if (n < 1 || n > kQ6GroupMax || rows < 9 || rows > 16 || K <= 0 || !dense_m16_enabled()) return false;
     Q6M16GroupParams P{};
     int tiles = 0;
@@ -12340,7 +12428,8 @@ static bool d10_try_attn_res(
 
 static bool d10_head_tail_ok(const HeadTailArgs& t, int roles, int rows) {
     // the rowdots are those of launch_rowdot_bf16 for rows <= 16 (above, it uses another kernel)
-    if (t.n_dot < 0 || t.n_dot > 3 || (t.n_dot > 0 && rows > 16)) return false;
+    // (perf/node-speck: in a fused verify round of 17..32 rows launch_rowdot_bf16 keeps that kernel)
+    if (t.n_dot < 0 || t.n_dot > 3 || (t.n_dot > 0 && rows > 16 && !speck_fused_rows(rows))) return false;
     for (int r = 0; r < roles; ++r) {
         if (!t.norm_w[r] || !t.u[r] || !d10_aligned16(t.norm_w[r]) || !d10_aligned16(t.u[r])) return false;
     }
@@ -12358,6 +12447,7 @@ bool launch_ar_norm(
     if (!query && (n_blocks != 0 || nq != 1)) return false;
     if (!d10_head_tail_ok(a.t, nq, rows)) return false;
     d10_count(kD10Fuse);
+    if (rows > 16 && a.t.n_dot > 0) speck_count(kSpeckFuse);
     switch ((n_blocks + 1) * 4 + nq) {
 #define D10_HEAD_LAUNCH(N, NQ)                                                                     \
     case (N) * 4 + (NQ):                                                                           \
@@ -12373,8 +12463,8 @@ bool launch_ar_norm(
 bool launch_loop_ctrl_multi(
     const __nv_bfloat16* bank0, const __nv_bfloat16* bank1, const CtrlMultiArgs& a, int roles,
     int rows, int C, int rank, float eps, cudaStream_t stream) {
-    if (!d10_on(kD10Fuse) || roles < 1 || roles > 3 || rows < 2 || rows > 16 || C > 2304 || (C & 7) != 0 ||
-        (rank & 7) != 0 || rank > 64) {
+    if (!d10_on(kD10Fuse) || roles < 1 || roles > 3 || rows < 2 || (rows > 16 && !speck_fused_rows(rows)) || C > 2304 ||
+        (C & 7) != 0 || (rank & 7) != 0 || rank > 64) {
         return false;
     }
     if (a.t.norm_w[0] && !d10_head_tail_ok(a.t, roles, rows)) return false;
@@ -12383,7 +12473,23 @@ bool launch_loop_ctrl_multi(
     const dim3 dg(rank, roles);
     if (rows <= 4) ctrl_down_kernel<4><<<dg, 128, 0, stream>>>(a, rows, C, rank);
     else if (rows <= 8) ctrl_down_kernel<8><<<dg, 128, 0, stream>>>(a, rows, C, rank);
-    else ctrl_down_kernel<16><<<dg, 128, 0, stream>>>(a, rows, C, rank);
+    else if (rows <= 16) ctrl_down_kernel<16><<<dg, 128, 0, stream>>>(a, rows, C, rank);
+    else {
+        // perf/node-speck: 17..32 rows of a fused verify round. The gate down kernel holds up to 16 rows per block:
+        // one launch for each row tile of 16 (the other steps have one block per row or per 8 rows).
+        speck_count(kSpeckFuse);
+        for (int r0 = 0; r0 < rows; r0 += 16) {
+            CtrlMultiArgs b = a;
+            for (int r = 0; r < roles; ++r) {
+                b.concat[r] = a.concat[r] + static_cast<size_t>(r0) * 2 * C;
+                b.zeta[r] = a.zeta[r] + static_cast<size_t>(r0) * rank;
+            }
+            const int n = (rows - r0 < 16) ? rows - r0 : 16;
+            if (n <= 4) ctrl_down_kernel<4><<<dg, 128, 0, stream>>>(b, n, C, rank);
+            else if (n <= 8) ctrl_down_kernel<8><<<dg, 128, 0, stream>>>(b, n, C, rank);
+            else ctrl_down_kernel<16><<<dg, 128, 0, stream>>>(b, n, C, rank);
+        }
+    }
     ctrl_up_kernel<<<dim3((C + 63) / 64, (rows + 7) / 8, roles), 64, 0, stream>>>(a, rows, C, rank);
     if (a.t.norm_w[0]) ctrl_tail_kernel<<<rows, 1024, 0, stream>>>(a, roles, C, eps);
     return true;
@@ -12437,6 +12543,46 @@ static bool d10_try_combine(
     dim3 grid((N + 255) / 256, rows);
     moe_combine_rank_kernel<<<grid, 256, 0, stream>>>(scratch_w2, pick, wts, out, rows, top_k, N);
     return true;
+}
+
+// =============================================================================
+// 15. perf/node-speck: fused verify rounds of 17..32 rows (4 streams x 5..8 rows)
+// =============================================================================
+// Row class. Some launchers of this file select another kernel above 16 rows (the tensor-core kernels of the
+// prefill: launch_rowdot_bf16, launch_loop_gate), with other output bits than the kernels of a round of <= 16
+// rows. While a VerifyRows32Scope is open on the calling thread, a launch of 17..32 rows keeps the kernels of the
+// 16-row class: each row has the bits that the same row has in a launch of 16 rows. The scope has no effect on
+// launches of <= 16 rows or of more than kVerifyClassMaxRows rows, and no effect without the scope (prefill).
+// INK4060_SPECK=<bit mask> (default: all): bit 0 kSpeckClass (off = the launch rules of the code before this
+// node: other bits above 16 rows; diagnostic), bit 1 kSpeckFuse and bit 2 kSpeckDense select fast paths. INK4060_REFERENCE_KERNELS=1
+// turns the fast-path bits off; it does not turn the row class off (the row class selects the reference kernels
+// of the 16-row class). set_speck_override(mask): run-time selection (-1 = environment). speck_launches(bit index)
+// counts the launches that took a path of this node (a graph capture counts once).
+static std::atomic<int> g_speck_override{-1};
+static std::atomic<uint64_t> g_speck_launches[kSpeckNumBits];
+static thread_local int t_verify_rows32_depth = 0;
+void set_speck_override(int mask) { g_speck_override.store(mask); }
+uint64_t speck_launches(int bit_index) {
+    return (bit_index >= 0 && bit_index < kSpeckNumBits) ? g_speck_launches[bit_index].load() : 0;
+}
+bool speck_on(int bit) {
+    if (bit != kSpeckClass && reference_kernels_forced()) return false;
+    static const int env_mask = [] {
+        const char* e = std::getenv("INK4060_SPECK");
+        return (e && e[0]) ? std::atoi(e) : ((1 << kSpeckNumBits) - 1);
+    }();
+    const int ov = g_speck_override.load(std::memory_order_relaxed);
+    return (((ov < 0) ? env_mask : ov) & bit) != 0;
+}
+VerifyRows32Scope::VerifyRows32Scope() { ++t_verify_rows32_depth; }
+VerifyRows32Scope::~VerifyRows32Scope() { --t_verify_rows32_depth; }
+bool verify_rows32_active() { return t_verify_rows32_depth > 0 && speck_on(kSpeckClass); }
+static bool speck_class_rows(int rows) { return rows > 16 && rows <= kVerifyClassMaxRows && verify_rows32_active(); }
+static bool speck_fused_rows(int rows) { return speck_class_rows(rows) && speck_on(kSpeckFuse); }
+static void speck_count(int bit) {
+    int idx = 0;
+    while ((1 << idx) != bit) ++idx;
+    g_speck_launches[idx].fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace ink4060

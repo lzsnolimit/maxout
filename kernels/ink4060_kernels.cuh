@@ -1224,4 +1224,30 @@ bool launch_loop_ctrl_multi(
     const __nv_bfloat16* bank0, const __nv_bfloat16* bank1, const CtrlMultiArgs& a, int roles,
     int rows, int C, int rank, float eps, cudaStream_t stream);
 
+// =============================================================================
+// perf/node-speck: fused verify rounds of 17..32 rows (4 streams x 5..8 rows)
+// =============================================================================
+// Row class: while a VerifyRows32Scope is open on the calling thread, each launch of 17..kVerifyClassMaxRows rows
+// uses kernels that give each row the output bits of the same row in a launch of 16 rows (launch_rowdot_bf16 and
+// launch_loop_gate select tensor-core kernels with other bits above 16 rows without the scope; launch_ar_norm and
+// launch_loop_ctrl_multi refuse more than 16 rows without it). Open the scope around the launches (or the graph
+// capture) of a fused verify round; do not open it around prefill launches. Launches of <= 16 rows do not change.
+// INK4060_SPECK=<bit mask> selects the paths at start (default: all); set_speck_override(mask) at run time (-1 =
+// environment). INK4060_REFERENCE_KERNELS=1 turns the fast-path bits off, not the row class.
+constexpr int kVerifyClassMaxRows = 32;
+constexpr int kSpeckClass = 1;   // bit index 0: 16-row class kernels for 17..32 rows in the scope (off: diagnostic, other bits)
+constexpr int kSpeckFuse = 2;    // bit index 1: launch_ar_norm (with rowdots) and launch_loop_ctrl_multi take 17..32 rows in the scope
+constexpr int kSpeckDense = 4;   // bit index 2: dense Q6 kernel shapes for 17..32 rows in the scope (group, single, N > 16384)
+constexpr int kSpeckNumBits = 3;
+void set_speck_override(int mask);
+bool speck_on(int bit);
+uint64_t speck_launches(int bit_index);
+struct VerifyRows32Scope {
+    VerifyRows32Scope();
+    ~VerifyRows32Scope();
+    VerifyRows32Scope(const VerifyRows32Scope&) = delete;
+    VerifyRows32Scope& operator=(const VerifyRows32Scope&) = delete;
+};
+bool verify_rows32_active();
+
 }  // namespace ink4060
