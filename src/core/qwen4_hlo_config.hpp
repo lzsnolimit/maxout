@@ -36,6 +36,10 @@ struct HloConfig {
     bool use_spec_smallm_mma = false;        // QWEN4_SPEC_SMALLM_MMA (opt-in 16x32 SRAM MMA; 16x64 stays on use_smallm_mma)
     bool use_spec_gemv_2r = true;            // QWEN4_SPEC_GEMV_2R (2 rows/sg uint4 bit-exact Q8/Q6 GEMV for M=2..6)
     bool use_spec_mtp_prefill = true;        // QWEN4_SPEC_MTP_PREFILL (warm MTP QSA KV cache from prompt + preserve on suffix)
+    bool use_spec_tree_mtp = true;           // QWEN4_SPEC_TREE_MTP (zero-loss Top-2 Tree MTP speculative decoding)
+    int spec_tree_mode = 1;                  // QWEN4_SPEC_TREE_MODE (1=4-node d2, 2=6-node d3, 3=5-node d2)
+    bool use_spec_multi_suffix_k = true;     // QWEN4_SPEC_MULTI_SUFFIX_K (W=2..4 multi-token suffix lookup verify)
+    int spec_multi_suffix_max_k = 3;         // QWEN4_SPEC_MULTI_SUFFIX_MAX_K (1..7, capped by 16/W - 1)
 
     static bool env_flag_raw(bool ref_on, const char* name, bool default_val) {
         if (ref_on) return false;
@@ -73,6 +77,8 @@ struct HloConfig {
             c.use_spec_smallm_mma = env_flag_raw(c.ref_mode, "QWEN4_SPEC_SMALLM_MMA", false);
             c.use_spec_gemv_2r = env_flag_raw(c.ref_mode, "QWEN4_SPEC_GEMV_2R", true);
             c.use_spec_mtp_prefill = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MTP_PREFILL", true);
+            c.use_spec_tree_mtp = env_flag_raw(c.ref_mode, "QWEN4_SPEC_TREE_MTP", true);
+            c.use_spec_multi_suffix_k = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MULTI_SUFFIX_K", true);
             if (!c.ref_mode) {
                 if (const char* v = std::getenv("QWEN4_SPEC_SUFFIX_K"); v && v[0] != '\0') {
                     const int iv = std::atoi(v);
@@ -81,6 +87,14 @@ struct HloConfig {
                 if (const char* v = std::getenv("QWEN4_SPEC_SUFFIX_NGRAM"); v && v[0] != '\0') {
                     const int iv = std::atoi(v);
                     c.spec_suffix_min_ngram = (iv < 2) ? 2 : (iv > 6 ? 6 : iv);
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_TREE_MODE"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_tree_mode = (iv < 1) ? 1 : (iv > 3 ? 3 : iv);
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_MULTI_SUFFIX_MAX_K"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_multi_suffix_max_k = (iv < 1) ? 1 : (iv > 7 ? 7 : iv);
                 }
             }
             if (c.ref_mode) {
@@ -126,6 +140,11 @@ struct HloCounters {
     std::atomic<uint64_t> spec_verify_splitk_hits{0};
     std::atomic<uint64_t> spec_smallm_mma_hits{0};
     std::atomic<uint64_t> spec_gemv_2r_hits{0};
+    std::atomic<uint64_t> spec_tree_rounds{0};
+    std::atomic<uint64_t> spec_tree_accepted{0};
+    std::atomic<uint64_t> spec_tree_alt_hits{0};
+    std::atomic<uint64_t> spec_multi_sufk_steps{0};
+    std::atomic<uint64_t> spec_multi_sufk_accepted{0};
     std::atomic<uint64_t> fallback_hits{0};
 
     static HloCounters& get() {
@@ -159,6 +178,11 @@ struct HloCounters {
         spec_verify_splitk_hits.store(0, std::memory_order_relaxed);
         spec_smallm_mma_hits.store(0, std::memory_order_relaxed);
         spec_gemv_2r_hits.store(0, std::memory_order_relaxed);
+        spec_tree_rounds.store(0, std::memory_order_relaxed);
+        spec_tree_accepted.store(0, std::memory_order_relaxed);
+        spec_tree_alt_hits.store(0, std::memory_order_relaxed);
+        spec_multi_sufk_steps.store(0, std::memory_order_relaxed);
+        spec_multi_sufk_accepted.store(0, std::memory_order_relaxed);
         fallback_hits.store(0, std::memory_order_relaxed);
     }
 
@@ -168,7 +192,8 @@ struct HloCounters {
             "[HLO-COUNTERS] ref=%d | moe_sort_par=%llu moe_dec_down=%llu moe_pf32x64=%llu "
             "gemm32x32=%llu smallm_mma=%llu qsa_idx_mma=%llu qsa_pf_mma=%llu qsa_dec_mma=%llu "
             "async_ple=%llu multi_mtp=%llu(%llu/%llu) p3[q8v2=%llu mpfv2=%llu bf32=%llu] "
-            "spec[suf=%llu(%llu/%llu) mtp=%llu(%llu/%llu) sl=%llu spk=%llu sm=%llu g2r=%llu] fallbacks=%llu\n",
+            "spec[suf=%llu(%llu/%llu) mtp=%llu(%llu/%llu) tree=%llu(%llu,alt=%llu) msufk=%llu(%llu) "
+            "sl=%llu spk=%llu sm=%llu g2r=%llu] fallbacks=%llu\n",
             HloConfig::get().ref_mode ? 1 : 0,
             static_cast<unsigned long long>(moe_sort_par_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(moe_dec_down_fast_hits.load(std::memory_order_relaxed)),
@@ -191,6 +216,11 @@ struct HloCounters {
             static_cast<unsigned long long>(spec_mtp_rounds.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_mtp_accepted.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_mtp_drafts.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_tree_rounds.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_tree_accepted.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_tree_alt_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_multi_sufk_steps.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_multi_sufk_accepted.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_shortlist_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_verify_splitk_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_smallm_mma_hits.load(std::memory_order_relaxed)),

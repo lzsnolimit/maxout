@@ -3935,3 +3935,151 @@ template [[host_name("qwen4_gemv_2r_q6_m3_kernel")]] kernel void qwen4_gemv_2r_q
 template [[host_name("qwen4_gemv_2r_q6_m4_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<4>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
 template [[host_name("qwen4_gemv_2r_q6_m5_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<5>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
 template [[host_name("qwen4_gemv_2r_q6_m6_kernel")]] kernel void qwen4_gemv_2r_q6_tmpl<6>(device bfloat*, device float*, const device bfloat*, const device uint*, const device bfloat*, const device bfloat*, constant LinearArgs&, uint, uint, uint);
+
+// =============================================================================
+// 11. Round 2: Exact 2-Stage Parallel Top-2 with Active-Chunk Remapping
+// =============================================================================
+
+inline bool top2_better(float av, int ai, float bv, int bi) {
+    return (av > bv) || (av == bv && ai < bi);
+}
+
+inline void top2_insert(thread float& v1, thread int& i1,
+                        thread float& v2, thread int& i2,
+                        float cv, int ci) {
+    if (ci < 0) return;
+    if (i1 < 0 || top2_better(cv, ci, v1, i1)) {
+        if (ci != i1) {
+            v2 = v1;
+            i2 = i1;
+        }
+        v1 = cv;
+        i1 = ci;
+    } else if (ci != i1 && (i2 < 0 || top2_better(cv, ci, v2, i2))) {
+        v2 = cv;
+        i2 = ci;
+    }
+}
+
+// Grid: (num_parts, M, 1), TG: (256, 1, 1)
+// Writes 2 pairs per (m, p): part_val[(m*num_parts + p)*2 + 0..1], part_idx[...]
+kernel void qwen4_top2_stage1_kernel(
+    device float* part_val [[buffer(0)]],
+    device int* part_idx [[buffer(1)]],
+    const device float* logits [[buffer(2)]],
+    constant ArgmaxArgs& args [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int p = int(tgid.x);
+    const int m = int(tgid.y);
+    if (p >= args.num_parts || m >= args.M) return;
+
+    const int chunk = (args.vocab_size + args.num_parts - 1) / args.num_parts;
+    const int i0 = p * chunk;
+    const int i1 = min(args.vocab_size, i0 + chunk);
+    const device float* row = logits + size_t(m) * size_t(args.vocab_size);
+
+    float b1v = -INFINITY, b2v = -INFINITY;
+    int b1i = -1, b2i = -1;
+    for (int i = i0 + int(tid); i < i1; i += 256) {
+        top2_insert(b1v, b1i, b2v, b2i, row[i], i);
+    }
+
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float ov1 = simd_shuffle_down(b1v, off);
+        const int oi1 = simd_shuffle_down(b1i, off);
+        const float ov2 = simd_shuffle_down(b2v, off);
+        const int oi2 = simd_shuffle_down(b2i, off);
+        top2_insert(b1v, b1i, b2v, b2i, ov1, oi1);
+        top2_insert(b1v, b1i, b2v, b2i, ov2, oi2);
+    }
+
+    threadgroup float sg_v1[8], sg_v2[8];
+    threadgroup int sg_i1[8], sg_i2[8];
+    if (lane == 0) {
+        sg_v1[sg] = b1v; sg_i1[sg] = b1i;
+        sg_v2[sg] = b2v; sg_i2[sg] = b2i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float v1 = (lane < 8) ? sg_v1[lane] : -INFINITY;
+        int i1_l = (lane < 8) ? sg_i1[lane] : -1;
+        float v2 = (lane < 8) ? sg_v2[lane] : -INFINITY;
+        int i2_l = (lane < 8) ? sg_i2[lane] : -1;
+        for (ushort off = 4; off > 0; off >>= 1) {
+            const float ov1 = simd_shuffle_down(v1, off);
+            const int oi1 = simd_shuffle_down(i1_l, off);
+            const float ov2 = simd_shuffle_down(v2, off);
+            const int oi2 = simd_shuffle_down(i2_l, off);
+            top2_insert(v1, i1_l, v2, i2_l, ov1, oi1);
+            top2_insert(v1, i1_l, v2, i2_l, ov2, oi2);
+        }
+        if (lane == 0) {
+            const int base = (m * args.num_parts + p) * 2;
+            part_val[base + 0] = v1; part_idx[base + 0] = i1_l;
+            part_val[base + 1] = v2; part_idx[base + 1] = i2_l;
+        }
+    }
+}
+
+// Grid: (M, 1, 1), TG: (64, 1, 1)
+// Writes out_ids[out_offset + 2*m + 0] = top1, out_ids[out_offset + 2*m + 1] = top2
+kernel void qwen4_top2_stage2_chunks_kernel(
+    device int* out_ids [[buffer(0)]],
+    const device float* part_val [[buffer(1)]],
+    const device int* part_idx [[buffer(2)]],
+    constant ArgmaxChunksArgs& args [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int m = int(tgid);
+    if (m >= args.M) return;
+
+    float v1 = -INFINITY, v2 = -INFINITY;
+    int i1 = -1, i2 = -1;
+    if (int(tid) < args.num_parts) {
+        const int base = (m * args.num_parts + int(tid)) * 2;
+        v1 = part_val[base + 0]; i1 = part_idx[base + 0];
+        v2 = part_val[base + 1]; i2 = part_idx[base + 1];
+    }
+
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float ov1 = simd_shuffle_down(v1, off);
+        const int oi1 = simd_shuffle_down(i1, off);
+        const float ov2 = simd_shuffle_down(v2, off);
+        const int oi2 = simd_shuffle_down(i2, off);
+        top2_insert(v1, i1, v2, i2, ov1, oi1);
+        top2_insert(v1, i1, v2, i2, ov2, oi2);
+    }
+
+    threadgroup float sv1[2], sv2[2];
+    threadgroup int si1[2], si2[2];
+    if (lane == 0) {
+        sv1[sg] = v1; si1[sg] = i1;
+        sv2[sg] = v2; si2[sg] = i2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float fv1 = sv1[0], fv2 = sv2[0];
+        int fi1 = si1[0], fi2 = si2[0];
+        top2_insert(fv1, fi1, fv2, fi2, sv1[1], si1[1]);
+        top2_insert(fv1, fi1, fv2, fi2, sv2[1], si2[1]);
+        if (fi1 < 0) fi1 = 0;
+        if (fi2 < 0) fi2 = fi1;
+        if (args.num_chunks > 0) {
+            const int c1 = fi1 >> 12;
+            const int o1 = fi1 & 4095;
+            if (c1 >= 0 && c1 < args.num_chunks) fi1 = args.chunk_ids[c1] * 4096 + o1;
+            const int c2 = fi2 >> 12;
+            const int o2 = fi2 & 4095;
+            if (c2 >= 0 && c2 < args.num_chunks) fi2 = args.chunk_ids[c2] * 4096 + o2;
+        }
+        out_ids[args.out_offset + 2 * m + 0] = fi1;
+        out_ids[args.out_offset + 2 * m + 1] = fi2;
+    }
+}

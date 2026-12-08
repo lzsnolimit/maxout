@@ -687,3 +687,300 @@ kernel void qwen4_gdn_recurrence_multi_verify2_kernel(
         }
     }
 }
+
+// =============================================================================
+// Round 2: Zero-Backup Tree-Verify GDN & Multi-Stream Verify-K GDN Kernels!
+// =============================================================================
+
+struct GdnTreeArgs {
+    int T;          // tree node count (1..8), DFS branch order from node 0
+    int Hk;
+    int Dk;
+    int Hv;
+    int Dv;
+    int C;
+    int K;          // 4
+    int parent[8];  // parent[0] = -1, 0 <= parent[t] < t
+};
+
+// Zero-backup Tree-Verify GDN causal Conv1D + SiLU (T = 1..8 tree nodes).
+// Node 0 commits conv_state in-place; nodes 1..T-1 gather exact ancestor taps (ZERO mutation!).
+// Grid: ((C + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_gdn_conv_silu_tree_kernel(
+    device bfloat* conv_out [[buffer(0)]],        // [T, C]
+    device bfloat* conv_state [[buffer(1)]],      // [3, C] updated for node 0 ONLY
+    const device bfloat* mixed_qkv [[buffer(2)]], // [T, C]
+    const device bfloat* conv_w [[buffer(3)]],    // [C, 4]
+    constant GdnTreeArgs& args [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    const int c = int(gid);
+    if (c >= args.C) return;
+
+    const size_t C = size_t(args.C);
+    const float w0 = float(conv_w[size_t(c) * 4 + 0]);
+    const float w1 = float(conv_w[size_t(c) * 4 + 1]);
+    const float w2 = float(conv_w[size_t(c) * 4 + 2]);
+    const float w3 = float(conv_w[size_t(c) * 4 + 3]);
+
+    const float sp0 = float(conv_state[0 * C + size_t(c)]);
+    const float sp1 = float(conv_state[1 * C + size_t(c)]);
+    const float sp2 = float(conv_state[2 * C + size_t(c)]);
+
+    float xval[8];
+    for (int t = 0; t < args.T; ++t) xval[t] = float(mixed_qkv[size_t(t) * C + size_t(c)]);
+
+    for (int t = 0; t < args.T; ++t) {
+        const int p1 = args.parent[t];
+        const int p2 = (p1 >= 0) ? args.parent[p1] : -1;
+        const int p3 = (p2 >= 0) ? args.parent[p2] : -1;
+
+        float t2 = 0.0f, t1 = 0.0f, t0 = 0.0f;
+        if (p1 >= 0) {
+            t2 = xval[p1];
+            if (p2 >= 0) {
+                t1 = xval[p2];
+                t0 = (p3 >= 0) ? xval[p3] : sp2;
+            } else {
+                t1 = sp2;
+                t0 = sp1;
+            }
+        } else {
+            t2 = sp2;
+            t1 = sp1;
+            t0 = sp0;
+        }
+        const float acc = t0 * w0 + t1 * w1 + t2 * w2 + xval[t] * w3;
+        conv_out[size_t(t) * C + size_t(c)] = bfloat(fast_silu(float(bfloat(acc))));
+    }
+
+    // Commit ONLY node 0 (anchor) into conv_state!
+    conv_state[0 * C + size_t(c)] = bfloat(sp1);
+    conv_state[1 * C + size_t(c)] = bfloat(sp2);
+    conv_state[2 * C + size_t(c)] = bfloat(xval[0]);
+}
+
+// Zero-backup Tree-Verify GDN Recurrence (T = 1..8 nodes, multi-branch rooted at node 0!).
+// Commits node 0 in-place into state_io; each branch advances st[32] in registers and reloads
+// post-anchor state_io from L1 cache whenever parent[t] == 0 (ZERO extra registers / ZERO backup!).
+// Note: Caller orders nodes in DFS branch order so parent[t] is either (t-1) or 0!
+// Grid: (1, Dv / 32, Hv), TG: (128, 1, 1)
+kernel void qwen4_gdn_recurrence_tree_kernel(
+    device bfloat* y_out [[buffer(0)]],           // [T, Hv * Dv]
+    device float* state_io [[buffer(1)]],         // [Hv, Dv, Dk] updated for node 0 ONLY
+    const device bfloat* conv_out [[buffer(2)]],  // [T, C]
+    const device float* g_in [[buffer(3)]],       // [T, Hv]
+    const device float* beta_in [[buffer(4)]],    // [T, Hv]
+    constant GdnTreeArgs& args [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int hv = int(tgid.z);
+    if (hv >= args.Hv) return;
+
+    const int hk = hv / (args.Hv / args.Hk);
+    const int row_in_sg = int(lane >> 2);
+    const int lane_in_row = int(lane & 3);
+    const int dv = (int(tgid.y) * 4 + int(sg)) * 8 + row_in_sg;
+    if (dv >= args.Dv) return;
+
+    const int key_dim = args.Hk * args.Dk;
+    const int val_off = 2 * key_dim;
+    const int dk_base = lane_in_row * 32;
+    device float* st_ptr = state_io + (size_t(hv) * size_t(args.Dv) + size_t(dv)) * size_t(args.Dk) + dk_base;
+
+    float st[32];
+    float part[8];
+    for (int i = 0; i < 32; ++i) st[i] = st_ptr[i];
+
+    int cur_node = -1;
+    for (int t = 0; t < args.T; ++t) {
+        if (t > 0 && args.parent[t] != cur_node) {
+            // New branch starting from anchor node 0: reload post-anchor S_0 (hot in L1 cache!)
+            for (int i = 0; i < 32; ++i) st[i] = st_ptr[i];
+        }
+        const device bfloat* row = conv_out + size_t(t) * size_t(args.C);
+        const device bfloat* q_ptr = row + hk * args.Dk + dk_base;
+        const device bfloat* k_ptr = row + key_dim + hk * args.Dk + dk_base;
+        const float v_val = float(row[val_off + hv * args.Dv + dv]);
+        const float gt = g_in[size_t(t) * size_t(args.Hv) + size_t(hv)];
+        const float bt = beta_in[size_t(t) * size_t(args.Hv) + size_t(hv)];
+
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] *= gt;
+                acc += st[e] * float(k_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) +
+                       ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+        const float delta = (v_val - kv_mem) * bt;
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] = fma(float(k_ptr[e]), delta, st[e]);
+                if (t == 0) st_ptr[e] = st[e];
+                acc += st[e] * float(q_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float out_t = ((part[0] + part[1]) + (part[2] + part[3])) +
+                      ((part[4] + part[5]) + (part[6] + part[7]));
+        out_t += simd_shuffle_xor(out_t, 1);
+        out_t += simd_shuffle_xor(out_t, 2);
+        if (lane_in_row == 0) {
+            y_out[size_t(t) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out_t);
+        }
+        cur_node = t;
+    }
+}
+
+struct GdnMultiKArgs {
+    int W;
+    int T_per;  // K + 1 tokens per stream (2..8), contiguous row layout r = s * T_per + t
+    int Hk;
+    int Dk;
+    int Hv;
+    int Dv;
+    int C;
+    int K;      // 4
+};
+
+// Zero-backup Multi-Stream Verify-K GDN Conv1D + SiLU (W streams x T_per rows <= 16).
+// Row layout: [W, T_per, C]. t=0 per stream commits conv_state in-place; t=1..T_per-1 read-only!
+// Grid: ((C + 255) / 256, W, 1), TG: (256, 1, 1)
+kernel void qwen4_gdn_conv_silu_multi_verify_k_kernel(
+    device bfloat* conv_out [[buffer(0)]],
+    const device bfloat* mixed_qkv [[buffer(1)]],
+    const device bfloat* conv_w [[buffer(2)]],
+    device bfloat* st0 [[buffer(3)]],
+    device bfloat* st1 [[buffer(4)]],
+    device bfloat* st2 [[buffer(5)]],
+    device bfloat* st3 [[buffer(6)]],
+    device bfloat* st4 [[buffer(7)]],
+    device bfloat* st5 [[buffer(8)]],
+    device bfloat* st6 [[buffer(9)]],
+    device bfloat* st7 [[buffer(10)]],
+    constant GdnMultiKArgs& args [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int s = int(gid.y);
+    if (c >= args.C || s >= args.W) return;
+
+    device bfloat* st = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                      : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+    const size_t C = size_t(args.C);
+    const float w0 = float(conv_w[size_t(c) * 4 + 0]);
+    const float w1 = float(conv_w[size_t(c) * 4 + 1]);
+    const float w2 = float(conv_w[size_t(c) * 4 + 2]);
+    const float w3 = float(conv_w[size_t(c) * 4 + 3]);
+
+    float r0 = float(st[0 * C + size_t(c)]);
+    float r1 = float(st[1 * C + size_t(c)]);
+    float r2 = float(st[2 * C + size_t(c)]);
+
+    for (int t = 0; t < args.T_per; ++t) {
+        const size_t idx = size_t(s * args.T_per + t) * C + size_t(c);
+        const float cur = float(mixed_qkv[idx]);
+        const float acc = r0 * w0 + r1 * w1 + r2 * w2 + cur * w3;
+        conv_out[idx] = bfloat(fast_silu(float(bfloat(acc))));
+        r0 = r1; r1 = r2; r2 = cur;
+        if (t == 0) {
+            st[0 * C + size_t(c)] = bfloat(r0);
+            st[1 * C + size_t(c)] = bfloat(r1);
+            st[2 * C + size_t(c)] = bfloat(r2);
+        }
+    }
+}
+
+// Zero-backup Multi-Stream Verify-K GDN Recurrence (W streams x T_per rows <= 16).
+// Row layout: [W, T_per, ...]. t=0 per stream commits state_io in-place; t=1..T_per-1 read-only!
+// Grid: (W, Dv / 32, Hv), TG: (128, 1, 1)
+kernel void qwen4_gdn_recurrence_multi_verify_k_kernel(
+    device bfloat* y_out [[buffer(0)]],
+    const device bfloat* conv_out [[buffer(1)]],
+    const device float* g_in [[buffer(2)]],
+    const device float* beta_in [[buffer(3)]],
+    device float* st0 [[buffer(4)]],
+    device float* st1 [[buffer(5)]],
+    device float* st2 [[buffer(6)]],
+    device float* st3 [[buffer(7)]],
+    device float* st4 [[buffer(8)]],
+    device float* st5 [[buffer(9)]],
+    device float* st6 [[buffer(10)]],
+    device float* st7 [[buffer(11)]],
+    constant GdnMultiKArgs& args [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int s = int(tgid.x);
+    const int hv = int(tgid.z);
+    if (s >= args.W || hv >= args.Hv) return;
+
+    const int hk = hv / (args.Hv / args.Hk);
+    const int row_in_sg = int(lane >> 2);
+    const int lane_in_row = int(lane & 3);
+    const int dv = (int(tgid.y) * 4 + int(sg)) * 8 + row_in_sg;
+    if (dv >= args.Dv) return;
+
+    device float* state_io = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                           : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+
+    const int key_dim = args.Hk * args.Dk;
+    const int val_off = 2 * key_dim;
+    const int dk_base = lane_in_row * 32;
+    device float* st_ptr = state_io + (size_t(hv) * size_t(args.Dv) + size_t(dv)) * size_t(args.Dk) + dk_base;
+
+    float st[32];
+    float part[8];
+    for (int i = 0; i < 32; ++i) st[i] = st_ptr[i];
+
+    for (int t = 0; t < args.T_per; ++t) {
+        const int row_idx = s * args.T_per + t;
+        const device bfloat* row = conv_out + size_t(row_idx) * size_t(args.C);
+        const device bfloat* q_ptr = row + hk * args.Dk + dk_base;
+        const device bfloat* k_ptr = row + key_dim + hk * args.Dk + dk_base;
+        const float v_val = float(row[val_off + hv * args.Dv + dv]);
+        const float gt = g_in[size_t(row_idx) * size_t(args.Hv) + size_t(hv)];
+        const float bt = beta_in[size_t(row_idx) * size_t(args.Hv) + size_t(hv)];
+
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] *= gt;
+                acc += st[e] * float(k_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) +
+                       ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+        const float delta = (v_val - kv_mem) * bt;
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] = fma(float(k_ptr[e]), delta, st[e]);
+                if (t == 0) st_ptr[e] = st[e];
+                acc += st[e] * float(q_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float out_t = ((part[0] + part[1]) + (part[2] + part[3])) +
+                      ((part[4] + part[5]) + (part[6] + part[7]));
+        out_t += simd_shuffle_xor(out_t, 1);
+        out_t += simd_shuffle_xor(out_t, 2);
+        if (lane_in_row == 0) {
+            y_out[size_t(row_idx) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out_t);
+        }
+    }
+}

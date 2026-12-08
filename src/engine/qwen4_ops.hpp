@@ -27,6 +27,10 @@ void op_argmax_indexed(int32_t* d_out_ids, int out_offset, float* d_part_val, in
                        const float* d_logits, int M, int vocab_size,
                        const int32_t* chunk_ids = nullptr, int num_chunks = 0);
 
+void op_top2_indexed(int32_t* d_out_ids, int out_offset, float* d_part_val, int32_t* d_part_idx,
+                     const float* d_logits, int M, int vocab_size,
+                     const int32_t* chunk_ids = nullptr, int num_chunks = 0);
+
 void op_split4_rows(bf16_t* o0, bf16_t* o1, bf16_t* o2, bf16_t* o3,
                     const bf16_t* src, int M, int n0, int n1, int n2, int n3);
 
@@ -62,6 +66,11 @@ void op_ple_dilated_conv_add_verify_k(bf16_t* hidden_io, bf16_t* conv_state_io,
                                       const bf16_t* gated_val, const bf16_t* normed_conv,
                                       const bf16_t* conv_w, int T, int C, int K, int dilation);
 
+void op_ple_dilated_conv_add_tree(bf16_t* hidden_io, bf16_t* conv_state_io,
+                                  const bf16_t* gated_val, const bf16_t* normed_conv,
+                                  const bf16_t* conv_w, int T, const int* parent,
+                                  int C, int K, int dilation);
+
 // General RMSNorm & MTP input fusion
 void op_rmsnorm(bf16_t* out, const bf16_t* in, const float* scale, int M, int D, float eps);
 void op_mtp_fuse_add(bf16_t* out, const bf16_t* proj_emb, const bf16_t* proj_hid,
@@ -76,6 +85,10 @@ void op_gdn_conv_silu_verify_k(bf16_t* conv_out, bf16_t* conv_state_io,
                                const bf16_t* mixed_qkv, const bf16_t* conv_w,
                                int T, int C, int K);
 
+void op_gdn_conv_silu_tree(bf16_t* conv_out, bf16_t* conv_state_io,
+                           const bf16_t* mixed_qkv, const bf16_t* conv_w,
+                           int T, const int* parent, int C, int K);
+
 void op_gdn_qk_norm_gates(bf16_t* conv_io, float* g_out, float* beta_out,
                           const bf16_t* a_in, const bf16_t* b_in,
                           const float* A_log, const float* dt_bias,
@@ -89,6 +102,10 @@ void op_gdn_recurrence_verify_k(bf16_t* y_out, float* state_io,
                                 const bf16_t* conv_out, const float* g_in, const float* beta_in,
                                 int T, int Hk, int Dk, int Hv, int Dv);
 
+void op_gdn_recurrence_tree(bf16_t* y_out, float* state_io,
+                            const bf16_t* conv_out, const float* g_in, const float* beta_in,
+                            int T, const int* parent, int Hk, int Dk, int Hv, int Dv);
+
 void op_gdn_gated_rmsnorm(bf16_t* y_io, const bf16_t* z_in, const float* norm_w,
                           int M, int Hv, int Dv, bool use_sigmoid, float eps);
 
@@ -101,7 +118,7 @@ void op_qsa_qkv_prep(bf16_t* q_out, bf16_t* gate_out,
                      const float* q_norm_sc, const float* k_norm_sc, const float* iq_norm_sc,
                      int T, int pos_offset, int n_q_heads, int n_kv_heads, int head_dim,
                      int rotary_dim, int idx_q_heads, int idx_head_dim,
-                     float rope_theta, float eps);
+                     float rope_theta, float eps, int rope_pos_offset = -1);
 
 void op_qsa_pool_index_keys(bf16_t* pooled_k_cache, const bf16_t* raw_k_cache,
                             const float* ik_norm_sc, int start_block, int num_blocks,
@@ -117,7 +134,7 @@ void op_qsa_decode_attn(bf16_t* out, const bf16_t* q_in, const bf16_t* gate_in,
                         const bf16_t* k_cache, const bf16_t* v_cache,
                         const int32_t* sel_blocks, int kv_len,
                         int n_q_heads, int n_kv_heads, int head_dim,
-                        int compress_ratio, int block_topk);
+                        int compress_ratio, int block_topk, int skip_pos = -1);
 
 void op_qsa_prefill_attn(bf16_t* out, const bf16_t* q_in, const bf16_t* gate_in,
                          const bf16_t* k_cache, const bf16_t* v_cache,
@@ -189,6 +206,59 @@ void op_gdn_conv_silu_multi_verify2(bf16_t* conv_out, bf16_t* const* conv_states
 void op_gdn_recurrence_multi_verify2(bf16_t* y_out, float* const* ssm_states, int W,
                                      const bf16_t* conv_out, const float* g_in, const float* beta_in,
                                      int Hk, int Dk, int Hv, int Dv);
+
+// Round 2: Zero-backup Multi-Stream Verify-K Ops (contiguous [W, T_per], W*T_per <= 16)
+void op_ple_dilated_conv_add_multi_verify_k(bf16_t* hidden_io, bf16_t* const* conv_states,
+                                            int W, int T_per,
+                                            const bf16_t* gated_val, const bf16_t* normed_conv,
+                                            const bf16_t* conv_w, int C, int K, int dilation);
+
+void op_gdn_conv_silu_multi_verify_k(bf16_t* conv_out, bf16_t* const* conv_states,
+                                     int W, int T_per,
+                                     const bf16_t* mixed_qkv, const bf16_t* conv_w, int C, int K);
+
+void op_gdn_recurrence_multi_verify_k(bf16_t* y_out, float* const* ssm_states,
+                                      int W, int T_per,
+                                      const bf16_t* conv_out, const float* g_in, const float* beta_in,
+                                      int Hk, int Dk, int Hv, int Dv);
+
+// Round 2: Zero-Loss Speculative Tree Paged QSA Ops (T = 1..8 nodes)
+void op_qsa_qkv_prep_paged_tree(bf16_t* q_out, bf16_t* gate_out,
+                                bf16_t* k_pool, bf16_t* v_pool, size_t kv_pool_bytes,
+                                bf16_t* idx_q_out, bf16_t* idx_k_tree,
+                                const int32_t* block_table, int num_bt_pages,
+                                const bf16_t* q_proj_in, const bf16_t* k_proj_in, const bf16_t* v_proj_in,
+                                const bf16_t* idx_qk_in,
+                                const float* q_norm_sc, const float* k_norm_sc, const float* iq_norm_sc,
+                                int T, int pos0, const int* depth,
+                                int n_q_heads, int n_kv_heads, int head_dim,
+                                int rotary_dim, int idx_q_heads, int idx_head_dim,
+                                float rope_theta, float eps, bool kv_is_q8 = false);
+
+void op_qsa_indexer_select_paged_tree(int32_t* sel_multi_out, float* scores_scratch, int score_stride,
+                                      bf16_t* pk_new_scratch,
+                                      const bf16_t* idx_q, const bf16_t* pk_pool, size_t pk_pool_bytes,
+                                      const bf16_t* idx_tail, const bf16_t* idx_k_tree,
+                                      const float* ik_norm_sc,
+                                      const int32_t* block_table, int num_bt_pages,
+                                      int T, int pos0, const int* depth, const int (*tree_anc_slots)[4],
+                                      int idx_q_heads, int idx_head_dim,
+                                      int compress_ratio, int block_topk,
+                                      float rope_theta, float eps);
+
+void op_qsa_decode_attn_paged_tree(bf16_t* out, float* part_o_scratch, float* part_ml_scratch,
+                                   const bf16_t* q_in, const bf16_t* gate_in,
+                                   const bf16_t* k_pool, const bf16_t* v_pool, size_t kv_pool_bytes,
+                                   const int32_t* block_table, int num_bt_pages,
+                                   const int32_t* sel_multi,
+                                   int T, int pos0, const int* depth, const int (*tree_anc_slots)[4],
+                                   int n_q_heads, int n_kv_heads, int head_dim,
+                                   int compress_ratio, int block_topk, bool kv_is_q8 = false);
+
+void op_qsa_compact_paged_kv(bf16_t* k_pool, bf16_t* v_pool, size_t kv_pool_bytes,
+                             const int32_t* block_table, int num_bt_pages,
+                             int pos0, int n_kv_heads, int head_dim,
+                             int accepted, const int* path, bool kv_is_q8 = false);
 
 void op_qsa_qkv_prep_paged_multi(bf16_t* q_out, bf16_t* gate_out,
                                  bf16_t* k_pool, bf16_t* v_pool, size_t kv_pool_bytes,
