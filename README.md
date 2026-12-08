@@ -15,9 +15,9 @@
 
 </div>
 
-| `~303K tok` KV Pool | `203.3 tok/s` 4 × 72K Decode | `130.8 s` 4 × 72K Cold Prefill (`-27.9%`) | `KLD 0.0216 / 96.9%` Fidelity |
+| `~295K tok` KV Pool | `203.3 tok/s` 4 x 72K Decode | `130.8 s` 4 x 72K Cold Prefill (`-27.9%`) | `KLD 0.0216 / 96.9%` Fidelity |
 | :---: | :---: | :---: | :---: |
-| Production server, `k4v4-g3`, `--chunk 1024` (live pool `302,160..303,280` tokens), `0` expert spill | HTTP perf gate of the production configuration (`INK4060_ATTN_TC_DECODE=7`, not bit-identical), cold `4 x 72K`, 4 streams, sum of all streams (client), one run each: `137.9 tok/s` with the switch off; fused-4 round `93.82 -> 63.10 ms` | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels, switch off (perf gate, one run each: `128.70 s` off, `128.46 s` on) | Loop-Core **100% lossless** native NVFP4 (`k4v4` default profile, [section 6](#6-quantization-precision--loss-vs-original)) |
+| Production server, `k4v4-g3`, `--chunk 1024` (live pool about `295,100..296,200` tokens with `--dspark-kv-window 16384`; `302,160..303,280` with `8192`), `0` expert spill | HTTP perf gate of the production configuration (`INK4060_ATTN_TC_DECODE=7`, not bit-identical), cold `4 x 72K`, 4 streams, sum of all streams (client), one run each: `137.9 tok/s` with the switch off; fused-4 round `93.82 -> 63.10 ms` | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels, switch off (perf gate, one run each: `128.70 s` off, `128.46 s` on) | Loop-Core **100% lossless** native NVFP4 (`k4v4` default profile, [section 6](#6-quantization-precision--loss-vs-original)) |
 
 <div align="center">
   <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — Full-VRAM Context Pool & 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
@@ -44,7 +44,7 @@
 
 ## 2. Performance (RTX 4060 Ti 16 GB)
 
-**Current state (2026-12-08).** `main` is the deployed production server. The newest measurements are in [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
+**Current state (2026-12-08).** `main` is the deployed production server. The newest measurements are in section 2.5 (batch of 2026-12-08). The table below is the batch of 2026-12-07, [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
 
 | Metric (HTTP, 4 streams) | Before the batch | `main` (production configuration) |
 |---|---|---|
@@ -176,6 +176,67 @@ Isolated kernel numbers of the single nodes (micro-benchmarks, each against its 
 **Gate limits (`scripts/perf_gate_baseline.json`), re-recorded for this server:** `short4` decode `150 -> 165 tok/s`, prefill `6 -> 5 s`, round `72 -> 63 ms`; `short1` decode `39 -> 40 tok/s`, prefill `3 s` (not changed); `long72` decode `86 -> 92 tok/s`, prefill `196 -> 147 s`, round `112 -> 107 ms`. The `4 x 74.1K` limits are those of 2026-12-06 (not measured in this A/B). The gate client runs over the tunnel. Production gate after the deploy of this batch (start command with `INK4060_ADMIT_WARMUP=0`; new server process, then again with the RAM tier full): `long72` (cold `4 x 72K`) prefill `129.05 s` and `132.75 s`, round `97.15` and `96.94 ms`, decode `113.0` and `110.6 tok/s`; `short4` prefill `3.39` and `3.24 s`, round `57.44` and `56.79 ms`; `long74_full` (cold `4 x 74.1K`, RAM tier full) prefill `138.21 s`, round `96.08 ms`, decode `110.0 tok/s` (limits of 2026-12-06 for the server before: `193.2..194.1 s`, `104.5..104.6 ms`). Since 2026-12-08 the `long72` limits are for `INK4060_ATTN_TC_DECODE=7`: decode `92 -> 150 tok/s`, round `107 -> 75 ms` (from 2 runs, so with wider margins than the other limits); the global attention counter check accepts the FP32 fast kernel or the tensor-core kernel (`docs/PROD_CANDIDATE_CONFIG.md`).
 
 ---
+
+### 2.5 Batch of 2026-12-08 (`perf/integ5`): Strict End-to-End A/B
+
+This batch merges the prefill work (fused controller, messages and RMSNorm launch; relative table without the stack
+copy; split of the global attention tail; embed double buffer), the decode work (n-tile tensor-core attention kernel,
+two-row MoE launch, fast local attention of single-stream verify launches), the scheduler host work, and one
+configuration change: `--dspark-kv-window 16384` (was `8192`).
+
+**Method.** Test port, production flags (`--kv-quant k4v4-g3 --chunk 1024 --vram-headroom-mib 152`,
+`INK4060_MULTI_FUSE=31 INK4060_MOE_PF_BATCH=1 INK4060_ADMIT_WARMUP=0 INK4060_ATTN_TC_DECODE=7`), prefix cache on, a new
+server process for each pass, loopback client, temperature 0, the same prompts for A and B (source code text, 1,024 new
+tokens for each stream at 72K). A = production exe with `--dspark-kv-window 8192`. B = exe of this batch with
+`--dspark-kv-window 16384`. First token = start of the first request to the first token of the last stream (client).
+Decode tok/s = sum of (completion tokens - 1) / (last token - first token), client. Round = full scheduler iteration
+(server). One run for each side is an indication, not a result.
+
+| Cell | Metric | A | B |
+|---|---|---|---|
+| `4 x 72K` cold, 3 runs for each side | First token | `129.08 s` (`128.09..130.10`) | **`120.24 s`** (`119.50..120.62`), `-6.8 %` |
+| | Decode tok/s, all streams | `147.8` (`143.4..150.6`) | `153.1` (`150.5..156.3`), ranges overlap |
+| | Fused-4 round | `68.04 ms` | `67.68 ms` |
+| `4 x 72K` cold, RAM tier full, 1 pair | First token / decode | `131.53 s` / `147.9` | `119.48 s` / `153.7` |
+| `4 x 72K` cold over a network tunnel (`scripts/perf_gate.py` `long72`), 1 pair | First token / decode / round | `127.70 s` / `197.1` / `65.09 ms` | `121.13 s` / `198.7` / `63.90 ms` |
+| `1 x 200K + 3 x 28K` cold, 1 pair (B with the window 8192, 2 pairs: `170.49 s` -> `163.01 s`, `26.9` -> `28.3`) | First token / decode | `170.04 s` / `26.5` | `162.89 s` / `28.1` |
+| `4 x 72K` from the SSD cache / from VRAM, 1 pair | Decode | `145.9` / `127.1` | `156.7` / `143.9` |
+| `2 x 72K` from VRAM, 3 runs for each side | First token / decode | `0.36 s` / `74.4` | `0.34 s` / `80.1` |
+| `4 x 20K`, 1 pair | First token / decode | `29.91 s` / `166.2` | `28.42 s` / `169.3` |
+| `4 x 8K`, 1 pair | First token / decode | `11.76 s` / `186.9` | `11.15 s` / `200.0` |
+| `4 short` (1.2K), 1 pair | First token / decode / round | `2.57 s` / `163.3` / `57.52 ms` | `2.44 s` / `172.5` / `56.09 ms` |
+| `4 x 72K` prose, 1 pair | First token / decode | `128.05 s` / `134.8` | `119.37 s` / `136.7` |
+
+Measured with exe B and the window 8192 (one pair each, output identical to A in every stream): `1 short` decode
+`50.9` -> `69.9 tok/s` (single-stream step `66.84` -> `49.16 ms`), `1 x 8K` `53.1` -> `72.0`, `2 x 8K` `93.7` -> `95.2`,
+`3 x 8K` `118.4` -> `124.1`, `3 x 72K` cold first token `98.59` -> `91.83 s`, `72K + 36K + 8K + 1.2K` first token
+`54.72` -> `52.01 s`.
+
+- **Drafter window.** A stream whose text repeats a passage that lies more than 8,192 tokens back had a low draft
+  acceptance. CLI, 4 equal prompts of 20,005 tokens (the copy source about 9,930 tokens back): accepted drafts for each
+  round `1.463` of 3 (window 8192), `2.874` (12288), `2.869` (16384), `2.869` (24576); `245.1` -> `377.0 tok/s`. CLI,
+  `4 x 72K` code: stream 3 `1.270` -> `2.714` of 3, all streams `186.6` -> `205.4 tok/s` (12288: `206.7`; 24576:
+  `204.2`). Drafter time for each round `5.08` (8192), `5.44`, `5.74`, `6.51 ms`. Prefill time does not change
+  (`118.44` -> `118.24 s`). The tokens are the same for all windows over the common length of each stream (577..890
+  tokens, fixed 4-stream schedule).
+- **Pool cost.** The drafter KV grows from 50.9 to 95.9 MiB: about 7,090 tokens of the KV pool at equal free VRAM
+  (12288: about 3,545). The production pool becomes about `295,100..296,200` tokens (calculated). `4 x 74.1K` + 1,024 new
+  tokens for each stream (300,583 tokens) fitted the pool of the window 8192 and does not fit this pool: the capacity
+  floor is `4 x 72K`.
+- **Capacity.** Server with a pool of 299,072 tokens: cold `4 x 72K` + 1,024 new tokens for each stream completes with
+  `rr_reason_blocks` 0 (291,000 tokens in use). With 4,096 new tokens for each stream the pool fills: the server pauses
+  one stream (`victim_pauses` 1, `rr_reason_blocks` 2) and all four requests complete; no error.
+- **Known item: HTTP text can differ after a stream-count change; fixed-schedule tokens are equal.** With the window 8192 exe B gave the same text as A in all 78 stream pairs. With the window 16384 a
+  stream ends in another round, so over HTTP the text of the other streams can differ from that point (the bits of a
+  token depend on the number of streams in its round): 43 of 67 stream pairs of the temperature 0 cells are equal
+  to the end, the others have the same text up to a point at or after the first change of the stream count.
+- **Stress** (21 minutes for each side, the same request order: long decoders, `4 x 1.2K`, 72K cache hits, cold 72K,
+  client cancels, clients that stop reading): no request without an end, `restore_sync_fallbacks` 0,
+  `rr_reason_blocks` 0 on both sides. The physical free VRAM goes down with each new CUDA graph on both sides
+  (A: `439.9` -> `141.8 MiB` with 56 graphs after 12 rounds; B: `429.9` -> `121.7 MiB` with 65 graphs after 12 rounds,
+  no change in 3 more rounds). This graph memory is outside the reserve of the pool; a limit by bytes is planned.
+- **Not in this batch (measured, off by default):** `INK4060_SPEC_DEPTH=7` over HTTP at `4 x 72K`: decode
+  `147.8` -> `139.4 tok/s` and physical free VRAM down to `61.8 MiB` (many graph shapes); see `docs/PERF_SWITCHES.md`.
 
 ## 3. Known Issues
 
@@ -334,10 +395,10 @@ set INK4060_MULTI_FUSE=31
 set INK4060_MOE_PF_BATCH=1
 set INK4060_ADMIT_WARMUP=0
 set INK4060_ATTN_TC_DECODE=7
-ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 8192 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
+ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
 ```
 
-`set INK4060_ATTN_TC_DECODE=7` is in production since 2026-12-08 01:21 UTC (owner decision; not bit-identical; see Known Issues). Without this line the command is that of the 2026-12-07 batch.
+`set INK4060_ATTN_TC_DECODE=7` is in production since 2026-12-08 01:21 UTC (owner decision; not bit-identical; see Known Issues). Without this line and with `--dspark-kv-window 8192` the command is that of the 2026-12-07 batch.
 
 | Option / variable | Default | Description |
 | :--- | :--- | :--- |
