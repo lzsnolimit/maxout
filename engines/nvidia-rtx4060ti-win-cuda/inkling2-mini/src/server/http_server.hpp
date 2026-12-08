@@ -10,6 +10,7 @@
 #include "engine/vision.hpp"
 #include "server/prefill_pairing.hpp"
 #include "server/prefix_restore_runner.hpp"
+#include "server/sched_policy.hpp"
 #include "server/protocol_utils.hpp"
 #include "server/request_log.hpp"
 #include "server/stream_outbox.hpp"
@@ -109,6 +110,7 @@ struct InferenceRequest {
     int system_prefix_aligned = 0;  // 16-tok aligned end of system prompt (for cross-request reuse)
     std::vector<std::string> stop_strings;
     std::atomic<bool> cancelled{false};  // Immediate GPU cancel on client disconnect!
+    std::chrono::steady_clock::time_point t_enqueue{};  // set by ContinuousScheduler::enqueue (INK4060_SCHED_TRACE)
 
     // Callback invoked on each emitted piece (or on completion/error).
     // Returns false if the client closed the connection.
@@ -157,6 +159,12 @@ struct SchedProfileStats {
     uint64_t async_restores = 0;              // cache-hit admissions that started an SSD read on the I/O thread (all ends)
     uint64_t restore_sync_fallbacks = 0;      //   ... that then needed the synchronous acquire on the scheduler thread
     uint64_t restore_preempts = 0;            //   ... cancelled to free KV blocks for an active stream (client still there)
+    // Interleave switches (src/server/sched_policy.hpp); all 0 with the default policy.
+    uint64_t gate_holds = 0;                  // iterations in which the decode gate held the prefill chunks back
+    uint64_t short_first_steps = 0;           // prefill chunks run by the short-turn-first rule
+    uint64_t pf_quantum_steps = 0;            // prefill chunks cut to INK4060_SCHED_PF_QUANTUM
+    uint64_t pf_burst_steps = 0;              // prefill chunks run in the extra passes of INK4060_SCHED_PF_BURST
+    SchedPolicy policy{};                     // policy in force
     double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
     double finish_ms = 0.0;            // finish_job + re-admission after finished jobs
     uint64_t finishes = 0;
@@ -278,6 +286,8 @@ public:
     static constexpr int kGpuLoadMinSmMhz = 2000;
     static bool gpu_load_reading_ok(int clock_sm_mhz) { return clock_sm_mhz >= kGpuLoadMinSmMhz; }
     void sample_gpu_under_load();
+    // INK4060_SCHED_TRACE: one line "J <t_ms> <request id> <event> <a> <b> <ms>" (any thread). No effect without the trace.
+    void trace_event(uint64_t id, const char* ev, long long a, long long b, double ms) const;
 
 private:
     struct ActiveJob {
@@ -305,6 +315,8 @@ private:
         std::chrono::steady_clock::time_point decode_t0{};
         bool decode_started = false;
         int max_concurrent_ways = 1;
+        std::chrono::steady_clock::time_point t_pop{};  // taken from the queue (trace only)
+        bool traced_first_round = false;                // trace only
     };
 
     void worker_loop();
@@ -344,6 +356,8 @@ private:
         bool do_ckpt = false;
         const std::vector<ImageEmbedSpan>* img = nullptr;
         std::vector<float> logits;
+        std::chrono::steady_clock::time_point t0{};  // start of prefill_prepare (trace only)
+        int pos0 = 0;                                 // first position of the chunk (trace only)
     };
     PrefillTarget prefill_target(const ActiveJob& job) const;
     bool prefill_prepare(ActiveJob& job, PrefillStep& st, std::string& err);
@@ -415,7 +429,16 @@ private:
     bool fuse_evict_ = true;           // INK4060_FUSE_EVICT=0: a fused round does not free prefix-cache blocks (A/B only)
     bool moe_pf_batch_ = false;   // INK4060_MOE_PF_BATCH=1 and the runner has the pair scratch
     bool restore_async_ = true;   // INK4060_RESTORE_ASYNC=0: SSD-hit admissions use the synchronous cache acquire
-    std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration
+    std::FILE* sched_trace_ = nullptr; // INK4060_SCHED_TRACE=<file>: one line per loop iteration, "J" lines per request event
+    std::chrono::steady_clock::time_point trace_t0_{};  // time 0 of the trace
+    // Interleave policy (src/server/sched_policy.hpp). Scheduler thread only after the constructor.
+    SchedPolicy policy_{};
+    SchedGateState gate_{};
+    int pf_chunk_now_ = 0;             // prefill chunk size of this iteration (INK4060_SCHED_PF_QUANTUM)
+    double last_single_ms_ = 0.0;      // time of the last single-stream decode step
+    std::string sched_ctl_path_;       // INK4060_SCHED_CTL=<file>: policy line read again while the loop is idle
+    std::string sched_ctl_seen_;       // last content of that file
+    void reload_sched_ctl();
     std::unique_ptr<RoundProfiler> rprof_;  // INK4060_ROUND_PROFILE=1: draft/verify/ingest split, printed every 300 rounds
     uint64_t rprof_rounds_ = 0;
 
