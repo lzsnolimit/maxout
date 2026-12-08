@@ -1899,8 +1899,16 @@ int main(int argc, char** argv) {
                 const std::string ph = spec_phases.substr(p0, p1 - p0);
                 p0 = p1 + 1;
                 if (ph.empty()) continue;
-                const bool alloc = ph == "a";
-                drafter->set_spec_round_override(alloc ? 0 : std::atoi(ph.c_str()), alloc ? 1 : 0);
+                // "h" before the item: the halves route for rounds above 16 rows; "p" after it: 16 eager rounds with the
+                // class profile after the graph rounds of the phase.
+                std::string item = ph;
+                const bool halves = !item.empty() && item.front() == 'h';
+                if (halves) item.erase(item.begin());
+                const bool prof = !item.empty() && item.back() == 'p';
+                if (prof) item.pop_back();
+                const bool alloc = item == "a";
+                ModelRunner::set_spec_split_override(halves ? 1 : -1);
+                drafter->set_spec_round_override(alloc ? 0 : std::atoi(item.c_str()), alloc ? 1 : 0);
                 uint64_t d0 = 0;
                 for (int s = 0; s < 4; ++s) d0 += sts[s].total_drafted;
                 size_t goal[4];
@@ -1950,8 +1958,46 @@ int main(int argc, char** argv) {
                     runner.set_round_profiler(nullptr);
                     drafter->set_round_profiler(nullptr);
                 }
+                if (prof) {
+                    runner.set_multi_prof(true);
+                    MultiProf* mp = runner.multi_prof();
+                    drafter->set_multi_prof(mp);
+                    mp->reset_stats();
+                    mp->print_every_ = 0;
+                    for (int pr = 0; pr < 16; ++pr) {
+                        bool all_active = true;
+                        for (int s = 0; s < 4; ++s) all_active = all_active && anchors[s] != cfg.eos_token_id;
+                        if (!all_active) break;
+                        std::vector<int32_t> ems[4];
+                        DSparkDrafter::SpeculativeStreamItem items[4]{};
+                        for (int s = 0; s < 4; ++s) {
+                            items[s].seq = &seqs[s];
+                            items[s].dseq = &dseqs[s];
+                            items[s].anchor = anchors[s];
+                            items[s].sp = greedy;
+                            items[s].out_emitted = &ems[s];
+                            items[s].stats = &sts[s];
+                        }
+                        if (!drafter->speculative_step_multi(runner, items, 4, &err)) {
+                            std::fprintf(stderr, "speculative_step_multi(4) failed in the profile rounds of phase %s: %s\n", ph.c_str(), err.c_str());
+                            return 1;
+                        }
+                        for (int s = 0; s < 4; ++s) {
+                            for (int32_t t : ems[s]) {
+                                anchors[s] = t;
+                                gens[s].push_back(t);
+                                if (t == cfg.eos_token_id) break;
+                            }
+                        }
+                    }
+                    std::printf("  [SPEC-PHASE %s] eager class profile:\n", ph.c_str());
+                    mp->print();
+                    drafter->set_multi_prof(nullptr);
+                    runner.set_multi_prof(false);
+                }
                 std::fflush(stdout);
             }
+            ModelRunner::set_spec_split_override(-1);
             drafter->set_spec_round_override(-1, -1);
             print_mc_hashes("MULTI-CTX-HASH-AFTER-PHASES");
             dump_gens("S", "a");

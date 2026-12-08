@@ -3245,6 +3245,8 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         // Graph key = slot tuple + per-stream row count (1..8), so adaptive draft lengths reuse their graphs.
         int graph_key = slot_key;
         for (int s = 0; s < num_streams; ++s) graph_key |= ((counts[s] - 1) & 7) << (12 + 3 * s);
+        // the route of rounds above 16 rows (test override) is a part of the graph: one graph for each route
+        graph_key |= ((g_spec_split_override.load(std::memory_order_relaxed) + 1) & 3) << 24;
         static uint64_t s_verify_graph_tick = 0;
         if (!verify_multi_graphs_[graph_key] || !verify_multi_graphs_[graph_key]->is_captured() ||
             verify_multi_graphs_[graph_key]->captured_slot_id() != graph_key) {

@@ -315,8 +315,9 @@ public:
     // round (process totals).
     static uint64_t spec_deep_rounds();
     static uint64_t spec_split_launches();
-    // Diagnostic (tests): 0 = send the row-dot and loop-gate launches of rounds above 16 rows to the launchers in
-    // one call (other kernels, other bits); 1 = two halves (default); -1 = back to the default.
+    // Route of rounds above 16 rows (tests, measurement tools): 2 = VerifyRows32Scope (node SPEC-K kernels), 1 = row-dot
+    // and loop gate in two halves, 0 = one launch without the scope (other kernels, other bits; diagnostic),
+    // -1 = the default (INK4060_SPEC_ROWS32).
     static void set_spec_split_override(int mode);
 
     const __nv_bfloat16* d_tap_buf() const { return d_tap_buf_; }
