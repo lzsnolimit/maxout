@@ -1,0 +1,22 @@
+{
+  "engine_id": "inkling2-mini--m4pro-mac-metal",
+  "display_name": "Inkling-2-Mini (Apple M4 Pro 48GB / macOS Metal)",
+  "model": "Inkling-2-Mini-Unbound (26.4B Looped MoE, 48 visits/tok + Vision + DSpark)",
+  "hardware_id": "apple-m4-pro-48g",
+  "os": "macos",
+  "backend": "metal",
+  "status": "verified",
+  "active_weight_gb": 5.5,
+  "build_dir": "build/inkling2-mini--m4pro-mac-metal",
+  "cli_bin": "build/inkling2-mini--m4pro-mac-metal/ink4060_cli",
+  "server_bin": "build/inkling2-mini--m4pro-mac-metal/ink4060_server",
+  "default_port": 18080,
+  "default_model_id": "ink4060-inkling-2-mini",
+  "ref_env": {},
+  "cli_modes": {
+    "ctx_plain": "--model {model} --kv-mib 6144 --chunk 2048 --ctx-only {ctxs} --ctx-gen 128",
+    "ctx_dspark": "--model {model} --kv-mib 6144 --chunk 2048 --dspark --ctx-only {ctxs} --ctx-gen 128",
+    "test_dspark": "--model {model} --kv-mib 6144 --chunk 2048 --test-dspark --max-tokens 128"
+  },
+  "provenance": "Hard-split Metal engine imported from feat/metal-m4-pro@08cca7d"
+}
