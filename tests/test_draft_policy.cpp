@@ -165,14 +165,21 @@ int test_cost_model() {
     CHECK(near(spec_moe_union(1), 0.147f) && near(spec_moe_union(6), 0.577f) && near(spec_moe_union(18), 1.052f));
     for (int r = 1; r <= 32; ++r) CHECK(spec_moe_union(r) > spec_moe_union(r - 1));
 
-    // window 1 anchors: 16 rows at 4 x 1.2K = 60.87 ms, at 4 x 72K = 70.90 ms; projection for 32 rows at 72K 96.6 ms
-    // plus the estimate deep_ms for rounds above 16 rows
+    // anchors of the integration build (source text, graph rounds): 4 x 1.2K 61.37 / 71.74 / 78.07 / 82.00 / 85.0 ms
+    // at 16 / 20 / 24 / 28 / 32 rows; 4 x 72K 69.0 ms at 16 rows and 95.5 ms at 32 rows
     const int d3[4] = {3, 3, 3, 3}, d7[4] = {7, 7, 7, 7}, d4[4] = {4, 4, 4, 4}, d2[4] = {2, 2, 2, 2}, d1[4] = {1, 1, 1, 1};
+    const int d5[4] = {5, 5, 5, 5}, d6[4] = {6, 6, 6, 6};
     const float c1[4] = {1.2f, 1.2f, 1.2f, 1.2f}, c72[4] = {72.0f, 72.0f, 72.0f, 72.0f};
-    CHECK(near(spec_round_ms(d, 4, d3, c1), 60.87f, 0.1f));
-    CHECK(near(spec_round_ms(d, 4, d3, c72), 70.9f, 0.1f));
-    CHECK(near(spec_round_ms(d, 4, d7, c72), 96.6f + d.deep_ms, 0.3f));
-    CHECK(near(spec_round_ms(d, 4, d4, c72), 76.4f + d.deep_ms, 0.3f));     // 5 rows: no 2-tile attention
+    CHECK(near(spec_round_ms(d, 4, d3, c1), 61.37f, 0.15f));
+    CHECK(near(spec_round_ms(d, 4, d3, c72), 69.0f, 0.15f));
+    CHECK(near(spec_round_ms(d, 4, d7, c72), 95.5f, 0.5f));
+    CHECK(near(spec_round_ms(d, 4, d7, c1), 85.0f, 0.5f));
+    CHECK(near(spec_round_ms(d, 4, d4, c1), 71.74f, 1.5f));      // 5 rows for each stream: the step above 16 rows
+    CHECK(near(spec_round_ms(d, 4, d5, c1), 78.07f, 1.0f));
+    CHECK(near(spec_round_ms(d, 4, d6, c1), 82.0f, 1.0f));
+    // 5 rows have no 2-tile attention term, 6 rows have it: 0.0105 ms for each stream and 1000 context tokens
+    CHECK(near(spec_round_ms(d, 4, d5, c72) - spec_round_ms(d, 4, d5, c1) - (spec_round_ms(d, 4, d4, c72) - spec_round_ms(d, 4, d4, c1)),
+               4.0f * 70.8f * d.tile2_ms_per_k, 0.01f));
     // 12 rows: FP32 MoE below 16 rows by default (measured 74.63), tensor-core MoE with the threshold at 2 (55.71)
     CHECK(near(spec_round_ms(d, 4, d2, c1), 74.63f, 1.5f));
     SpecCostModel x7 = d;

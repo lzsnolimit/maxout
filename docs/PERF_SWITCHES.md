@@ -10,6 +10,14 @@ The counters are printed by the CLI in the `[LAUNCH-COUNT]` line (`name=value`) 
 `src/engine/launch_counters.hpp`. A CUDA graph capture counts one time; a graph replay does not count. A counter
 that stays 0 while its path is selected shows a fallback (shape, alignment or device not supported).
 
+Counters that only a fused multi-stream round raises: `decfix_kv_multi`, `d10_fuse` (rounds of 16 rows or fewer) and
+`speck_fuse` (rounds of 17..32 rows). The perf gate (`scripts/perf_gate_baseline.json`) uses `decfix_kv_multi` and the
+group `d10_fuse` + `speck_fuse` as the proof that the fused path ran; `decfix_local_attn` is also raised by
+single-stream verify launches. The CLI line ends with `spec_deep_rounds`, `spec_split`, `ntile_mask` and
+`ntile_selfcheck`; `/metrics` has `ink4060_spec_deep_rounds_total`, `ink4060_spec_split_launches_total`, the
+per-position histogram `ink4060_dspark_pos<k>_proposed_total` / `_tested_total` / `_accepted_total` and
+`ink4060_dspark_rounds_drafts<d>_total`.
+
 ## Kernel paths
 
 | Path | Phase | Switch (default) | Off value gives | Counter | Off under master switch |
@@ -23,6 +31,7 @@ that stays 0 while its path is selected shows a fallback (shape, alignment or de
 | Small-kernel chain: bit 0 rel table, bit 1 router top-k / MoE plan / combine, bit 2 AttnRes, bit 3 fused verify launches, bit 4 prefill loop gate | decode and prefill | `INK4060_D10=<mask>` (31) | `0`: reference launches | `d10_rel`, `d10_moe`, `d10_ar`, `d10_fuse`, `d10_pf_gate` | yes |
 | Prefill reference selection (staged global attention, table decode in MoE prefill, and the newer attention and MoE prefill paths below; not the dense GEMM) | prefill | `INK4060_PREFILL_REFERENCE` (off) | `1`: reference prefill kernels | `prefill_staged_attn`, `prefill_lut_moe` | yes (forced on) |
 | Interleaved global prefill attention | prefill | `INK4060_PREFILL_ATTN_IL` (on) | `0`: cp.async-staged kernel | `prefill_il_attn` (also counted in `prefill_staged_attn`) | yes |
+| Tail split of the interleaved global prefill attention (`attn_g3_prefill_tail_kernel`): the last CTAs of the grid run their first key tiles in a prefix launch and save their state, so that the last wave of the main launch has no idle SM. Used from about 13.9K positions at 1024 rows (28.4K at 512 rows), bias-from-table form, compute capability 8.9. 2.26 MiB of device memory for each CUDA stream that runs it, allocated at the first split launch (not in the scratch plan) | prefill | `INK4060_PREFILL_ATTN_TAIL` (on) | `0`: one launch of the interleaved kernel | `prefill_tail_attn` (one for each launch pair; also counted in `prefill_il_attn`) | yes (through `INK4060_PREFILL_ATTN_IL`) |
 | Staged local (SWA) prefill attention | prefill | `INK4060_LOCAL_PF_STAGED` (on) | `0`: previous tensor-core kernel | `prefill_staged_local` | yes |
 | Wide MoE prefill kernel: bit 0 NF3, bit 1 NVFP4, bit 2 two-pair fragment decode | prefill | `INK4060_MOE_PF_WIDE=<mask>` (7) | `0`: 128-thread table-decode kernels; `3`: wide kernel with the one-pair decode | `prefill_wide_moe`, `prefill_dec4_moe` (bit 2) | yes |
 | Relative bias made in the prefill attention kernels (no rel table launch): bit 0 local visits (staged local kernel), bit 1 global visits (interleaved global kernel) | prefill | `INK4060_REL_INLINE=<mask>` (1: local only) | `0`: rel table launch (`INK4060_D10` bit 0 selects its kernel) | `prefill_rel_inline` | yes |
@@ -190,16 +199,31 @@ At start the server prints two `[VRAM-CFG]` lines, and `/api/status` has the sam
 The production configuration (MoE pair prefill with a lower headroom, `INK4060_ADMIT_WARMUP=0`,
 `INK4060_ATTN_TC_DECODE=7`) is in `docs/PROD_CANDIDATE_CONFIG.md`.
 
-## Deeper speculation in fused rounds (`INK4060_SPEC_DEPTH`, off; node SPEC-E, not measured on the full model)
+## n-tile tensor-core verify kernel (`INK4060_ATTN_TC_NTILE`, mask, default 3)
+
+| Path | Phase | Switch (default) | Off value gives | Counter | Off under master switch |
+|---|---|---|---|---|---|
+| n-tile tensor-core verify kernel (`attn_k3v3_global_verify_tcn_kernel`, mma operand roles swapped: fewer HMMA), same output bits as the row-tile kernels of `INK4060_ATTN_TC_DECODE` | decode, only with `INK4060_ATTN_TC_DECODE` on | `INK4060_ATTN_TC_NTILE=<mask>` (3): bit 0 = launches of 6..8 rows, bit 1 = 1..2 rows and the decode step, bit 2 = 3..5 rows (no gain at long contexts, off) | `0`: the row-tile kernels for all row counts | `attn_tc_ntile` (also counted in `attn_tc_decode`), `attn_tc_ntile_fallback` | yes (the tensor-core path is off) |
+
+The bit equality of the n-tile kernel rests on a device property (an mma result does not depend on the operand
+that holds each factor). The engine runs a self-check at model load (`attn_tc_ntile_startup_check`, about 2 ms;
+log line `[ATTN-TC] n-tile kernel self-check at model load: ...`): fixed inputs through the row-tile kernel and
+the n-tile kernel with 8, 5 and 2 rows. On any difference the row-tile kernels stay in use for the life of the
+process and each launch that the mask gave to the n-tile kernel raises `attn_tc_ntile_fallback`. `/metrics`:
+`ink4060_attn_tc_ntile_mask`, `ink4060_attn_tc_ntile_selfcheck` (1 passed, 0 not necessary, -1 failed). The perf
+gate fails when `ink4060_attn_tc_ntile_fallback_launches_total` is not 0. In situ (4 x 72K, 32-row rounds):
+global attention 18.1 -> 12.8 ms for each round; no effect on rounds of 4 rows for each stream.
+
+## Deeper speculation in fused rounds (`INK4060_SPEC_DEPTH`, off in the code, `7` in the production start command)
 
 | Switch (default) | Effect |
 |---|---|
 | `INK4060_SPEC_DEPTH=4..7` (off = 3) | Largest draft count of a stream in a fused round: up to 7 drafts = 8 verify rows for each stream, 32 rows for each round. The master switch `INK4060_REFERENCE_KERNELS` (a number other than 0) forces 3, and so does a prefill chunk below 64 rows. The row buffers are sized at start for the depth: `7` takes 13.16 MiB from the KV pool at `--chunk 1024` (2,080 tokens with `k4v4-g3`); the default takes nothing. `/metrics`: `ink4060_spec_depth`, `ink4060_spec_deep_rounds_total` (rounds above 16 rows), `ink4060_spec_split_launches_total` |
 | `INK4060_MULTI_NS=1..depth` | Fixed draft count for all streams (no allocator). `1..3`: as before. `4..7`: cut to the row class of the round when the class is kept (3 streams: 4 drafts, 2 streams: 3 drafts) |
-| `INK4060_SPEC_ALLOC` (on) | `0`: every stream has `depth` drafts, cut to the row class as above. On: the row allocator sets the draft count of each stream for each round (expected tokens for each ms of the model round time, `src/engine/draft_policy.hpp`), greedy streams only (rounds with a sampling stream keep 3 drafts) |
+| `INK4060_SPEC_ALLOC` (on) | `0`: every stream has `depth` drafts, cut to the row class as above. On: the row allocator sets the draft count of each stream for each round (expected tokens for each ms of the model round time, `src/engine/draft_policy.hpp`), greedy streams only (rounds with a sampling stream keep 3 drafts). With the allocator on and the class kept, the depth applies to 4-stream rounds only: rounds of 2 and 3 streams keep the 3 drafts of today (inside their row class more rows gave no gain) |
 | `INK4060_SPEC_CLASS` (keep) | `free`: the total row count of a round can leave the row class of the `n x 4` row round of today. Keep: 4 streams use 16..32 rows, 3 streams 9..15 rows, 2 streams 2..8 rows (with the default `INK4060_MOE_M16_MIN_ROWS`) |
 | `INK4060_SPEC_ROWS32` (on) | Fused rounds of 17..32 rows (`INK4060_SPEC_DEPTH`) run inside `VerifyRows32Scope` (node SPEC-K kernels: 16-row class in one launch, fused small kernels, dense shapes for 17..32 rows; needs a prefill chunk of 96 rows or more). `0`: row-dot and loop gate in two halves and the reference small-kernel launches. Same output bits in both |
-| `INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow,deep"` | Time model of the allocator in ms (`SpecCostModel`); an empty item keeps its default. `deep` (2.5 ms for a round above 16 rows) is an estimate until such rounds are measured |
+| `INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow,deep"` | Time model of the allocator in ms (`SpecCostModel`); an empty item keeps its default. The defaults are measured values of the integration build of 2026-12-08 (source text, `INK4060_ATTN_TC_DECODE=7`, n-tile kernel, moe2 kernels): `61.2,0.0271,38.8,0.225,0.21,0.0105,4.6,1.53,6.5` |
 
 Row classes: the total row count of a fused round selects kernel families with other arithmetic (2..8 rows: batched
 GEMV for the dense linears; 9 rows or more: tensor-core GEMM; MoE on the tensor-core kernels from

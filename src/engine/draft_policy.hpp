@@ -209,15 +209,19 @@ struct PosAcceptEst {
 // deep_ms is an estimate, not a measurement: a round above 16 rows runs the row-dot and loop-gate launches in two
 // halves, has no fused small-kernel launches (node-d10) and no batched drafter ingest (16 rows, 4 for each stream).
 struct SpecCostModel {
-    float base_ms = 60.7f;           // 16 rows, 4 streams, no context
-    float ctx_ms_per_k = 0.0354f;    // for each stream and 1000 context tokens
-    float moe_ms = 41.2f;            // MoE of the 16-row round
+    // Values of the integration build (INK4060_ATTN_TC_DECODE=7 with the n-tile kernel, moe2 MoE kernels, fused
+    // rounds of 17..32 rows inside VerifyRows32Scope), source text, CUDA graph rounds, 2026-12-08: 4 x 1.2K 61.37 /
+    // 71.74 / 78.07 / 82.00 / 85.0 ms at 16 / 20 / 24 / 28 / 32 rows; 4 x 72K 69.0 ms at 16 rows and 95.5 ms at 32
+    // rows (computed from two runs with one of the two kernel switches off each).
+    float base_ms = 61.2f;           // 16 rows, 4 streams, no context
+    float ctx_ms_per_k = 0.0271f;    // for each stream and 1000 context tokens
+    float moe_ms = 38.8f;            // MoE of the 16-row round
     float row_ms = 0.225f;           // for each row, without the MoE
     float markov_ms = 0.21f;         // for each draft position of the deepest stream
-    float tile2_ms_per_k = 0.0274f;  // for each stream with 6..8 rows and 1000 context tokens
-    float gemv_ms = 5.9f;            // rounds of 8 rows or fewer
+    float tile2_ms_per_k = 0.0105f;  // for each stream with 6..8 rows and 1000 context tokens (n-tile kernel)
+    float gemv_ms = 4.6f;            // rounds of 8 rows or fewer
     float moe_slow = 1.53f;          // rounds below moe_tc_min_rows
-    float deep_ms = 2.5f;            // rounds above 16 rows (estimate)
+    float deep_ms = 6.5f;            // rounds above 16 rows: second local attention block, drafter unembed route
     int moe_tc_min_rows = 16;
 };
 
