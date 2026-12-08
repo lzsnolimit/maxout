@@ -43,6 +43,7 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"moe_pf_batch", "pairs", ModelRunner::moe_prefill_batch_pairs()},
         {"attn_tc_decode", "launches", attn_tc_decode_launches()},
         {"prefill_dec4_moe", "launches", prefill_dec4_moe_launches()},
+        {"moe2", "launches", moe2_launches()},
         {"prefill_rel_inline", "launches", prefill_rel_inline_launches()},
     };
 }

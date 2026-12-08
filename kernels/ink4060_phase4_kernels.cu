@@ -8721,7 +8721,7 @@ static std::atomic<uint64_t> g_attn_fast_launches{0};
 // Master switch: INK4060_REFERENCE_KERNELS=1 forces the reference kernel of every path that has one of the
 // switches INK4060_ATTN_FAST, INK4060_PREFILL_REFERENCE, INK4060_LOCAL_PF_STAGED, INK4060_MOE_PF_TR, INK4060_DECFIX (with
 // INK4060_MOE_M16_TAB, INK4060_LOCAL_SPLIT), INK4060_DENSE_PF, INK4060_PREFILL_ATTN_IL, INK4060_MOE_PF_WIDE,
-// INK4060_D10, the INK4060_DSPARK_* fast paths and INK4060_DSPARK_INGEST_BATCH (docs/PERF_SWITCHES.md has the
+// INK4060_D10, INK4060_MOE2, the INK4060_DSPARK_* fast paths and INK4060_DSPARK_INGEST_BATCH (docs/PERF_SWITCHES.md has the
 // table). It wins over the individual switches and over their run-time overrides.
 // set_reference_kernels_override: -1 = environment, 0 = not forced, 1 = forced (tests).
 static std::atomic<int> g_reference_kernels_override{-1};
@@ -10800,6 +10800,278 @@ __global__ void __launch_bounds__(128) moe_nf3_m16_kernel(
     }
 }
 
+// =============================================================================
+// perf/node-moe2: second generation of the grouped m16 MoE kernels (W2 stage and NF3 experts, items <= 16 rows).
+// Each output element gets the same mma sequence (the same 16-product chunks in the same k order, on a zero
+// accumulator) with the same fragment values as moe_nvfp4_m16_kernel / moe_nf3_m16_kernel, so the outputs are
+// bit-identical to them. What is different:
+//  - a warp owns 16 output columns (two n8 tiles) and requests the weights of UF 32-groups at a time with wide
+//    loads (NVFP4: 16 B of codes per group and 8 B of scales per 4 groups; NF3: 16 B of lo2 per 2 groups, 16 B of
+//    hi1 and 4 B of scales per 4 groups). K must be a multiple of 128; a remainder of K / (32 * UF) groups runs in
+//    batches of 4 groups;
+//  - the fragments always come from the per-item scale table in shared memory (the table of perf/decfix), two
+//    fragment pairs for each pair of table lookups (e2m1_pair2 / nf3_pair2);
+//  - EARLY: the first weight batch of an item is requested before the table build and its barrier;
+//  - the activation rows 8..15 are loaded only for items with more than 8 rows.
+// =============================================================================
+__device__ __forceinline__ uint32_t moe2_u4c(const uint4& v, int i) {
+    return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w));
+}
+
+// Activation words of 32-group gi for rows g (a[0], a[2], a[4], a[6]) and g + 8 (a[1], a[3], a[5], a[7]; only
+// when the item has more than 8 rows): the fragment layout of MoeM16A::load.
+__device__ __forceinline__ void moe2_load_x(const MoeM16A& A, bool two, int gi, int t, uint32_t (&a)[8]) {
+    const int xo = gi * 16 + t;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        a[2 * i] = A.ok0 ? __ldg(A.x0 + xo + 4 * i) : 0u;
+        a[2 * i + 1] = 0u;
+    }
+    if (two) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a[2 * i + 1] = A.ok1 ? __ldg(A.x1 + xo + 4 * i) : 0u;
+    }
+}
+
+// The two mma steps (k 0..15, k 16..31) of one 32-group for the two n8 tiles of the warp.
+// b[j][0..3]: weight fragments of tile j for the k pairs 2t, 2t + 8, 16 + 2t, 24 + 2t.
+__device__ __forceinline__ void moe2_mma_group(float (&acc)[2][4], const uint32_t (&a)[8], const uint32_t (&b)[2][4]) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        mma_bf16_m16n8k16(acc[j], a[0], a[1], a[2], a[3], b[j][0], b[j][1]);
+        mma_bf16_m16n8k16(acc[j], a[4], a[5], a[6], a[7], b[j][2], b[j][3]);
+    }
+}
+
+template <int UF, bool W13, bool EARLY>
+__global__ void __launch_bounds__(128) moe2_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int32_t* __restrict__ items,
+    const int32_t* __restrict__ item_count,
+    const int32_t* __restrict__ members,
+    const uint8_t* __restrict__ codes,
+    const uint8_t* __restrict__ scales,
+    const float* __restrict__ amax,
+    const float* __restrict__ outer_den,
+    __nv_bfloat16* __restrict__ out,
+    int top_k, int N, int K, float gate_cap, float up_cap) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int n_base = (static_cast<int>(blockIdx.x) * 4 + warp) * 16;
+    const bool live = n_base < N;
+    extern __shared__ __align__(16) uint4 moe_tab[];   // [2][256] Lut8 words (lo0, lo1, hi0, hi1)
+    const int n_items = __ldg(item_count);
+    const int ng = K >> 5;
+    const uint32_t psel = static_cast<uint32_t>(t) | (static_cast<uint32_t>(t + 4) << 4);
+    int tab_par = 0;
+    for (int it = static_cast<int>(blockIdx.y); it < n_items; it += static_cast<int>(gridDim.y)) {
+        const int e = __ldg(items + 3 * it + 0);
+        const int first = __ldg(items + 3 * it + 1);
+        const int cnt = __ldg(items + 3 * it + 2);
+
+        const uint4* rc[2];
+        const unsigned long long* rs[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int n = n_base + j * 8 + g;
+            const size_t er = static_cast<size_t>(e) * N + static_cast<size_t>(n < N ? n : (live ? n_base : 0));
+            rc[j] = reinterpret_cast<const uint4*>(codes + er * static_cast<size_t>(K >> 1));
+            rs[j] = reinterpret_cast<const unsigned long long*>(scales + er * static_cast<size_t>(K >> 4));
+        }
+        uint4 cv[UF][2];
+        unsigned long long sv[UF / 4][2];
+        auto load = [&](int g0, auto U_) {
+            constexpr int U = decltype(U_)::value;
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) cv[u][j] = __ldg(rc[j] + g0 + u);
+            }
+#pragma unroll
+            for (int q = 0; q < U / 4; ++q) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) sv[q][j] = __ldg(rs[j] + (g0 >> 2) + q);
+            }
+        };
+        const bool early = EARLY && ng >= UF;
+        if (early && live) load(0, std::integral_constant<int, UF>{});
+
+        const float outer = __fdiv_rn(bf_round(__ldg(amax + e)), bf_round(__ldg(outer_den)));
+        const uint4* const tab = moe_tab + tab_par * 256;
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const uint32_t sb = threadIdx.x + 128u * q;
+            const Lut8 L = e2m1_lut(__fmul_rn(e4m3_dev(sb), outer));
+            moe_tab[tab_par * 256 + sb] = make_uint4(L.lo0, L.lo1, L.hi0, L.hi1);
+        }
+        tab_par ^= 1;
+        __syncthreads();
+        if (!live) continue;
+
+        const bool two = cnt > 8;
+        MoeM16A A;
+        A.ok0 = g < cnt;
+        A.ok1 = g + 8 < cnt;
+        const int pair0 = A.ok0 ? __ldg(members + first + g) : 0;
+        const int pair1 = A.ok1 ? __ldg(members + first + g + 8) : 0;
+        A.x0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair0 / top_k : pair0) * K);
+        A.x1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair1 / top_k : pair1) * K);
+
+        float acc[2][4];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+
+        auto batch = [&](int g0, auto U_) {
+            constexpr int U = decltype(U_)::value;
+            if (!(early && g0 == 0)) load(g0, U_);
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                uint32_t a[8];
+                moe2_load_x(A, two, g0 + u, t, a);
+                uint32_t b[2][4];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t s16 = static_cast<uint32_t>(sv[u >> 2][j] >> (16 * (u & 3))) & 0xffffu;
+                    const uint4 t0 = tab[s16 & 0xffu], t1 = tab[s16 >> 8];
+                    Lut8 L0, L1;
+                    L0.lo0 = t0.x; L0.lo1 = t0.y; L0.hi0 = t0.z; L0.hi1 = t0.w;
+                    L1.lo0 = t1.x; L1.lo1 = t1.y; L1.hi0 = t1.z; L1.hi1 = t1.w;
+                    const uint4 c = cv[u][j];
+                    e2m1_pair2(L0, __byte_perm(c.x, c.y, psel), b[j][0], b[j][1]);
+                    e2m1_pair2(L1, __byte_perm(c.z, c.w, psel), b[j][2], b[j][3]);
+                }
+                moe2_mma_group(acc, a, b);
+            }
+        };
+        int g0 = 0;
+        for (; g0 + UF <= ng; g0 += UF) batch(g0, std::integral_constant<int, UF>{});
+        for (; g0 < ng; g0 += 4) batch(g0, std::integral_constant<int, 4>{});
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            moe_m16_store(acc[j], W13, n_base + 8 * j, N, t, A.ok0, A.ok1, pair0, pair1, gate_cap, up_cap, out);
+    }
+}
+
+template <int UF, bool W13, bool EARLY>
+__global__ void __launch_bounds__(128) moe2_nf3_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int32_t* __restrict__ items,
+    const int32_t* __restrict__ item_count,
+    const int32_t* __restrict__ members,
+    const uint32_t* __restrict__ lo2,
+    const uint32_t* __restrict__ hi1,
+    const uint8_t* __restrict__ scales,
+    const float* __restrict__ outer_arr,
+    __nv_bfloat16* __restrict__ out,
+    int top_k, int N, int K, float gate_cap, float up_cap) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int n_base = (static_cast<int>(blockIdx.x) * 4 + warp) * 16;
+    const bool live = n_base < N;
+    extern __shared__ __align__(16) uint4 moe_tab[];   // [2][256] Lut8 words (lo0, lo1, hi0, hi1)
+    const int n_items = __ldg(item_count);
+    const int ng = K >> 5;
+    const size_t gpr = static_cast<size_t>(K >> 5);
+    int tab_par = 0;
+    for (int it = static_cast<int>(blockIdx.y); it < n_items; it += static_cast<int>(gridDim.y)) {
+        const int e = __ldg(items + 3 * it + 0);
+        const int first = __ldg(items + 3 * it + 1);
+        const int cnt = __ldg(items + 3 * it + 2);
+
+        const uint4* rl[2];
+        const uint4* rh[2];
+        const uint32_t* rsc[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int n = n_base + j * 8 + g;
+            const size_t er = static_cast<size_t>(e) * N + static_cast<size_t>(n < N ? n : (live ? n_base : 0));
+            rl[j] = reinterpret_cast<const uint4*>(lo2 + er * gpr * 2);
+            rh[j] = reinterpret_cast<const uint4*>(hi1 + er * gpr);
+            rsc[j] = reinterpret_cast<const uint32_t*>(scales + er * gpr);
+        }
+        uint4 lv[UF / 2][2];
+        uint4 hv[UF / 4][2];
+        uint32_t sv[UF / 4][2];
+        auto load = [&](int g0, auto U_) {
+            constexpr int U = decltype(U_)::value;
+#pragma unroll
+            for (int p = 0; p < U / 2; ++p) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) lv[p][j] = __ldg(rl[j] + (g0 >> 1) + p);
+            }
+#pragma unroll
+            for (int q = 0; q < U / 4; ++q) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    hv[q][j] = __ldg(rh[j] + (g0 >> 2) + q);
+                    sv[q][j] = __ldg(rsc[j] + (g0 >> 2) + q);
+                }
+            }
+        };
+        const bool early = EARLY && ng >= UF;
+        if (early && live) load(0, std::integral_constant<int, UF>{});
+
+        const float outer = __ldg(outer_arr + e);
+        const uint4* const tab = moe_tab + tab_par * 256;
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const uint32_t sb = threadIdx.x + 128u * q;
+            const Lut8 L = nf3_lut(__fmul_rn(e4m3_dev(sb), outer));
+            moe_tab[tab_par * 256 + sb] = make_uint4(L.lo0, L.lo1, L.hi0, L.hi1);
+        }
+        tab_par ^= 1;
+        __syncthreads();
+        if (!live) continue;
+
+        const bool two = cnt > 8;
+        MoeM16A A;
+        A.ok0 = g < cnt;
+        A.ok1 = g + 8 < cnt;
+        const int pair0 = A.ok0 ? __ldg(members + first + g) : 0;
+        const int pair1 = A.ok1 ? __ldg(members + first + g + 8) : 0;
+        A.x0 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair0 / top_k : pair0) * K);
+        A.x1 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(W13 ? pair1 / top_k : pair1) * K);
+
+        float acc[2][4];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+
+        auto batch = [&](int g0, auto U_) {
+            constexpr int U = decltype(U_)::value;
+            if (!(early && g0 == 0)) load(g0, U_);
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                uint32_t a[8];
+                moe2_load_x(A, two, g0 + u, t, a);
+                uint32_t b[2][4];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t lx = moe2_u4c(lv[u >> 1][j], 2 * (u & 1));
+                    const uint32_t ly = moe2_u4c(lv[u >> 1][j], 2 * (u & 1) + 1);
+                    const uint32_t hi = moe2_u4c(hv[u >> 2][j], u & 3);
+                    const uint4 tv = tab[(sv[u >> 2][j] >> (8 * (u & 3))) & 0xffu];
+                    Lut8 L;
+                    L.lo0 = tv.x; L.lo1 = tv.y; L.hi0 = tv.z; L.hi1 = tv.w;
+                    const uint32_t xx = lx >> (4 * t), yy = ly >> (4 * t), hh = hi >> (2 * t);
+                    nf3_pair2(L, xx, hh, b[j][0], b[j][1]);
+                    nf3_pair2(L, yy, hh >> 16, b[j][2], b[j][3]);
+                }
+                moe2_mma_group(acc, a, b);
+            }
+        };
+        int g0 = 0;
+        for (; g0 + UF <= ng; g0 += UF) batch(g0, std::integral_constant<int, UF>{});
+        for (; g0 < ng; g0 += 4) batch(g0, std::integral_constant<int, 4>{});
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            moe_m16_store(acc[j], W13, n_base + 8 * j, N, t, A.ok0, A.ok1, pair0, pair1, gate_cap, up_cap, out);
+    }
+}
+
 static std::atomic<int> g_moe_tab_mask_override{-1};
 void set_decfix_moe_tab_mask(int mask) { g_moe_tab_mask_override.store(mask); }
 static bool moe_m16_tab_on(bool nf3, bool w13) {
@@ -10810,6 +11082,56 @@ static bool moe_m16_tab_on(bool nf3, bool w13) {
     const int ov = g_moe_tab_mask_override.load(std::memory_order_relaxed);
     const int mask = (ov < 0) ? env_mask : ov;
     return decfix_on(kDecfixMoeTab) && ((mask >> ((nf3 ? 2 : 0) + (w13 ? 0 : 1))) & 1) != 0;
+}
+
+// ---- perf/node-moe2: selection and counter of the moe2 kernels ----
+// INK4060_MOE2=<mask> selects the moe2 kernels: bit 0 NVFP4 W2, bit 1 NF3 W13, bit 2 NF3 W2, bit 3 NVFP4 W13
+// (default kMoe2DefaultMask; 0 = the m16 kernels above). set_moe2_override: -1 = the environment value.
+// INK4060_REFERENCE_KERNELS=1 switches them off. A launch falls back to the m16 kernel when K is not a multiple
+// of 128 or a weight plane does not have the alignment of the wide loads. moe2_launches() counts the launches
+// (a graph capture counts once).
+// Template arguments (UF, EARLY) from the sweep of node MOE2 on sm_89 (kernel time in round order after an L2
+// flush, 16-row and 32-row plans): NVFP4 W2 and NF3 W2 UF4 with EARLY, NF3 W13 UF4 without. NVFP4 W13 (UF8 with
+// EARLY) is not faster than its m16 kernel, so its bit is off by default.
+constexpr int kMoe2DefaultMask = 7;
+static std::atomic<int> g_moe2_override{-1};
+static std::atomic<uint64_t> g_moe2_launches{0};
+void set_moe2_override(int mask) { g_moe2_override.store(mask); }
+uint64_t moe2_launches() { return g_moe2_launches.load(); }
+static int moe2_mask() {
+    if (reference_kernels_forced()) return 0;
+    static const int env_mask = decfix_env_int("INK4060_MOE2", kMoe2DefaultMask);
+    const int ov = g_moe2_override.load(std::memory_order_relaxed);
+    return ov < 0 ? env_mask : ov;
+}
+static dim3 moe2_grid(int max_items, int N) { return dim3(((N + 15) / 16 + 3) / 4, moe_m16_grid_y(max_items)); }
+static bool moe2_aligned(const void* p, uintptr_t a) { return (reinterpret_cast<uintptr_t>(p) & (a - 1)) == 0; }
+
+template <bool W13>
+static bool moe2_try_nvfp4(int max_items, cudaStream_t stream, const __nv_bfloat16* x, const int32_t* items,
+                           const int32_t* item_count, const int32_t* members, const uint8_t* codes,
+                           const uint8_t* scales, const float* amax, const float* outer_den, __nv_bfloat16* out,
+                           int top_k, int N, int K, float gc, float uc) {
+    // the m16 kernel already needs 16-byte aligned codes
+    if (!(moe2_mask() & (W13 ? 8 : 1)) || (K & 127) != 0 || !moe2_aligned(scales, 8)) return false;
+    moe2_nvfp4_kernel<(W13 ? 8 : 4), W13, true><<<moe2_grid(max_items, N), 128, kMoeTabBytes, stream>>>(
+        x, items, item_count, members, codes, scales, amax, outer_den, out, top_k, N, K, gc, uc);
+    g_moe2_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+template <bool W13>
+static bool moe2_try_nf3(int max_items, cudaStream_t stream, const __nv_bfloat16* x, const int32_t* items,
+                         const int32_t* item_count, const int32_t* members, const uint32_t* lo2, const uint32_t* hi1,
+                         const uint8_t* scales, const float* outer, __nv_bfloat16* out, int top_k, int N, int K,
+                         float gc, float uc) {
+    if (!(moe2_mask() & (W13 ? 2 : 4)) || (K & 127) != 0 || !moe2_aligned(lo2, 16) || !moe2_aligned(hi1, 16) ||
+        !moe2_aligned(scales, 4))
+        return false;
+    moe2_nf3_kernel<4, W13, !W13><<<moe2_grid(max_items, N), 128, kMoeTabBytes, stream>>>(
+        x, items, item_count, members, lo2, hi1, scales, outer, out, top_k, N, K, gc, uc);
+    g_moe2_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 template <bool W13, int UF, int NT>
@@ -10834,6 +11156,7 @@ static void moe_nvfp4_m16_dispatch(int max_items, cudaStream_t stream, const __n
                                    const int32_t* item_count, const int32_t* members, const uint8_t* codes,
                                    const uint8_t* scales, const float* amax, const float* outer_den,
                                    __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
+    if (moe2_try_nvfp4<W13>(max_items, stream, x, items, item_count, members, codes, scales, amax, outer_den, out, top_k, N, K, gc, uc)) return;
     const MoeM16Cfg cfg = moe_m16_cfg(false, W13);
     const int nt = cfg.nt, uf = cfg.uf;
     const bool lut = moe_m16_lut() != 0;
@@ -10866,6 +11189,7 @@ static void moe_nf3_m16_dispatch(int max_items, cudaStream_t stream, const __nv_
                                  const int32_t* item_count, const int32_t* members, const uint32_t* lo2,
                                  const uint32_t* hi1, const uint8_t* scales, const float* outer,
                                  __nv_bfloat16* out, int top_k, int N, int K, float gc, float uc) {
+    if (moe2_try_nf3<W13>(max_items, stream, x, items, item_count, members, lo2, hi1, scales, outer, out, top_k, N, K, gc, uc)) return;
     const MoeM16Cfg cfg = moe_m16_cfg(true, W13);
     const int nt = cfg.nt, uf = cfg.uf;
     const bool lut = moe_m16_lut() != 0;
@@ -10886,6 +11210,9 @@ void report_moe_m16_kernel_attrs() {
         {"nf3_m16<UF4,W2,NT1,LUT>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, false, 1, true>)},
         {"nf3_m16<UF4,W13,NT1>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<4, true, 1, false>)},
         {"nf3_m16<UF8,W13,NT1,LUT>", reinterpret_cast<const void*>(moe_nf3_m16_kernel<8, true, 1, true>)},
+        {"moe2_nvfp4<UF4,W2,EARLY>", reinterpret_cast<const void*>(moe2_nvfp4_kernel<4, false, true>)},
+        {"moe2_nf3<UF4,W13>", reinterpret_cast<const void*>(moe2_nf3_kernel<4, true, false>)},
+        {"moe2_nf3<UF4,W2,EARLY>", reinterpret_cast<const void*>(moe2_nf3_kernel<4, false, true>)},
     };
     for (const Kd& k : ks) {
         cudaFuncAttributes a{};

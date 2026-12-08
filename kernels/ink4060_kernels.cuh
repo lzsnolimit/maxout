@@ -704,6 +704,12 @@ struct HashJob4 {
 };
 void launch_hash4(const HashJob4& j, int n, unsigned long long* out, cudaStream_t stream);
 
+// moe2 kernels (perf/node-moe2): replace the m16 MoE kernels below inside their launchers, same output bits.
+// INK4060_MOE2=<mask> (default 7): bit 0 NVFP4 W2, bit 1 NF3 W13, bit 2 NF3 W2, bit 3 NVFP4 W13; 0 = m16 kernels.
+// set_moe2_override: -1 = environment value. INK4060_REFERENCE_KERNELS=1 switches them off.
+void set_moe2_override(int mask);
+uint64_t moe2_launches();   // launches of a moe2 kernel (a graph capture counts once)
+
 // Grouped NVFP4 MoE for items of <= 16 rows (plan tile 16); bit-identical to the prefill kernels for such items.
 void launch_moe_nvfp4_w13_swiglu_m16(
     const __nv_bfloat16* x, const int32_t* items, const int32_t* item_count, const int32_t* members,

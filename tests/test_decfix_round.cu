@@ -531,6 +531,7 @@ int fetch(std::vector<T>& h, const T* d, cudaStream_t stream) {
 }
 
 int test_moe_scale_tables(cudaStream_t stream, bool bench) {
+    set_moe2_override(0);   // this test is about the m16 kernels (test_moe2 has the moe2 kernels)
     Rng rng;
     rng.s = 0x51ed270b1f3a9cc7ULL;
     const int E = 24, top_k = 8, M = 1152, C = 2304, max_rows = 16;
@@ -700,9 +701,204 @@ int test_moe_scale_tables(cudaStream_t stream, bool bench) {
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
     }
+    set_moe2_override(-1);
     cudaFree(d_c13); cudaFree(d_s13); cudaFree(d_c2); cudaFree(d_s2); cudaFree(d_sc13); cudaFree(d_sc2);
     cudaFree(d_lo13); cudaFree(d_hi13); cudaFree(d_lo2); cudaFree(d_hi2); cudaFree(d_amax); cudaFree(d_outer); cudaFree(d_den);
     cudaFree(d_pick); cudaFree(d_items); cudaFree(d_members); cudaFree(d_icnt); cudaFree(d_x); cudaFree(d_act);
+    for (int k = 0; k < 2; ++k) cudaFree(d_o[k]);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// moe2 kernels (perf/node-moe2: W2 stage and NF3 experts) against the m16 kernels that they replace
+// ---------------------------------------------------------------------------------------------------------
+int test_moe2(cudaStream_t stream) {
+    Rng rng;
+    rng.s = 0x2b7e151628aed2a6ULL;
+    const int E = 20, top_k = 8, MF = 1152, CF = 2304, max_rows = 16;
+    const size_t pairs_max = static_cast<size_t>(max_rows) * top_k;
+    const size_t out_n = pairs_max * CF;
+    auto any_e4m3 = [&]() -> uint8_t {   // every non-NaN E4M3 scale byte
+        const uint8_t b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+        return (b & 0x7fu) == 0x7fu ? static_cast<uint8_t>(b - 1u) : b;
+    };
+    // one weight set of the full shape (N = K = 2304) serves every (N, K) of the cases: they read a prefix
+    const size_t wn = static_cast<size_t>(E) * CF * CF;
+    std::vector<uint8_t> codes(wn / 2), sc_nv(wn / 16), sc_nf(wn / 32);
+    std::vector<uint32_t> lo(wn / 16), hi(wn / 32);
+    for (auto& b : codes) b = static_cast<uint8_t>(rng.next_u32() & 0xffu);
+    for (auto& b : sc_nv) b = any_e4m3();
+    for (auto& b : sc_nf) b = any_e4m3();
+    for (auto& v : lo) v = rng.next_u32();
+    for (auto& v : hi) v = rng.next_u32();
+    std::vector<float> amax(E), outer(E);
+    for (int e = 0; e < E; ++e) {
+        amax[e] = 0.5f + 0.05f * e;
+        outer[e] = 0.01f + 0.001f * e;
+    }
+    const std::vector<float> den = {16.0f};
+    uint8_t *d_codes, *d_scnv, *d_scnf;
+    uint32_t *d_lo, *d_hi;
+    float *d_amax, *d_outer, *d_den;
+    int32_t *d_pick, *d_items, *d_members, *d_icnt;
+    __nv_bfloat16 *d_x, *d_o[2];
+    if (upload(&d_codes, codes) || upload(&d_scnv, sc_nv) || upload(&d_scnf, sc_nf) || upload(&d_lo, lo) || upload(&d_hi, hi) ||
+        upload(&d_amax, amax) || upload(&d_outer, outer) || upload(&d_den, den)) return 1;
+    CUDA_CHECK(cudaMalloc(&d_pick, pairs_max * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_items, 3 * (E + pairs_max) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_members, pairs_max * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_icnt, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_x, out_n * sizeof(__nv_bfloat16)));
+    for (int k = 0; k < 2; ++k) CUDA_CHECK(cudaMalloc(&d_o[k], out_n * sizeof(__nv_bfloat16)));
+    {
+        auto hx = rand_bf(rng, out_n, -0.5f, 0.5f);
+        CUDA_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    }
+    static const char* kNames[4] = {"NVFP4 W13", "NVFP4 W2", "NF3 W13", "NF3 W2"};
+    static const int kBit[4] = {8, 1, 2, 4};
+    // what: 0 NVFP4 W13, 1 NVFP4 W2, 2 NF3 W13, 3 NF3 W2. N outputs for each row or pair, K inputs.
+    // mis: 1 = scales moved by 2 bytes (NVFP4) / lo2 by 8 bytes (NF3), 2 = hi1 by 4 bytes, 3 = NF3 scales by 1 byte
+    auto run = [&](int what, int k, int max_items, int N, int K, int mis) {
+        const uint8_t* snv = d_scnv + (mis == 1 ? 2 : 0);
+        const uint32_t* plo = d_lo + (mis == 1 ? 2 : 0);
+        const uint32_t* phi = d_hi + (mis == 2 ? 1 : 0);
+        const uint8_t* snf = d_scnf + (mis == 3 ? 1 : 0);
+        if (what == 0) launch_moe_nvfp4_w13_swiglu_m16(d_x, d_items, d_icnt, d_members, d_codes, snv, d_amax, d_den, d_o[k], max_items, top_k, N / 2, K, 4.0f, 25.0f, stream);
+        else if (what == 1) launch_moe_nvfp4_w2_m16(d_x, d_items, d_icnt, d_members, d_codes, snv, d_amax, d_den, d_o[k], max_items, N, K, stream);
+        else if (what == 2) launch_moe_nf3_w13_swiglu_m16(d_x, d_items, d_icnt, d_members, plo, phi, snf, d_outer, d_o[k], max_items, top_k, N / 2, K, 4.0f, 25.0f, stream);
+        else launch_moe_nf3_w2_m16(d_x, d_items, d_icnt, d_members, plo, phi, snf, d_outer, d_o[k], max_items, N, K, stream);
+    };
+    std::vector<__nv_bfloat16> a(out_n), b(out_n);
+    auto same_out = [&](int k, bool& same) -> int {
+        if (fetch(a, d_o[0], stream) || fetch(b, d_o[k], stream)) return 1;
+        same = std::memcmp(a.data(), b.data(), out_n * sizeof(__nv_bfloat16)) == 0;
+        return 0;
+    };
+
+    // (N, K) of the stage: production shape, N tails (warps without columns, half a warp), short K (3 batches of 4
+    // groups, or a batch of 8 plus a batch of 4 in the NVFP4 W13 kernel; one batch of 4 groups)
+    struct Shape { int N, K; };
+    const Shape shapes13[] = {{2 * MF, CF}, {2248, CF}, {2296, 384}, {2 * MF, 128}};
+    const Shape shapes2[] = {{CF, MF}, {2248, MF}, {2296, 384}, {CF, 128}};
+    int n_cmp = 0, n_items_total = 0;
+    for (int ci = 0; ci < 22; ++ci) {
+        // cases 0..15: items of exactly ci + 1 rows; 16..21: the planner on skewed routing with 16, 16, 9..16, 1..8 rows
+        const int rows = ci < 16 ? max_rows : (ci < 18 ? 16 : (ci < 20 ? rng.next_int(9, 16) : rng.next_int(1, 8)));
+        int n_items = 0;
+        if (ci < 16) {
+            const int r = ci + 1;
+            n_items = std::min(E - 1, static_cast<int>(pairs_max) / r);
+            std::vector<int32_t> items, members(pairs_max), ex(E - 1);
+            for (int i = 0; i < E - 1; ++i) ex[i] = i;
+            for (size_t i = 0; i < pairs_max; ++i) members[i] = static_cast<int32_t>(i);
+            for (int i = E - 2; i > 0; --i) std::swap(ex[i], ex[rng.next_int(0, i)]);
+            for (int i = static_cast<int>(pairs_max) - 1; i > 0; --i) std::swap(members[i], members[rng.next_int(0, i)]);
+            for (int i = 0; i < n_items; ++i) {
+                items.push_back(ex[i]);
+                items.push_back(i * r);
+                items.push_back(r);
+            }
+            CUDA_CHECK(cudaMemcpy(d_items, items.data(), items.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_members, members.data(), members.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_icnt, &n_items, sizeof(int32_t), cudaMemcpyHostToDevice));
+        } else {
+            const int hot = 2 + ci % 5;
+            std::vector<int32_t> pick(pairs_max, 0);
+            for (int r = 0; r < rows; ++r) {
+                bool used[E] = {};
+                for (int kk = 0; kk < top_k; ++kk) {
+                    int e;
+                    do {
+                        e = (rng.next_u32() % 3u == 0u) ? rng.next_int(0, hot - 1) : rng.next_int(0, E - 2);
+                    } while (used[e]);
+                    used[e] = true;
+                    pick[static_cast<size_t>(r) * top_k + kk] = e;
+                }
+            }
+            CUDA_CHECK(cudaMemcpy(d_pick, pick.data(), pick.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            launch_moe_plan(d_pick, d_items, d_members, d_icnt, rows, top_k, E, 16, stream);
+            std::vector<int32_t> h_icnt(1);
+            if (fetch(h_icnt, d_icnt, stream)) return 1;
+            n_items = h_icnt[0];
+        }
+        n_items_total += n_items;
+        const int max_items = std::min(rows * top_k, E + (rows * top_k + 15) / 16);
+        for (int what = 0; what < 4; ++what) {
+            for (int si = 0; si < 4; ++si) {
+                if (si > 0 && ci % 5 != what) continue;   // the other shapes on a part of the cases
+                const Shape sh = (what & 1) ? shapes2[si] : shapes13[si];
+                for (int k = 0; k < 2; ++k) CUDA_CHECK(cudaMemset(d_o[k], 0xA5, out_n * sizeof(__nv_bfloat16)));
+                set_moe2_override(0);   // 0: the m16 kernel; 1: the moe2 kernel
+                const uint64_t n0 = moe2_launches();
+                run(what, 0, max_items, sh.N, sh.K, 0);
+                CHECK(moe2_launches() == n0);
+                set_moe2_override(kBit[what]);
+                run(what, 1, max_items, sh.N, sh.K, 0);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CHECK(moe2_launches() == n0 + 1);
+                bool same = false;
+                if (same_out(1, same)) return 1;
+                if (!same) {
+                    size_t bad = 0;
+                    for (size_t i = 0; i < out_n; ++i) bad += (std::memcmp(&a[i], &b[i], 2) != 0);
+                    std::fprintf(stderr, "FAIL moe2: case %d %s N %d K %d items %d: %zu words differ\n", ci, kNames[what], sh.N, sh.K,
+                                 n_items, bad);
+                    return 1;
+                }
+                ++n_cmp;
+                if (ci < 16) {   // the reference wrote the outputs of the pairs of the plan
+                    size_t untouched = 0;
+                    const size_t n_out = static_cast<size_t>(n_items) * (ci + 1) * ((what & 1) ? sh.N : sh.N / 2);
+                    for (size_t i = 0; i < out_n; ++i) {
+                        uint16_t w;
+                        std::memcpy(&w, &a[i], 2);
+                        untouched += (w == 0xA5A5u);
+                    }
+                    CHECK(out_n - untouched > n_out - n_out / 64);
+                }
+            }
+        }
+    }
+    // selection: bits, master switch, shapes and alignments that the wide loads do not take
+    {
+        const int max_items = std::min(16 * top_k, E + (16 * top_k + 15) / 16);
+        for (int what = 0; what < 4; ++what) {
+            const Shape sh = (what & 1) ? shapes2[0] : shapes13[0];
+            set_moe2_override(15 & ~kBit[what]);   // every bit but its own: the m16 kernel
+            uint64_t n0 = moe2_launches();
+            run(what, 0, max_items, sh.N, sh.K, 0);
+            CHECK(moe2_launches() == n0);
+            set_moe2_override(15);
+            set_reference_kernels_override(1);   // master switch
+            run(what, 1, max_items, sh.N, sh.K, 0);
+            set_reference_kernels_override(-1);
+            CHECK(moe2_launches() == n0);
+            run(what, 1, max_items, sh.N, 1120, 0);   // K not a multiple of 128: the m16 kernel
+            CHECK(moe2_launches() == n0);
+            // weight planes without the alignment of the wide loads: the m16 kernel
+            for (int mis = 1; mis <= ((what < 2) ? 1 : 3); ++mis) {
+                run(what, 1, max_items, sh.N, sh.K, mis);
+                CHECK(moe2_launches() == n0);
+            }
+            run(what, 1, max_items, sh.N, sh.K, 0);
+            CHECK(moe2_launches() == n0 + 1);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            // default selection (no INK4060_MOE2 in the environment of the test): all but NVFP4 W13
+            set_moe2_override(-1);
+            n0 = moe2_launches();
+            run(what, 1, max_items, sh.N, sh.K, 0);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(moe2_launches() == n0 + ((what == 0) ? 0u : 1u));
+        }
+    }
+    set_moe2_override(-1);
+    std::printf("[PASS] moe2 kernels bit-identical to the m16 kernels | NVFP4 + NF3, W13 + W2, items of 1..16 rows, N tails, "
+                "short K: %d comparisons, %d items, all non-NaN E4M3 scale bytes | selection, master switch, fallbacks\n",
+                n_cmp, n_items_total);
+    cudaFree(d_codes); cudaFree(d_scnv); cudaFree(d_scnf); cudaFree(d_lo); cudaFree(d_hi); cudaFree(d_amax); cudaFree(d_outer);
+    cudaFree(d_den); cudaFree(d_pick); cudaFree(d_items); cudaFree(d_members); cudaFree(d_icnt); cudaFree(d_x);
     for (int k = 0; k < 2; ++k) cudaFree(d_o[k]);
     return 0;
 }
@@ -719,6 +915,7 @@ int main(int argc, char** argv) {
     if (test_local_attention(stream, bench) != 0) return 1;
     if (test_kv_multi(stream) != 0) return 1;
     if (test_moe_scale_tables(stream, bench) != 0) return 1;
+    if (test_moe2(stream) != 0) return 1;
     cudaStreamDestroy(stream);
     std::printf("ALL DECFIX TESTS PASSED\n");
     return 0;
