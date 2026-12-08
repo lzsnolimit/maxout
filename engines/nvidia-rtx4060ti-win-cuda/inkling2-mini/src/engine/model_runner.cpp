@@ -437,6 +437,22 @@ int ModelRunner::spec_depth_env() {
     return v;
 }
 
+bool ModelRunner::rowclass16_env() {
+    // rowclass16_on() is false outside a decode scope: ask inside one (no launch, no counter).
+    static const bool v = [] {
+        const bool prev = set_rowclass16_decode_scope(true);
+        const bool on = rowclass16_on();
+        set_rowclass16_decode_scope(prev);
+        return on;
+    }();
+    return v;
+}
+
+int ModelRunner::spec_small_env() {
+    static const int v = spec_small_in_force(std::getenv("INK4060_SPEC_SMALL"), std::getenv("INK4060_REFERENCE_KERNELS"), rowclass16_env());
+    return v;
+}
+
 size_t ModelRunner::graph_cache_limit_bytes(int max_prefill_chunk, bool fused_graphs) {
     return graph_cache_mib_in_force(std::getenv("INK4060_GRAPH_CACHE_MIB"), spec_depth_for_chunk(spec_depth_env(), max_prefill_chunk),
                                     fused_graphs) * 1024ULL * 1024ULL;
@@ -870,8 +886,11 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     cfg_ = weights.config();
     rcfg_ = rcfg;
     stream_ = cuda_backend_->stream();
-    multi_drafts_ = spec_depth_for_chunk(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
-                                         rcfg.max_prefill_chunk);
+    rule_drafts_ = spec_depth_for_chunk(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
+                                        rcfg.max_prefill_chunk);
+    spec_small_ = rcfg.spec_small >= 0 ? rcfg.spec_small : spec_small_env();
+    if (rcfg.max_prefill_chunk < kSpecMinChunk) spec_small_ = 0;
+    multi_drafts_ = std::max(rule_drafts_, spec_small_runner_drafts(spec_small_));
     DecodeCudaGraph::set_budget_limit(rcfg.graph_cache_bytes >= 0
                                           ? static_cast<size_t>(rcfg.graph_cache_bytes)
                                           : graph_cache_limit_bytes(rcfg.max_prefill_chunk, rcfg.enable_dspark && rcfg.use_cuda_graph),

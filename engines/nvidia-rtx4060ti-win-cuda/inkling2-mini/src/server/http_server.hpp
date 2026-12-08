@@ -542,7 +542,8 @@ AutoContextBudget compute_auto_context_budget_for(
     int dspark_kv_window = 0,
     int dspark_window_seqs = 1,
     int spec_drafts = kSpecDefaultDrafts,    // drafts for each stream in fused rounds (INK4060_SPEC_DEPTH in force)
-    size_t graph_cache_bytes = 0);           // ModelRunner::graph_cache_limit_bytes()
+    size_t graph_cache_bytes = 0,            // ModelRunner::graph_cache_limit_bytes()
+    int spec_small = 0);                     // INK4060_SPEC_SMALL in force (ModelRunner::spec_small_env())
 
 AutoContextBudget compute_auto_context_budget(
     const InklingConfig& cfg,

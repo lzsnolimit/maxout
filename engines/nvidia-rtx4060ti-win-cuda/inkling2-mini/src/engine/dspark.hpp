@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -27,6 +28,12 @@ uint64_t dspark_ingest_batch_rounds();
 struct DSparkSpecCounters {
     uint64_t mode_switches = 0;
     uint64_t round_shapes = 0;
+    // INK4060_SPEC_SMALL: 1-stream steps whose draft count came from the rule, rounds of 2 and of 3 streams with
+    // the deep shape, changes of shape of the 2- and 3-stream rounds.
+    uint64_t small_solo_rounds = 0;
+    uint64_t small_deep2 = 0;
+    uint64_t small_deep3 = 0;
+    uint64_t small_switches = 0;
 };
 DSparkSpecCounters dspark_spec_counters();
 
@@ -53,6 +60,7 @@ struct DSparkSeqState {
     PosAcceptEst pos_acc;
     int spec_ns = 0;
     PosAcceptEst lk_acc;               // INK4060_SPEC_LOOKUP: the same estimate for prompt-lookup drafts
+    int small_ns = 0;                  // INK4060_SPEC_SMALL: draft count of the last 1-stream step of the rule (0: none)
     int abs_len() const { return ctx_start + ctx_len; }  // absolute end of ingested context
 };
 
@@ -151,6 +159,20 @@ public:
         spec_alloc_override_ = alloc;
     }
     int multi_drafts() const { return multi_drafts_; }
+    // INK4060_SPEC_SMALL mode (0, 1, 16). Call before init(). -1 (default) = ModelRunner::spec_small_env().
+    void set_spec_small(int mode) { spec_small_cfg_ = mode; }
+    int spec_small() const { return small_cfg_.mode; }
+    // Measurement tools only (ink4060_cli --spec-phases): rule of the rounds of 1..3 streams. mode -1 = the
+    // configuration, 0 = the rules of today, 1 = the rule of INK4060_SPEC_SMALL (needs the mode at init), 2 = the
+    // fixed draft counts ns[0..n-1] for rounds of exactly n streams (inside the buffers of the mode).
+    void set_small_override(int mode, const int* ns = nullptr, int n = 0) {
+        small_override_ = mode;
+        small_fixed_n_ = 0;
+        if (mode == 2 && ns && n >= 1 && n <= 4) {
+            small_fixed_n_ = n;
+            for (int s = 0; s < n; ++s) small_fixed_ns_[s] = ns[s];
+        }
+    }
     void set_cuda_graph(bool enabled);
     bool cuda_graph_enabled() const { return use_cuda_graph_; }
     size_t draft_graph_num_nodes(int ns = 4) const;
@@ -210,6 +232,13 @@ public:
                           DSparkStats* stats = nullptr,
                           std::string* err = nullptr,
                           int fixed_draft_steps = 0);
+
+    // INK4060_SPEC_SMALL: the draft counts of a round of n = 1..3 greedy streams from the rule, a fixed shape or the
+    // rules of today (false: ns is not changed). Updates the counters.
+    bool small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns);
+    bool trace_draft_confidence(int32_t anchor_token, int pos0, const std::vector<int32_t>& drafts, std::string* err);
+    // Estimate and trace of one greedy stream after a round (all stream counts).
+    void small_round_note(DSparkSeqState& d, int n, int s, int pos0, int ns, int acc_drafts, bool score, double round_ms);
 
     // Dual-Stream Fused Joint Drafting (2 x NS = 2 x 3 = 6 draft tokens).
     // Shares 340 MiB t_unembed_ and 3 x 51 MiB d_fold_q8_codes_ reads across both sequences!
@@ -304,6 +333,18 @@ private:
     int spec_alloc_override_ = -1;
     int multi_drafts_cfg_ = 0;                                // set_multi_drafts()
     int multi_drafts_ = kDefaultMultiDraftsPerStream;         // in force after init()
+    // INK4060_SPEC_SMALL (engine/draft_policy.hpp). markov_drafts_ sizes the Markov head (dspark_markov_rows),
+    // stream_cap_ is the largest draft count of one stream in a fused round.
+    int spec_small_cfg_ = -1;                                 // set_spec_small()
+    SmallRoundCfg small_cfg_;                                 // mode 0 = off
+    int markov_drafts_ = kDefaultMultiDraftsPerStream;
+    int stream_cap_ = kDefaultMultiDraftsPerStream;
+    SpecModeState small_state_[4];                            // rule state of the rounds of 2 and of 3 streams
+    int small_override_ = -1;                                 // set_small_override()
+    int small_fixed_n_ = 0;
+    int small_fixed_ns_[4] = {};
+    float accept_prior_num_ = 0.0f, accept_prior_den_ = 0.0f; // decayed acceptance of all greedy streams (start estimate)
+    FILE* spec_trace_ = nullptr;                              // INK4060_SPEC_TRACE
     void apply_global_window(DSparkSeqState& dseq);
     // Fused-round ingest of up to 4 streams with the rows of all streams gathered per layer (same per-row kernels,
     // same bits as ingest_context_taps per stream). *handled = false: not applicable, nothing done, use the loop.

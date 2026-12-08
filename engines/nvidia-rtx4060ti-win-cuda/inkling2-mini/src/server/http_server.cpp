@@ -585,7 +585,8 @@ AutoContextBudget compute_auto_context_budget(
                                            explicit_kv_mib, wddm_headroom_mib, use_k4v4, host_kv_mib, global_k3v3,
                                            dspark_kv_window, dspark_window_seqs, ModelRunner::spec_depth_env(),
                                            graph_cache_charged(std::getenv("INK4060_GRAPH_CACHE_CHARGE"))
-                                               ? ModelRunner::graph_cache_limit_bytes(max_prefill_chunk, enable_dspark) : 0);
+                                               ? ModelRunner::graph_cache_limit_bytes(max_prefill_chunk, enable_dspark) : 0,
+                                           ModelRunner::spec_small_env());
 }
 
 AutoContextBudget compute_auto_context_budget_for(
@@ -605,7 +606,8 @@ AutoContextBudget compute_auto_context_budget_for(
     int dspark_kv_window,
     int dspark_window_seqs,
     int spec_drafts,
-    size_t graph_cache_bytes) {
+    size_t graph_cache_bytes,
+    int spec_small) {
     AutoContextBudget res{};
     res.free_vram_before_pool_bytes = free_b;
     res.total_vram_bytes = total_b;
@@ -614,12 +616,19 @@ AutoContextBudget compute_auto_context_budget_for(
     const size_t per_local_slot = layout.local_ring_full_bytes() + 2ULL * layout.conv_state_bytes;
     const size_t local_slots_bytes = static_cast<size_t>(std::max(1, resident_local_slots)) * per_local_slot;
 
+    // Draft counts that size the buffers: the depth in force, raised by INK4060_SPEC_SMALL (not with a prefill chunk
+    // below kSpecMinChunk, which keeps the default buffers).
+    const int small_mode = max_prefill_chunk >= kSpecMinChunk ? spec_small : 0;
+    const int runner_drafts = std::max(spec_depth_for_chunk(spec_drafts, max_prefill_chunk), spec_small_runner_drafts(small_mode));
+    const int markov_drafts = std::max(spec_depth_for_chunk(spec_drafts, max_prefill_chunk), spec_small_markov_drafts(small_mode));
     // INK4060_MOE_PF_BATCH=1: the pair prefill scratch of the runner comes out of the KV pool.
     const size_t moe_pf_batch_extra =
-        moe_pf_batch ? ModelRunner::moe_prefill_batch_extra_bytes(cfg, max_prefill_chunk, enable_dspark, spec_drafts) : 0ULL;
+        moe_pf_batch ? ModelRunner::moe_prefill_batch_extra_bytes(cfg, max_prefill_chunk, enable_dspark, runner_drafts) : 0ULL;
     // INK4060_SPEC_DEPTH: the row buffers of the runner and the Markov head buffers of the drafter for more than
     // 3 drafts for each stream come out of the KV pool (exact, engine/spec_scratch.hpp).
-    const size_t spec_extra = spec_depth_extra_bytes(cfg, max_prefill_chunk, enable_dspark, spec_drafts);
+    // INK4060_SPEC_SMALL: the runner holds the rows of spec_small_runner_drafts for each stream and the Markov head
+    // the rows of spec_small_markov_drafts (0.2 MiB with "1"; 3.8 MiB with "16" at chunk 1024).
+    const size_t spec_extra = spec_depth_extra_bytes2(cfg, max_prefill_chunk, enable_dspark, runner_drafts, markov_drafts);
     const size_t runner_scratch_est =
         16ULL * 1024ULL * 1024ULL +
         static_cast<size_t>(std::max(1, max_prefill_chunk)) * 124ULL * 1024ULL +
@@ -3104,6 +3113,8 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_spec_depth " << ModelRunner::spec_depth_env() << "\n"
         << "ink4060_spec_deep_rounds_total " << ModelRunner::spec_deep_rounds() << "\n"
         << "ink4060_spec_split_launches_total " << ModelRunner::spec_split_launches() << "\n"
+        << spec_small_metrics(ModelRunner::spec_small_env(), dspark_spec_counters().small_solo_rounds, dspark_spec_counters().small_deep2,
+                              dspark_spec_counters().small_deep3, dspark_spec_counters().small_switches)
         << spec_cache_metrics(m.dspark_stats)
         << "ink4060_attn_tc_ntile_mask " << attn_tc_ntile_mask() << "\n"
         << "ink4060_attn_tc_ntile_selfcheck " << attn_tc_ntile_selfcheck_state() << "\n"

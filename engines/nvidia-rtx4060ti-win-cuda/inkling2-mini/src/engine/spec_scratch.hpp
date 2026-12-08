@@ -109,4 +109,13 @@ inline size_t spec_depth_extra_bytes(const InklingConfig& cfg, int max_prefill_c
     return runner_spec_extra_bytes(cfg, max_prefill_chunk, true, d) + dspark_spec_extra_bytes(cfg, max_prefill_chunk, d);
 }
 
+// The same with separate draft counts for the runner buffers and for the Markov head of the drafter
+// (INK4060_SPEC_SMALL: the runner holds more rows for each stream, the Markov head only the rows of one round).
+inline size_t spec_depth_extra_bytes2(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark, int runner_drafts,
+                                      int markov_drafts) {
+    if (!enable_dspark) return 0;
+    return runner_spec_extra_bytes(cfg, max_prefill_chunk, true, spec_depth_for_chunk(runner_drafts, max_prefill_chunk)) +
+           dspark_spec_extra_bytes(cfg, max_prefill_chunk, spec_depth_for_chunk(markov_drafts, max_prefill_chunk));
+}
+
 }  // namespace ink4060

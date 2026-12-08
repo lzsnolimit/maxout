@@ -48,6 +48,10 @@ struct RunnerConfig {
     // Largest draft count of a stream in a fused round: 3..7. 0 = INK4060_SPEC_DEPTH (default 3). Above 3 the
     // DSpark runner holds runner_spec_extra_bytes() more scratch.
     int multi_drafts_per_stream = 0;
+    // INK4060_SPEC_SMALL mode (engine/draft_policy.hpp): 0 = off, 1 = class kept, 16 = budget of 16 rows.
+    // -1 = ModelRunner::spec_small_env(). Above 0 the SWA backups hold 5 or 8 rows for each stream
+    // (spec_small_runner_drafts); the rule depth multi_drafts_per_stream() does not change.
+    int spec_small = -1;
     // Byte limit of the decode CUDA graphs (fused rounds and single-stream steps). -1 (default) = ModelRunner::graph_cache_limit_bytes()
     // (environment); 0 = no byte budget; tests set a small limit.
     long long graph_cache_bytes = -1;
@@ -357,6 +361,12 @@ public:
     // ---- INK4060_SPEC_DEPTH (off by default): 5..8 verify rows for each stream in fused rounds ----
     // Depth in force from the environment: INK4060_SPEC_DEPTH=4..7, else 3; 3 with INK4060_REFERENCE_KERNELS=1.
     static int spec_depth_env();
+    // INK4060_SPEC_SMALL in force (0, 1 or 16; spec_small_in_force with INK4060_REFERENCE_KERNELS and
+    // INK4060_ROWCLASS16), and the draft counts that size the runner buffers and the Markov head of the drafter.
+    static int spec_small_env();
+    static bool rowclass16_env();
+    static int spec_runner_drafts_env() { return std::max(spec_depth_env(), spec_small_runner_drafts(spec_small_env())); }
+    static int spec_markov_drafts_env() { return std::max(spec_depth_env(), spec_small_markov_drafts(spec_small_env())); }
     // Byte limit of the decode CUDA graphs, fused rounds and single-stream steps (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
     // 120 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool
     // only with INK4060_GRAPH_CACHE_CHARGE=1.
@@ -364,7 +374,10 @@ public:
     // without CUDA graphs there are no fused-round graphs and the limit is 0.
     static size_t graph_cache_limit_bytes(int max_prefill_chunk, bool fused_graphs);
     // Largest draft count / verify row count of a stream and largest row count of a fused verify of this runner.
-    int multi_drafts_per_stream() const { return multi_drafts_; }
+    // Depth of the depth rules (INK4060_SPEC_DEPTH in force). The row limits below follow the buffers, which
+    // INK4060_SPEC_SMALL can make larger than the rule depth.
+    int multi_drafts_per_stream() const { return rule_drafts_; }
+    int spec_small() const { return spec_small_; }
     int multi_rows_per_stream() const { return multi_drafts_ + 1; }
     int multi_verify_rows() const { return 4 * (multi_drafts_ + 1); }
     // Row class of a fused round with `ref_rows` rows in total (spec_row_class with the kernel selection in force):
@@ -519,7 +532,9 @@ private:
     InklingConfig cfg_;
     RunnerConfig rcfg_;
     cudaStream_t stream_ = nullptr;
-    int multi_drafts_ = kDefaultMultiDraftsPerStream;   // RunnerConfig::multi_drafts_per_stream in force
+    int multi_drafts_ = kDefaultMultiDraftsPerStream;   // draft count that sizes the row buffers of a stream
+    int rule_drafts_ = kDefaultMultiDraftsPerStream;    // RunnerConfig::multi_drafts_per_stream in force
+    int spec_small_ = 0;                                // RunnerConfig::spec_small in force
 
     // Bound global weights
     const LoadedTensor* t_embed_ = nullptr;

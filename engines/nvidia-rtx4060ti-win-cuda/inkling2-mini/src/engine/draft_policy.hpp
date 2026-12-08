@@ -687,4 +687,240 @@ inline std::string lookup_summary_line(uint64_t lookup_rounds, uint64_t drafted,
            std::to_string(drafted) + " accepted=" + std::to_string(accepted);
 }
 
+// =============================================================================
+// Rounds of 1..3 streams inside the 16-row budget (INK4060_SPEC_SMALL, off by default).
+//   "1"  = the row class of each round is kept (same output tokens as without the switch): a 1-stream step takes
+//          its draft count (1..7) from the acceptance estimate and the measured step time; a 3-stream round uses
+//          4 drafts for each stream (15 rows, the 9..15 row class of the 12-row round) when the estimate pays for
+//          the longer round. 2-stream rounds do not change (8 rows is the limit of their class).
+//   "16" = budget of 16 rows without the class rule (the output tokens of 2- and 3-stream rounds change to those
+//          of the 16-row class): 2 streams use 7 drafts each, 3 streams 5 + 4 + 4 drafts (16 rows).
+// With INK4060_ROWCLASS16=1 every decode launch of 1..16 rows is one class, so "1" then has the shapes of "16"
+// and changes the speed only. Greedy streams only; a sampling stream keeps the rules of today.
+// =============================================================================
+constexpr int kSmallRowBudget = 16;
+
+// INK4060_SPEC_SMALL text: "1" -> 1, "16" -> 16, all other text -> 0.
+inline int parse_spec_small(const char* s) {
+    if (!s) return 0;
+    if (s[0] == '1' && s[1] == '\0') return 1;
+    if (s[0] == '1' && s[1] == '6' && s[2] == '\0') return 16;
+    return 0;
+}
+
+// Mode in force: 0 = off (also with the master switch INK4060_REFERENCE_KERNELS, a number other than 0),
+// 1 = class kept, 16 = budget of 16 rows (asked for, or "1" together with INK4060_ROWCLASS16=1).
+inline int spec_small_in_force(const char* small_text, const char* reference_text, bool rowclass16) {
+    if (reference_text && std::atoi(reference_text) != 0) return 0;
+    const int m = parse_spec_small(small_text);
+    if (m == 0) return 0;
+    return (m == 16 || rowclass16) ? 16 : 1;
+}
+
+// Buffers that the mode needs. Runner: SWA backups of 5 or 8 rows for each stream (the depth of the runner).
+// Drafter: Markov head rows for all streams of a round together (12 at the default depth 3; 16 at depth 4 hold
+// the 14 drafts of 2 x 7 and the 13 drafts of 5 + 4 + 4).
+inline int spec_small_runner_drafts(int mode) { return mode == 16 ? kSpecMaxDrafts : (mode == 1 ? 4 : kSpecDefaultDrafts); }
+inline int spec_small_markov_drafts(int mode) { return mode == 16 ? 4 : kSpecDefaultDrafts; }
+
+// Time of a round of 1..3 streams by its total verify rows (ms; a line inside each kernel class). `keep*` = the
+// kernels of today (2..8 rows: FP32 GEMV dense and FP32 MoE; 9..15 rows: tensor-core dense and FP32 MoE; 16 rows:
+// tensor-core dense and MoE). `c16*` = INK4060_ROWCLASS16=1 (one class, two lines: up to 8 rows and above).
+// Start values: full-model rounds of node-rowclass window w1 (2026-12-08, 1.2K context): 1 stream 4 / 8 rows
+// 40.94 / 63.04 ms; 3 streams x 4 rows 72.12 ms; 16 rows 61.30 ms; with the switch 33.03 / 44.32 / 53.40 / 61.33 ms
+// at 4 / 8 / 12 / 16 rows. Values of the pi-wave window: see docs/PERF_SWITCHES.md.
+struct SmallCostModel {
+    float keep8_base = 18.84f, keep8_row = 5.525f;     // 2..8 rows
+    float keep15_base = 20.5f, keep15_row = 4.3f;      // 9..15 rows
+    float keep16_ms = 61.3f;                           // 16 rows
+    float c16_base = 21.74f, c16_row = 2.82f;          // 1..8 rows, INK4060_ROWCLASS16=1
+    float c16_row_hi = 2.13f;                          // each row above 8, INK4060_ROWCLASS16=1
+    float stream_ms = 0.9f;                            // each stream after the first
+    float ctx_ms_per_k = 0.0271f;                      // for each stream and 1000 context tokens
+};
+
+// INK4060_SPEC_SMALL_COST="k8b,k8r,k15b,k15r,k16,c16b,c16r,c16hi,stream,ctx": values of SmallCostModel in this
+// order. An empty or invalid item keeps its default.
+inline SmallCostModel parse_small_cost(const char* s) {
+    SmallCostModel m;
+    float* f[10] = {&m.keep8_base, &m.keep8_row, &m.keep15_base, &m.keep15_row, &m.keep16_ms,
+                    &m.c16_base,   &m.c16_row,   &m.c16_row_hi,  &m.stream_ms,  &m.ctx_ms_per_k};
+    for (int i = 0; s && i < 10; ++i) {
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end != s && v >= 0.0f && v < 1e6f && (*end == ',' || *end == '\0')) *f[i] = v;
+        while (*s && *s != ',') ++s;
+        if (*s == '\0') break;
+        ++s;
+    }
+    return m;
+}
+
+// Model time of a round of `n` streams with `rows` verify rows in total and `ctx_k_sum` thousand context tokens
+// (sum over the streams). c16: INK4060_ROWCLASS16=1 is in force.
+inline float small_round_ms(const SmallCostModel& m, bool c16, int n, int rows, float ctx_k_sum) {
+    const float r = static_cast<float>(std::clamp(rows, 1, kSmallRowBudget));
+    float ms;
+    if (c16) ms = m.c16_base + m.c16_row * std::min(r, 8.0f) + m.c16_row_hi * std::max(0.0f, r - 8.0f);
+    else if (rows <= 8) ms = m.keep8_base + m.keep8_row * r;
+    else if (rows <= 15) ms = m.keep15_base + m.keep15_row * r;
+    else ms = m.keep16_ms;
+    return ms + m.stream_ms * static_cast<float>(std::max(1, n) - 1) + m.ctx_ms_per_k * ctx_k_sum;
+}
+
+// Settings of the rule. INK4060_SPEC_SMALL_FAIR="fair,gain_in,gain_out,min_rounds,dwell,keep" (as SpecFair; keep =
+// the 1-stream draft count stays unless another count is better by this share).
+struct SmallRoundCfg {
+    int mode = 0;            // spec_small_in_force
+    bool c16 = false;        // INK4060_ROWCLASS16=1 in force
+    int solo_min = 1;        // smallest draft count of a 1-stream step (2 rows: the class of today's steps)
+    int markov_rows = 12;    // Markov head rows of the drafter for one round
+    SmallCostModel cost;
+    float fair = 0.05f;      // largest loss of rate of one stream against the round of today
+    float gain_in = 0.04f;   // gain of the rate of all streams that starts deep rounds
+    float gain_out = 0.01f;  // deep rounds go on while the gain is at least this
+    float stay_slack = 0.03f;
+    int min_rounds = 4;      // rounds of evidence of each stream before its first deep round
+    int dwell = 2;           // consecutive rounds that meet the rule before the first deep round
+    float solo_keep = 0.01f;
+};
+inline SmallRoundCfg small_round_cfg(int mode, bool c16, int markov_rows, const char* cost_text, const char* fair_text) {
+    SmallRoundCfg c;
+    c.mode = mode;
+    c.c16 = c16;
+    c.markov_rows = markov_rows;
+    c.cost = parse_small_cost(cost_text);
+    float v[6] = {c.fair, c.gain_in, c.gain_out, static_cast<float>(c.min_rounds), static_cast<float>(c.dwell), c.solo_keep};
+    const char* s = fair_text;
+    for (int i = 0; s && i < 6; ++i) {
+        char* end = nullptr;
+        const float x = std::strtof(s, &end);
+        if (end != s && x >= 0.0f && x < 1e6f && (*end == ',' || *end == '\0')) v[i] = x;
+        while (*s && *s != ',') ++s;
+        if (*s == '\0') break;
+        ++s;
+    }
+    c.fair = std::min(v[0], 1.0f);
+    c.gain_in = v[1];
+    c.gain_out = std::min(v[2], v[1]);
+    c.min_rounds = static_cast<int>(v[3]);
+    c.dwell = std::max(1, static_cast<int>(v[4]));
+    c.solo_keep = v[5];
+    return c;
+}
+
+// Draft count of a 1-stream step: the count in solo_min..7 with the most expected tokens for each ms of the model
+// step time. `prev` (the count of the last step, 0: none) stays unless another count is better by solo_keep.
+// All counts give 2..8 verify rows: one row class, so the choice does not change the output tokens.
+inline int spec_small_solo(const SmallRoundCfg& c, const PosAcceptEst& e, float ctx_k, int prev) {
+    float q[kSpecMaxDrafts];
+    for (int k = 0; k < kSpecMaxDrafts; ++k) q[k] = e.q(k + 1);
+    const int lo = std::clamp(c.solo_min, 1, kSpecMaxDrafts);
+    int best = lo;
+    float best_rate = -1.0f, prev_rate = -1.0f;
+    for (int d = lo; d <= kSpecMaxDrafts; ++d) {
+        const float rate = spec_expected_tokens(q, d) / std::max(1.0f, small_round_ms(c.cost, c.c16, 1, d + 1, ctx_k));
+        if (rate > best_rate) {
+            best_rate = rate;
+            best = d;
+        }
+        if (d == prev) prev_rate = rate;
+    }
+    if (prev_rate > 0.0f && best_rate < prev_rate * (1.0f + c.solo_keep)) return prev;
+    return best;
+}
+
+// Deep shape of a round of n = 2 or 3 streams (draft count of each stream in round order); false: the mode has
+// none for this stream count (the round of today stays). Class kept: 3 streams 4 + 4 + 4 drafts (15 rows). Budget
+// of 16 rows: 2 streams 7 + 7, 3 streams 5 + 4 + 4 (the first stream of the round has the sixth row). The shape
+// must fit the Markov head rows of the drafter.
+inline bool spec_small_deep_shape(const SmallRoundCfg& c, int n, int* d) {
+    if (c.mode == 0 || n < 2 || n > 3) return false;
+    int sum = 0;
+    if (c.mode == 16) {
+        if (n == 2) d[0] = d[1] = kSpecMaxDrafts;
+        else { d[0] = 5; d[1] = d[2] = 4; }
+    } else {
+        if (n == 2) return false;
+        d[0] = d[1] = d[2] = 4;
+    }
+    for (int s = 0; s < n; ++s) sum += d[s];
+    return sum <= c.markov_rows;
+}
+
+// Rule for one fused round of 2 or 3 streams: the round of today (3 drafts for each stream) or the deep shape.
+// est[s] = acceptance estimate of stream s, pos0[s] = its context length in tokens. The deep shape is used when
+// its model time is not above the time of the round of today (budget 16 with the kernels of today: the 16-row
+// round is faster than the 8-row and the 12-row round), or when the fairness rule of SpecFair holds with the
+// values of `c`: every stream keeps (1 - fair) of its expected rate and all streams together gain gain_in, for
+// `dwell` consecutive rounds, each stream with min_rounds rounds of evidence. Sets ns[s]; returns true for the
+// deep shape.
+inline bool spec_small_plan(const SmallRoundCfg& c, int n, const PosAcceptEst* const* est, const int* pos0, SpecModeState* st,
+                            int* ns) {
+    int deep[kSpecMaxStreams] = {};
+    bool want = false;
+    if (spec_small_deep_shape(c, n, deep)) {
+        float ctx_sum = 0.0f;
+        int rows3 = 0, rows_d = 0;
+        for (int s = 0; s < n; ++s) {
+            ctx_sum += 1e-3f * static_cast<float>(pos0[s]);
+            rows3 += kSpecDefaultDrafts + 1;
+            rows_d += deep[s] + 1;
+        }
+        const float t3 = std::max(1.0f, small_round_ms(c.cost, c.c16, n, rows3, ctx_sum));
+        const float t_d = std::max(1.0f, small_round_ms(c.cost, c.c16, n, rows_d, ctx_sum));
+        if (t_d <= t3) {
+            want = true;
+        } else {
+            float sum3 = 0.0f, sum_d = 0.0f, worst = 1e30f;
+            bool evidence = true;
+            for (int s = 0; s < n; ++s) {
+                const float a = spec_est_tokens(*est[s], kSpecDefaultDrafts), b = spec_est_tokens(*est[s], deep[s]);
+                sum3 += a;
+                sum_d += b;
+                worst = std::min(worst, (b / t_d) / (std::max(1e-6f, a) / t3));
+                evidence = evidence && est[s]->rounds >= c.min_rounds;
+            }
+            const float gain = (sum_d / t_d) / (std::max(1e-6f, sum3) / t3);
+            if (st->deep) {
+                want = evidence && worst >= 1.0f - c.fair - c.stay_slack && gain >= 1.0f + c.gain_out;
+            } else {
+                const bool ok = evidence && worst >= 1.0f - c.fair && gain >= 1.0f + c.gain_in;
+                st->streak = ok ? st->streak + 1 : 0;
+                want = st->streak >= c.dwell;
+            }
+        }
+    } else {
+        st->streak = 0;
+    }
+    if (want != st->deep) {
+        ++st->switches;
+        st->streak = 0;
+    }
+    st->deep = want;
+    if (want) ++st->deep_rounds;
+    for (int s = 0; s < n; ++s) ns[s] = want ? deep[s] : kSpecDefaultDrafts;
+    return want;
+}
+
+// Start estimate of a new stream from the acceptance of the streams before it (`pooled` = decayed acceptance over
+// all positions of the drafter, `weight` = its decayed count of tested positions): the start value of
+// PosAcceptEst (0.85 with the weight of 4 positions) moves to `pooled` as the evidence grows, inside 0.5..0.97.
+inline void spec_small_seed(PosAcceptEst* e, float pooled, float weight) {
+    const float w = std::clamp(weight / 64.0f, 0.0f, 1.0f);
+    const float p = std::clamp(0.85f + w * (pooled - 0.85f), 0.5f, 0.97f);
+    e->prior_num = p * e->prior_den;
+}
+
+// /metrics lines of the rule.
+inline std::string spec_small_metrics(int mode, uint64_t solo_rounds, uint64_t deep2, uint64_t deep3, uint64_t switches) {
+    std::string o;
+    o += "ink4060_spec_small_mode " + std::to_string(mode) + "\n";
+    o += "ink4060_spec_small_solo_rounds_total " + std::to_string(solo_rounds) + "\n";
+    o += "ink4060_spec_small_deep2_rounds_total " + std::to_string(deep2) + "\n";
+    o += "ink4060_spec_small_deep3_rounds_total " + std::to_string(deep3) + "\n";
+    o += "ink4060_spec_small_switches_total " + std::to_string(switches) + "\n";
+    return o;
+}
+
 }  // namespace ink4060
