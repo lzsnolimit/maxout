@@ -3,6 +3,7 @@
 #include "cache/qwen4_kv_pool.hpp"
 #include "core/qwen4_config.hpp"
 #include "core/sampling.hpp"
+#include "core/spec_draft.hpp"
 #include "format/mlx_safetensors_loader.hpp"
 
 #include <cstdint>
@@ -61,6 +62,13 @@ struct Qwen4StreamState {
     int mtp_pooled_blocks = 0;
     int mtp_max_seq_len = 0;
     bf16_t* last_backbone_hidden = nullptr; // [8192] BF16 (all 4 HC streams before final mixer!)
+    // Lazy MTP KV catchup when accepted == K (eliminates extra post-verify metal_sync!)
+    bool mtp_pending_fill = false;
+    int32_t mtp_pending_fill_tok = 0;
+    int mtp_pending_fill_pos = 0;
+    bf16_t* mtp_pending_fill_hidden = nullptr; // [8192] BF16
+    // Incremental zero-GPU-cost Suffix-Lookup drafter + active vocab chunk tracker
+    SuffixDraftIndex suffix_index;
 
     // Backing single Metal shared slab per stream
     void* slab = nullptr;
@@ -152,6 +160,7 @@ public:
     // Multi-way (2..8) batched plain decode sharing all weight sweeps.
     static constexpr int kMaxMultiWays = 8;
     static constexpr int kMaxMultiVerifyRows = kMaxMultiWays * 2;
+    static constexpr int kMaxMtpDraft = 8;
     bool decode_step_multi(PlainDecodeItem* items, int num_streams, std::string* err = nullptr);
 
     // Multi-way (2..8) batched Lightning MTP speculative decode (draft_k = 1, zero-backup read-only draft).
@@ -159,25 +168,29 @@ public:
     // Emits 1 token (reject, zero rollback) or 2 tokens (accept, tiny recurrent commit) per stream.
     bool mtp_decode_step_multi(MultiMtpDecodeItem* items, int num_streams, std::string* err = nullptr);
 
-    // Native Lightning MTP speculative step (1-way, draft_k in 1..4).
-    // Uses embedded mtp.layers.0 to draft K tokens, verifies K+1 tokens in one batched backbone sweep,
-    // and performs exact transactional rollback of QSA KV+Indexer, GDN conv+SSM, and PLE history+conv.
+    // Native Lightning MTP / Hybrid Suffix-Lookup speculative step (1-way, draft_k in 1..4, suffix K<=8).
+    // Uses zero-GPU-cost Suffix-Lookup when context matches, falling back seamlessly to fast active-chunk
+    // mtp.layers.0, verifies K+1 tokens in one batched backbone sweep with zero-backup Verify-K kernels,
+    // and guarantees mathematically exact greedy & stochastic rejection sampling!
     bool mtp_decode_step(Qwen4StreamState& state,
                          int32_t anchor_token,
                          int draft_k,
                          const SamplingParams& sp,
                          std::vector<int32_t>& out_emitted_tokens,
-                         std::string* err = nullptr);
+                         std::string* err = nullptr,
+                         const std::unordered_map<int32_t, int>* token_counts = nullptr,
+                         int max_spec_budget = 0);
 
 private:
     bool forward_chunk_single(Qwen4StreamState& state,
                               const int32_t* tokens,
                               int T,
                               bool compute_logits,
-                              int logits_rows,  // 1 = last row only, T = all rows (for MTP verify)
+                              int logits_rows,  // 1 = last row only, T = all rows (for MTP/spec verify)
                               bool capture_last_hidden,
                               std::string* err,
-                              bool mtp_stash = false);
+                              bool mtp_stash = false,
+                              bool zero_backup_verify = false);
 
     void run_hc_block(const HyperConnectionWeights& hc,
                       bf16_t* hyper_io,
@@ -190,6 +203,11 @@ private:
                       int M);
 
     void run_moe_block(const MoeWeights& moe, const bf16_t* x_in, bf16_t* y_out, int M);
+
+    void encode_mtp_kv_fill_batch(Qwen4StreamState& state,
+                                  const bf16_t* first_hidden,
+                                  const bf16_t* rest_hiddens,
+                                  int count);
 
     void compute_ple_ngram_ids(const int64_t* prev_hist, const int32_t* tokens, int T,
                                int64_t* out_ids, int64_t* out_new_hist) const;
@@ -283,15 +301,14 @@ private:
     bf16_t* d_mtp_backup_gdn_conv_ = nullptr; // [30, 3, 8192]
     float* d_mtp_backup_gdn_ssm_ = nullptr;   // [30, 32, 128, 128]
     bf16_t* d_mtp_backup_ple_conv_ = nullptr; // [9, 8192]
-    // Zero-backbone-replay MTP rollback stashes (first K <= 4 rows of verify pass, ~3.9 MiB total)
-    static constexpr int kMaxMtpDraft = 4;
-    bf16_t* d_mtp_stash_gdn_qkv_ = nullptr;   // [30, 4, 8192]
-    bf16_t* d_mtp_stash_gdn_conv_ = nullptr;  // [30, 4, 8192]
-    float* d_mtp_stash_gdn_g_ = nullptr;      // [30, 4, 32]
-    float* d_mtp_stash_gdn_beta_ = nullptr;   // [30, 4, 32]
-    bf16_t* d_mtp_stash_ple_gated_ = nullptr; // [4, 8192]
-    bf16_t* d_mtp_stash_ple_nconv_ = nullptr; // [4, 8192]
-    bf16_t* d_mtp_stash_qsa_ik_ = nullptr;    // [10, 8, 128]
+    // Zero-backbone-replay speculative rollback/commit stashes (K <= 8 rows of verify pass, ~7.8 MiB total)
+    bf16_t* d_mtp_stash_gdn_qkv_ = nullptr;   // [30, 8, 8192]
+    bf16_t* d_mtp_stash_gdn_conv_ = nullptr;  // [30, 8, 8192]
+    float* d_mtp_stash_gdn_g_ = nullptr;      // [30, 8, 32]
+    float* d_mtp_stash_gdn_beta_ = nullptr;   // [30, 8, 32]
+    bf16_t* d_mtp_stash_ple_gated_ = nullptr; // [8, 8192]
+    bf16_t* d_mtp_stash_ple_nconv_ = nullptr; // [8, 8192]
+    bf16_t* d_mtp_stash_qsa_ik_ = nullptr;    // [10, 16, 128]
     // Multi-way batched MTP (W <= 8, draft_k = 1) tiny draft-only commit stashes (~8.3 MiB total, ZERO GDN backup!)
     bf16_t* d_multi_mtp_gdn_qkv_ = nullptr;   // [30, 8, 8192]
     bf16_t* d_multi_mtp_gdn_conv_ = nullptr;  // [30, 8, 8192]
