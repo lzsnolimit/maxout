@@ -162,9 +162,7 @@ struct SchedProfileStats {
     // Interleave switches (src/server/sched_policy.hpp); all 0 with the default policy.
     uint64_t gate_holds = 0;                  // iterations in which the decode gate held the prefill chunks back
     uint64_t short_first_steps = 0;           // prefill chunks run by the short-turn-first rule
-    uint64_t pf_quantum_steps = 0;            // prefill chunks cut to INK4060_SCHED_PF_QUANTUM
     uint64_t pf_burst_steps = 0;              // prefill chunks run in the extra passes of INK4060_SCHED_PF_BURST
-    uint64_t tail_min_steps = 0;              // final chunks of 17 or more rows made by INK4060_SCHED_TAIL_MIN
     SchedPolicy policy{};                     // policy in force
     double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
     double finish_ms = 0.0;            // finish_job + re-admission after finished jobs
@@ -435,7 +433,6 @@ private:
     // Interleave policy (src/server/sched_policy.hpp). Scheduler thread only after the constructor.
     SchedPolicy policy_{};
     SchedGateState gate_{};
-    int pf_chunk_now_ = 0;             // prefill chunk size of this iteration (INK4060_SCHED_PF_QUANTUM)
     double last_single_ms_ = 0.0;      // time of the last single-stream decode step
     std::string sched_ctl_path_;       // INK4060_SCHED_CTL=<file>: policy line read again while the loop is idle
     std::string sched_ctl_seen_;       // last content of that file

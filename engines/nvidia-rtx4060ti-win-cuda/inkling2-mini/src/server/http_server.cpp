@@ -746,9 +746,7 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"restore_preempts\":" << p.restore_preempts
       << ",\"gate_holds\":" << p.gate_holds
       << ",\"short_first_steps\":" << p.short_first_steps
-      << ",\"pf_quantum_steps\":" << p.pf_quantum_steps
       << ",\"pf_burst_steps\":" << p.pf_burst_steps
-      << ",\"tail_min_steps\":" << p.tail_min_steps
       << ",\"policy\":\"" << sched_policy_text(p.policy) << "\""
       << ",\"admit_ms_sum\":" << p.admit_ms
       << ",\"finish_ms_sum\":" << p.finish_ms
@@ -831,13 +829,10 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
             std::printf("[SCHED] per-iteration trace -> %s\n", e);
         }
     }
-    pf_chunk_now_ = scfg_.prefill_chunk_tokens;
     {
         const char* ref = std::getenv("INK4060_REFERENCE_KERNELS");
         policy_ = sched_policy_parse(std::getenv("INK4060_SCHED_DECODE_ROUNDS"), std::getenv("INK4060_SCHED_DECODE_PCT"),
-                                     std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_QUANTUM"),
-                                     std::getenv("INK4060_SCHED_PF_BURST"), ref, scfg_.prefill_chunk_tokens,
-                                     std::getenv("INK4060_SCHED_TAIL_MIN"));
+                                     std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_BURST"), ref);
         if (const char* e = std::getenv("INK4060_SCHED_CTL"); e && *e && !(ref && std::string(ref) == "1")) {
             sched_ctl_path_ = e;
         }
@@ -968,12 +963,12 @@ void ContinuousScheduler::reload_sched_ctl() {
     std::getline(in, line);
     if (line == sched_ctl_seen_) return;
     sched_ctl_seen_ = line;
-    policy_ = sched_policy_from_text(line, nullptr, scfg_.prefill_chunk_tokens);
+    policy_ = sched_policy_from_text(line, nullptr);
     gate_ = SchedGateState{};
     std::printf("[SCHED] INK4060_SCHED_CTL: %s\n", sched_policy_text(policy_).c_str());
     std::fflush(stdout);
     trace_event(0, "ctl", policy_.decode_rounds * 1000LL + policy_.decode_pct,
-                policy_.short_first * 100LL + policy_.pf_burst, policy_.pf_quantum + policy_.tail_min / 1000.0);
+                policy_.short_first * 100LL + policy_.pf_burst, 0.0);
     std::lock_guard<std::mutex> mlk(metrics_mu_);
     sched_.policy = policy_;
 }
@@ -1362,9 +1357,9 @@ bool ContinuousScheduler::emit_delta_with_stop_and_utf8(ActiveJob& job,
 ContinuousScheduler::PrefillTarget ContinuousScheduler::prefill_target(const ActiveJob& job) const {
     PrefillTarget t{};
     const int total_p = static_cast<int>(job.req->prompt_ids.size());
-    int target_end = std::min(total_p, job.prefill_cursor + pf_chunk_now_);
+    int target_end = std::min(total_p, job.prefill_cursor + scfg_.prefill_chunk_tokens);
     bool do_ckpt = false;
-    const int prompt_aligned = sched_last_checkpoint_pos(total_p, policy_.tail_min, kKvBlockTokens);
+    const int prompt_aligned = ((total_p - 1) / kKvBlockTokens) * kKvBlockTokens;
     if (!job.sys_ckpt_saved && job.req->system_prefix_aligned >= kKvBlockTokens &&
         job.req->system_prefix_aligned < total_p &&
         job.prefill_cursor < job.req->system_prefix_aligned &&
@@ -1438,7 +1433,7 @@ bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::
             job.resuming_prefill = false;
             return true;
         }
-        const int target_end = std::min(target_total, job.prefill_cursor + pf_chunk_now_);
+        const int target_end = std::min(target_total, job.prefill_cursor + scfg_.prefill_chunk_tokens);
         const int chunk = target_end - job.prefill_cursor;
 
         if (job.use_dspark && drafter_) {
@@ -1518,14 +1513,6 @@ bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::
     }
     st.run = true;
     st.pos0 = job.prefill_cursor;
-    if (pf_chunk_now_ < scfg_.prefill_chunk_tokens && chunk == pf_chunk_now_) {
-        std::lock_guard<std::mutex> mlk(metrics_mu_);
-        ++sched_.pf_quantum_steps;
-    }
-    if (is_final_chunk && policy_.tail_min > 0 && chunk >= policy_.tail_min) {
-        std::lock_guard<std::mutex> mlk(metrics_mu_);
-        ++sched_.tail_min_steps;
-    }
     st.tokens = pids.data() + job.prefill_cursor;
     st.chunk = chunk;
     st.target_end = target_end;
@@ -1659,7 +1646,7 @@ PrefillPeek ContinuousScheduler::peek_prefill(const ActiveJob& job, bool fused) 
     if (job.resuming_prefill) {
         const int target_total = (job.all_tokens.size() > 1) ? static_cast<int>(job.all_tokens.size() - 1) : 0;
         if (job.prefill_cursor >= target_total) return p;
-        target_end = std::min(target_total, job.prefill_cursor + pf_chunk_now_);
+        target_end = std::min(target_total, job.prefill_cursor + scfg_.prefill_chunk_tokens);
     } else {
         const int total_p = static_cast<int>(job.req->prompt_ids.size());
         if (job.prefill_cursor >= total_p) return p;   // restart from position 0
@@ -2252,7 +2239,6 @@ void ContinuousScheduler::worker_loop() {
         for (const auto& j : active) it_prefilling += is_prefilling(*j) ? 1 : 0;
         have_prev = !active.empty();
         it_admit_ms = admit_only_ms;
-        pf_chunk_now_ = sched_prefill_chunk(policy_, scfg_.prefill_chunk_tokens, it_active - it_prefilling);
 
         const size_t res_slots = std::max<size_t>(1, pool_.stats().max_local_slots);
         // When a fused round ran, the round-robin pass below only serves the jobs that were not in it
@@ -2387,7 +2373,7 @@ void ContinuousScheduler::worker_loop() {
             const int target_total = job.resuming_prefill
                                          ? ((job.all_tokens.size() > 1) ? static_cast<int>(job.all_tokens.size() - 1) : cur_len)
                                          : static_cast<int>(job.req->prompt_ids.size());
-            const int next_end = std::min(std::max(cur_len, target_total), cur_len + pf_chunk_now_);
+            const int next_end = std::min(std::max(cur_len, target_total), cur_len + scfg_.prefill_chunk_tokens);
             const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
             return (tot_blks > job.seq.global_blocks.size()) ? (tot_blks - job.seq.global_blocks.size()) : 0;
         };
@@ -3276,9 +3262,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_restore_preempts_total " << m.sched.restore_preempts << "\n"
         << "ink4060_sched_gate_holds_total " << m.sched.gate_holds << "\n"
         << "ink4060_sched_short_first_steps_total " << m.sched.short_first_steps << "\n"
-        << "ink4060_sched_pf_quantum_steps_total " << m.sched.pf_quantum_steps << "\n"
         << "ink4060_sched_pf_burst_steps_total " << m.sched.pf_burst_steps << "\n"
-        << "ink4060_sched_tail_min_steps_total " << m.sched.tail_min_steps << "\n"
         << "ink4060_sched_graph_captures_total " << m.sched.graph_captures << "\n"
         << launch_counter_lines
         << "ink4060_virtual_slots_active " << m.kv_stats.active_virtual_slots << "\n"
