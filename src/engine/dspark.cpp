@@ -511,6 +511,7 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     for (int i = 0; i < n_res; ++i) {
         for (int ns = 1; ns <= 7; ++ns) {
             draft_graphs_[static_cast<size_t>(i)][static_cast<size_t>(ns)] = std::make_unique<DecodeCudaGraph>();
+            draft_graphs_[static_cast<size_t>(i)][static_cast<size_t>(ns)]->set_budgeted(true);
         }
     }
     draft_multi_graphs_.clear();
@@ -1316,6 +1317,7 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
                 if (rprof_) rprof_->note_capture();
             }
             prof_draft_begin(rprof_, prof_t0, stream_);
+            dgraph.touch();
             if (!dgraph.launch(stream_, err)) return false;
         } else {
             prof_draft_begin(rprof_, prof_t0, stream_);

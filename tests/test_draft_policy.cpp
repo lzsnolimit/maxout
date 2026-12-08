@@ -992,13 +992,13 @@ int test_graph_budget() {
     CHECK(parse_graph_node_bytes(nullptr) == 0 && parse_graph_node_bytes("") == 0);
     CHECK(parse_graph_node_bytes("4096") == 4096 && parse_graph_node_bytes("0") == 0);
     CHECK(parse_graph_node_bytes("12x") == 0 && parse_graph_node_bytes("-5") == 0);
-    CHECK(graph_cache_charged(nullptr) && graph_cache_charged("1") && graph_cache_charged("00") && !graph_cache_charged("0"));
-    CHECK(4 * kGraphBytesFlatDefault <= kGraphCacheDeepMibDefault * 1024 * 1024);   // 2 shapes: 2 verify + 2 draft graphs
-    // limit in force: the variable, else 24 MiB with a depth above 3, else none
+    CHECK(!graph_cache_charged(nullptr) && graph_cache_charged("1") && !graph_cache_charged("11") && !graph_cache_charged("0"));
+    CHECK(16 * kGraphBytesFlatDefault <= kGraphCacheDeepMibDefault * 1024 * 1024);   // 16 graphs
+    // limit in force: the variable, else 120 MiB with a depth above 3, else none
     CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force("", 3) == 0);
-    CHECK(graph_cache_mib_in_force(nullptr, 7) == kGraphCacheDeepMibDefault && graph_cache_mib_in_force(nullptr, 4) == 24);
+    CHECK(graph_cache_mib_in_force(nullptr, 7) == kGraphCacheDeepMibDefault && graph_cache_mib_in_force(nullptr, 4) == 120);
     CHECK(graph_cache_mib_in_force("96", 3) == 96 && graph_cache_mib_in_force("0", 7) == 0);
-    CHECK(graph_cache_mib_in_force("x", 7) == 24 && graph_cache_mib_in_force("99999", 3) == 0 && graph_cache_mib_in_force("-1", 7) == 24);
+    CHECK(graph_cache_mib_in_force("x", 7) == 120 && graph_cache_mib_in_force("99999", 3) == 0 && graph_cache_mib_in_force("-1", 7) == 120);
     // no fused-round graphs (DSpark off or graphs off): no budget, also with the variable
     CHECK(graph_cache_mib_in_force(nullptr, 7, false) == 0 && graph_cache_mib_in_force("96", 7, false) == 0);
 

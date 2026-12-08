@@ -9,17 +9,17 @@
 
 namespace ink4060 {
 
-// Byte budget of the shape-keyed CUDA graphs of the fused rounds (verify and draft). Pure host code, no CUDA.
+// Byte budget of the decode CUDA graphs (fused rounds and single-stream steps, verify and draft). Pure host code.
 //
 // Each captured graph holds device memory outside the KV pool (HTTP A/B of perf/integ5: the dedicated memory of
 // the process grew about 5.3 MiB for each capture). The budget keeps the estimated bytes of all budgeted graphs
 // below a limit; the server takes the same limit out of the KV pool, so the graphs are inside the VRAM reserve.
 
-// Estimated device bytes of one captured graph. The only full-model measurement is the growth of the dedicated
-// memory of the server for each capture, verify and draft graphs together: 5.26 MiB (105 captures, 552 MiB, HTTP A/B
-// of perf/integ5). So the default is a flat 5.5 MiB for each graph. INK4060_GRAPH_NODE_BYTES=<n> changes the
-// estimate to 256 KiB + nodes x n (for a calibration by graph kind; mini model: about 1,130 nodes for a verify graph).
-constexpr size_t kGraphBytesFlatDefault = 5767168;     // 5.5 MiB
+// Estimated device bytes of one captured graph. Measured over HTTP (perf/node-spech, 2026-12-08, depth off, no
+// budget): the dedicated memory of the server grew 314 MiB for 43 live graphs of all kinds = 7.3 MiB for each graph.
+// So the default is a flat 7.5 MiB for each graph. INK4060_GRAPH_NODE_BYTES=<n> changes the estimate to
+// 256 KiB + nodes x n (for a calibration by graph kind; mini model: about 1,130 nodes for a verify graph).
+constexpr size_t kGraphBytesFlatDefault = 7864320;     // 7.5 MiB
 constexpr size_t kGraphBytesFixed = 256 * 1024;        // for each graph, with a node estimate
 inline size_t graph_bytes_estimate(size_t nodes, size_t bytes_per_node = 0) {
     return bytes_per_node == 0 ? kGraphBytesFlatDefault : kGraphBytesFixed + nodes * bytes_per_node;
@@ -33,17 +33,20 @@ inline size_t parse_graph_node_bytes(const char* s) {
     return (end != s && *end == '\0' && v > 0 && v < (1L << 30)) ? static_cast<size_t>(v) : 0;
 }
 
-// INK4060_GRAPH_CACHE_CHARGE=0: the byte budget still limits the graphs, but it is not taken out of the KV pool
-// (the graphs then use the VRAM headroom, as all graphs do without a budget). Default: charged.
-inline bool graph_cache_charged(const char* s) { return !(s && s[0] == '0' && s[1] == '\0'); }
+// INK4060_GRAPH_CACHE_CHARGE=1: the byte budget is also taken out of the KV pool (the graphs are then inside the
+// VRAM reserve). Default: not charged. The graphs use the VRAM headroom, as all graphs do without a budget; the
+// budget then limits how much of the headroom they can take. (Charged, the default budget is 18,900 pool tokens,
+// and 4 x 72K + 4 x 1,024 does not fit the pool of the drafter window 16384.)
+inline bool graph_cache_charged(const char* s) { return s && s[0] == '1' && s[1] == '\0'; }
 
 // Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 0..4096 sets it (0 = none). Without the variable: `default_deep_mib` when
 // deeper speculation is on (`spec_drafts` above `default_drafts`), else 0 = no byte budget (the count limit of
 // each cache stays, the pool is not changed).
-// Default with the depth on: the two shapes of a 4-stream round (bounded depth rule) = 2 verify + 2 draft graphs =
-// 22 MiB by the flat estimate. The shapes of 3 and 2 streams take the place of one of them when the stream count
-// changes (one capture of 3.8 ms for each graph).
-constexpr size_t kGraphCacheDeepMibDefault = 24;
+// Default with the depth on: 16 graphs. The budget counts all decode graphs of the runner and of the drafter: the
+// two shapes of a 4-stream round (2 verify + 2 draft graphs), the shapes of 3 and 2 streams, and the single-stream
+// graphs (1 decode graph for each slot, verify graphs for 2..8 rows and draft graphs for 1..7 drafts for each slot;
+// one stream uses about 11 of them when its draft count moves between 3 and 7).
+constexpr size_t kGraphCacheDeepMibDefault = 120;
 // `fused_graphs` = the fused rounds exist and use CUDA graphs (DSpark on, graphs on); without them there is nothing
 // to budget and the pool keeps its size. `spec_drafts` = the depth in force (after the chunk rule).
 inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, bool fused_graphs = true, int default_drafts = 3,

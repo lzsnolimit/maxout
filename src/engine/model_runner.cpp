@@ -887,8 +887,10 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     verify_graphs_.resize(n_slots);
     for (size_t i = 0; i < n_slots; ++i) {
         decode_graphs_.push_back(std::make_unique<DecodeCudaGraph>());
+        decode_graphs_.back()->set_budgeted(true);
         for (int k = 2; k <= 8; ++k) {
             verify_graphs_[i][static_cast<size_t>(k)] = std::make_unique<DecodeCudaGraph>();
+            verify_graphs_[i][static_cast<size_t>(k)]->set_budgeted(true);
         }
     }
     verify_multi_graphs_.clear();
@@ -2230,6 +2232,7 @@ bool ModelRunner::decode_step(SequenceKvState& seq,
             enqueue_step();
             if (!graph.end_capture(stream_, slot->slot_id, err)) return false;
         }
+        graph.touch();
         if (!graph.launch(stream_, err)) return false;
     } else {
         enqueue_step();
@@ -2346,6 +2349,7 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
             if (rprof_) rprof_->note_capture();
         }
         prof_launch_begin(rprof_, prof_t0, stream_);
+        vgraph.touch();
         if (!vgraph.launch(stream_, err)) return false;
     } else {
         prof_launch_begin(rprof_, prof_t0, stream_);
