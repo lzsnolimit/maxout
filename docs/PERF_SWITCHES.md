@@ -119,6 +119,26 @@ At start the server prints two `[VRAM-CFG]` lines, and `/api/status` has the sam
 The production configuration (MoE pair prefill with a lower headroom, `INK4060_ADMIT_WARMUP=0`,
 `INK4060_ATTN_TC_DECODE=7`) is in `docs/PROD_CANDIDATE_CONFIG.md`.
 
+## Deeper speculation in fused rounds (`INK4060_SPEC_DEPTH`, off; node SPEC-E, not measured on the full model)
+
+| Switch (default) | Effect |
+|---|---|
+| `INK4060_SPEC_DEPTH=4..7` (off = 3) | Largest draft count of a stream in a fused round: up to 7 drafts = 8 verify rows for each stream, 32 rows for each round. The master switch `INK4060_REFERENCE_KERNELS=1` forces 3. The row buffers are sized at start for the depth: `7` takes 13.16 MiB from the KV pool at `--chunk 1024` (2,080 tokens with `k4v4-g3`); the default takes nothing. `/metrics`: `ink4060_spec_depth`, `ink4060_spec_deep_rounds_total` (rounds above 16 rows), `ink4060_spec_split_launches_total` |
+| `INK4060_MULTI_NS=1..depth` | Fixed draft count for all streams (no allocator) |
+| `INK4060_SPEC_ALLOC` (on) | `0`: every stream has `depth` drafts. On: the row allocator sets the draft count of each stream for each round (expected tokens for each ms of the model round time, `src/engine/draft_policy.hpp`), greedy streams only |
+| `INK4060_SPEC_CLASS` (keep) | `free`: the total row count of a round can leave the row class of the `n x 4` row round of today. Keep: 4 streams use 16..32 rows, 3 streams 9..15 rows, 2 streams 2..8 rows (with the default `INK4060_MOE_M16_MIN_ROWS`) |
+| `INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow"` | Time model of the allocator in ms (`SpecCostModel`); an empty item keeps its default |
+
+Row classes: the total row count of a fused round selects kernel families with other arithmetic (2..8 rows: batched
+GEMV for the dense linears; 9 rows or more: tensor-core GEMM; MoE on the tensor-core kernels from
+`INK4060_MOE_M16_MIN_ROWS` rows). A token is always the token that the verify model gives for the row class of its
+round. With the switch on and the class kept, each row has the bits that it has in the `n x 4` row round of today:
+rounds above 16 rows run the row-dot and the loop-gate launches in two halves of at most 16 rows, because these
+launchers select other kernels above 16 rows (`tests/test_e2e_mini.cu` GATE 3d compares tokens and taps of rounds
+with 5..8 rows for each stream with the 4-row rounds). The draft position counters of `/metrics`
+(`ink4060_dspark_pos<k>_proposed_total`, `_tested_total`, `_accepted_total`, `ink4060_dspark_rounds_drafts<d>_total`)
+are always on.
+
 ## Older switches (not changed by the integrations)
 
 These are tuning, diagnostic and fallback switches of the code before the node work. The master switch does not
@@ -130,7 +150,7 @@ change them, and they have no launch counter of their own.
 | `INK4060_MULTI_VERIFY_GRAPH` (1) | `0` / `2`: multi-stream verify runs eagerly (see `multi_verify_graph_mode` in `src/engine/model_runner.cpp`) |
 | `INK4060_SINGLE_GRAPH` (on) | `0`: single-stream decode and verify run eagerly |
 | `INK4060_DRAFT_BATCH` (on), `INK4060_DRAFT_MULTI_GRAPH` (on) | `0`: per-stream drafter layers / eager multi-stream draft |
-| `INK4060_MULTI_NS` (3) | Drafts for each stream in a fused round (1..3) |
+| `INK4060_MULTI_NS` (3) | Drafts for each stream in a fused round (1..3; up to the depth of `INK4060_SPEC_DEPTH`) |
 | `INK4060_ADAPT_ROWS` (off), `INK4060_NGRAM` (off) | `1`: per-stream draft lengths 1..3 / prompt-lookup drafts |
 | `INK4060_MOE16` (m16), `INK4060_MOE_M16_MIN_ROWS` (16) | MoE kernel family of multi-row verify (`verify`, `prefill`) and the smallest row count for the m16 kernels |
 | `INK4060_MOE_M16_LUT` (on), `INK4060_MOE_M16_GY` (0), `INK4060_MOE_M16_UF`, `INK4060_MOE_M16_NT` | Tuning of the m16 MoE kernels (table decode, grid rows, load-ahead groups, threads) |

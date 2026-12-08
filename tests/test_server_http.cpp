@@ -1,4 +1,5 @@
 #include "core/config.hpp"
+#include "engine/spec_scratch.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/vision.hpp"
 #include "server/http_server.hpp"
@@ -268,6 +269,30 @@ static int test_context_budget_rule(const std::string& cfg_path) {
         max_gap_tokens = std::max(max_gap_tokens, gap);
         CHECK(cand151.max_total_context_tokens >= off.max_total_context_tokens);
         CHECK(cand151.max_total_context_tokens - off.max_total_context_tokens <= 11 * kKvBlockTokens);
+    }
+    // INK4060_SPEC_DEPTH: the scratch of more than 3 drafts for each stream comes out of the pool (exact bytes of
+    // engine/spec_scratch.hpp; nothing at the default depth).
+    {
+        const size_t free_b = 2700ULL * MiB;
+        auto depth_for = [&](int drafts) {
+            return compute_auto_context_budget_for(free_b, total_b, true, cfg, true, 4, 1024, 0, 0, 152, true, 0, true, 8192, 5, drafts);
+        };
+        const AutoContextBudget d3 = size_for(free_b, true, 152);
+        CHECK(d3.spec_depth_extra_bytes == 0 && depth_for(3).max_total_context_tokens == d3.max_total_context_tokens);
+        CHECK(depth_for(3).reserved_headroom_bytes == d3.reserved_headroom_bytes);
+        const size_t blk = KvLayout::from_config(cfg, true, true).global_block_bytes();
+        size_t last = 0;
+        for (int drafts = 4; drafts <= 7; ++drafts) {
+            const AutoContextBudget d = depth_for(drafts);
+            const size_t spec = spec_depth_extra_bytes(cfg, 1024, true, drafts);
+            const size_t pair = ModelRunner::moe_prefill_batch_extra_bytes(cfg, 1024, true, drafts);
+            CHECK(spec > last && d.spec_depth_extra_bytes == spec && d.moe_pf_batch_extra_bytes == pair);
+            CHECK(d.reserved_headroom_bytes + extra == d3.reserved_headroom_bytes + spec + pair);
+            const size_t more = d.reserved_headroom_bytes - d3.reserved_headroom_bytes;
+            const int lost = d3.max_total_context_tokens - d.max_total_context_tokens;
+            CHECK(lost >= static_cast<int>(more / blk) * kKvBlockTokens && lost <= static_cast<int>(more / blk + 1) * kKvBlockTokens);
+            last = spec;
+        }
     }
     // The under-load clock reading: idle states (P8 210 MHz, P5 up to about 1065 MHz) do not count.
     CHECK(!ContinuousScheduler::gpu_load_reading_ok(210) && !ContinuousScheduler::gpu_load_reading_ok(1065));

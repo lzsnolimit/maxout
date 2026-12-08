@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace ink4060 {
@@ -36,6 +38,332 @@ inline int multi_ns_for_p(float p) {
     if (p >= 0.62f) return 3;
     if (p >= 0.45f) return 2;
     return 1;
+}
+
+// =============================================================================
+// Deeper speculation in fused rounds (INK4060_SPEC_DEPTH, off by default): up to 7 drafts = 8 verify rows for
+// each stream, 32 rows for each fused verify. Every drafted token is still checked by the target verify.
+// =============================================================================
+constexpr int kSpecDefaultDrafts = 3;   // drafts for each stream without the switch
+constexpr int kSpecMaxDrafts = 7;       // Block-8 drafter: 7 drafts after the anchor
+constexpr int kSpecMaxStreams = 4;
+constexpr int kSpecMaxRows = kSpecMaxStreams * (kSpecMaxDrafts + 1);
+
+// INK4060_SPEC_DEPTH value: "4".."7" = largest draft count of a stream in a fused round. All other text = 3.
+inline int parse_spec_depth(const char* s) {
+    if (!s || s[0] <= '0' + kSpecDefaultDrafts || s[0] > '0' + kSpecMaxDrafts || s[1] != '\0') return kSpecDefaultDrafts;
+    return s[0] - '0';
+}
+
+// Depth in force: `depth_text` (INK4060_SPEC_DEPTH) unless the master switch text (INK4060_REFERENCE_KERNELS)
+// is exactly "1".
+inline int spec_depth_in_force(const char* depth_text, const char* reference_text) {
+    if (reference_text && reference_text[0] == '1' && reference_text[1] == '\0') return kSpecDefaultDrafts;
+    return parse_spec_depth(depth_text);
+}
+
+// Row classes of a fused verify round. The total row count of a round selects kernel families with other
+// arithmetic: 2..8 rows use the batched GEMV for the dense linears, 9 rows or more the tensor-core GEMM; the MoE
+// uses the tensor-core kernels from `moe_tc_min_rows` rows on (INK4060_MOE_M16_MIN_ROWS, default 16) and the
+// FP32 kernels below. Rows inside one class give the same bits for each row; rows of two classes do not.
+// Returns in [*lo, *hi] the class that holds `ref_rows`, cut to 2..max_rows.
+inline void spec_row_class(int ref_rows, int dense_tc_min_rows, int moe_tc_min_rows, int max_rows, int* lo, int* hi) {
+    int l = 2, h = max_rows;
+    const int cuts[2] = {dense_tc_min_rows, moe_tc_min_rows};
+    for (int c : cuts) {
+        if (c <= 2 || c > max_rows) continue;
+        if (ref_rows >= c) l = std::max(l, c);
+        else h = std::min(h, c - 1);
+    }
+    *lo = l;
+    *hi = h;
+}
+
+// Split of the rows of a round for kernels that keep the bits of the 16-row round only up to `max_chunk` rows
+// (they select another kernel above it). rows <= max_chunk: one chunk. Up to 2 x max_chunk: two halves (the
+// first half takes the odd row), so a round of 4 rows or more has no chunk of 1 row.
+struct RowChunks {
+    int n = 0;
+    int r0[2] = {};
+    int len[2] = {};
+};
+inline RowChunks spec_row_chunks(int rows, int max_chunk) {
+    RowChunks c;
+    if (rows <= 0) return c;
+    if (rows <= max_chunk || rows > 2 * max_chunk) {
+        c.n = 1;
+        c.len[0] = rows;
+        return c;
+    }
+    c.n = 2;
+    c.len[0] = (rows + 1) / 2;
+    c.r0[1] = c.len[0];
+    c.len[1] = rows - c.len[0];
+    return c;
+}
+
+// Histogram of stream-rounds by (drafts in the round, accepted drafts). Drafts are accepted as a chain:
+// "accepted = a" means that drafts 1..a were equal to the target tokens and draft a + 1 (if the round had one)
+// was not. Position counters (1-based position k): proposed = rounds with a draft at k, tested = rounds whose
+// chain came to k (drafts 1..k-1 accepted), accepted = rounds that accepted draft k.
+struct DraftDepthHist {
+    uint64_t n[kSpecMaxDrafts + 1][kSpecMaxDrafts + 1] = {};  // [drafted][accepted]
+
+    void add(int drafted, int accepted) {
+        if (drafted < 0 || drafted > kSpecMaxDrafts) return;
+        ++n[drafted][std::clamp(accepted, 0, drafted)];
+    }
+    void merge(const DraftDepthHist& o) {
+        for (int d = 0; d <= kSpecMaxDrafts; ++d) {
+            for (int a = 0; a <= kSpecMaxDrafts; ++a) n[d][a] += o.n[d][a];
+        }
+    }
+    uint64_t rounds(int drafted) const {
+        uint64_t r = 0;
+        if (drafted >= 0 && drafted <= kSpecMaxDrafts) {
+            for (int a = 0; a <= drafted; ++a) r += n[drafted][a];
+        }
+        return r;
+    }
+    // Rounds with a draft at position k whose accepted count is at least `min_acc`.
+    uint64_t reach(int k, int min_acc) const {
+        uint64_t r = 0;
+        for (int d = std::max(k, 1); d <= kSpecMaxDrafts; ++d) {
+            for (int a = std::max(min_acc, 0); a <= d; ++a) r += n[d][a];
+        }
+        return r;
+    }
+    uint64_t proposed(int k) const { return (k >= 1 && k <= kSpecMaxDrafts) ? reach(k, 0) : 0; }
+    uint64_t tested(int k) const { return (k >= 1 && k <= kSpecMaxDrafts) ? reach(k, k - 1) : 0; }
+    uint64_t accepted(int k) const { return (k >= 1 && k <= kSpecMaxDrafts) ? reach(k, k) : 0; }
+};
+
+// /metrics lines of a DraftDepthHist: for each draft position k = 1..7 the proposed, tested and accepted
+// stream-rounds (acceptance of position k = accepted / tested), and the stream-rounds for each draft count.
+inline std::string draft_depth_metrics(const DraftDepthHist& h) {
+    std::string out;
+    for (int k = 1; k <= kSpecMaxDrafts; ++k) {
+        const std::string pre = "ink4060_dspark_pos" + std::to_string(k);
+        out += pre + "_proposed_total " + std::to_string(h.proposed(k)) + "\n";
+        out += pre + "_tested_total " + std::to_string(h.tested(k)) + "\n";
+        out += pre + "_accepted_total " + std::to_string(h.accepted(k)) + "\n";
+    }
+    for (int d = 1; d <= kSpecMaxDrafts; ++d) {
+        out += "ink4060_dspark_rounds_drafts" + std::to_string(d) + "_total " + std::to_string(h.rounds(d)) + "\n";
+    }
+    return out;
+}
+
+// Chain acceptance of each draft position of one stream: decayed counts of the rounds that tested position k
+// (den) and of those that accepted it (num). All positions decay in every round, so a position that the stream
+// does not draft any more goes back to the pooled estimate and is tried again.
+struct PosAcceptEst {
+    float num[kSpecMaxDrafts] = {};
+    float den[kSpecMaxDrafts] = {};
+
+    void update(int drafted, int accepted, float decay = 0.92f) {
+        const int d = std::clamp(drafted, 0, kSpecMaxDrafts);
+        const int a = std::clamp(accepted, 0, d);
+        for (int k = 0; k < kSpecMaxDrafts; ++k) {
+            num[k] *= decay;
+            den[k] *= decay;
+            if (k < d && k <= a) {
+                den[k] += 1.0f;
+                if (k < a) num[k] += 1.0f;
+            }
+        }
+    }
+    // Acceptance over all positions, with the start estimate 3 / 4 (as DSparkSeqState::ds_acc_*).
+    float pooled() const {
+        float sn = 3.0f, sd = 4.0f;
+        for (int k = 0; k < kSpecMaxDrafts; ++k) {
+            sn += num[k];
+            sd += den[k];
+        }
+        return sn / sd;
+    }
+    // Acceptance of position k (1-based), drawn to the pooled estimate with the weight of `prior_weight` rounds.
+    float q(int k, float prior_weight = 4.0f) const {
+        if (k < 1 || k > kSpecMaxDrafts) return 0.0f;
+        return (num[k - 1] + prior_weight * pooled()) / (den[k - 1] + prior_weight);
+    }
+};
+
+// Time model of a fused round (ms), from the window-1 measurements of 2026-12-08 (d250-plan.md section 8):
+// 16-row round 60.87 ms at 4 x 1.2K and 70.90 ms at 4 x 72K; MoE 41.2 ms of it; 12 -> 16 rows cost 0.9 ms
+// without the MoE; one Markov step 0.21 ms; a stream with 6..8 rows uses the 2-tile global attention (7.9 ms for
+// 4 streams at 72K); a round of 8 rows or fewer has the slower dense path (52.06 ms measured at 8 rows against
+// 46.2 ms of this model); the FP32 MoE kernels take 1.53 times the tensor-core time (54.97 against 35.93 ms).
+struct SpecCostModel {
+    float base_ms = 60.7f;           // 16 rows, 4 streams, no context
+    float ctx_ms_per_k = 0.0354f;    // for each stream and 1000 context tokens
+    float moe_ms = 41.2f;            // MoE of the 16-row round
+    float row_ms = 0.225f;           // for each row, without the MoE
+    float markov_ms = 0.21f;         // for each draft position of the deepest stream
+    float tile2_ms_per_k = 0.0274f;  // for each stream with 6..8 rows and 1000 context tokens
+    float gemv_ms = 5.9f;            // rounds of 8 rows or fewer
+    float moe_slow = 1.53f;          // rounds below moe_tc_min_rows
+    int moe_tc_min_rows = 16;
+};
+
+// INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow": values of SpecCostModel in this order. An empty or
+// invalid item keeps its default; items after the eighth are ignored.
+inline SpecCostModel parse_spec_cost(const char* s) {
+    SpecCostModel m;
+    float* f[8] = {&m.base_ms, &m.ctx_ms_per_k, &m.moe_ms, &m.row_ms, &m.markov_ms, &m.tile2_ms_per_k, &m.gemv_ms, &m.moe_slow};
+    for (int i = 0; s && i < 8; ++i) {
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end != s && v >= 0.0f && (*end == ',' || *end == '\0')) *f[i] = v;
+        while (*s && *s != ',') ++s;
+        if (*s == '\0') break;
+        ++s;
+    }
+    return m;
+}
+
+// Bytes of the expert weights that a round of `rows` rows reads, relative to the 16-row round (measured from the
+// expert ids of 160 traced rounds, union over 4 streams; 1..3 rows: one stream alone). Between the points: a line.
+inline float spec_moe_union(int rows) {
+    static constexpr int kR[12] = {0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28, 32};
+    static constexpr float kU[12] = {0.0f, 0.147f, 0.251f, 0.338f, 0.456f, 0.698f, 0.874f, 1.0f, 1.104f, 1.188f, 1.261f, 1.323f};
+    const int r = std::clamp(rows, 0, kSpecMaxRows);
+    int i = 1;
+    while (kR[i] < r) ++i;
+    const float t = static_cast<float>(r - kR[i - 1]) / static_cast<float>(kR[i] - kR[i - 1]);
+    return kU[i - 1] + t * (kU[i] - kU[i - 1]);
+}
+
+// Model time of a fused round: `drafts[s]` drafts (drafts + 1 verify rows) and `ctx_k[s]` thousand context tokens
+// for each of `n` streams.
+inline float spec_round_ms(const SpecCostModel& m, int n, const int* drafts, const float* ctx_k) {
+    int rows = 0, deepest = 0;
+    float ms = m.base_ms;
+    for (int s = 0; s < n; ++s) {
+        rows += drafts[s] + 1;
+        deepest = std::max(deepest, drafts[s]);
+        ms += m.ctx_ms_per_k * ctx_k[s];
+        if (drafts[s] + 1 >= 6) ms += m.tile2_ms_per_k * ctx_k[s];
+    }
+    const float moe = spec_moe_union(rows) * (rows < m.moe_tc_min_rows ? m.moe_slow : 1.0f);
+    ms += m.moe_ms * (moe - 1.0f) + m.row_ms * static_cast<float>(rows - 16) +
+          m.markov_ms * static_cast<float>(deepest - kSpecDefaultDrafts);
+    if (rows <= 8) ms += m.gemv_ms;
+    return ms;
+}
+
+// Expected tokens of one stream-round with d drafts: the target token plus the accepted drafts of the chain.
+// q[k] = acceptance of draft position k + 1.
+inline float spec_expected_tokens(const float* q, int d) {
+    float tok = 1.0f, chain = 1.0f;
+    for (int k = 0; k < d; ++k) {
+        chain *= std::clamp(q[k], 0.0f, 1.0f);
+        tok += chain;
+    }
+    return tok;
+}
+
+struct SpecAllocIn {
+    int num_streams = 0;
+    int max_drafts = kSpecDefaultDrafts;              // largest draft count of a stream (the depth in force)
+    int min_rows = 2, max_rows = kSpecMaxRows;        // allowed total verify rows (row class of the round)
+    float q[kSpecMaxStreams][kSpecMaxDrafts] = {};    // acceptance of draft position k + 1 of stream s
+    float ctx_k[kSpecMaxStreams] = {};                // context of stream s in 1000 tokens
+    int prev[kSpecMaxStreams] = {};                   // drafts of the last round of stream s (0: none)
+    float keep_gain = 0.02f;                          // the last shape stays unless another is this much better
+};
+
+// Row allocation by expected value: the draft count of each stream that gives the most expected tokens for each
+// ms of the model round time, over all shapes with 1..max_drafts drafts for each stream and a total row count in
+// min_rows..max_rows. The shape of the last round is kept while no other shape is better by keep_gain (fewer
+// CUDA graph captures). Returns the expected tokens per ms of `out_drafts` (negative: no shape is in the row
+// range; out_drafts is then the default shape).
+inline float spec_allocate(const SpecCostModel& m, const SpecAllocIn& in, int* out_drafts) {
+    const int n = std::clamp(in.num_streams, 1, kSpecMaxStreams);
+    const int cap = std::clamp(in.max_drafts, 1, kSpecMaxDrafts);
+    float tok[kSpecMaxStreams][kSpecMaxDrafts + 1];
+    for (int s = 0; s < n; ++s) {
+        for (int d = 0; d <= cap; ++d) tok[s][d] = spec_expected_tokens(in.q[s], d);
+    }
+    auto rate = [&](const int* d) {
+        int rows = 0;
+        float t = 0.0f;
+        for (int s = 0; s < n; ++s) {
+            rows += d[s] + 1;
+            t += tok[s][d[s]];
+        }
+        if (rows < in.min_rows || rows > in.max_rows) return -1.0f;
+        return t / std::max(1.0f, spec_round_ms(m, n, d, in.ctx_k));
+    };
+    int best[kSpecMaxStreams], d[kSpecMaxStreams];
+    for (int s = 0; s < n; ++s) {
+        best[s] = std::min(kSpecDefaultDrafts, cap);
+        d[s] = 1;
+    }
+    float best_rate = rate(best);
+    for (;;) {
+        const float r = rate(d);
+        if (r > best_rate) {
+            best_rate = r;
+            std::copy(d, d + n, best);
+        }
+        int s = 0;
+        while (s < n && d[s] == cap) d[s++] = 1;
+        if (s == n) break;
+        ++d[s];
+    }
+    bool prev_ok = true;
+    for (int s = 0; s < n; ++s) prev_ok = prev_ok && in.prev[s] >= 1 && in.prev[s] <= cap;
+    if (prev_ok) {
+        const float rp = rate(in.prev);
+        if (rp > 0.0f && best_rate < rp * (1.0f + in.keep_gain)) {
+            best_rate = rp;
+            std::copy(in.prev, in.prev + n, best);
+        }
+    }
+    std::copy(best, best + n, out_drafts);
+    return best_rate;
+}
+
+// Settings of the deeper speculation rounds. INK4060_SPEC_ALLOC=0: every stream has `depth` drafts (no allocator).
+// INK4060_SPEC_CLASS=free: the total row count of a round can leave the row class of the n x 4 row round of today
+// (faster rounds for 2 and 3 streams; the output bits of those rounds change to those of another class).
+// INK4060_SPEC_COST: time model (parse_spec_cost).
+struct SpecRoundCfg {
+    int depth = kSpecDefaultDrafts;   // largest draft count of a stream
+    bool alloc = true;
+    bool class_free = false;
+    int dense_tc_min_rows = 9;        // ModelRunner::launch_linear: 2..8 rows batched GEMV, above tensor-core GEMM
+    int moe_tc_min_rows = 16;         // ModelRunner::moe_tc_min_rows_in_force()
+    SpecCostModel cost;
+};
+inline SpecRoundCfg spec_round_cfg(const char* alloc_text, const char* class_text, const char* cost_text, int moe_tc_min_rows) {
+    SpecRoundCfg c;
+    c.alloc = !(alloc_text && alloc_text[0] == '0');
+    c.class_free = class_text && std::string(class_text) == "free";
+    c.moe_tc_min_rows = moe_tc_min_rows;
+    c.cost = parse_spec_cost(cost_text);
+    c.cost.moe_tc_min_rows = moe_tc_min_rows;
+    return c;
+}
+
+// Draft count of each of the n streams of one fused round. est[s] = acceptance estimate of stream s, pos0[s] = its
+// context length in tokens, ns[s] = draft count of its last allocated round on entry (0: none) and of this round
+// on return.
+inline void spec_plan_round(const SpecRoundCfg& c, int n, const PosAcceptEst* const* est, const int* pos0, int* ns) {
+    SpecAllocIn in;
+    in.num_streams = n;
+    in.max_drafts = c.depth;
+    if (!c.class_free) {
+        spec_row_class(n * (kSpecDefaultDrafts + 1), c.dense_tc_min_rows, c.moe_tc_min_rows, kSpecMaxRows, &in.min_rows, &in.max_rows);
+    }
+    for (int s = 0; s < n; ++s) {
+        for (int k = 0; k < kSpecMaxDrafts; ++k) in.q[s][k] = est[s]->q(k + 1);
+        in.ctx_k[s] = 1e-3f * static_cast<float>(pos0[s]);
+        in.prev[s] = ns[s];
+        ns[s] = std::clamp(c.depth, 1, kSpecMaxDrafts);
+    }
+    if (c.alloc) spec_allocate(c.cost, in, ns);
 }
 
 }  // namespace ink4060

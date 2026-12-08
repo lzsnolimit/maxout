@@ -6,6 +6,7 @@
 #include "core/config.hpp"
 #include "core/sampling.hpp"
 #include "engine/cuda_graph.hpp"
+#include "engine/draft_policy.hpp"
 #include "engine/round_profile.hpp"
 #include "engine/vision.hpp"
 #include "format/ik4060_loader.hpp"
@@ -21,13 +22,15 @@
 
 namespace ink4060 {
 
-// Fused 2-4 way speculative path limits: up to kMaxMultiDraftsPerStream drafts per stream, i.e. up to
-// kMaxMultiRowsPerStream verify rows per stream (<= 8: the ShortConv save stride, HANDOFF 6.2-2) and
-// kMaxMultiVerifyRows rows per fused verify. All row-dependent buffers (verify logits/top-1, SWA backups,
-// drafter Markov logits/context) follow these constants. 3 drafts (16 rows at 4-way) is the measured best
-// (S4 round 3 CLI sweep: 4-way mixed 3/4/5/6 drafts = 139.2/117.3/108.2/113.9 tok/s, round 75.9/99.0/104.4/110.4 ms);
-// raising it to 6 costs +9.3 MiB drafter scratch (not in the AUTO-CTX reserve) and is only for such sweeps.
-constexpr int kMaxMultiDraftsPerStream = 3;
+// Fused 2-4 way speculative path limits. A stream has up to 3 drafts (4 verify rows, 16 rows at 4-way) by default:
+// the measured best of the S4 round 3 CLI sweep with the kernels of that time. INK4060_SPEC_DEPTH=4..7
+// (RunnerConfig::multi_drafts_per_stream, off by default) raises it to at most kMaxMultiDraftsPerStream drafts,
+// i.e. kMaxMultiRowsPerStream verify rows per stream (<= 8: the ShortConv save stride, HANDOFF 6.2-2) and
+// kMaxMultiVerifyRows rows per fused verify. The row-dependent buffers (verify logits/top-1, SWA backups, drafter
+// Markov logits/context) are sized at init for the depth in force (engine/spec_scratch.hpp), so the default uses
+// the same VRAM as before.
+constexpr int kDefaultMultiDraftsPerStream = kSpecDefaultDrafts;
+constexpr int kMaxMultiDraftsPerStream = kSpecMaxDrafts;
 constexpr int kMaxMultiRowsPerStream = kMaxMultiDraftsPerStream + 1;
 constexpr int kMaxMultiVerifyRows = 4 * kMaxMultiRowsPerStream;
 static_assert(kMaxMultiRowsPerStream <= 8, "multi verify ShortConv save stride is 8 rows per stream");
@@ -41,6 +44,9 @@ struct RunnerConfig {
     // INK4060_MOE_PF_BATCH: scratch for prefill_pair_with_taps (two streams' chunks share each MoE expert launch).
     // Costs ModelRunner::moe_prefill_batch_extra_bytes of VRAM (63.0 MiB at chunk 1024 with DSpark).
     bool moe_prefill_batch = false;
+    // Largest draft count of a stream in a fused round: 3..7. 0 = INK4060_SPEC_DEPTH (default 3). Above 3 the
+    // DSpark runner holds runner_spec_extra_bytes() more scratch.
+    int multi_drafts_per_stream = 0;
 };
 
 struct RunnerTimings {
@@ -217,7 +223,9 @@ public:
     // INK4060_MOE_PF_TR is not set to a mask.
     static bool moe_prefill_batch_env();
     // Extra scratch VRAM of RunnerConfig::moe_prefill_batch (0 when the chunk is too small to pair).
-    static size_t moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark);
+    // multi_drafts = draft count for each stream of the runner (RunnerConfig::multi_drafts_per_stream in force).
+    static size_t moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark,
+                                                int multi_drafts = kDefaultMultiDraftsPerStream);
     // Row rule of a pair: each chunk uses the 64-row-tile MoE prefill kernels in its own call (more than 12 rows)
     // and fits in one chunk.
     static bool prefill_pair_rows_ok(int rows_a, int rows_b, int max_prefill_chunk) {
@@ -283,11 +291,33 @@ public:
         std::vector<int32_t>* out_emitted_tokens = nullptr;
     };
 
-    // N-Way (2 <= num_streams <= 4) Fused Joint Verification (sum(count) <= kMaxMultiVerifyRows).
+    // N-Way (2 <= num_streams <= 4) Fused Joint Verification (count <= multi_rows_per_stream() for each stream to
+    // use the CUDA graph; sum(count) <= multi_verify_rows()).
     // Shares all 48-visit QKV/Rel/Gate/Wo/MoE/Unembed weight loads across all active sequences!
     bool verify_block_multi(VerifyStreamSlice* slices,
                             int num_streams,
                             std::string* err = nullptr);
+
+    // ---- INK4060_SPEC_DEPTH (off by default): 5..8 verify rows for each stream in fused rounds ----
+    // Depth in force from the environment: INK4060_SPEC_DEPTH=4..7, else 3; 3 with INK4060_REFERENCE_KERNELS=1.
+    static int spec_depth_env();
+    // Largest draft count / verify row count of a stream and largest row count of a fused verify of this runner.
+    int multi_drafts_per_stream() const { return multi_drafts_; }
+    int multi_rows_per_stream() const { return multi_drafts_ + 1; }
+    int multi_verify_rows() const { return 4 * (multi_drafts_ + 1); }
+    // Row class of a fused round with `ref_rows` rows in total (spec_row_class with the kernel selection in force):
+    // rounds with a total row count in [*lo, *hi] give the same bits for each row as that round.
+    static void fused_row_class(int ref_rows, int* lo, int* hi);
+    // Smallest total row count of a fused round whose MoE runs on the tensor-core kernels (INK4060_MOE16,
+    // INK4060_MOE_M16_MIN_ROWS); kSpecMaxRows + 1 when no round does.
+    static int moe_tc_min_rows_in_force();
+    // Rounds above 16 rows: number of rounds, and of launches that ran in two halves to keep the bits of the 16-row
+    // round (process totals).
+    static uint64_t spec_deep_rounds();
+    static uint64_t spec_split_launches();
+    // Diagnostic (tests): 0 = send the row-dot and loop-gate launches of rounds above 16 rows to the launchers in
+    // one call (other kernels, other bits); 1 = two halves (default); -1 = back to the default.
+    static void set_spec_split_override(int mode);
 
     const __nv_bfloat16* d_tap_buf() const { return d_tap_buf_; }
 
@@ -403,6 +433,7 @@ private:
     InklingConfig cfg_;
     RunnerConfig rcfg_;
     cudaStream_t stream_ = nullptr;
+    int multi_drafts_ = kDefaultMultiDraftsPerStream;   // RunnerConfig::multi_drafts_per_stream in force
 
     // Bound global weights
     const LoadedTensor* t_embed_ = nullptr;
@@ -498,14 +529,14 @@ private:
     // Optional DSpark tap & Block-8/16 verify rewind scratch (allocated only when rcfg_.enable_dspark)
     __nv_bfloat16* d_tap_buf_ = nullptr;                 // [B, 4, C] target taps at visits 5, 23, 41, 48
     uint8_t* d_swa_backup_ = nullptr;                    // alias for d_swa_backup_multi_[0]
-    uint8_t* d_swa_backup_multi_[4] = {};                // [4][40, 8, kv_heads * 208] SWA backup per stream 0..3
+    uint8_t* d_swa_backup_multi_[4] = {};                // [4][40, 8 (streams 1..3: multi_rows_per_stream()), kv_heads * 208] SWA backup per stream 0..3
     __nv_bfloat16* d_verify_sconv_x_ = nullptr;          // alias for d_verify_sconv_x_multi_[0]
     __nv_bfloat16* d_verify_sconv_x_multi_[4] = {};      // [4][48, 8 * (2*C + 2*KV)] pre-conv inputs per stream 0..3
     int32_t* d_block_table_multi_[4] = {};               // [4][max_blocks] per stream 0..3 ([0] aliases d_block_table_)
     DecodeStepMeta* d_step_meta_multi_[4] = {};          // [4][1] per stream 0..3 ([0] aliases d_step_meta_)
-    float* d_verify_logits_ = nullptr;                   // [16, VOCAB] FP32 verify logits
-    float* d_verify_top1_val_ = nullptr;                 // [16]
-    int32_t* d_verify_top1_id_ = nullptr;                // [16]
+    float* d_verify_logits_ = nullptr;                   // [max(16, multi_verify_rows()), VOCAB] FP32 verify logits
+    float* d_verify_top1_val_ = nullptr;                 // [max(16, multi_verify_rows())]
+    int32_t* d_verify_top1_id_ = nullptr;                // [max(16, multi_verify_rows())]
 
     // Pair prefill scratch (allocated only when rcfg_.moe_prefill_batch)
     __nv_bfloat16* d_pair_blocks_[8] = {};       // second stream: blocks

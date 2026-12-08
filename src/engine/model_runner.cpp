@@ -1,5 +1,6 @@
 #include "engine/model_runner.hpp"
 #include "engine/attn_dump.hpp"
+#include "engine/spec_scratch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -44,6 +45,22 @@ static bool single_graph_enabled() {
     return v;
 }
 static bool moe_use_m16(int rows) { return moe16_mode() == Moe16Mode::M16 && rows >= moe_m16_min_rows(); }
+// Smallest row count of a fused verify round whose MoE runs on the tensor-core kernels (m16 or prefill family:
+// the same bits); above the largest round when INK4060_MOE16=verify keeps the FP32 kernels for all rows.
+static int moe_tc_min_rows() {
+    if (moe16_mode() == Moe16Mode::Verify) return ink4060::kSpecMaxRows + 1;
+    return moe16_mode() == Moe16Mode::M16 ? moe_m16_min_rows() : 16;
+}
+// Fused verify rounds above this row count run the kernels that select another arithmetic above 16 rows
+// (launch_rowdot_bf16, launch_loop_gate) in two halves, so each row keeps the bits of the 16-row round.
+// The node-d10 fused small-kernel launches (launch_ar_norm, launch_loop_ctrl_multi) serve rounds up to
+// kD10FuseMaxRows rows; above it the reference launches run. Kernels for 17..32 rows with the per-row bits of
+// the 16-row launch (node SPEC-K) raise both constants to 32.
+constexpr int kRowClassChunk = 16;
+constexpr int kD10FuseMaxRows = 16;
+static std::atomic<int> g_spec_split_override{-1};
+static std::atomic<uint64_t> g_spec_deep_rounds{0};
+static std::atomic<uint64_t> g_spec_split_launches{0};
 
 namespace ink4060 {
 
@@ -270,19 +287,20 @@ struct PairScratchPlan {
 // The verify rewind buffers are written and read by the launches of one verify_block / verify_block_multi call.
 // All launches of the engine are on one CUDA stream and come from one thread, so a pair prefill never runs between
 // them: the second tap buffer of the pair prefill uses the same memory when it fits.
-size_t verify_rewind_bytes(const InklingConfig& cfg) {
+size_t verify_rewind_bytes(const InklingConfig& cfg, int multi_drafts) {
     const size_t C = static_cast<size_t>(cfg.hidden_size);
     const size_t KV = static_cast<size_t>(cfg.kv_width());
     const size_t KVH = static_cast<size_t>(cfg.num_key_value_heads);
     size_t n = 0;
     for (int s = 0; s < 4; ++s) {
-        const size_t swa_rows = (s == 0) ? 8 : static_cast<size_t>(kMaxMultiRowsPerStream);
+        const size_t swa_rows = (s == 0) ? 8 : static_cast<size_t>(multi_drafts + 1);
         n += align_up_256(static_cast<size_t>(cfg.num_local_visits) * swa_rows * KVH * 208ULL);
         n += align_up_256(static_cast<size_t>(cfg.num_visits()) * 8 * (2ULL * C + 2ULL * KV) * sizeof(__nv_bfloat16));
     }
     return n;
 }
-PairScratchPlan pair_scratch_plan(const InklingConfig& cfg, size_t B, bool enable_dspark, int n_phys_blocks) {
+PairScratchPlan pair_scratch_plan(const InklingConfig& cfg, size_t B, bool enable_dspark, int n_phys_blocks,
+                                  int multi_drafts) {
     PairScratchPlan p{};
     const size_t C = static_cast<size_t>(cfg.hidden_size);
     const size_t E = static_cast<size_t>(cfg.n_routed_experts);
@@ -298,7 +316,7 @@ PairScratchPlan pair_scratch_plan(const InklingConfig& cfg, size_t B, bool enabl
                 align_up_256(B * C * sizeof(float));
     p.keep = align_up_256(B2 * C * sizeof(__nv_bfloat16)) + align_up_256(B2 * KTOP * sizeof(int32_t)) +
              align_up_256(B2 * KTOP * sizeof(float));
-    p.rewind = enable_dspark ? verify_rewind_bytes(cfg) : 0;
+    p.rewind = enable_dspark ? verify_rewind_bytes(cfg, multi_drafts) : 0;
     p.taps2 = enable_dspark ? align_up_256(B * 4ULL * C * sizeof(__nv_bfloat16)) : 0;
     if (p.taps2 <= p.rewind) p.taps2 = 0;
     return p;
@@ -319,11 +337,28 @@ bool ModelRunner::moe_prefill_batch_env() {
 
 uint64_t ModelRunner::moe_prefill_batch_pairs() { return g_moe_pf_batch_pairs.load(); }
 
+int ModelRunner::spec_depth_env() {
+    static const int v = spec_depth_in_force(std::getenv("INK4060_SPEC_DEPTH"), std::getenv("INK4060_REFERENCE_KERNELS"));
+    return v;
+}
+
+void ModelRunner::fused_row_class(int ref_rows, int* lo, int* hi) {
+    // 9: ModelRunner::launch_linear sends 2..8 rows to the batched GEMV and more rows to the tensor-core GEMM
+    spec_row_class(ref_rows, 9, moe_tc_min_rows(), kMaxMultiVerifyRows, lo, hi);
+}
+
+int ModelRunner::moe_tc_min_rows_in_force() { return moe_tc_min_rows(); }
+
+uint64_t ModelRunner::spec_deep_rounds() { return g_spec_deep_rounds.load(); }
+uint64_t ModelRunner::spec_split_launches() { return g_spec_split_launches.load(); }
+void ModelRunner::set_spec_split_override(int mode) { g_spec_split_override.store(mode); }
+
 // Mirrors the phase union of alloc_scratch: the 2B-row MoE work area starts at d_uq_ and grows the union only by
 // what does not fit in (uq, uk, uv) + max(A1, A2, B, C).
-size_t ModelRunner::moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark) {
+size_t ModelRunner::moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark,
+                                                  int multi_drafts) {
     const size_t B = static_cast<size_t>(std::max(1, max_prefill_chunk));
-    const PairScratchPlan p = pair_scratch_plan(cfg, B, enable_dspark, scratch_phys_blocks(cfg));
+    const PairScratchPlan p = pair_scratch_plan(cfg, B, enable_dspark, scratch_phys_blocks(cfg), multi_drafts);
     if (!p.usable) return 0;
     const size_t C = static_cast<size_t>(cfg.hidden_size);
     const size_t Q = static_cast<size_t>(cfg.q_width());
@@ -347,7 +382,7 @@ size_t ModelRunner::moe_prefill_batch_extra_bytes(const InklingConfig& cfg, int 
                      a(3 * MAX_ITEMS * sizeof(int32_t)) + a(B * KTOP * sizeof(int32_t)) + a(sizeof(int32_t)) +
                      a(B * KTOP * M * sizeof(__nv_bfloat16)) + a(B * KTOP * C * sizeof(__nv_bfloat16)) + a(B * C * sizeof(__nv_bfloat16));
     const size_t c = a(VOCAB * sizeof(float)) +
-                     (enable_dspark ? a(static_cast<size_t>(std::max(16, kMaxMultiVerifyRows)) * VOCAB * sizeof(float)) : 0);
+                     (enable_dspark ? a(runner_verify_total_rows(multi_drafts) * VOCAB * sizeof(float)) : 0);
     const size_t uni = ukv + std::max(std::max(a1, a2), std::max(b, c));
     return p.stream2 + p.keep + p.taps2 + (p.work > uni ? p.work - uni : 0);
 }
@@ -442,17 +477,19 @@ bool ModelRunner::alloc_scratch(std::string* err) {
 
     // Sub-phase C (post-visit unembed logits): only used after all 48 visits complete!
     constexpr size_t kMaxVerifySingle = 8;
-    constexpr size_t kMaxVerifyMulti = static_cast<size_t>(kMaxMultiRowsPerStream);
-    constexpr size_t kMaxVerifyTotal = static_cast<size_t>(std::max(16, kMaxMultiVerifyRows));
+    const size_t kMaxVerifyMulti = static_cast<size_t>(multi_drafts_ + 1);
+    const size_t kMaxVerifyTotal = runner_verify_total_rows(multi_drafts_);
     size_t cur_c = after_ukv;
     const size_t o_logits = plan_at(cur_c, VOCAB * sizeof(float));
     const size_t o_vlogits = rcfg_.enable_dspark ? plan_at(cur_c, kMaxVerifyTotal * VOCAB * sizeof(float)) : 0;
 
     off = std::max(std::max(cur_a1, cur_a2), std::max(cur_b, cur_c));
+    // Bytes that depend on multi_drafts_ (the KV pool was sized with engine/spec_scratch.hpp: the two must agree).
+    size_t spec_bytes = off - after_ukv;
 
     // Pair prefill (INK4060_MOE_PF_BATCH): the 2B-row MoE work area starts at d_uq_ (uq / uk / uv and the phase
     // union are free during the MoE launches); the per-stream and keep buffers are outside the union.
-    const PairScratchPlan pp = pair_scratch_plan(cfg_, B, rcfg_.enable_dspark, n_phys_blocks);
+    const PairScratchPlan pp = pair_scratch_plan(cfg_, B, rcfg_.enable_dspark, n_phys_blocks, multi_drafts_);
     const bool pair_on = rcfg_.moe_prefill_batch && pp.usable;
     const size_t off_before_pair = off;
     size_t o_p_items = 0, o_p_members = 0, o_p_cnt = 0, o_p_act = 0, o_p_w2 = 0;
@@ -488,6 +525,13 @@ bool ModelRunner::alloc_scratch(std::string* err) {
         }
         o_vval = plan(kMaxVerifyTotal * sizeof(float));
         o_vid = plan(kMaxVerifyTotal * sizeof(int32_t));
+        spec_bytes += 3 * align_up_256(static_cast<size_t>(cfg_.num_local_visits) * kMaxVerifyMulti * KVH * 208ULL) +
+                      2 * align_up_256(kMaxVerifyTotal * sizeof(float));
+        if (multi_drafts_ > kDefaultMultiDraftsPerStream &&
+            spec_bytes != runner_spec_bytes(cfg_, rcfg_.max_prefill_chunk, multi_drafts_)) {
+            if (err) *err = "runner scratch plan differs from runner_spec_bytes";
+            return false;
+        }
     }
     size_t o_p_taps = 0;
     if (pair_on && rcfg_.enable_dspark) {
@@ -499,7 +543,7 @@ bool ModelRunner::alloc_scratch(std::string* err) {
             pair_extra += align_up_256(B * 4ULL * C * sizeof(__nv_bfloat16));
         }
     }
-    if (pair_on && pair_extra != moe_prefill_batch_extra_bytes(cfg_, rcfg_.max_prefill_chunk, rcfg_.enable_dspark)) {
+    if (pair_on && pair_extra != moe_prefill_batch_extra_bytes(cfg_, rcfg_.max_prefill_chunk, rcfg_.enable_dspark, multi_drafts_)) {
         // The KV pool was sized with moe_prefill_batch_extra_bytes: the two must agree.
         if (err) *err = "pair prefill scratch plan differs from moe_prefill_batch_extra_bytes";
         return false;
@@ -627,6 +671,8 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     cfg_ = weights.config();
     rcfg_ = rcfg;
     stream_ = cuda_backend_->stream();
+    multi_drafts_ = std::clamp(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
+                               kDefaultMultiDraftsPerStream, kMaxMultiDraftsPerStream);
 
     if (!bind_weights(err)) return false;
     if (!alloc_scratch(err)) return false;
@@ -2120,8 +2166,32 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     // perf/node-d10 fused small-kernel launches (INK4060_D10 bit 3). The 3 controller roles of a visit need their
     // own message / concat / zeta / gate buffers: role r uses rows [16 r, 16 r + 16) of the chunk-sized scratch.
     // Each launcher returns false when its path is off or the shape is not supported; the reference launches follow.
-    const bool d10_fuse = d10_on(kD10Fuse) && rows >= 1 && rows <= 16 && rcfg_.max_prefill_chunk >= 48;
-    constexpr size_t kD10RoleRows = 16;
+    const size_t kD10RoleRows = (rows <= 16) ? 16 : static_cast<size_t>(kMaxMultiVerifyRows);
+    const bool d10_fuse = d10_on(kD10Fuse) && rows >= 1 && rows <= kD10FuseMaxRows &&
+                          static_cast<size_t>(rcfg_.max_prefill_chunk) >= 3 * kD10RoleRows;
+    // INK4060_SPEC_DEPTH rounds above kRowClassChunk rows: the row-dot and the loop-gate launchers select other
+    // kernels (tensor-core GEMM, other fp32 operation order) above 16 rows. Both make each output row from its own
+    // input row only, so two launches of at most 16 rows give each row the bits it has in a 16-row round.
+    const RowChunks rch = spec_row_chunks(rows, (g_spec_split_override.load(std::memory_order_relaxed) != 0) ? kRowClassChunk : rows);
+    auto rowdot = [&](const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out_bf16, float* out_fp32, int J, int act) {
+        for (int c = 0; c < rch.n; ++c) {
+            const size_t r0 = static_cast<size_t>(rch.r0[c]);
+            launch_rowdot_bf16(x + r0 * C, w, out_bf16 ? out_bf16 + r0 * J : nullptr, out_fp32 ? out_fp32 + r0 * J : nullptr,
+                               rch.len[c], J, C, act, stream);
+        }
+        if (rch.n > 1) g_spec_split_launches.fetch_add(static_cast<uint64_t>(rch.n), std::memory_order_relaxed);
+    };
+    auto loop_gate = [&](const float* h, const ControllerWeights& cw, float* out) {
+        for (int c = 0; c < rch.n; ++c) {
+            const size_t r0 = static_cast<size_t>(rch.r0[c]);
+            launch_loop_gate(h + r0 * C, d_msg_single_ + r0 * C,
+                             reinterpret_cast<const __nv_bfloat16*>(cw.down->ptr),
+                             reinterpret_cast<const __nv_bfloat16*>(cw.forget->ptr),
+                             reinterpret_cast<const __nv_bfloat16*>(cw.gain->ptr),
+                             d_zeta_ + r0 * RANK, out + r0 * C, rch.len[c], C, RANK, EPS, stream, d_ctrl_in_ + r0 * 2 * C);
+        }
+        if (rch.n > 1) g_spec_split_launches.fetch_add(static_cast<uint64_t>(rch.n), std::memory_order_relaxed);
+    };
     auto d10_disjoint = [](const void* p, size_t pb, const void* q, size_t qb) {
         const auto* p0 = static_cast<const uint8_t*>(p);
         const auto* q0 = static_cast<const uint8_t*>(q);
@@ -2316,33 +2386,21 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             if (!d10_ctrl_done) {
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j) * C,
                                       d_msg_single_, rows, C, EPS, stream);
-            launch_loop_gate(hq_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_attn.gain->ptr),
-                             d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+            loop_gate(hq_in, lw.ctrl_attn, d_gated_tmp_);
             mark(MultiProf::kCtrlPre, 4);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nq_w, d_uq_, rows, C, EPS, stream);
             mark(MultiProf::kNormPre);
 
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j) * C,
                                       d_msg_single_, rows, C, EPS, stream);
-            launch_loop_gate(hk_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_k.gain->ptr),
-                             d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+            loop_gate(hk_in, lw.ctrl_k, d_gated_tmp_);
             mark(MultiProf::kCtrlPre, 4);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nk_w, d_uk_, rows, C, EPS, stream);
             mark(MultiProf::kNormPre);
 
             launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qkv + static_cast<size_t>(2 * j + 1) * C,
                                       d_msg_single_, rows, C, EPS, stream);
-            launch_loop_gate(hv_in, d_msg_single_,
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.down->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.forget->ptr),
-                             reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_v.gain->ptr),
-                             d_zeta_, d_gated_tmp_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+            loop_gate(hv_in, lw.ctrl_v, d_gated_tmp_);
             mark(MultiProf::kCtrlPre, 4);
             launch_rms_norm_bf16(nullptr, d_gated_tmp_, nv_w, d_uv_, rows, C, EPS, stream);
             mark(MultiProf::kNormPre);
@@ -2375,16 +2433,13 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                  wbytes(lw.wq_du) + wbytes(lw.wk_dv) + wbytes(lw.wv_dv) + wbytes(lw.wr_du) + wbytes(lw.gate_attn));
         }
         if (!d10_sink_done) {
-            launch_rowdot_bf16(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr),
-                               d_sink_buf_, nullptr, rows, H, C, 0, stream);
+            rowdot(uq_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.attn_sink_proj->ptr), d_sink_buf_, nullptr, H, 0);
         }
 
         constexpr size_t kMaxVerifyPerSeq = 8;
         if (vs.is_global) {
-            launch_rowdot_bf16(uk_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_proj->ptr),
-                               nullptr, d_k_dyn_, rows, KVH * 4, C, 2, stream);
-            launch_rowdot_bf16(uv_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_proj->ptr),
-                               nullptr, d_v_dyn_, rows, KVH * 4, C, 2, stream);
+            rowdot(uk_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.k_sconv_proj->ptr), nullptr, d_k_dyn_, KVH * 4, 2);
+            rowdot(uv_ptr, reinterpret_cast<const __nv_bfloat16*>(lw.v_sconv_proj->ptr), nullptr, d_v_dyn_, KVH * 4, 2);
         }
         mark(MultiProf::kRowdot, vs.is_global ? 3 : 1);
         hrows(v, 10, d_q_raw_, static_cast<size_t>(Q) * 2);
@@ -2721,11 +2776,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
                 if (!d10_mlp_done) {
                     launch_loop_messages_role(d_msg_bank0_, d_msg_bank1_, qm + static_cast<size_t>(2 * j + 1) * C,
                                               d_msg_single_, rows, C, EPS, stream);
-                    launch_loop_gate(d_ar_out_, d_msg_single_,
-                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.down->ptr),
-                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.forget->ptr),
-                                     reinterpret_cast<const __nv_bfloat16*>(lw.ctrl_mlp.gain->ptr),
-                                     d_zeta_, d_ar_out_, rows, C, RANK, EPS, stream, d_ctrl_in_);
+                    loop_gate(d_ar_out_, lw.ctrl_mlp, d_ar_out_);
                     mark(MultiProf::kCtrlMlp, 4);
                 }
             }
@@ -2735,8 +2786,7 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
             }
         }
         // Fused MoE Router + Top-K + Experts across all `rows` (pools expert weights across all active streams!)
-        launch_rowdot_bf16(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr),
-                           nullptr, d_router_scores_, rows, E, C, 1, stream);
+        rowdot(d_uq_, reinterpret_cast<const __nv_bfloat16*>(lw.moe_gate_w->ptr), nullptr, d_router_scores_, E, 1);
         mark(MultiProf::kRouter);
         launch_moe_topk(d_router_scores_,
                         cfg_.use_gate_bias ? reinterpret_cast<const float*>(lw.moe_gate_b->ptr) : nullptr,
@@ -3002,15 +3052,14 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     int row_offs[4] = {};
     int total_rows = 0;
     ActiveLocalSlot* slots[4] = {};
-    bool all_count_le4 = true;
 
     for (int s = 0; s < num_streams; ++s) {
-        if (!slices[s].seq || slices[s].count <= 0 || slices[s].count > 8) {
+        // The SWA backup of a stream holds multi_rows_per_stream() rows (streams 1..3)
+        if (!slices[s].seq || slices[s].count <= 0 || slices[s].count > multi_rows_per_stream()) {
             if (err) *err = "ModelRunner::verify_block_multi: invalid slice count";
             return false;
         }
         counts[s] = slices[s].count;
-        if (counts[s] > kMaxMultiRowsPerStream) all_count_le4 = false;
         row_offs[s] = total_rows;
         total_rows += counts[s];
         pos0s[s] = slices[s].seq->num_tokens;
@@ -3025,10 +3074,11 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         }
         slots[s] = slices[s].seq->pin_active_slot(*kv_pool_);
     }
-    if (total_rows > kMaxMultiVerifyRows) {
-        if (err) *err = "ModelRunner::verify_block_multi requires total_rows <= kMaxMultiVerifyRows";
+    if (total_rows > multi_verify_rows()) {
+        if (err) *err = "ModelRunner::verify_block_multi requires total_rows <= multi_verify_rows()";
         return false;
     }
+    if (total_rows > 16) g_spec_deep_rounds.fetch_add(1, std::memory_order_relaxed);
 
     // Check that all streams pinned distinct physical resident slots
     bool distinct_slots = true;
@@ -3120,8 +3170,8 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         mprof_->begin(stream_);
         enqueue_multi_body(true);
         mprof_->end_phase(stream_, true);
-    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && all_count_le4 && multi_verify_graph_mode() == 1) {
-        // Graph key = slot tuple + per-stream row count (1..4), so adaptive draft lengths reuse their graphs.
+    } else if (rcfg_.use_cuda_graph && !d_moe_trace_ && multi_verify_graph_mode() == 1) {
+        // Graph key = slot tuple + per-stream row count (1..8), so adaptive draft lengths reuse their graphs.
         int graph_key = slot_key;
         for (int s = 0; s < num_streams; ++s) graph_key |= ((counts[s] - 1) & 7) << (12 + 3 * s);
         static uint64_t s_verify_graph_tick = 0;
@@ -3144,7 +3194,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         prof_launch_begin(rprof_, prof_t0, stream_);
         // INK4060_MULTI_VERIFY_GRAPH=0: eager rounds still read positions from the uploaded step meta (the same
         // kernel paths as the graph); the eager default (and =2) passes host positions.
-        enqueue_multi_body(multi_verify_graph_mode() == 0 && all_count_le4);
+        enqueue_multi_body(multi_verify_graph_mode() == 0);
     }
     RoundProfiler::Clock::time_point prof_t1{};
     if (rprof_) {

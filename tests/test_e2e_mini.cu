@@ -3,6 +3,7 @@
 #include "cache/prefix_cache.hpp"
 #include "core/config.hpp"
 #include "engine/model_runner.hpp"
+#include "engine/spec_scratch.hpp"
 #include "format/ik4060_format.hpp"
 #include "format/ik4060_loader.hpp"
 #include "ink4060_kernels.cuh"
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1049,6 +1051,257 @@ static void compare_logits(const std::vector<float>& a, const std::vector<float>
 
 }  // namespace
 
+
+// ---- GATE 3d helpers (perf/node-spece, INK4060_SPEC_DEPTH) ----
+// Result of one schedule of fused verify rounds.
+struct SpecSched {
+    std::vector<std::vector<int32_t>> emitted;                  // [stream id]: tokens after the prompt
+    std::map<std::pair<int, int>, std::vector<uint8_t>> taps;   // (stream id, position): 4 x C tap bytes of an accepted row
+};
+
+// `rounds` fused verify rounds of `n` streams: stream i of the set is stream ids[i] (its own prompt) with counts[i]
+// rows. The drafts of a stream are the next tokens of oracle[id] (nullptr or past its end: a token that is most
+// likely wrong). wrong_mod > 0: draft k of round r of stream id is made wrong when (7 r + 3 id + k) % wrong_mod == 0,
+// so the rounds also reject and rewind.
+static bool run_spec_sched(ModelRunner& r, DynamicKvPool& pool, const InklingConfig& cfg, const std::vector<int32_t>& prompt,
+                           int n, const int* ids, const int* counts, int rounds,
+                           const std::vector<std::vector<int32_t>>* oracle, int wrong_mod, SpecSched& out, std::string& err) {
+    const size_t tap_row = 4ULL * static_cast<size_t>(cfg.hidden_size) * sizeof(__nv_bfloat16);
+    SequenceKvState vs[4]{};
+    int32_t cur[4] = {};
+    out.emitted.assign(4, std::vector<int32_t>());
+    out.taps.clear();
+    bool ok = true;
+    for (int i = 0; i < n && ok; ++i) {
+        vs[i].seq_id = 300 + ids[i];
+        vs[i].local_slot_id = pool.acquire_local_slot();
+        ok = vs[i].local_slot_id >= 0 &&
+             r.prefill(vs[i], prompt.data() + ids[i], static_cast<int>(prompt.size()) - 5 * ids[i], true, &cur[i], nullptr, &err);
+        if (ok) out.emitted[static_cast<size_t>(ids[i])].push_back(cur[i]);
+    }
+    std::vector<uint8_t> tap_host;
+    for (int round = 0; round < rounds && ok; ++round) {
+        int32_t toks[4][8] = {};
+        int accepted[4] = {}, pos0[4] = {}, total = 0;
+        std::vector<int32_t> em[4];
+        ModelRunner::VerifyStreamSlice sl[4];
+        for (int i = 0; i < n; ++i) {
+            const int id = ids[i];
+            const size_t have_n = out.emitted[static_cast<size_t>(id)].size();
+            toks[i][0] = cur[i];
+            for (int k = 1; k < counts[i]; ++k) {
+                const size_t at = have_n + static_cast<size_t>(k) - 1;
+                const bool have = oracle && at < (*oracle)[static_cast<size_t>(id)].size();
+                int32_t t = have ? (*oracle)[static_cast<size_t>(id)][at] : (cur[i] * 7 + 13 * k + 31 * id + round) % 500;
+                if (have && wrong_mod > 0 && (7 * round + 3 * id + k) % wrong_mod == 0) t = (t + 1) % 500;
+                toks[i][k] = t;
+            }
+            sl[i].seq = &vs[i];
+            sl[i].tokens = toks[i];
+            sl[i].count = counts[i];
+            sl[i].out_accepted_kv_count = &accepted[i];
+            sl[i].out_emitted_tokens = &em[i];
+            pos0[i] = vs[i].num_tokens;
+            total += counts[i];
+        }
+        ok = r.verify_block_multi(sl, n, &err);
+        if (!ok) break;
+        tap_host.resize(static_cast<size_t>(total) * tap_row);
+        ok = cudaMemcpy(tap_host.data(), r.d_tap_buf(), tap_host.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+        size_t row = 0;
+        for (int i = 0; i < n && ok; ++i) {
+            ok = accepted[i] >= 1 && accepted[i] <= counts[i] && em[i].size() == static_cast<size_t>(accepted[i]);
+            for (int a = 0; a < accepted[i] && ok; ++a) {
+                const uint8_t* src = tap_host.data() + (row + static_cast<size_t>(a)) * tap_row;
+                out.taps[std::make_pair(ids[i], pos0[i] + a)].assign(src, src + tap_row);
+            }
+            if (ok) {
+                std::vector<int32_t>& e = out.emitted[static_cast<size_t>(ids[i])];
+                e.insert(e.end(), em[i].begin(), em[i].end());
+                cur[i] = em[i].back();
+            }
+            row += static_cast<size_t>(counts[i]);
+        }
+        if (!ok && err.empty()) err = "run_spec_sched: bad verify result";
+    }
+    for (int i = 0; i < n; ++i) vs[i].release_all(pool);
+    return ok;
+}
+
+// True when the streams `ids` of `a` have the tokens of `ref` (over the common length) and every tap of `a` at a
+// position that `ref` also has is equal bit for bit. Adds the compared counts.
+static bool spec_same(const SpecSched& a, const SpecSched& ref, int n, const int* ids, size_t* n_tok, size_t* n_tap) {
+    for (int i = 0; i < n; ++i) {
+        const std::vector<int32_t>& x = a.emitted[static_cast<size_t>(ids[i])];
+        const std::vector<int32_t>& y = ref.emitted[static_cast<size_t>(ids[i])];
+        const size_t m = std::min(x.size(), y.size());
+        if (m == 0 || !std::equal(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(m), y.begin())) return false;
+        *n_tok += m;
+    }
+    for (const auto& kv : a.taps) {
+        const auto it = ref.taps.find(kv.first);
+        if (it == ref.taps.end()) continue;
+        if (kv.second != it->second) return false;
+        ++*n_tap;
+    }
+    return true;
+}
+
+// GATE 3d: fused verify rounds with 5..8 rows for each stream (RunnerConfig::multi_drafts_per_stream = 7) against the
+// 4 x 4 row rounds of today, on one KV layout and one global attention selection. Tokens and tap bytes of every
+// position must be those of the 16-row round for all shapes of 16 rows or more (one row class).
+static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_ptr<CudaMemoryBackend>& cuda_be,
+                           const InklingConfig& cfg, const std::vector<int32_t>& prompt, const RunnerConfig& base,
+                           bool k4v4_g3, int tc_mode) {
+    const KvLayout layout = KvLayout::from_config(cfg, k4v4_g3, k4v4_g3);
+    DynamicKvPool pool(layout, 256ULL * layout.global_block_bytes(), 4, cuda_be);
+    set_attn_tc_decode_override(tc_mode);
+    char label[64];
+    std::snprintf(label, sizeof(label), "GATE 3d %s tc=%d", layout.label(), tc_mode);
+    std::string err;
+
+    RunnerConfig c3 = base;
+    c3.enable_dspark = true;
+    c3.use_cuda_graph = true;
+    c3.max_prefill_chunk = 128;
+    c3.multi_drafts_per_stream = 3;
+    RunnerConfig c7 = c3;
+    c7.multi_drafts_per_stream = 7;
+    ModelRunner r3, r7;
+    CHECK(r3.init(weights, pool, cuda_be, c3, &err));
+    CHECK(r7.init(weights, pool, cuda_be, c7, &err));
+    CHECK(r3.multi_drafts_per_stream() == 3 && r3.multi_rows_per_stream() == 4 && r3.multi_verify_rows() == 16);
+    CHECK(r7.multi_drafts_per_stream() == 7 && r7.multi_rows_per_stream() == 8 && r7.multi_verify_rows() == 32);
+    // Scratch of the depth: the number that sizes the KV pool (also with a small chunk, where the logits of 32 rows
+    // are the largest phase of the union, and with the pair prefill scratch)
+    CHECK(r7.scratch_vram_bytes() - r3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, 128, true, 7));
+    {
+        RunnerConfig s3 = c3, s7 = c7;
+        s3.max_prefill_chunk = s7.max_prefill_chunk = 8;
+        ModelRunner q3, q7;
+        CHECK(q3.init(weights, pool, cuda_be, s3, &err));
+        CHECK(q7.init(weights, pool, cuda_be, s7, &err));
+        CHECK(q7.scratch_vram_bytes() - q3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, 8, true, 7));
+        RunnerConfig p3 = c3, p5 = c3;
+        p3.moe_prefill_batch = p5.moe_prefill_batch = true;
+        p5.multi_drafts_per_stream = 5;
+        ModelRunner b3, b5;
+        CHECK(b3.init(weights, pool, cuda_be, p3, &err));
+        CHECK(b5.init(weights, pool, cuda_be, p5, &err));
+        CHECK(b5.moe_prefill_batch_ready() && b5.multi_verify_rows() == 24);
+        CHECK(b5.scratch_vram_bytes() - b3.scratch_vram_bytes() ==
+              runner_spec_extra_bytes(cfg, 128, true, 5) + ModelRunner::moe_prefill_batch_extra_bytes(cfg, 128, true, 5) -
+                  ModelRunner::moe_prefill_batch_extra_bytes(cfg, 128, true, 3));
+    }
+
+    const int ids4[4] = {0, 1, 2, 3};
+    const int c4[4] = {4, 4, 4, 4};
+    // Greedy sequence of each stream from 16-row rounds, then the reference: the same rounds with these tokens as
+    // drafts (all accepted, 4 tokens for each stream-round).
+    SpecSched disc, ref;
+    if (!run_spec_sched(r3, pool, cfg, prompt, 4, ids4, c4, 48, nullptr, 0, disc, err)) {
+        std::fprintf(stderr, "[%s] discovery rounds failed: %s\n", label, err.c_str());
+        return 1;
+    }
+    CHECK(run_spec_sched(r3, pool, cfg, prompt, 4, ids4, c4, 11, &disc.emitted, 0, ref, err));
+    size_t n_tok = 0, n_tap = 0;
+    if (!spec_same(ref, disc, 4, ids4, &n_tok, &n_tap)) {
+        // not an effect of the depth: both schedules are 4 x 4 row rounds of the default runner
+        std::fprintf(stderr, "[%s] FAIL (16-row rounds only): rounds with accepted drafts differ from rounds with rejected drafts\n", label);
+        return 1;
+    }
+    for (int s = 0; s < 4; ++s) CHECK(ref.emitted[static_cast<size_t>(s)].size() == 1 + 11 * 4);
+    // The default runner holds 4 rows for each stream
+    {
+        const int c5[4] = {5, 4, 4, 4};
+        SpecSched x;
+        std::string e5;
+        CHECK(!run_spec_sched(r3, pool, cfg, prompt, 4, ids4, c5, 1, &disc.emitted, 0, x, e5));
+        CHECK(e5.find("invalid slice count") != std::string::npos);
+    }
+
+    struct Shape {
+        int n;
+        int ids[4];
+        int counts[4];
+    };
+    const Shape shapes[] = {
+        {4, {0, 1, 2, 3}, {4, 4, 4, 4}},   // the round of today on the deep runner
+        {4, {0, 1, 2, 3}, {5, 5, 5, 5}},   // 20 rows
+        {4, {0, 1, 2, 3}, {5, 4, 4, 4}},   // 17 rows: halves of 9 and 8 rows
+        {4, {0, 1, 2, 3}, {8, 8, 8, 8}},   // 32 rows
+        {4, {0, 1, 2, 3}, {8, 5, 7, 6}},   // 26 rows, all deep row counts
+        {4, {0, 1, 2, 3}, {6, 2, 8, 1}},   // 17 rows, streams with 1 and 2 rows
+        {3, {0, 1, 2, 0}, {8, 8, 8, 0}},   // 24 rows with 3 streams
+        {3, {1, 2, 3, 0}, {6, 5, 5, 0}},   // 16 rows with 3 streams
+        {2, {0, 3, 0, 0}, {8, 8, 0, 0}},   // 16 rows with 2 streams
+    };
+    const int kRounds = 5;
+    const uint64_t deep0 = ModelRunner::spec_deep_rounds(), split0 = ModelRunner::spec_split_launches();
+    uint64_t deep_want = 0;
+    size_t d_tok = 0, d_tap = 0;
+    for (const Shape& sh : shapes) {
+        int rows = 0;
+        for (int i = 0; i < sh.n; ++i) rows += sh.counts[i];
+        for (int wrong_mod = 0; wrong_mod <= 5; wrong_mod += 5) {
+            SpecSched deep;
+            if (!run_spec_sched(r7, pool, cfg, prompt, sh.n, sh.ids, sh.counts, kRounds, &disc.emitted, wrong_mod, deep, err)) {
+                std::fprintf(stderr, "[%s] %d rows failed: %s\n", label, rows, err.c_str());
+                return 1;
+            }
+            if (!spec_same(deep, ref, sh.n, sh.ids, &d_tok, &d_tap)) {
+                std::fprintf(stderr, "[%s] FAIL: %d streams, %d rows (%d %d %d %d), wrong_mod %d: tokens or taps differ from the 16-row round\n",
+                             label, sh.n, rows, sh.counts[0], sh.counts[1], sh.counts[2], sh.counts[3], wrong_mod);
+                return 1;
+            }
+            for (int i = 0; i < sh.n && wrong_mod == 0; ++i) {   // every draft accepted
+                CHECK(deep.emitted[static_cast<size_t>(sh.ids[i])].size() == static_cast<size_t>(1 + kRounds * sh.counts[i]));
+            }
+            if (rows > 16) deep_want += kRounds;
+        }
+    }
+    CHECK(ModelRunner::spec_deep_rounds() - deep0 == deep_want);
+    CHECK(ModelRunner::spec_split_launches() > split0);
+    std::printf("[%s] 5..8 rows per stream, 16..32 rows per round (9 shapes, with and without rejected drafts): %zu token values and "
+                "%zu position taps identical to the 4 x 4 row rounds; %llu rounds above 16 rows\n",
+                label, d_tok, d_tap, static_cast<unsigned long long>(deep_want));
+
+    // Report only (no assertion): shapes of another row class, and the kernels that the launchers select above 16
+    // rows when the round is not split into halves.
+    {
+        const Shape probes[] = {{3, {0, 1, 2, 0}, {4, 4, 4, 0}}, {2, {0, 1, 0, 0}, {4, 4, 0, 0}}, {4, {0, 1, 2, 3}, {3, 3, 3, 3}}, {4, {0, 1, 2, 3}, {2, 2, 2, 2}}};
+        for (const Shape& sh : probes) {
+            int rows = 0;
+            for (int i = 0; i < sh.n; ++i) rows += sh.counts[i];
+            SpecSched x;
+            CHECK(run_spec_sched(r3, pool, cfg, prompt, sh.n, sh.ids, sh.counts, 8, &disc.emitted, 0, x, err));
+            size_t t = 0, tp = 0;
+            const bool same = spec_same(x, ref, sh.n, sh.ids, &t, &tp);
+            int lo = 0, hi = 0;
+            ModelRunner::fused_row_class(rows, &lo, &hi);
+            std::printf("[%s] probe: %d streams, %d rows (row class %d..%d): tokens and taps %s the 16-row round\n", label, sh.n,
+                        rows, lo, hi, same ? "EQUAL to" : "DIFFER from");
+        }
+        const Shape& big = shapes[3];
+        r7.set_cuda_graph(false);
+        SpecSched e_split, e_whole;
+        CHECK(run_spec_sched(r7, pool, cfg, prompt, big.n, big.ids, big.counts, 3, &disc.emitted, 0, e_split, err));
+        ModelRunner::set_spec_split_override(0);
+        const bool whole_ok = run_spec_sched(r7, pool, cfg, prompt, big.n, big.ids, big.counts, 3, &disc.emitted, 0, e_whole, err);
+        ModelRunner::set_spec_split_override(-1);
+        CHECK(whole_ok);
+        size_t t = 0, tp = 0;
+        const bool eager_same = spec_same(e_split, ref, big.n, big.ids, &t, &tp);
+        const bool whole_same = spec_same(e_whole, e_split, big.n, big.ids, &t, &tp);
+        std::printf("[%s] probe: 32 rows eager (host positions): %s the graph rounds; row-dot and loop gate in one launch above "
+                    "16 rows: %s the two-half launches\n",
+                    label, eager_same ? "EQUAL to" : "DIFFER from", whole_same ? "EQUAL to" : "DIFFER from");
+        r7.set_cuda_graph(true);
+    }
+    set_attn_tc_decode_override(-1);
+    return 0;
+}
+
 int main() {
     const std::string mini_path = "mini_48visit_test.ik4060";
     InklingConfig cfg{};
@@ -1435,6 +1688,13 @@ int main() {
                     "the next tokens identical; 4 pairs batched, 2 pair calls ran as single calls\n",
                     tap_total, logit_total);
     }
+
+    // GATE 3d (perf/node-spece, INK4060_SPEC_DEPTH): 5..8 verify rows for each stream in fused rounds against the
+    // 4-row rounds: the layout of this test, then the production layout (k4v4-g3) with the FP32 and with the
+    // tensor-core global verify attention (INK4060_ATTN_TC_DECODE=7, production).
+    if (gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, false, 0) != 0) return 1;
+    if (gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 0) != 0) return 1;
+    if (gate_spec_depth(weights, cuda_be, cfg, prompt, rcfg, true, 7) != 0) return 1;
 
     // -------------------------------------------------------------------------
     // GATE 4: Priority-B End-to-End Proofs (System Prompt Reuse, RAM Parking, Dynamic Concurrency)

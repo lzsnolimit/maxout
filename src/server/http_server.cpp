@@ -1,6 +1,7 @@
 #include "server/http_server.hpp"
 #include "server/stream_socket.hpp"
 #include "engine/launch_counters.hpp"
+#include "engine/spec_scratch.hpp"
 #include "server/web_ui.hpp"
 
 #include <cuda_runtime.h>
@@ -573,7 +574,7 @@ AutoContextBudget compute_auto_context_budget(
     return compute_auto_context_budget_for(free_b, total_b, ModelRunner::moe_prefill_batch_env(), cfg, enable_dspark,
                                            resident_local_slots, max_prefill_chunk, explicit_max_total_tokens,
                                            explicit_kv_mib, wddm_headroom_mib, use_k4v4, host_kv_mib, global_k3v3,
-                                           dspark_kv_window, dspark_window_seqs);
+                                           dspark_kv_window, dspark_window_seqs, ModelRunner::spec_depth_env());
 }
 
 AutoContextBudget compute_auto_context_budget_for(
@@ -591,7 +592,8 @@ AutoContextBudget compute_auto_context_budget_for(
     size_t host_kv_mib,
     bool global_k3v3,
     int dspark_kv_window,
-    int dspark_window_seqs) {
+    int dspark_window_seqs,
+    int spec_drafts) {
     AutoContextBudget res{};
     res.free_vram_before_pool_bytes = free_b;
     res.total_vram_bytes = total_b;
@@ -602,12 +604,15 @@ AutoContextBudget compute_auto_context_budget_for(
 
     // INK4060_MOE_PF_BATCH=1: the pair prefill scratch of the runner comes out of the KV pool.
     const size_t moe_pf_batch_extra =
-        moe_pf_batch ? ModelRunner::moe_prefill_batch_extra_bytes(cfg, max_prefill_chunk, enable_dspark) : 0ULL;
+        moe_pf_batch ? ModelRunner::moe_prefill_batch_extra_bytes(cfg, max_prefill_chunk, enable_dspark, spec_drafts) : 0ULL;
+    // INK4060_SPEC_DEPTH: the row buffers of the runner and the Markov head buffers of the drafter for more than
+    // 3 drafts for each stream come out of the KV pool (exact, engine/spec_scratch.hpp).
+    const size_t spec_extra = spec_depth_extra_bytes(cfg, max_prefill_chunk, enable_dspark, spec_drafts);
     const size_t runner_scratch_est =
         16ULL * 1024ULL * 1024ULL +
         static_cast<size_t>(std::max(1, max_prefill_chunk)) * 124ULL * 1024ULL +
         (enable_dspark ? (18ULL * 1024ULL * 1024ULL + static_cast<size_t>(std::max(1, max_prefill_chunk)) * 18ULL * 1024ULL) : 0ULL) +
-        moe_pf_batch_extra;
+        moe_pf_batch_extra + spec_extra;
 
     // Note: drafter->init() releases ~18.6 MiB of init-only drafter weights right after folding Markov LM head,
     // and DSpark scratch uses a disjoint ingest/draft union (~15 MiB total), so net permanent DSpark fixed overhead
@@ -622,6 +627,7 @@ AutoContextBudget compute_auto_context_budget_for(
     res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom;
     res.headroom_mib_in_force = eff_headroom_mib;
     res.moe_pf_batch_extra_bytes = moe_pf_batch_extra;
+    res.spec_depth_extra_bytes = spec_extra;
 
     const size_t target_blk_bytes = layout.global_block_bytes();
     const size_t dspark_one_blk_bytes = static_cast<size_t>(kDsparkBlockTokens) *
@@ -1640,6 +1646,7 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
             dspark_stats_.total_drafted += step_st.total_drafted;
             dspark_stats_.total_accepted_drafts += step_st.total_accepted_drafts;
             dspark_stats_.total_emitted += step_st.total_emitted;
+            dspark_stats_.hist.merge(step_st.hist);
         }
     } else {
         int32_t nxt = -1;
@@ -1771,6 +1778,7 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         dspark_stats_.total_emitted += sum_emitted;
         dspark_stats_.ngram_drafted += sum_ng_d;
         dspark_stats_.ngram_accepted += sum_ng_a;
+        for (int s = 0; s < n_streams; ++s) dspark_stats_.hist.merge(sts[s].hist);
     }
 
     auto commit_emitted = [&](ActiveJob& job, const std::vector<int32_t>& newly_toks,
@@ -3017,6 +3025,10 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_dspark_accepted_total " << m.dspark_stats.total_accepted_drafts << "\n"
         << "ink4060_dspark_accept_rate " << m.dspark_stats.accept_rate() << "\n"
         << "ink4060_dspark_avg_tokens_per_round " << m.dspark_stats.avg_tokens_per_round() << "\n"
+        << draft_depth_metrics(m.dspark_stats.hist)
+        << "ink4060_spec_depth " << ModelRunner::spec_depth_env() << "\n"
+        << "ink4060_spec_deep_rounds_total " << ModelRunner::spec_deep_rounds() << "\n"
+        << "ink4060_spec_split_launches_total " << ModelRunner::spec_split_launches() << "\n"
         << "ink4060_last_total_decode_tps " << m.last_decode_tps << "\n"
         << "ink4060_last_stream_decode_tps " << m.last_stream_decode_tps << "\n"
         << "ink4060_last_decode_ways " << m.last_decode_ways << "\n"

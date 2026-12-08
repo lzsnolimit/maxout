@@ -40,6 +40,10 @@ struct DSparkSeqState {
     float ds_acc_num = 3.0f, ds_acc_den = 4.0f;
     float ng_acc_num = 1.4f, ng_acc_den = 2.0f;
     int multi_ns = 3;                  // current fused draft length (1..3)
+    // INK4060_SPEC_DEPTH: chain acceptance of each draft position and the draft count of the last allocated round
+    // (0: none) for the row allocator (engine/draft_policy.hpp).
+    PosAcceptEst pos_acc;
+    int spec_ns = 0;
     int abs_len() const { return ctx_start + ctx_len; }  // absolute end of ingested context
 };
 
@@ -56,6 +60,7 @@ struct DSparkStats {
     uint64_t total_emitted = 0;
     uint64_t ngram_drafted = 0;        // fused path: drafts that came from prompt lookup
     uint64_t ngram_accepted = 0;
+    DraftDepthHist hist;               // stream-rounds by (drafts, accepted drafts): /metrics position counters
     double accept_rate() const {
         return total_drafted > 0 ? (static_cast<double>(total_accepted_drafts) / static_cast<double>(total_drafted)) : 0.0;
     }
@@ -124,6 +129,10 @@ public:
         }
         return n;
     }
+    // Largest draft count of a stream in a fused round (3..7). Call before init(). 0 (default) = the depth in
+    // force of ModelRunner::spec_depth_env(). Above 3 the Markov head buffers hold dspark_spec_extra_bytes() more.
+    void set_multi_drafts(int drafts) { multi_drafts_cfg_ = drafts; }
+    int multi_drafts() const { return multi_drafts_; }
     void set_cuda_graph(bool enabled);
     bool cuda_graph_enabled() const { return use_cuda_graph_; }
     size_t draft_graph_num_nodes(int ns = 4) const;
@@ -225,7 +234,7 @@ public:
         const std::vector<int32_t>* history = nullptr;
     };
 
-    // N-Way (2 <= num_streams <= 4) Fused Joint Drafting (N x 3 <= 12 draft tokens).
+    // N-Way (2 <= num_streams <= 4) Fused Joint Drafting (N x multi_drafts() draft tokens: 12 by default, up to 28).
     // Shares 340 MiB t_unembed_ and 3 x 51 MiB d_fold_q8_codes_ reads across all active streams!
     bool draft_block_multi(DSparkSeqState* const* dseqs,
                            const int32_t* anchors,
@@ -236,6 +245,8 @@ public:
                            std::string* err = nullptr);
 
     // N-Way (2 <= num_streams <= 4) Fused Joint Speculative Round (draft N*3 -> verify N*4<=16 rows -> rewind -> ingest taps).
+    // With INK4060_SPEC_DEPTH=4..7 a stream has up to that many drafts (up to 32 verify rows): a fixed count with
+    // INK4060_MULTI_NS, else the row allocator (spec_allocate) sets the count of each stream for each round.
     bool speculative_step_multi(ModelRunner& runner,
                                 SpeculativeStreamItem* items,
                                 int num_streams,
@@ -270,6 +281,8 @@ private:
     int max_blocks_ = 0;
     int global_window_ = 0;
     int window_seqs_ = 1;
+    int multi_drafts_cfg_ = 0;                                // set_multi_drafts()
+    int multi_drafts_ = kDefaultMultiDraftsPerStream;         // in force after init()
     void apply_global_window(DSparkSeqState& dseq);
     // Fused-round ingest of up to 4 streams with the rows of all streams gathered per layer (same per-row kernels,
     // same bits as ingest_context_taps per stream). *handled = false: not applicable, nothing done, use the loop.
@@ -335,9 +348,9 @@ private:
     __nv_bfloat16* d_blk_mlp_out_ = nullptr;        // [8, C]
     float* d_part_o_ = nullptr;                     // [8 * H * kAttnMaxSplits * 128]
     float2* d_part_ml_ = nullptr;                   // [8 * H * kAttnMaxSplits]
-    float* d_base_logits_ = nullptr;                // [12, VOCAB]
-    __nv_bfloat16* d_markov_ctx_in_ = nullptr;      // [12, 2*C]
-    float* d_markov_ctx_ = nullptr;                 // [12, 3*r]
+    float* d_base_logits_ = nullptr;                // [dspark_markov_rows(multi_drafts_), VOCAB] (12 by default)
+    __nv_bfloat16* d_markov_ctx_in_ = nullptr;      // [dspark_markov_rows(multi_drafts_), 2*C]
+    float* d_markov_ctx_ = nullptr;                 // [dspark_markov_rows(multi_drafts_), 3*r]
     __nv_bfloat16* d_markov_in_ = nullptr;          // alias for d_markov_in_multi_[0]
     __nv_bfloat16* d_markov_in_multi_[4] = {};      // [4][2*r] ([state, w1])
     float* d_markov_raw_ = nullptr;                 // alias for d_markov_raw_multi_[0]

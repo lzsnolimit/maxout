@@ -104,6 +104,11 @@ target_link_libraries(ink4060_test_sched_stall PRIVATE ink4060_core)
 add_executable(ink4060_test_prefill_pairing tests/test_prefill_pairing.cpp)
 target_include_directories(ink4060_test_prefill_pairing PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# Step 1a5: deeper speculation policy (INK4060_SPEC_DEPTH): row allocator, acceptance estimator, histogram, scratch
+# sizes; CPU only, header only. --replay: offline replay of the allocator on recorded acceptance sequences.
+add_executable(ink4060_test_draft_policy tests/test_draft_policy.cpp)
+target_include_directories(ink4060_test_draft_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+
 # Step 1b: Real CUDA VRAM <-> Pinned Host RAM parking/promotion test & PCIe baseline
 add_executable(ink4060_test_cuda_cache tests/test_cuda_cache_sm89.cu)
 target_link_libraries(ink4060_test_cuda_cache PRIVATE ink4060_cuda)
@@ -167,6 +172,8 @@ add_test(NAME core_cache COMMAND ink4060_test_core_cache)
 add_test(NAME prefix_evict COMMAND ink4060_test_prefix_evict)
 add_test(NAME sched_stall COMMAND ink4060_test_sched_stall)
 add_test(NAME prefill_pairing COMMAND ink4060_test_prefill_pairing)
+add_test(NAME draft_policy COMMAND ink4060_test_draft_policy)
+add_test(NAME draft_policy_replay COMMAND ink4060_test_draft_policy --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/spec_solo_seq.txt)
 add_test(NAME tokenizer COMMAND ink4060_test_tokenizer)
 add_test(NAME protocols_and_logs COMMAND ink4060_test_protocols)
 add_test(NAME server_http COMMAND ink4060_test_server_http)
