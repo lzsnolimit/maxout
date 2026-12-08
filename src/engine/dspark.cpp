@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <unordered_set>
 
@@ -814,6 +815,7 @@ void DSparkDrafter::reset_seq(DSparkSeqState& dseq, int ctx_start) {
     dseq.adaptive_draft_steps = 4;
     dseq.ema_accepted = 2.0f;
     dseq.pos_acc = PosAcceptEst{};
+    dseq.lk_acc = PosAcceptEst{};
     dseq.spec_ns = 0;
 }
 
@@ -1853,6 +1855,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
             evict_lru_graphs(draft_multi_graphs_, kMaxMultiGraphs, graph_key);
             auto& g = draft_multi_graphs_[graph_key];
             if (!g) g = std::make_unique<DecodeCudaGraph>();
+            g->set_budgeted(true);
             if (!g->begin_capture(stream_, err)) return false;
             enqueue_multi_all(true);
             if (!g->end_capture(stream_, graph_key, err)) return false;
@@ -1860,6 +1863,7 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         }
         auto& gptr = draft_multi_graphs_[graph_key];
         gptr->lru_tick = ++s_draft_graph_tick;
+        gptr->touch();
         prof_draft_begin(rprof_, prof_t0, stream_);
         if (!gptr->launch(stream_, err)) return false;
     } else {
@@ -1903,6 +1907,27 @@ bool DSparkDrafter::draft_block_pair(DSparkSeqState& dseqA,
     out_draft_tokensA = std::move(outs[0]);
     out_draft_tokensB = std::move(outs[1]);
     return true;
+}
+
+namespace {
+std::atomic<uint64_t> g_spec_mode_switches{0};
+std::atomic<uint64_t> g_spec_round_shapes{0};
+// Distinct round shapes of the process: stream count and draft count of each stream (7^4 x 3 keys at most).
+void note_round_shape(int n, const int* ns) {
+    static std::mutex mu;
+    static std::unordered_set<uint32_t> seen;
+    uint32_t key = static_cast<uint32_t>(n);
+    for (int s = 0; s < n; ++s) key |= static_cast<uint32_t>(ns[s] & 7) << (4 + 3 * s);
+    std::lock_guard<std::mutex> lock(mu);
+    if (seen.insert(key).second) g_spec_round_shapes.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+
+DSparkSpecCounters dspark_spec_counters() {
+    DSparkSpecCounters c;
+    c.mode_switches = g_spec_mode_switches.load(std::memory_order_relaxed);
+    c.round_shapes = g_spec_round_shapes.load(std::memory_order_relaxed);
+    return c;
 }
 
 bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
@@ -1979,22 +2004,73 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     // INK4060_SPEC_COST: time model (spec_round_cfg). The verify still checks every drafted token.
     const bool spec_round = depth > kDefaultMultiDraftsPerStream && all_greedy &&
                             (fixed_ns == 0 || fixed_ns > kDefaultMultiDraftsPerStream);
+    // INK4060_SPEC_LOOKUP=1 (off by default), greedy streams with a token history (server): prompt-lookup drafts
+    // with the longest match (lookup_propose; INK4060_SPEC_LOOKUP_MIN = shortest match, default 16 tokens). A
+    // stream uses them in a round when its lookup estimate gives more expected tokens than its DSpark estimate;
+    // the source that the round did not use is scored against the tokens of the round (shadow_accepted), so both
+    // estimates follow the text without test rounds. The verify still checks every drafted token.
+    static const bool s_lookup = env_switch_on("INK4060_SPEC_LOOKUP");
+    static const int s_lookup_min = [] {
+        const char* e = std::getenv("INK4060_SPEC_LOOKUP_MIN");
+        const int v = e ? std::atoi(e) : 0;
+        return (v >= 1 && v <= kLookupMaxMatch) ? v : kLookupMinMatch;
+    }();
+    int32_t lk_toks[4][kSpecMaxDrafts] = {};
+    int lk_k[4] = {};
+    bool use_lk[4] = {};
+    const bool lookup_round = s_lookup && all_greedy;
+    if (lookup_round) {
+        for (int s = 0; s < num_streams; ++s) {
+            const std::vector<int32_t>* h = items[s].history;
+            if (h && !h->empty() && h->back() == anchors[s]) {
+                lk_k[s] = lookup_propose(*h, std::min(depth, kSpecMaxDrafts), lk_toks[s], s_lookup_min);
+            }
+            use_ng[s] = false;   // one prompt-lookup source for each round
+        }
+    }
     if (spec_round) {
         static const SpecRoundCfg s_spec_cfg =
             spec_round_cfg(std::getenv("INK4060_SPEC_ALLOC"), std::getenv("INK4060_SPEC_CLASS"),
-                           std::getenv("INK4060_SPEC_COST"), ModelRunner::moe_tc_min_rows_in_force());
+                           std::getenv("INK4060_SPEC_COST"), ModelRunner::moe_tc_min_rows_in_force(),
+                           std::getenv("INK4060_SPEC_SHAPES"), std::getenv("INK4060_SPEC_FAIR"));
         SpecRoundCfg rc = s_spec_cfg;
         rc.depth = fixed_ns ? fixed_ns : depth;
         if (spec_alloc_override_ >= 0) rc.alloc = spec_alloc_override_ != 0;
         rc.alloc = rc.alloc && fixed_ns == 0;
-        const PosAcceptEst* est[4] = {};
-        for (int s = 0; s < num_streams; ++s) {
-            est[s] = &dseqs[s]->pos_acc;
-            ns_arr[s] = dseqs[s]->spec_ns;
+        if (rc.alloc && rc.bounded) {
+            // Bounded depth rule: 3 drafts or `depth` drafts for every stream (draft_policy.hpp, SpecFair).
+            float tok3[4] = {}, tok_d[4] = {};
+            int ev_rounds[4] = {};
+            for (int s = 0; s < num_streams; ++s) {
+                const DSparkSeqState& d = *dseqs[s];
+                tok3[s] = spec_est_tokens(d.pos_acc, kSpecDefaultDrafts);
+                tok_d[s] = spec_est_tokens(d.pos_acc, rc.depth);
+                if (lk_k[s] > 0) {
+                    tok3[s] = std::max(tok3[s], spec_est_tokens(d.lk_acc, std::min(kSpecDefaultDrafts, lk_k[s])));
+                    tok_d[s] = std::max(tok_d[s], spec_est_tokens(d.lk_acc, std::min(rc.depth, lk_k[s])));
+                }
+                ev_rounds[s] = d.pos_acc.rounds;
+            }
+            const uint64_t switches0 = spec_mode_.switches;
+            spec_plan_bounded(rc, num_streams, tok3, tok_d, ev_rounds, pos0s, &spec_mode_, ns_arr);
+            g_spec_mode_switches.fetch_add(spec_mode_.switches - switches0, std::memory_order_relaxed);
+        } else {
+            const PosAcceptEst* est[4] = {};
+            for (int s = 0; s < num_streams; ++s) {
+                est[s] = &dseqs[s]->pos_acc;
+                ns_arr[s] = dseqs[s]->spec_ns;
+            }
+            spec_plan_round(rc, num_streams, est, pos0s, ns_arr);
         }
-        spec_plan_round(rc, num_streams, est, pos0s, ns_arr);
         for (int s = 0; s < num_streams; ++s) dseqs[s]->spec_ns = ns_arr[s];
     }
+    if (lookup_round) {
+        for (int s = 0; s < num_streams; ++s) {
+            use_lk[s] = lk_k[s] > 0 && spec_est_tokens(dseqs[s]->lk_acc, std::min(ns_arr[s], lk_k[s])) >
+                                           spec_est_tokens(dseqs[s]->pos_acc, ns_arr[s]);
+        }
+    }
+    note_round_shape(num_streams, ns_arr);
 
     RoundProfiler::Clock::time_point prof_round0{}, prof_t{};
     if (rprof_) {
@@ -2029,6 +2105,9 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         // Prompt-lookup tokens replace the first DSpark drafts of this stream (the rest stay DSpark drafts).
         if (use_ng[s]) {
             for (int i = 0; i < std::min(ng_k[s], ns_arr[s]); ++i) verify_toks[s][i + 1] = ng_toks[s][i];
+        }
+        if (use_lk[s]) {
+            for (int i = 0; i < std::min(lk_k[s], ns_arr[s]); ++i) verify_toks[s][i + 1] = lk_toks[s][i];
         }
         vslices[s].seq = items[s].seq;
         vslices[s].tokens = verify_toks[s];
@@ -2079,10 +2158,30 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
                     items[s].stats->ngram_drafted += static_cast<uint64_t>(ng_used);
                     items[s].stats->ngram_accepted += static_cast<uint64_t>(ng_acc);
                 }
+            } else if (use_lk[s]) {
+                // Lookup drafts were used: their result is direct, the DSpark drafts are scored as a shadow.
+                const std::vector<int32_t>& em = *items[s].out_emitted;
+                const int lk_used = std::min(lk_k[s], ns_arr[s]);
+                const int lk_acc = std::min(acc_drafts, lk_used);
+                d.lk_acc.update(lk_used, lk_acc, kDecay);
+                int tested = 0;
+                const int ds_acc = shadow_accepted(drafts[s].data(), ns_arr[s], em.data(), static_cast<int>(em.size()), &tested);
+                d.pos_acc.update(tested, ds_acc, kDecay);
+                if (items[s].stats) {
+                    items[s].stats->lookup_rounds += 1;
+                    items[s].stats->lookup_drafted += static_cast<uint64_t>(lk_used);
+                    items[s].stats->lookup_accepted += static_cast<uint64_t>(lk_acc);
+                }
             } else {
                 d.ds_acc_num = kDecay * d.ds_acc_num + static_cast<float>(acc_drafts);
                 d.ds_acc_den = kDecay * d.ds_acc_den + static_cast<float>(acc_drafts) + rej;
-                if (spec_round) d.pos_acc.update(ns_arr[s], acc_drafts, kDecay);
+                if (spec_round || lookup_round) d.pos_acc.update(ns_arr[s], acc_drafts, kDecay);
+                if (lk_k[s] > 0) {
+                    const std::vector<int32_t>& em = *items[s].out_emitted;
+                    int tested = 0;
+                    const int lk_acc = shadow_accepted(lk_toks[s], lk_k[s], em.data(), static_cast<int>(em.size()), &tested);
+                    d.lk_acc.update(tested, lk_acc, kDecay);
+                }
             }
         }
         if (items[s].stats) {

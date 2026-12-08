@@ -32,6 +32,54 @@ inline int ngram_propose(const std::vector<int32_t>& hist, int max_out, int32_t*
     return 0;
 }
 
+// Prompt lookup with the longest match (INK4060_SPEC_LOOKUP, off by default): the place of `hist` whose preceding
+// tokens equal the longest suffix of `hist` (compared up to kLookupMaxMatch tokens; the most recent place on a
+// tie), inside the last `window` tokens. With a match of at least `min_match` tokens, up to `max_out` tokens that
+// followed the place are copied to `out` (a copy that runs past the end of `hist` goes on in `out`: periodic
+// text). Returns the count; *match_len = longest match found (also below min_match).
+constexpr int kLookupMaxMatch = 32;
+constexpr int kLookupMinMatch = 16;
+constexpr int kLookupWindow = 262144;
+inline int lookup_propose(const std::vector<int32_t>& hist, int max_out, int32_t* out, int min_match = kLookupMinMatch,
+                          int window = kLookupWindow, int* match_len = nullptr) {
+    const int L = static_cast<int>(hist.size());
+    if (match_len) *match_len = 0;
+    if (max_out <= 0 || min_match < 1 || L < min_match + 1) return 0;
+    const int32_t* h = hist.data();
+    const int32_t last = h[L - 1];
+    const int lo = std::max(0, L - 1 - std::max(1, window));
+    int best_m = 0, best_i = -1;
+    for (int i = L - 2; i >= lo; --i) {
+        if (h[i] != last) continue;
+        const int cap = std::min(kLookupMaxMatch, i + 1);
+        int m = 1;
+        while (m < cap && h[i - m] == h[L - 1 - m]) ++m;
+        if (m > best_m) {
+            best_m = m;
+            best_i = i;
+            if (m >= kLookupMaxMatch) break;
+        }
+    }
+    if (match_len) *match_len = best_m;
+    if (best_m < min_match) return 0;
+    for (int k = 0; k < max_out; ++k) {
+        const int j = best_i + 1 + k;
+        out[k] = j < L ? h[j] : out[j - L];
+    }
+    return max_out;
+}
+
+// Leading tokens of a draft list that equal the tokens of the round (`emitted` = accepted drafts and the token
+// of the verifier after them): the result of a draft source that the round did not use, for its estimate.
+// *tested = positions with a known result (the first wrong position is known, positions after it are not).
+inline int shadow_accepted(const int32_t* drafts, int n_drafts, const int32_t* emitted, int n_emitted, int* tested) {
+    const int lim = std::max(0, std::min(n_drafts, n_emitted));
+    int a = 0;
+    while (a < lim && drafts[a] == emitted[a]) ++a;
+    *tested = a < lim ? a + 1 : lim;
+    return a;
+}
+
 // Fused-path draft length from the chain acceptance estimate p: keep draft position k while p^k is worth
 // a verify row.
 inline int multi_ns_for_p(float p) {
@@ -172,10 +220,12 @@ struct PosAcceptEst {
     // recorded texts is best near 0.85..0.9 (the first rounds of a stream decide with this value); the mean
     // acceptance of real traffic was 0.896 for each position (road-to-250 3.3).
     float prior_num = 3.4f, prior_den = 4.0f;
+    int rounds = 0;   // update() calls of this stream (evidence for the bounded depth rule)
 
     void update(int drafted, int accepted, float decay = 0.92f) {
         const int d = std::clamp(drafted, 0, kSpecMaxDrafts);
         const int a = std::clamp(accepted, 0, d);
+        if (rounds < (1 << 30)) ++rounds;
         for (int k = 0; k < kSpecMaxDrafts; ++k) {
             num[k] *= decay;
             den[k] *= decay;
@@ -284,6 +334,13 @@ inline float spec_expected_tokens(const float* q, int d) {
     return tok;
 }
 
+// Expected tokens of one stream-round with d drafts from an acceptance estimate.
+inline float spec_est_tokens(const PosAcceptEst& e, int d) {
+    float q[kSpecMaxDrafts];
+    for (int k = 0; k < kSpecMaxDrafts; ++k) q[k] = e.q(k + 1);
+    return spec_expected_tokens(q, std::clamp(d, 0, kSpecMaxDrafts));
+}
+
 struct SpecAllocIn {
     int num_streams = 0;
     int max_drafts = kSpecDefaultDrafts;              // largest draft count of a stream (the depth in force)
@@ -351,22 +408,137 @@ inline float spec_allocate(const SpecCostModel& m, const SpecAllocIn& in, int* o
 // INK4060_SPEC_CLASS=free: the total row count of a round can leave the row class of the n x 4 row round of today
 // (faster rounds for 2 and 3 streams; the output bits of those rounds change to those of another class).
 // INK4060_SPEC_COST: time model (parse_spec_cost).
+// Bounded depth rule (the default of the allocator; INK4060_SPEC_SHAPES=free gives the free allocator back).
+// A round of kSpecMaxStreams streams has one of two shapes: 3 drafts for each stream (the round of today) or
+// `depth` drafts for each stream. Fairness rule: the deep shape is used only when the expected rate (tokens for
+// each ms) of every stream is at least (1 - fair) times its rate in the round of today, and the rate of all
+// streams together is higher by gain_in. A stream that accepts few drafts thus stops the deep shape for the
+// round: it does not pay for the rows of the others. (HTTP A/B of perf/integ5: the free allocator took rows from
+// such streams and made their rounds longer: one stream 38.2 -> 35.0 tok/s, all streams 152.0 -> 139.4 tok/s.)
+// INK4060_SPEC_FAIR="fair,gain_in,gain_out,min_rounds,dwell".
+struct SpecFair {
+    float fair = 0.05f;        // largest loss of rate of one stream against the round of today
+    float gain_in = 0.10f;     // gain of the rate of all streams that starts deep rounds
+    float gain_out = 0.03f;    // deep rounds go on while the gain is at least this
+    float stay_slack = 0.03f;  // added to `fair` while the rounds are deep (no change of shape at the limit)
+    int min_rounds = 12;       // rounds of evidence of each stream before its first deep round
+    int dwell = 4;             // consecutive rounds that meet the rule before the first deep round
+};
+// The start values (gain_in, min_rounds, dwell) come from the replay on HTTP acceptance sequences
+// (tests/data/spec_http_seq.txt): with 0.04 / 8 / 3 the estimate of 8 rounds started deep rounds that did not pay
+// (-1.8 % and -1.1 % in two runs of 512 tokens); with 0.10 / 12 / 4 no run loses more than 0.4 %.
+inline SpecFair parse_spec_fair(const char* s) {
+    SpecFair f;
+    float v[5] = {f.fair, f.gain_in, f.gain_out, static_cast<float>(f.min_rounds), static_cast<float>(f.dwell)};
+    for (int i = 0; s && i < 5; ++i) {
+        char* end = nullptr;
+        const float x = std::strtof(s, &end);
+        if (end != s && x >= 0.0f && x < 1e6f && (*end == ',' || *end == '\0')) v[i] = x;
+        while (*s && *s != ',') ++s;
+        if (*s == '\0') break;
+        ++s;
+    }
+    f.fair = std::min(v[0], 1.0f);
+    f.gain_in = v[1];
+    f.gain_out = std::min(v[2], v[1]);
+    f.min_rounds = static_cast<int>(v[3]);
+    f.dwell = std::max(1, static_cast<int>(v[4]));
+    return f;
+}
+
 struct SpecRoundCfg {
     int depth = kSpecDefaultDrafts;   // largest draft count of a stream
     bool alloc = true;
     bool class_free = false;
+    bool bounded = true;              // allocator: bounded depth rule (two shapes); false: free allocator
     int dense_tc_min_rows = 9;        // ModelRunner::launch_linear: 2..8 rows batched GEMV, above tensor-core GEMM
     int moe_tc_min_rows = 16;         // ModelRunner::moe_tc_min_rows_in_force()
     SpecCostModel cost;
+    SpecFair fair;
 };
-inline SpecRoundCfg spec_round_cfg(const char* alloc_text, const char* class_text, const char* cost_text, int moe_tc_min_rows) {
+inline SpecRoundCfg spec_round_cfg(const char* alloc_text, const char* class_text, const char* cost_text, int moe_tc_min_rows,
+                                   const char* shapes_text = nullptr, const char* fair_text = nullptr) {
     SpecRoundCfg c;
     c.alloc = !(alloc_text && alloc_text[0] == '0');
     c.class_free = class_text && std::string(class_text) == "free";
+    c.bounded = !(shapes_text && std::string(shapes_text) == "free");
     c.moe_tc_min_rows = moe_tc_min_rows;
     c.cost = parse_spec_cost(cost_text);
     c.cost.moe_tc_min_rows = moe_tc_min_rows;
+    c.fair = parse_spec_fair(fair_text);
     return c;
+}
+
+// State of the bounded depth rule for the fused group of a drafter.
+struct SpecModeState {
+    bool deep = false;
+    int streak = 0;          // consecutive rounds that met the start rule
+    uint64_t switches = 0;   // changes of shape
+    uint64_t deep_rounds = 0;
+};
+
+// /metrics lines of the bounded depth rule and of the prompt-lookup drafts.
+inline std::string spec_rule_metrics(uint64_t mode_switches, uint64_t round_shapes, uint64_t lookup_rounds,
+                                     uint64_t lookup_drafted, uint64_t lookup_accepted) {
+    std::string o;
+    o += "ink4060_spec_mode_switches_total " + std::to_string(mode_switches) + "\n";
+    o += "ink4060_spec_round_shapes " + std::to_string(round_shapes) + "\n";
+    o += "ink4060_dspark_lookup_rounds_total " + std::to_string(lookup_rounds) + "\n";
+    o += "ink4060_dspark_lookup_drafted_total " + std::to_string(lookup_drafted) + "\n";
+    o += "ink4060_dspark_lookup_accepted_total " + std::to_string(lookup_accepted) + "\n";
+    return o;
+}
+
+// Shapes that the bounded depth rule can give to a round of n streams.
+inline int spec_bounded_shape_count(int n, int depth) {
+    return (n == kSpecMaxStreams && depth > kSpecDefaultDrafts) ? 2 : 1;
+}
+
+// Bounded depth rule for one fused round. tok3[s] / tokD[s] = expected tokens of stream s with 3 / c.depth drafts
+// (spec_expected_tokens of the estimate of its draft source), rounds[s] = rounds of evidence of stream s, pos0[s]
+// = its context length in tokens. Sets ns[s] for all n streams and returns true for the deep shape.
+// Fewer than kSpecMaxStreams streams: the round of today (their row classes have no gain from more rows).
+inline bool spec_plan_bounded(const SpecRoundCfg& c, int n, const float* tok3, const float* tokD, const int* rounds,
+                              const int* pos0, SpecModeState* st, int* ns) {
+    const int base = std::min(c.depth, kSpecDefaultDrafts);
+    bool want = false;
+    if (n == kSpecMaxStreams && c.depth > kSpecDefaultDrafts) {
+        int d3[kSpecMaxStreams], dD[kSpecMaxStreams];
+        float ctx_k[kSpecMaxStreams];
+        for (int s = 0; s < n; ++s) {
+            d3[s] = base;
+            dD[s] = c.depth;
+            ctx_k[s] = 1e-3f * static_cast<float>(pos0[s]);
+        }
+        const float t3 = std::max(1.0f, spec_round_ms(c.cost, n, d3, ctx_k));
+        const float tD = std::max(1.0f, spec_round_ms(c.cost, n, dD, ctx_k));
+        float sum3 = 0.0f, sumD = 0.0f, worst = 1e30f;
+        bool evidence = true;
+        for (int s = 0; s < n; ++s) {
+            sum3 += tok3[s];
+            sumD += tokD[s];
+            worst = std::min(worst, (tokD[s] / tD) / (std::max(1e-6f, tok3[s]) / t3));
+            evidence = evidence && rounds[s] >= c.fair.min_rounds;
+        }
+        const float gain = (sumD / tD) / (std::max(1e-6f, sum3) / t3);
+        if (st->deep) {
+            want = worst >= 1.0f - c.fair.fair - c.fair.stay_slack && gain >= 1.0f + c.fair.gain_out;
+        } else {
+            const bool ok = evidence && worst >= 1.0f - c.fair.fair && gain >= 1.0f + c.fair.gain_in;
+            st->streak = ok ? st->streak + 1 : 0;
+            want = st->streak >= c.fair.dwell;
+        }
+    } else {
+        st->streak = 0;
+    }
+    if (want != st->deep) {
+        ++st->switches;
+        st->streak = 0;
+    }
+    st->deep = want;
+    if (want) ++st->deep_rounds;
+    for (int s = 0; s < n; ++s) ns[s] = want ? c.depth : base;
+    return want;
 }
 
 // Draft count of each of the n streams of one fused round. est[s] = acceptance estimate of stream s, pos0[s] = its

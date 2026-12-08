@@ -22,6 +22,14 @@ namespace ink4060 {
 // Fused rounds whose drafter ingest used the batched multi-stream form (tests, A/B evidence).
 uint64_t dspark_ingest_batch_rounds();
 
+// Process-wide counters of the bounded depth rule (INK4060_SPEC_DEPTH above 3, allocator on): changes of shape,
+// distinct round shapes (stream count and draft count of each stream) that fused rounds of any kind used.
+struct DSparkSpecCounters {
+    uint64_t mode_switches = 0;
+    uint64_t round_shapes = 0;
+};
+DSparkSpecCounters dspark_spec_counters();
+
 // Per-sequence DSpark drafter KV & recurrent-context state (ZERO fixed --parallel cap!).
 struct DSparkSeqState {
     int ctx_start = 0;                 // absolute position of the first context tap still held (moves with the L1 window)
@@ -44,6 +52,7 @@ struct DSparkSeqState {
     // (0: none) for the row allocator (engine/draft_policy.hpp).
     PosAcceptEst pos_acc;
     int spec_ns = 0;
+    PosAcceptEst lk_acc;               // INK4060_SPEC_LOOKUP: the same estimate for prompt-lookup drafts
     int abs_len() const { return ctx_start + ctx_len; }  // absolute end of ingested context
 };
 
@@ -60,6 +69,9 @@ struct DSparkStats {
     uint64_t total_emitted = 0;
     uint64_t ngram_drafted = 0;        // fused path: drafts that came from prompt lookup
     uint64_t ngram_accepted = 0;
+    uint64_t lookup_rounds = 0;        // INK4060_SPEC_LOOKUP: stream-rounds whose first drafts came from the lookup
+    uint64_t lookup_drafted = 0;
+    uint64_t lookup_accepted = 0;
     DraftDepthHist hist;               // stream-rounds by (drafts, accepted drafts): /metrics position counters
     double accept_rate() const {
         return total_drafted > 0 ? (static_cast<double>(total_accepted_drafts) / static_cast<double>(total_drafted)) : 0.0;
@@ -287,6 +299,7 @@ private:
     int max_blocks_ = 0;
     int global_window_ = 0;
     int window_seqs_ = 1;
+    SpecModeState spec_mode_;                                 // bounded depth rule of the fused group
     int spec_fixed_override_ = -1;                            // set_spec_round_override()
     int spec_alloc_override_ = -1;
     int multi_drafts_cfg_ = 0;                                // set_multi_drafts()

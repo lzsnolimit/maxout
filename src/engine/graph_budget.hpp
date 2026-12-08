@@ -1,0 +1,142 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace ink4060 {
+
+// Byte budget of the shape-keyed CUDA graphs of the fused rounds (verify and draft). Pure host code, no CUDA.
+//
+// Each captured graph holds device memory outside the KV pool (HTTP A/B of perf/integ5: the dedicated memory of
+// the process grew about 5.3 MiB for each capture). The budget keeps the estimated bytes of all budgeted graphs
+// below a limit; the server takes the same limit out of the KV pool, so the graphs are inside the VRAM reserve.
+
+// Estimated device bytes of one captured graph.
+constexpr size_t kGraphBytesPerNodeDefault = 2600;     // estimate until calibrated (INK4060_GRAPH_NODE_BYTES)
+constexpr size_t kGraphBytesFixed = 256 * 1024;        // for each graph
+inline size_t graph_bytes_estimate(size_t nodes, size_t bytes_per_node = kGraphBytesPerNodeDefault) {
+    return kGraphBytesFixed + nodes * bytes_per_node;
+}
+
+// INK4060_GRAPH_NODE_BYTES: positive integer, else the default.
+inline size_t parse_graph_node_bytes(const char* s) {
+    if (!s || !*s) return kGraphBytesPerNodeDefault;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return (end != s && *end == '\0' && v > 0 && v < (1L << 30)) ? static_cast<size_t>(v) : kGraphBytesPerNodeDefault;
+}
+
+// Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 1..4096 sets it. Without the variable: `default_deep_mib` when
+// deeper speculation is on (`spec_drafts` above `default_drafts`), else 0 = no byte budget (the count limit of
+// each cache stays, the pool is not changed).
+constexpr size_t kGraphCacheDeepMibDefault = 64;
+inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, int default_drafts = 3,
+                                       size_t default_deep_mib = kGraphCacheDeepMibDefault) {
+    if (text && *text) {
+        char* end = nullptr;
+        const long v = std::strtol(text, &end, 10);
+        if (end != text && *end == '\0' && v >= 0 && v <= 4096) return static_cast<size_t>(v);
+    }
+    return spec_drafts > default_drafts ? default_deep_mib : 0;
+}
+
+// /metrics lines of the byte budget and of all captured graphs of the process.
+inline std::string graph_cache_metrics(size_t limit_bytes, size_t used_bytes, size_t peak_bytes, size_t graphs,
+                                       uint64_t evictions, size_t alive_graphs, size_t alive_nodes) {
+    const double MiB = 1024.0 * 1024.0;
+    std::string o;
+    o += "ink4060_graph_cache_limit_mib " + std::to_string(static_cast<double>(limit_bytes) / MiB) + "\n";
+    o += "ink4060_graph_cache_used_mib " + std::to_string(static_cast<double>(used_bytes) / MiB) + "\n";
+    o += "ink4060_graph_cache_peak_mib " + std::to_string(static_cast<double>(peak_bytes) / MiB) + "\n";
+    o += "ink4060_graph_cache_graphs " + std::to_string(graphs) + "\n";
+    o += "ink4060_graph_cache_evictions_total " + std::to_string(evictions) + "\n";
+    o += "ink4060_graphs_alive " + std::to_string(alive_graphs) + "\n";
+    o += "ink4060_graph_nodes_alive " + std::to_string(alive_nodes) + "\n";
+    return o;
+}
+
+class GraphBudget {
+public:
+    struct Entry {
+        uint64_t id = 0;
+        size_t bytes = 0;
+        uint64_t tick = 0;
+    };
+
+    void set_limit(size_t bytes) { limit_ = bytes; }
+    size_t limit() const { return limit_; }
+    bool enabled() const { return limit_ > 0; }
+    size_t used() const { return used_; }
+    size_t count() const { return entries_.size(); }
+    uint64_t evictions() const { return evictions_; }
+    size_t peak() const { return peak_; }
+
+    // A captured graph: new entry, or new size of a known entry. It is the most recently used entry.
+    void add(uint64_t id, size_t bytes) {
+        remove(id);
+        entries_.push_back(Entry{id, bytes, ++tick_});
+        used_ += bytes;
+        peak_ = std::max(peak_, used_);
+    }
+    void touch(uint64_t id) {
+        for (Entry& e : entries_) {
+            if (e.id == id) {
+                e.tick = ++tick_;
+                return;
+            }
+        }
+    }
+    bool remove(uint64_t id) {
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id != id) continue;
+            used_ -= entries_[i].bytes;
+            entries_[i] = entries_.back();
+            entries_.pop_back();
+            return true;
+        }
+        return false;
+    }
+    bool has(uint64_t id) const {
+        for (const Entry& e : entries_) {
+            if (e.id == id) return true;
+        }
+        return false;
+    }
+
+    // Entries to drop so that the used bytes are at most the limit: least recently used first, never `keep`.
+    // One graph larger than the limit stays (the round needs it); the caller sees used() above limit().
+    std::vector<uint64_t> victims(uint64_t keep) const {
+        std::vector<uint64_t> out;
+        if (!enabled() || used_ <= limit_) return out;
+        std::vector<Entry> order;
+        for (const Entry& e : entries_) {
+            if (e.id != keep) order.push_back(e);
+        }
+        std::sort(order.begin(), order.end(), [](const Entry& a, const Entry& b) { return a.tick < b.tick; });
+        size_t used = used_;
+        for (const Entry& e : order) {
+            if (used <= limit_) break;
+            out.push_back(e.id);
+            used -= e.bytes;
+        }
+        return out;
+    }
+    // remove() of an entry that victims() named.
+    void evict(uint64_t id) {
+        if (remove(id)) ++evictions_;
+    }
+
+private:
+    std::vector<Entry> entries_;
+    size_t limit_ = 0;
+    size_t used_ = 0;
+    size_t peak_ = 0;
+    uint64_t tick_ = 0;
+    uint64_t evictions_ = 0;
+};
+
+}  // namespace ink4060

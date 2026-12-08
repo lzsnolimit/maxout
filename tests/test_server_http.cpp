@@ -1,3 +1,5 @@
+#include "engine/graph_budget.hpp"
+#include "engine/draft_policy.hpp"
 #include "core/config.hpp"
 #include "engine/spec_scratch.hpp"
 #include "engine/model_runner.hpp"
@@ -293,6 +295,25 @@ static int test_context_budget_rule(const std::string& cfg_path) {
             CHECK(lost >= static_cast<int>(more / blk) * kKvBlockTokens && lost <= static_cast<int>(more / blk + 1) * kKvBlockTokens);
             last = spec;
         }
+        // Byte budget of the fused-round CUDA graphs (engine/graph_budget.hpp): the budget is a part of the reserve
+        // and comes out of the pool; no budget = the sizing of today.
+        const size_t g64 = 64ULL * MiB;
+        auto graphs_for = [&](int drafts, size_t graph_bytes) {
+            return compute_auto_context_budget_for(free_b, total_b, true, cfg, true, 4, 1024, 0, 0, 152, true, 0, true, 8192, 5, drafts, graph_bytes);
+        };
+        const AutoContextBudget g0 = graphs_for(3, 0);
+        CHECK(g0.graph_cache_bytes == 0 && g0.reserved_headroom_bytes == d3.reserved_headroom_bytes &&
+              g0.max_total_context_tokens == d3.max_total_context_tokens);
+        for (int drafts : {3, 7}) {
+            const AutoContextBudget without = graphs_for(drafts, 0), with = graphs_for(drafts, g64);
+            CHECK(with.graph_cache_bytes == g64 && with.reserved_headroom_bytes == without.reserved_headroom_bytes + g64);
+            const int lost = without.max_total_context_tokens - with.max_total_context_tokens;
+            CHECK(lost >= static_cast<int>(g64 / blk) * kKvBlockTokens && lost <= static_cast<int>(g64 / blk + 1) * kKvBlockTokens);
+        }
+        // the limit in force: none at the default depth, 64 MiB with a depth above 3, the variable wins
+        CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force(nullptr, 7) == 64 && graph_cache_mib_in_force("32", 7) == 32);
+        // the server has 2 shapes for a round of 4 streams with the bounded depth rule, 1 for fewer streams
+        CHECK(spec_bounded_shape_count(4, 7) == 2 && spec_bounded_shape_count(3, 7) == 1 && spec_bounded_shape_count(2, 7) == 1);
     }
     // The under-load clock reading: idle states (P8 210 MHz, P5 up to about 1065 MHz) do not count.
     CHECK(!ContinuousScheduler::gpu_load_reading_ok(210) && !ContinuousScheduler::gpu_load_reading_ok(1065));

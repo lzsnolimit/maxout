@@ -1,5 +1,6 @@
 #include "server/http_server.hpp"
 #include "server/stream_socket.hpp"
+#include "engine/graph_budget.hpp"
 #include "engine/launch_counters.hpp"
 #include "engine/spec_scratch.hpp"
 #include "server/web_ui.hpp"
@@ -434,6 +435,14 @@ bool decode_data_uri_image(const std::string& url_str,
     return VisionEncoder::decode_image_bytes(out_raw_bytes.data(), out_raw_bytes.size(), out_rgb, err);
 }
 
+// /metrics lines of the graph byte budget, the bounded depth rule and the prompt-lookup drafts.
+static std::string spec_cache_metrics(const DSparkStats& st) {
+    const DecodeCudaGraph::BudgetInfo b = DecodeCudaGraph::budget_info();
+    const DSparkSpecCounters c = dspark_spec_counters();
+    return graph_cache_metrics(b.limit_bytes, b.used_bytes, b.peak_bytes, b.graphs, b.evictions, b.alive_graphs, b.alive_nodes) +
+           spec_rule_metrics(c.mode_switches, c.round_shapes, st.lookup_rounds, st.lookup_drafted, st.lookup_accepted);
+}
+
 std::string map_thinking_budget_to_effort(int budget_tokens) {
     if (budget_tokens <= 0) return "none";
     if (budget_tokens <= 1024) return "minimal";
@@ -574,7 +583,8 @@ AutoContextBudget compute_auto_context_budget(
     return compute_auto_context_budget_for(free_b, total_b, ModelRunner::moe_prefill_batch_env(), cfg, enable_dspark,
                                            resident_local_slots, max_prefill_chunk, explicit_max_total_tokens,
                                            explicit_kv_mib, wddm_headroom_mib, use_k4v4, host_kv_mib, global_k3v3,
-                                           dspark_kv_window, dspark_window_seqs, ModelRunner::spec_depth_env());
+                                           dspark_kv_window, dspark_window_seqs, ModelRunner::spec_depth_env(),
+                                           ModelRunner::graph_cache_limit_bytes());
 }
 
 AutoContextBudget compute_auto_context_budget_for(
@@ -593,7 +603,8 @@ AutoContextBudget compute_auto_context_budget_for(
     bool global_k3v3,
     int dspark_kv_window,
     int dspark_window_seqs,
-    int spec_drafts) {
+    int spec_drafts,
+    size_t graph_cache_bytes) {
     AutoContextBudget res{};
     res.free_vram_before_pool_bytes = free_b;
     res.total_vram_bytes = total_b;
@@ -624,7 +635,10 @@ AutoContextBudget compute_auto_context_budget_for(
     const size_t eff_headroom_mib = (wddm_headroom_mib == 512) ? 215ULL : wddm_headroom_mib;
     const size_t wddm_headroom = eff_headroom_mib * 1024ULL * 1024ULL;
 
-    res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom;
+    // The CUDA graphs of the fused rounds hold device memory that no other item of the reserve counts; with a
+    // byte budget (engine/graph_budget.hpp) the budget comes out of the KV pool.
+    res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom + graph_cache_bytes;
+    res.graph_cache_bytes = graph_cache_bytes;
     res.headroom_mib_in_force = eff_headroom_mib;
     res.moe_pf_batch_extra_bytes = moe_pf_batch_extra;
     res.spec_depth_extra_bytes = spec_extra;
@@ -1787,6 +1801,7 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
     last_multi_gpu_ms_ = round_ms;
 
     uint64_t sum_rounds = 0, sum_drafted = 0, sum_accepted = 0, sum_emitted = 0, sum_ng_d = 0, sum_ng_a = 0;
+    uint64_t sum_lk_r = 0, sum_lk_d = 0, sum_lk_a = 0;
     for (int s = 0; s < n_streams; ++s) {
         ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
         jb.timings.draft_proposed += sts[s].total_drafted;
@@ -1797,6 +1812,9 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         sum_emitted += sts[s].total_emitted;
         sum_ng_d += sts[s].ngram_drafted;
         sum_ng_a += sts[s].ngram_accepted;
+        sum_lk_r += sts[s].lookup_rounds;
+        sum_lk_d += sts[s].lookup_drafted;
+        sum_lk_a += sts[s].lookup_accepted;
     }
     {
         std::lock_guard<std::mutex> mlk(metrics_mu_);
@@ -1806,6 +1824,9 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
         dspark_stats_.total_emitted += sum_emitted;
         dspark_stats_.ngram_drafted += sum_ng_d;
         dspark_stats_.ngram_accepted += sum_ng_a;
+        dspark_stats_.lookup_rounds += sum_lk_r;
+        dspark_stats_.lookup_drafted += sum_lk_d;
+        dspark_stats_.lookup_accepted += sum_lk_a;
         for (int s = 0; s < n_streams; ++s) dspark_stats_.hist.merge(sts[s].hist);
     }
 
@@ -3081,6 +3102,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_spec_depth " << ModelRunner::spec_depth_env() << "\n"
         << "ink4060_spec_deep_rounds_total " << ModelRunner::spec_deep_rounds() << "\n"
         << "ink4060_spec_split_launches_total " << ModelRunner::spec_split_launches() << "\n"
+        << spec_cache_metrics(m.dspark_stats)
         << "ink4060_attn_tc_ntile_mask " << attn_tc_ntile_mask() << "\n"
         << "ink4060_attn_tc_ntile_selfcheck " << attn_tc_ntile_selfcheck_state() << "\n"
         << "ink4060_last_total_decode_tps " << m.last_decode_tps << "\n"

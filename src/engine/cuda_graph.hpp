@@ -53,11 +53,28 @@ public:
     static uint64_t total_captures();
     static double total_capture_ms();
 
+    // Byte budget of the shape-keyed graphs of the fused rounds (engine/graph_budget.hpp). A graph with
+    // set_budgeted(true) is counted from its capture to its reset. After a capture (end_capture) the least
+    // recently used budgeted graphs of the process are reset until the estimated bytes are inside the limit; the
+    // graph just captured stays. A reset graph is captured again at its next use (callers test is_captured()).
+    // Limit 0 (default) = no budget. All budgeted graphs must be used from one thread, and none may be in flight
+    // when another is captured (the fused round synchronises its stream before a capture and after each launch).
+    void set_budgeted(bool on) { budgeted_ = on; }
+    void touch() const;                      // most recently used (call at each launch of a budgeted graph)
+    static void set_budget_limit(size_t bytes, size_t bytes_per_node);   // bytes_per_node 0 = the default estimate
+    struct BudgetInfo {
+        size_t limit_bytes = 0, used_bytes = 0, peak_bytes = 0, graphs = 0;
+        uint64_t evictions = 0;
+        size_t alive_graphs = 0, alive_nodes = 0;   // all captured DecodeCudaGraph objects of the process
+    };
+    static BudgetInfo budget_info();
+
 private:
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
     int captured_slot_id_ = -1;
     size_t num_nodes_ = 0;
+    bool budgeted_ = false;
     std::chrono::steady_clock::time_point capture_t0_{};
 };
 

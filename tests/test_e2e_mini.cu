@@ -2,6 +2,7 @@
 #include "cache/kv_pool.hpp"
 #include "cache/prefix_cache.hpp"
 #include "core/config.hpp"
+#include "engine/graph_budget.hpp"
 #include "engine/launch_counters.hpp"
 #include "engine/model_runner.hpp"
 #include "engine/spec_scratch.hpp"
@@ -1368,6 +1369,63 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
                 static_cast<unsigned long long>(d10_launches(3) - d10f0),
                 static_cast<unsigned long long>(decfix_launches(0) - local0),
                 static_cast<unsigned long long>(ModelRunner::spec_split_launches() - split0));
+
+    // GATE 3e (perf/node-spech): the shapes of the bounded depth rule (every stream with 3, or with 4..7 drafts)
+    // with a byte budget for the fused-round graphs. With a budget of about 2 graphs for 5 shapes the graphs are
+    // dropped and captured again; tokens and taps must stay those of the 4 x 4 row rounds (= depth off), and the
+    // estimated bytes must stay inside the limit. Production kernel selection only.
+    if (need_taps) {
+        RunnerConfig cb = c7;
+        cb.graph_cache_bytes = 1LL << 40;   // budget on, no limit in practice: the sizes of the graphs
+        ModelRunner rb;
+        CHECK(rb.init(weights, pool, cuda_be, cb, &err));
+        const DecodeCudaGraph::BudgetInfo i0 = DecodeCudaGraph::budget_info();
+        CHECK(i0.limit_bytes == (1ULL << 40) && i0.graphs == 0 && i0.used_bytes == 0);
+        size_t free0 = 0, free1 = 0, free2 = 0, vram_total = 0;
+        cudaMemGetInfo(&free0, &vram_total);
+        const uint64_t cap0 = DecodeCudaGraph::total_captures();
+        size_t b_tok = 0, b_tap = 0;
+        auto run_uniform = [&](int drafts) {
+            const int cu[4] = {drafts + 1, drafts + 1, drafts + 1, drafts + 1};
+            SpecSched x;
+            if (!run_spec_sched(rb, pool, cfg, prompt, 4, ids4, cu, 3, &disc.emitted, drafts == 5 ? 5 : 0, x, err)) return false;
+            return spec_same(x, ref, 4, ids4, &b_tok, &b_tap, td);
+        };
+        for (int d = 3; d <= 7; ++d) CHECK(run_uniform(d));
+        cudaMemGetInfo(&free1, &vram_total);
+        const DecodeCudaGraph::BudgetInfo i1 = DecodeCudaGraph::budget_info();
+        CHECK(i1.graphs == 5 && i1.evictions == i0.evictions && DecodeCudaGraph::total_captures() == cap0 + 5);
+        CHECK(i1.used_bytes > 5 * kGraphBytesFixed && i1.alive_graphs >= 5 && i1.alive_nodes > 0);
+        // a limit of two fifths of the 5 graphs: the lower limit applies at once (3 or more graphs go)
+        const size_t limit = i1.used_bytes * 2 / 5 + kGraphBytesFixed;
+        DecodeCudaGraph::set_budget_limit(limit, 0);
+        const DecodeCudaGraph::BudgetInfo i2 = DecodeCudaGraph::budget_info();
+        CHECK(i2.used_bytes <= limit && i2.graphs >= 1 && i2.graphs <= 2 && i2.evictions >= i1.evictions + 3);
+        CHECK(i2.alive_graphs + (i1.graphs - i2.graphs) == i1.alive_graphs);
+        cudaMemGetInfo(&free2, &vram_total);
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int d = 3; d <= 7; ++d) {
+                CHECK(run_uniform(d));
+                const DecodeCudaGraph::BudgetInfo x = DecodeCudaGraph::budget_info();
+                CHECK(x.used_bytes <= limit && x.graphs >= 1 && x.graphs <= 2);
+            }
+        }
+        // the same shape again has its graph: no capture, no eviction
+        const uint64_t cap1 = DecodeCudaGraph::total_captures();
+        const DecodeCudaGraph::BudgetInfo i3 = DecodeCudaGraph::budget_info();
+        CHECK(cap1 >= cap0 + 5 + 13 && i3.evictions >= i2.evictions + 13);
+        CHECK(run_uniform(7) && DecodeCudaGraph::total_captures() == cap1 && DecodeCudaGraph::budget_info().evictions == i3.evictions);
+        std::printf("[GATE 3e] bounded shapes (4 streams with 3..7 drafts) with a graph byte budget: %zu token values and %zu position "
+                    "taps identical to the 4 x 4 row rounds through %llu captures and %llu evictions; estimate %.2f MiB for 5 graphs "
+                    "(%zu nodes alive in the process), limit %.2f MiB, used at the end %.2f MiB in %zu graphs; cudaMemGetInfo free: "
+                    "%.2f MiB less after the 5 captures, %.2f MiB back after the eviction to the limit\n",
+                    b_tok, b_tap, static_cast<unsigned long long>(DecodeCudaGraph::total_captures() - cap0),
+                    static_cast<unsigned long long>(i3.evictions - i0.evictions), i1.used_bytes / 1048576.0, i1.alive_nodes,
+                    limit / 1048576.0, i3.used_bytes / 1048576.0, i3.graphs,
+                    (static_cast<double>(free0) - static_cast<double>(free1)) / 1048576.0,
+                    (static_cast<double>(free2) - static_cast<double>(free1)) / 1048576.0);
+        DecodeCudaGraph::set_budget_limit(0, 0);
+    }
 
     // Row classes of fewer streams (INK4060_SPEC_CLASS kept): shapes inside the row class of the 3 x 4 row round
     // and of the 2 x 4 row round must give the tokens and taps of that round.

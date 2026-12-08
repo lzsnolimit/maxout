@@ -516,6 +516,7 @@ struct AutoContextBudget {
     size_t headroom_mib_in_force = 0;        // WDDM headroom part of the reserve (512 means 215)
     size_t moe_pf_batch_extra_bytes = 0;     // pair prefill scratch part of the reserve (0 when the switch is off)
     size_t spec_depth_extra_bytes = 0;       // INK4060_SPEC_DEPTH scratch part of the reserve (0 at the default depth)
+    size_t graph_cache_bytes = 0;            // byte budget of the fused-round CUDA graphs, part of the reserve (0: none)
     size_t target_kv_vram_bytes = 0;
     size_t host_kv_bytes = 0;
     size_t dspark_kv_vram_bytes = 0;
@@ -540,7 +541,8 @@ AutoContextBudget compute_auto_context_budget_for(
     bool global_k3v3 = false,
     int dspark_kv_window = 0,
     int dspark_window_seqs = 1,
-    int spec_drafts = kSpecDefaultDrafts);   // drafts for each stream in fused rounds (INK4060_SPEC_DEPTH in force)
+    int spec_drafts = kSpecDefaultDrafts,    // drafts for each stream in fused rounds (INK4060_SPEC_DEPTH in force)
+    size_t graph_cache_bytes = 0);           // ModelRunner::graph_cache_limit_bytes()
 
 AutoContextBudget compute_auto_context_budget(
     const InklingConfig& cfg,

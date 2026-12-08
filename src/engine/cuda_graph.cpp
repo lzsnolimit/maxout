@@ -1,4 +1,5 @@
 #include "engine/cuda_graph.hpp"
+#include "engine/graph_budget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +15,50 @@ namespace {
 std::atomic<uint64_t> g_graph_captures{0};
 std::atomic<uint64_t> g_graph_capture_us{0};
 }  // namespace
+
+namespace {
+// Budgeted graphs of the process (single thread, see cuda_graph.hpp). The id of an entry is the object address.
+struct BudgetState {
+    GraphBudget budget;
+    size_t bytes_per_node = kGraphBytesPerNodeDefault;
+};
+BudgetState& budget_state() {
+    static BudgetState* s = new BudgetState;   // never destroyed: graphs with static storage reset after exit begins
+    return *s;
+}
+std::atomic<uint64_t> g_alive_graphs{0};
+std::atomic<uint64_t> g_alive_nodes{0};
+uint64_t budget_id(const DecodeCudaGraph* g) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g)); }
+}  // namespace
+
+void DecodeCudaGraph::set_budget_limit(size_t bytes, size_t bytes_per_node) {
+    GraphBudget& b = budget_state().budget;
+    b.set_limit(bytes);
+    budget_state().bytes_per_node = bytes_per_node > 0 ? bytes_per_node : kGraphBytesPerNodeDefault;
+    // A lower limit applies at once (call only when no graph is in flight: runner start, tests).
+    for (uint64_t id : b.victims(0)) {
+        DecodeCudaGraph* v = reinterpret_cast<DecodeCudaGraph*>(static_cast<uintptr_t>(id));
+        b.evict(id);
+        v->reset();
+    }
+}
+
+DecodeCudaGraph::BudgetInfo DecodeCudaGraph::budget_info() {
+    const GraphBudget& b = budget_state().budget;
+    BudgetInfo o;
+    o.limit_bytes = b.limit();
+    o.used_bytes = b.used();
+    o.peak_bytes = b.peak();
+    o.graphs = b.count();
+    o.evictions = b.evictions();
+    o.alive_graphs = static_cast<size_t>(g_alive_graphs.load(std::memory_order_relaxed));
+    o.alive_nodes = static_cast<size_t>(g_alive_nodes.load(std::memory_order_relaxed));
+    return o;
+}
+
+void DecodeCudaGraph::touch() const {
+    if (budgeted_) budget_state().budget.touch(budget_id(this));
+}
 
 uint64_t DecodeCudaGraph::total_captures() { return g_graph_captures.load(std::memory_order_relaxed); }
 double DecodeCudaGraph::total_capture_ms() {
@@ -157,7 +202,10 @@ void DecodeCudaGraph::reset() {
     if (exec_) {
         cudaGraphExecDestroy(exec_);
         exec_ = nullptr;
+        g_alive_graphs.fetch_sub(1, std::memory_order_relaxed);
+        g_alive_nodes.fetch_sub(num_nodes_, std::memory_order_relaxed);
     }
+    if (budgeted_) budget_state().budget.remove(budget_id(this));
     if (graph_) {
         cudaGraphDestroy(graph_);
         graph_ = nullptr;
@@ -196,6 +244,18 @@ bool DecodeCudaGraph::end_capture(cudaStream_t stream, int slot_id, std::string*
         return false;
     }
     captured_slot_id_ = slot_id;
+    g_alive_graphs.fetch_add(1, std::memory_order_relaxed);
+    g_alive_nodes.fetch_add(num_nodes_, std::memory_order_relaxed);
+    if (budgeted_ && budget_state().budget.enabled()) {
+        // Count this graph, then reset the least recently used budgeted graphs above the limit (not this one).
+        GraphBudget& b = budget_state().budget;
+        b.add(budget_id(this), graph_bytes_estimate(num_nodes_, budget_state().bytes_per_node));
+        for (uint64_t id : b.victims(budget_id(this))) {
+            DecodeCudaGraph* v = reinterpret_cast<DecodeCudaGraph*>(static_cast<uintptr_t>(id));
+            b.evict(id);
+            v->reset();
+        }
+    }
     g_graph_captures.fetch_add(1, std::memory_order_relaxed);
     g_graph_capture_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                      std::chrono::steady_clock::now() - capture_t0_).count()),

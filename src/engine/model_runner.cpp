@@ -1,5 +1,6 @@
 #include "engine/model_runner.hpp"
 #include "engine/attn_dump.hpp"
+#include "engine/graph_budget.hpp"
 #include "engine/spec_scratch.hpp"
 
 #include <optional>
@@ -436,6 +437,11 @@ int ModelRunner::spec_depth_env() {
     return v;
 }
 
+size_t ModelRunner::graph_cache_limit_bytes() {
+    static const size_t v = graph_cache_mib_in_force(std::getenv("INK4060_GRAPH_CACHE_MIB"), spec_depth_env()) * 1024ULL * 1024ULL;
+    return v;
+}
+
 void ModelRunner::fused_row_class(int ref_rows, int* lo, int* hi) {
     // 9: ModelRunner::launch_linear sends 2..8 rows to the batched GEMV and more rows to the tensor-core GEMM
     spec_row_class(ref_rows, 9, moe_tc_min_rows(), kMaxMultiVerifyRows, lo, hi);
@@ -866,6 +872,9 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     stream_ = cuda_backend_->stream();
     multi_drafts_ = spec_depth_for_chunk(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
                                          rcfg.max_prefill_chunk);
+    DecodeCudaGraph::set_budget_limit(rcfg.graph_cache_bytes >= 0 ? static_cast<size_t>(rcfg.graph_cache_bytes)
+                                                                   : graph_cache_limit_bytes(),
+                                      parse_graph_node_bytes(std::getenv("INK4060_GRAPH_NODE_BYTES")));
 
     if (!bind_weights(err)) return false;
     if (!alloc_scratch(err)) return false;
@@ -3728,6 +3737,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
             evict_lru_graphs(verify_multi_graphs_, kMaxMultiGraphs, graph_key);
             auto& g = verify_multi_graphs_[graph_key];
             if (!g) g = std::make_unique<DecodeCudaGraph>();
+            g->set_budgeted(true);
             if (!g->begin_capture(stream_, err)) return false;
             enqueue_multi_body(true);
             if (!g->end_capture(stream_, graph_key, err)) return false;
@@ -3735,6 +3745,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
         }
         auto& gptr = verify_multi_graphs_[graph_key];
         gptr->lru_tick = ++s_verify_graph_tick;
+        gptr->touch();
         prof_launch_begin(rprof_, prof_t0, stream_);
         if (!gptr->launch(stream_, err)) return false;
     } else {

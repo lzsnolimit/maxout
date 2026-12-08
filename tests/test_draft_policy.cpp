@@ -2,7 +2,10 @@
 //   ink4060_test_draft_policy                 unit tests
 //   ink4060_test_draft_policy --replay FILE   offline replay of the row allocator on recorded acceptance sequences
 //                                             (tests/data/spec_solo_seq.txt) against fixed draft counts
+//   ink4060_test_draft_policy --replay-http FILE   offline replay of the bounded depth rule on the acceptance
+//                                             sequences of HTTP runs (tests/data/spec_http_seq.txt)
 #include "engine/draft_policy.hpp"
+#include "engine/graph_budget.hpp"
 #include "engine/spec_scratch.hpp"
 
 #include <cmath>
@@ -482,6 +485,7 @@ ReplayOut replay(const Run& run, int n, int fixed, bool class_free, const SpecCo
     cfg.class_free = class_free;
     cfg.moe_tc_min_rows = cost.moe_tc_min_rows;
     cfg.cost = cost;
+    cfg.fair = parse_spec_fair(std::getenv("INK4060_SPEC_FAIR"));   // unset: the defaults of the engine
     PosAcceptEst est[kSpecMaxStreams];
     const PosAcceptEst* estp[kSpecMaxStreams] = {&est[0], &est[1], &est[2], &est[3]};
     int d[kSpecMaxStreams] = {}, last[kSpecMaxStreams] = {-1, -1, -1, -1}, pos0[kSpecMaxStreams];
@@ -490,9 +494,22 @@ ReplayOut replay(const Run& run, int n, int fixed, bool class_free, const SpecCo
         pos0[s] = static_cast<int>(run.ctx_k * 1000.0f);
         ctx[s] = 1e-3f * static_cast<float>(pos0[s]);
     }
+    SpecModeState mode;
     for (size_t i = 0; i < rounds; ++i) {
-        if (fixed == 0) spec_plan_round(cfg, n, estp, pos0, d);   // the code of DSparkDrafter::speculative_step_multi
-        else std::fill(d, d + n, fixed);
+        if (fixed == 0) {
+            spec_plan_round(cfg, n, estp, pos0, d);   // the code of DSparkDrafter::speculative_step_multi
+        } else if (fixed < 0) {                       // bounded depth rule (the default of the engine)
+            float t3[kSpecMaxStreams], td[kSpecMaxStreams];
+            int rr[kSpecMaxStreams];
+            for (int s = 0; s < n; ++s) {
+                t3[s] = spec_est_tokens(est[s], kSpecDefaultDrafts);
+                td[s] = spec_est_tokens(est[s], cfg.depth);
+                rr[s] = est[s].rounds;
+            }
+            spec_plan_bounded(cfg, n, t3, td, rr, pos0, &mode, d);
+        } else {
+            std::fill(d, d + n, fixed);
+        }
         if (std::memcmp(d, last, sizeof(d)) != 0) ++o.shapes;
         std::memcpy(last, d, sizeof(d));
         for (int s = 0; s < n; ++s) {
@@ -569,6 +586,12 @@ int run_replay(const char* path) {
                 }
                 const ReplayOut keep = replay(run, n, 0, false, cost);
                 alloc_keep = line("allocator, class kept", keep);
+                const ReplayOut bounded = replay(run, n, -1, false, cost);
+                const double bounded_tps = line("bounded depth rule", bounded);
+                // The bounded rule has 2 shapes for 4 streams and 1 for fewer. It must not lose against 3 drafts
+                // (2 % for the noise of its estimate), and its shape must not flap.
+                CHECK(bounded_tps >= 0.98 * fixed3 && bounded.shapes <= 1 + (n == kSpecMaxStreams ? 12 : 0));
+                if (n < kSpecMaxStreams) CHECK(bounded.shapes == 1 && std::fabs(bounded_tps - fixed3) < 1e-6 * fixed3);
                 line("allocator, class free", replay(run, n, 0, true, cost));
                 std::printf("   allocator (class kept), position k: proposed / tested / accepted:");
                 for (int k = 1; k <= kSpecMaxDrafts; ++k) {
@@ -589,12 +612,452 @@ int run_replay(const char* path) {
     return 0;
 }
 
+// ---- node-spech: replay of the bounded depth rule on HTTP acceptance sequences (tests/data/spec_http_seq.txt) ----
+// Facts: the accepted drafts 0..3 of each stream-round of a run with 3 drafts and the measured round times of the
+// run. Model: a deep round keeps the recorded result when one of the first 3 drafts was rejected; when all 3 were
+// accepted the chain goes on with the acceptance of the stream in the 13 rounds around the round (expected value).
+// The rounds of a stream are used in recorded order. A stream ends when it has the tokens of its recorded run, so
+// the total is tokens / time to the end of the last stream (the "decode tok/s" of the HTTP A/B).
+struct HttpRun {
+    std::string name;
+    float ctx_k = 0.0f, ms4 = 0.0f, ms3 = 0.0f, ms2 = 0.0f, ms1 = 0.0f;
+    std::vector<std::vector<int>> acc;
+};
+struct HttpOut {
+    double tps = 0.0, stream_tps[4] = {};
+    int rounds4 = 0, deep = 0;
+    uint64_t switches = 0;
+};
+HttpOut replay_http(const HttpRun& run, int mode /* 0 off, 1 fixed depth, 2 bounded rule */, const SpecRoundCfg& cfg) {
+    const int n = static_cast<int>(run.acc.size());
+    HttpOut o;
+    std::vector<double> need(n, 0.0), got(n, 0.0), done(n, -1.0);
+    std::vector<size_t> idx(n, 0);
+    for (int s = 0; s < n; ++s) {
+        for (int a : run.acc[s]) need[s] += a + 1;
+    }
+    PosAcceptEst est[4];
+    SpecModeState st;
+    int d3[4] = {3, 3, 3, 3}, dd[4] = {cfg.depth, cfg.depth, cfg.depth, cfg.depth};
+    const float ck[4] = {run.ctx_k, run.ctx_k, run.ctx_k, run.ctx_k};
+    const int pos0[4] = {static_cast<int>(run.ctx_k * 1000.0f), static_cast<int>(run.ctx_k * 1000.0f),
+                         static_cast<int>(run.ctx_k * 1000.0f), static_cast<int>(run.ctx_k * 1000.0f)};
+    const double deep_ms = run.ms4 * spec_round_ms(cfg.cost, 4, dd, ck) / spec_round_ms(cfg.cost, 4, d3, ck);
+    auto local_q = [&](int s, size_t i) {
+        const size_t lo = i >= 6 ? i - 6 : 0, hi = std::min(run.acc[s].size(), i + 7);
+        double a = 0.0, t = 0.0;
+        for (size_t k = lo; k < hi; ++k) {
+            a += std::min(run.acc[s][k], 3);
+            t += std::min(run.acc[s][k] + 1, 3);
+        }
+        return t > 0.0 ? a / t : 0.0;
+    };
+    double t = 0.0;
+    for (;;) {
+        int act[4], w = 0;
+        for (int s = 0; s < n; ++s) {
+            if (got[s] < need[s] - 1e-9 && idx[s] < run.acc[s].size()) act[w++] = s;
+        }
+        if (w == 0) break;
+        bool deep = false;
+        if (w == 4) {
+            ++o.rounds4;
+            if (mode == 1) deep = true;
+            if (mode == 2) {
+                float t3[4], td[4];
+                int rr[4], ns[4];
+                for (int s = 0; s < 4; ++s) {
+                    t3[s] = spec_est_tokens(est[s], 3);
+                    td[s] = spec_est_tokens(est[s], cfg.depth);
+                    rr[s] = est[s].rounds;
+                }
+                deep = spec_plan_bounded(cfg, 4, t3, td, rr, pos0, &st, ns);
+            }
+            t += deep ? deep_ms : run.ms4;
+            o.deep += deep;
+        } else {
+            t += w == 3 ? run.ms3 : (w == 2 ? run.ms2 : run.ms1);
+        }
+        for (int k = 0; k < w; ++k) {
+            const int s = act[k];
+            const int a = run.acc[s][idx[s]];
+            double acc = a;
+            if (deep && a == 3) {
+                double chain = 1.0;
+                const double q = std::min(0.999, local_q(s, idx[s]));
+                for (int d = 4; d <= cfg.depth; ++d) {
+                    chain *= q;
+                    acc += chain;
+                }
+            }
+            est[s].update(deep ? cfg.depth : 3, static_cast<int>(acc + 0.5));
+            got[s] += acc + 1.0;
+            ++idx[s];
+            if (done[s] < 0.0 && (got[s] >= need[s] - 1e-9 || idx[s] >= run.acc[s].size())) done[s] = t;
+        }
+    }
+    double tot = 0.0;
+    for (int s = 0; s < n; ++s) {
+        tot += need[s];
+        o.stream_tps[s] = need[s] / done[s] * 1000.0;
+    }
+    o.tps = tot / t * 1000.0;
+    o.switches = st.switches;
+    return o;
+}
+
+int run_replay_http(const char* path) {
+    std::ifstream in(path);
+    if (!in) {
+        std::fprintf(stderr, "cannot open %s\n", path);
+        return 2;
+    }
+    std::vector<HttpRun> runs;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string tag;
+        ls >> tag;
+        if (tag == "run") {
+            HttpRun r;
+            ls >> r.name >> r.ctx_k >> r.ms4 >> r.ms3 >> r.ms2 >> r.ms1;
+            runs.push_back(r);
+        } else if (tag == "s" && !runs.empty()) {
+            int idx = 0;
+            std::string digits;
+            ls >> idx >> digits;
+            std::vector<int> a;
+            for (char ch : digits) a.push_back(ch - '0');
+            runs.back().acc.push_back(a);
+        }
+    }
+    CHECK(runs.size() >= 7);
+    SpecRoundCfg cfg = spec_round_cfg(nullptr, nullptr, nullptr, 16, nullptr, std::getenv("INK4060_SPEC_FAIR"));
+    cfg.depth = 7;
+    std::printf("HTTP replay, depth 7, tok/s of all streams (change against 3 drafts), worst stream, deep rounds\n");
+    double sum_off = 0.0, sum_rule = 0.0;
+    for (const HttpRun& r : runs) {
+        CHECK(r.acc.size() == 4);
+        const HttpOut off = replay_http(r, 0, cfg), fixed = replay_http(r, 1, cfg), rule = replay_http(r, 2, cfg);
+        auto worst = [&](const HttpOut& x) {
+            double w = 1e9;
+            for (int s = 0; s < 4; ++s) w = std::min(w, x.stream_tps[s] / off.stream_tps[s] - 1.0);
+            return 100.0 * w;
+        };
+        std::printf("  %-10s 3 drafts %6.1f | fixed 7: %6.1f (%+5.1f %%), worst stream %+5.1f %% | bounded rule: %6.1f (%+5.1f %%), "
+                    "worst stream %+5.1f %%, deep %d of %d rounds, %llu changes of shape\n",
+                    r.name.c_str(), off.tps, fixed.tps, 100.0 * (fixed.tps / off.tps - 1.0), worst(fixed), rule.tps,
+                    100.0 * (rule.tps / off.tps - 1.0), worst(rule), rule.deep, rule.rounds4,
+                    static_cast<unsigned long long>(rule.switches));
+        // On this text (acceptance about 0.76 for each position) a fixed depth of 7 is a loss in every run; the
+        // bounded rule must not lose: all streams within 1 %, each stream within 2 %, few changes of shape.
+        if (!std::getenv("INK4060_REPLAY_NOCHECK")) {
+            CHECK(fixed.tps < off.tps);
+            CHECK(rule.tps >= 0.99 * off.tps && worst(rule) >= -2.0);
+            CHECK(rule.switches <= 12);
+        }
+        sum_off += off.tps;
+        sum_rule += rule.tps;
+    }
+    CHECK(sum_rule >= 0.995 * sum_off);
+    return 0;
+}
+
+// ---- node-spech: prompt lookup with the longest match, shadow score ----
+int test_lookup() {
+    int32_t out[7] = {};
+    int m = -1;
+    // too short, no match, bad arguments
+    CHECK(lookup_propose({1, 2, 3}, 3, out, 4, 100, &m) == 0 && m == 0);
+    CHECK(lookup_propose({1, 2, 3, 4, 5, 6, 7, 8}, 3, out, 2, 100, &m) == 0 && m == 0);
+    CHECK(lookup_propose({1, 2, 1, 2}, 0, out, 1) == 0 && lookup_propose({1, 2, 1, 2}, 3, out, 0) == 0);
+    // the longest match wins over the most recent one: ...A B C D x ... B C D y ... [A B C D] -> x
+    const std::vector<int32_t> h = {9, 1, 2, 3, 4, 50, 51, 52, 8, 2, 3, 4, 60, 61, 7, 1, 2, 3, 4};
+    CHECK(lookup_propose(h, 3, out, 4, 100, &m) == 3 && m == 4 && out[0] == 50 && out[1] == 51 && out[2] == 52);
+    // a match shorter than min_match gives no draft, the length is reported
+    CHECK(lookup_propose(h, 3, out, 5, 100, &m) == 0 && m == 4);
+    // on a tie the most recent place is used
+    const std::vector<int32_t> tie = {1, 2, 70, 5, 1, 2, 80, 6, 1, 2};
+    CHECK(lookup_propose(tie, 1, out, 2, 100, &m) == 1 && m == 2 && out[0] == 80);
+    // the window cuts older places
+    CHECK(lookup_propose(tie, 1, out, 2, 4, &m) == 1 && out[0] == 80);
+    CHECK(lookup_propose(tie, 1, out, 2, 2, &m) == 0 && m == 0);
+    // periodic text: the copy runs past the end of the history
+    const std::vector<int32_t> per = {5, 6, 7, 5, 6, 7, 5, 6};
+    CHECK(lookup_propose(per, 7, out, 3, 100, &m) == 7 && m == 5);
+    const int32_t want[7] = {7, 5, 6, 7, 5, 6, 7};
+    for (int k = 0; k < 7; ++k) CHECK(out[k] == want[k]);
+    // the compared length stops at kLookupMaxMatch and the scan stops there
+    std::vector<int32_t> lng;
+    for (int r = 0; r < 3; ++r) {
+        for (int i = 0; i < 40; ++i) lng.push_back(100 + i);
+    }
+    CHECK(lookup_propose(lng, 2, out, kLookupMinMatch, kLookupWindow, &m) == 2 && m == kLookupMaxMatch && out[0] == 100 && out[1] == 101);
+    CHECK(lookup_propose(lng, 2, out) == 2);   // defaults
+
+    // shadow score against the tokens of the round
+    const int32_t em[3] = {4, 5, 6};
+    int tested = -1;
+    const int32_t d_all[3] = {4, 5, 6};
+    CHECK(shadow_accepted(d_all, 3, em, 3, &tested) == 3 && tested == 3);
+    const int32_t d_one[4] = {4, 9, 6, 7};
+    CHECK(shadow_accepted(d_one, 4, em, 3, &tested) == 1 && tested == 2);
+    CHECK(shadow_accepted(d_one, 4, em, 1, &tested) == 1 && tested == 1);   // only one token is known
+    CHECK(shadow_accepted(d_one, 0, em, 3, &tested) == 0 && tested == 0);
+    CHECK(shadow_accepted(d_one, 4, em, -1, &tested) == 0 && tested == 0);
+    return 0;
+}
+
+// ---- node-spech: fairness rule and bounded shapes ----
+int test_bounded_rule() {
+    // parse
+    SpecFair f = parse_spec_fair(nullptr);
+    CHECK(near(f.fair, 0.05f) && near(f.gain_in, 0.10f) && near(f.gain_out, 0.03f) && f.min_rounds == 12 && f.dwell == 4);
+    f = parse_spec_fair("0.1,0.08,0.02,4,2");
+    CHECK(near(f.fair, 0.1f) && near(f.gain_in, 0.08f) && near(f.gain_out, 0.02f) && f.min_rounds == 4 && f.dwell == 2);
+    f = parse_spec_fair("2,,0.5,x,0");            // fair cut to 1, empty and bad items keep the default, gain_out <= gain_in, dwell >= 1
+    CHECK(near(f.fair, 1.0f) && near(f.gain_in, 0.10f) && near(f.gain_out, 0.10f) && f.min_rounds == 12 && f.dwell == 1);
+    f = parse_spec_fair("0.2");
+    CHECK(near(f.fair, 0.2f) && f.dwell == 4);
+    // switches
+    SpecRoundCfg c = spec_round_cfg(nullptr, nullptr, nullptr, 16);
+    CHECK(c.bounded && c.alloc && near(c.fair.fair, 0.05f));
+    CHECK(!spec_round_cfg(nullptr, nullptr, nullptr, 16, "free", nullptr).bounded);
+    CHECK(spec_round_cfg(nullptr, nullptr, nullptr, 16, "x", "0.5").bounded);
+    CHECK(near(spec_round_cfg(nullptr, nullptr, nullptr, 16, nullptr, "0.5").fair.fair, 0.5f));
+    CHECK(spec_bounded_shape_count(4, 7) == 2 && spec_bounded_shape_count(3, 7) == 1 && spec_bounded_shape_count(4, 3) == 1);
+
+    c.depth = 7;
+    c.fair = parse_spec_fair("0.05,0.04,0,8,3");   // fixed values for the tests of the logic below
+    const int pos72[4] = {72000, 72000, 72000, 72000};
+    auto tok = [](float q, int d) {
+        float qq[kSpecMaxDrafts];
+        for (float& x : qq) x = q;
+        return spec_expected_tokens(qq, d);
+    };
+    auto fill = [&](const float* q, float* t3, float* t7) {
+        for (int s = 0; s < 4; ++s) {
+            t3[s] = tok(q[s], 3);
+            t7[s] = tok(q[s], 7);
+        }
+    };
+    int ns[4] = {};
+    float t3[4], t7[4];
+    const int many[4] = {50, 50, 50, 50};
+
+    // all streams accept well: deep after `dwell` rounds that meet the rule, and only with the evidence
+    const float q_high[4] = {0.93f, 0.95f, 0.92f, 0.94f};
+    fill(q_high, t3, t7);
+    SpecModeState st;
+    const int few[4] = {50, 50, 7, 50};
+    for (int r = 0; r < 5; ++r) CHECK(!spec_plan_bounded(c, 4, t3, t7, few, pos72, &st, ns) && ns[0] == 3 && st.streak == 0);
+    CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &st, ns) && st.streak == 1);
+    CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &st, ns) && st.streak == 2 && ns[3] == 3);
+    CHECK(spec_plan_bounded(c, 4, t3, t7, many, pos72, &st, ns) && st.deep && st.switches == 1 && st.deep_rounds == 1);
+    for (int s = 0; s < 4; ++s) CHECK(ns[s] == 7);
+
+    // fairness: one stream with a low acceptance stops the deep shape for the round (its rate would drop)
+    const float q_low1[4] = {0.93f, 0.95f, 0.60f, 0.94f};
+    fill(q_low1, t3, t7);
+    CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &st, ns) && !st.deep && st.switches == 2);
+    for (int s = 0; s < 4; ++s) CHECK(ns[s] == 3);
+    for (int r = 0; r < 10; ++r) CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &st, ns) && st.streak == 0);
+    CHECK(st.switches == 2 && st.deep_rounds == 1);
+    // the rule itself: with q = 0.6 the stream has 1 + q^4 = 1.13 times the tokens in a round that is 1.3+ times longer
+    {
+        int d3[4] = {3, 3, 3, 3}, d7[4] = {7, 7, 7, 7};
+        const float k72[4] = {72.0f, 72.0f, 72.0f, 72.0f};
+        const float ratio = (tok(0.6f, 7) / spec_round_ms(c.cost, 4, d7, k72)) / (tok(0.6f, 3) / spec_round_ms(c.cost, 4, d3, k72));
+        CHECK(ratio < 1.0f - c.fair.fair);
+        const float r90 = (tok(0.9f, 7) / spec_round_ms(c.cost, 4, d7, k72)) / (tok(0.9f, 3) / spec_round_ms(c.cost, 4, d3, k72));
+        CHECK(r90 > 1.04f);
+    }
+    // a looser fairness bound lets the same round go deep (the total gain is positive)
+    SpecRoundCfg loose = c;
+    loose.fair.fair = 0.5f;
+    SpecModeState st2;
+    for (int r = 0; r < 2; ++r) CHECK(!spec_plan_bounded(loose, 4, t3, t7, many, pos72, &st2, ns));
+    CHECK(spec_plan_bounded(loose, 4, t3, t7, many, pos72, &st2, ns));
+
+    // hysteresis: a stream just below the start limit does not start deep rounds, but deep rounds go on with it
+    SpecModeState st3;
+    fill(q_high, t3, t7);
+    for (int r = 0; r < 3; ++r) spec_plan_bounded(c, 4, t3, t7, many, pos72, &st3, ns);
+    CHECK(st3.deep);
+    float q_edge[4] = {0.93f, 0.95f, 0.92f, 0.94f};
+    float lo_q = 0.90f;   // largest q of stream 2 that does not meet the start rule
+    for (; lo_q > 0.5f; lo_q -= 0.005f) {
+        q_edge[2] = lo_q;
+        fill(q_edge, t3, t7);
+        SpecModeState probe;
+        bool deep = false;
+        for (int r = 0; r < 3; ++r) deep = spec_plan_bounded(c, 4, t3, t7, many, pos72, &probe, ns);
+        if (!deep) break;
+    }
+    CHECK(lo_q > 0.6f && lo_q < 0.85f);
+    q_edge[2] = lo_q;
+    fill(q_edge, t3, t7);
+    CHECK(spec_plan_bounded(c, 4, t3, t7, many, pos72, &st3, ns) && st3.switches == 1);   // stays deep (slack)
+    q_edge[2] = lo_q - 0.08f;
+    fill(q_edge, t3, t7);
+    CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &st3, ns) && st3.switches == 2);  // well below: stops
+
+    // the total gain must hold: all streams at the limit of no gain do not start deep rounds
+    const float q_mid[4] = {0.78f, 0.78f, 0.78f, 0.78f};
+    fill(q_mid, t3, t7);
+    SpecModeState st4;
+    for (int r = 0; r < 6; ++r) CHECK(!spec_plan_bounded(c, 4, t3, t7, many, pos72, &st4, ns));
+
+    // fewer than 4 streams, or the default depth: the round of today, the state goes back
+    fill(q_high, t3, t7);
+    SpecModeState st5;
+    for (int r = 0; r < 3; ++r) spec_plan_bounded(c, 4, t3, t7, many, pos72, &st5, ns);
+    CHECK(st5.deep);
+    CHECK(!spec_plan_bounded(c, 3, t3, t7, many, pos72, &st5, ns) && ns[0] == 3 && ns[2] == 3 && !st5.deep && st5.switches == 2);
+    spec_plan_bounded(c, 4, t3, t7, many, pos72, &st5, ns);
+    CHECK(st5.streak == 1);
+    CHECK(!spec_plan_bounded(c, 2, t3, t7, many, pos72, &st5, ns) && st5.streak == 0);
+    SpecRoundCfg c3 = c;
+    c3.depth = 3;
+    SpecModeState st6;
+    for (int r = 0; r < 5; ++r) CHECK(!spec_plan_bounded(c3, 4, t3, t7, many, pos72, &st6, ns) && ns[1] == 3);
+
+    // estimator: rounds of evidence and expected tokens
+    PosAcceptEst e;
+    CHECK(e.rounds == 0 && near(spec_est_tokens(e, 0), 1.0f));
+    for (int r = 0; r < 9; ++r) e.update(3, 3);
+    CHECK(e.rounds == 9 && spec_est_tokens(e, 7) > spec_est_tokens(e, 3) && spec_est_tokens(e, 3) > 3.5f);
+    CHECK(near(spec_est_tokens(e, 9), spec_est_tokens(e, 7)));   // the draft count is cut to the largest one
+
+    // a session on the live estimate: a stream that accepts 1.8 of 3 never sees a deep round, 4 good streams do
+    {
+        SpecModeState ms;
+        PosAcceptEst est[4];
+        const int pattern[4][4] = {{3, 3, 3, 3}, {3, 3, 3, 2}, {3, 3, 2, 3}, {3, 1, 2, 1}};   // stream 3: 1.75 of 3
+        int deep_rounds = 0;
+        for (int r = 0; r < 200; ++r) {
+            int rr[4];
+            for (int s = 0; s < 4; ++s) {
+                t3[s] = spec_est_tokens(est[s], 3);
+                t7[s] = spec_est_tokens(est[s], 7);
+                rr[s] = est[s].rounds;
+            }
+            const bool deep = spec_plan_bounded(c, 4, t3, t7, rr, pos72, &ms, ns);
+            deep_rounds += deep;
+            for (int s = 0; s < 4; ++s) {
+                const int a = pattern[s][r % 4];
+                est[s].update(ns[s], deep && a == 3 ? 7 : a);
+            }
+        }
+        CHECK(deep_rounds == 0 && ms.switches == 0);
+        SpecModeState mg;
+        PosAcceptEst eg[4];
+        deep_rounds = 0;
+        for (int r = 0; r < 200; ++r) {
+            int rr[4];
+            for (int s = 0; s < 4; ++s) {
+                t3[s] = spec_est_tokens(eg[s], 3);
+                t7[s] = spec_est_tokens(eg[s], 7);
+                rr[s] = eg[s].rounds;
+            }
+            const bool deep = spec_plan_bounded(c, 4, t3, t7, rr, pos72, &mg, ns);
+            deep_rounds += deep;
+            for (int s = 0; s < 4; ++s) eg[s].update(ns[s], (r % 16 == 5 + s) ? ns[s] - 1 : ns[s]);
+        }
+        CHECK(deep_rounds > 150 && mg.switches <= 3);
+    }
+    const std::string mt = spec_rule_metrics(1, 2, 3, 4, 5);
+    CHECK(mt.find("ink4060_spec_mode_switches_total 1\n") != std::string::npos &&
+          mt.find("ink4060_spec_round_shapes 2\n") != std::string::npos &&
+          mt.find("ink4060_dspark_lookup_rounds_total 3\n") != std::string::npos &&
+          mt.find("ink4060_dspark_lookup_drafted_total 4\n") != std::string::npos &&
+          mt.find("ink4060_dspark_lookup_accepted_total 5\n") != std::string::npos);
+    return 0;
+}
+
+// ---- node-spech: byte budget of the fused-round graphs ----
+int test_graph_budget() {
+    CHECK(graph_bytes_estimate(0) == kGraphBytesFixed && graph_bytes_estimate(1000, 100) == kGraphBytesFixed + 100000);
+    CHECK(parse_graph_node_bytes(nullptr) == kGraphBytesPerNodeDefault && parse_graph_node_bytes("") == kGraphBytesPerNodeDefault);
+    CHECK(parse_graph_node_bytes("4096") == 4096 && parse_graph_node_bytes("0") == kGraphBytesPerNodeDefault);
+    CHECK(parse_graph_node_bytes("12x") == kGraphBytesPerNodeDefault && parse_graph_node_bytes("-5") == kGraphBytesPerNodeDefault);
+    // limit in force: the variable, else 64 MiB with a depth above 3, else none
+    CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force("", 3) == 0);
+    CHECK(graph_cache_mib_in_force(nullptr, 7) == kGraphCacheDeepMibDefault && graph_cache_mib_in_force(nullptr, 4) == 64);
+    CHECK(graph_cache_mib_in_force("96", 3) == 96 && graph_cache_mib_in_force("0", 7) == 0);
+    CHECK(graph_cache_mib_in_force("x", 7) == 64 && graph_cache_mib_in_force("99999", 3) == 0 && graph_cache_mib_in_force("-1", 7) == 64);
+
+    GraphBudget b;
+    CHECK(!b.enabled() && b.victims(0).empty());
+    b.add(1, 100);
+    CHECK(b.victims(0).empty() && b.used() == 100 && b.count() == 1);   // no limit: nothing to drop
+    b.set_limit(250);
+    CHECK(b.enabled() && b.limit() == 250);
+    b.add(2, 100);
+    CHECK(b.victims(2).empty() && b.used() == 200 && b.has(2) && !b.has(7));
+    b.add(3, 100);                                  // 300 > 250: the least recently used entry goes
+    std::vector<uint64_t> v = b.victims(3);
+    CHECK(v.size() == 1 && v[0] == 1);
+    b.touch(1);                                     // 1 is now the most recent of the old entries
+    b.touch(99);                                    // unknown id: no effect
+    v = b.victims(3);
+    CHECK(v.size() == 1 && v[0] == 2);
+    b.evict(2);
+    b.evict(2);                                     // counted once
+    CHECK(b.used() == 200 && b.count() == 2 && b.evictions() == 1 && b.peak() == 300 && b.victims(3).empty());
+    // never the kept entry, also when it is the least recently used one
+    b.touch(3);
+    b.add(4, 100);
+    v = b.victims(1);
+    CHECK(v.size() == 1 && v[0] == 3);
+    // a new size for a known entry
+    b.add(4, 30);
+    CHECK(b.used() == 230 && b.count() == 3 && b.victims(4).empty());
+    // more than one victim, least recently used first
+    b.add(5, 200);                                  // 430: order of use 1, 3, 4, 5
+    v = b.victims(5);
+    CHECK(v.size() == 2 && v[0] == 1 && v[1] == 3);
+    for (uint64_t id : v) b.evict(id);
+    CHECK(b.used() == 230 && b.evictions() == 3);
+    // one graph above the limit stays when it is the kept one
+    b.add(6, 400);
+    v = b.victims(6);
+    CHECK(v.size() == 2);
+    for (uint64_t id : v) b.evict(id);
+    CHECK(b.count() == 1 && b.has(6) && b.used() == 400 && b.used() > b.limit() && b.victims(6).empty());
+    CHECK(b.remove(6) && !b.remove(6) && b.used() == 0 && b.count() == 0);
+    // a session with 2 shapes for each of 3 slot tuples and a limit of 4 graphs: the used bytes stay inside
+    GraphBudget s;
+    const size_t g = graph_bytes_estimate(4000);
+    s.set_limit(4 * g);
+    for (int r = 0; r < 300; ++r) {
+        const uint64_t id = 10 + static_cast<uint64_t>((r / 50) % 3) * 2 + static_cast<uint64_t>((r / 7) % 2);
+        if (s.has(id)) {
+            s.touch(id);
+        } else {
+            s.add(id, g);
+            for (uint64_t x : s.victims(id)) s.evict(x);
+        }
+        CHECK(s.used() <= s.limit() && s.count() <= 4);
+    }
+    CHECK(s.evictions() > 0 && s.evictions() <= 12 && s.peak() <= 5 * g);
+    const std::string mt = graph_cache_metrics(64u << 20, 32u << 20, 48u << 20, 5, 7, 9, 1234);
+    CHECK(mt.find("ink4060_graph_cache_limit_mib 64.0") != std::string::npos &&
+          mt.find("ink4060_graph_cache_used_mib 32.0") != std::string::npos &&
+          mt.find("ink4060_graph_cache_peak_mib 48.0") != std::string::npos &&
+          mt.find("ink4060_graph_cache_graphs 5\n") != std::string::npos &&
+          mt.find("ink4060_graph_cache_evictions_total 7\n") != std::string::npos &&
+          mt.find("ink4060_graphs_alive 9\n") != std::string::npos && mt.find("ink4060_graph_nodes_alive 1234\n") != std::string::npos);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--replay") == 0) return run_replay(argv[2]);
+    if (argc == 3 && std::strcmp(argv[1], "--replay-http") == 0) return run_replay_http(argv[2]);
     if (argc != 1) {
-        std::fprintf(stderr, "usage: %s [--replay FILE]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--replay FILE | --replay-http FILE]\n", argv[0]);
         return 2;
     }
     if (test_ngram_and_ns() != 0) return 1;
@@ -606,6 +1069,10 @@ int main(int argc, char** argv) {
     if (test_allocator() != 0) return 1;
     if (test_plan_round() != 0) return 1;
     if (test_scratch() != 0) return 1;
-    std::printf("[PASS] draft policy: depth switch, row classes, histogram, estimator, cost model, allocator, scratch sizes\n");
+    if (test_lookup() != 0) return 1;
+    if (test_bounded_rule() != 0) return 1;
+    if (test_graph_budget() != 0) return 1;
+    std::printf("[PASS] draft policy: depth switch, row classes, histogram, estimator, cost model, allocator, scratch sizes, "
+                "prompt lookup, bounded depth rule, graph byte budget\n");
     return 0;
 }
