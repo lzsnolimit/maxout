@@ -25,7 +25,16 @@
 //   ink4060_test_attn_fast --tc-bench [--ps P,..] [--rounds N] [--tc-rows R,..]   speed per launch and per round
 //                                             (8 visits x streams). --tc-rows: one stream with R rows per launch
 //                                             (0 = the single-token decode step); for R > 5 also two launches of
-//                                             5 and R - 5 rows
+//                                             5 and R - 5 rows. "ntile" lines: the n-tile kernel (same bits)
+// n-tile kernel of the tensor-core path (INK4060_ATTN_TC_NTILE, attn_k3v3_global_verify_tcn_kernel; same output bits
+// as the row-tile kernels):
+//   the default run and --tc [--full]         all bits against the row-tile kernels for each row count, selection,
+//                                             position source, KV content mode and stream count; switch and counter
+//   ink4060_test_attn_fast --tc-ntile [--ps P,P,..] [--full]   that bit comparison alone, at the given positions
+//                                             (for example 72000,299000; about 0.9 MB of VRAM per 1000 keys)
+//   ink4060_test_attn_fast --tc-swap [N]      device probe alone: mma results with exchanged operand roles, N cases
+//                                             (default 65536) of 256 elements, 8 input classes, 1 and 2 steps
+//   --tc-abl (standalone variant build)       phase ablation of the row-tile and the n-tile kernel
 //   ink4060_test_attn_fast --tc-replay F1,F2,..      the deviation tables for dumps of real launches (CLI --dump-attn,
 //                                             engine/attn_dump.hpp); --tc-dump-synth F writes such a file from the
 //                                             synthetic generator (format check). The standalone variant build
@@ -1115,6 +1124,13 @@ int run_tc_graph() {
     const int P1 = 3000, P2 = 5003;
     struct Shape { int kind, rows; };
     size_t cases = 0;
+    // n-tile masks: the default, 0 (row-tile kernels only) and 7 (n-tile kernel for all row classes). In the first
+    // two passes the eager launches use the mask of the capture, so the first launch of each kernel instance of
+    // the two families is inside a capture. In the last pass the eager launches use the row-tile kernels: a
+    // captured graph keeps its kernel, and both families give the same bits.
+    for (int nmask : {-1, 0, 7}) {
+    set_attn_tc_ntile_override(nmask);
+    const int eff_mask = attn_tc_ntile_mask();
     for (int tc : {7, 1, 3, 5}) {
         const bool decode_first = tc == 3 || tc == 5;
         const Shape shapes[4] = {decode_first ? Shape{0, 1} : Shape{1, 4}, {1, 8}, decode_first ? Shape{1, 4} : Shape{0, 1}, {1, 6}};
@@ -1124,7 +1140,8 @@ int run_tc_graph() {
             set_attn_global_fast_override(1);
             set_attn_tc_decode_override(tc);
             c.set_meta(P1);
-            const uint64_t n0 = attn_tc_decode_launches(), f0 = attn_global_fast_launches();
+            const uint64_t n0 = attn_tc_decode_launches(), f0 = attn_global_fast_launches(), x0 = attn_tc_ntile_launches();
+            const int row_bit = rows > kAttnTcTileRows ? 1 : rows <= 2 ? 2 : 4;
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -1132,13 +1149,16 @@ int run_tc_graph() {
             CK(cudaStreamEndCapture(st, &graph));
             if (attn_tc_decode_launches() != n0 + 1) fail("the capture did not take the tensor-core path", id);
             if (attn_global_fast_launches() != f0) fail("the capture counted an fp32 fast launch", id);
+            if (attn_tc_ntile_launches() != x0 + ((eff_mask & row_bit) ? 1u : 0u)) fail("n-tile launch counter of the capture", id);
             CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             set_attn_tc_decode_override(0);   // a captured graph keeps the selection of its capture
             replay(exec, P1, g1);
             replay(exec, P2, g2);
             if (attn_tc_decode_launches() != n0 + 1) fail("a graph replay moved the launch counter", id);
+            set_attn_tc_ntile_override(nmask == 7 ? 0 : nmask);
             run_tc_snap(c, 1, tc, kind, P1, rows, true, 0, e1);
             run_tc_snap(c, 1, tc, kind, P2, rows, true, 0, e2);
+            set_attn_tc_ntile_override(nmask);
             run_tc_snap(c, 1, 0, kind, P1, rows, true, 0, f1);
             if (!same_bits(g1, e1, 0, 0, MAXR)) fail("graph replay differs from the eager launch", id);
             if (!same_bits(g2, e2, 0, 0, MAXR)) fail("graph replay at the second position differs from the eager launch", id);
@@ -1149,21 +1169,28 @@ int run_tc_graph() {
             cases += 4;
         }
     }
+    }
+    set_attn_tc_ntile_override(-1);
     set_attn_tc_decode_override(0);
     set_attn_global_fast_override(-1);
     CK(cudaStreamDestroy(st));
     c.release();
-    std::printf("tc-graph: %zu checks, %zu errors (verify with 4, 6, 8 rows and the decode step; first launch of each kernel "
-                "instance inside a graph capture)\n", cases, errors);
+    std::printf("tc-graph: %zu checks, %zu errors (verify with 4, 6, 8 rows and the decode step; n-tile masks default, 0, 7; "
+                "first launch of each kernel instance inside a graph capture; eager launches by the other kernel family)\n",
+                cases, errors);
     std::printf(errors ? "FAIL\n" : "PASS\n");
     return errors ? 1 : 0;
 }
 
-int run_tc_suite(bool full) {
+// ntile_mask: the n-tile selection of the pass (-1 = environment / default). with_accuracy = false skips section 2
+// (the double reference): the n-tile kernel has the bits of the row-tile kernels, which run_tc_ntile compares.
+int run_tc_suite(bool full, int ntile_mask = -1, bool with_accuracy = true) {
     if (!device_is_sm89()) {
         std::printf("tc: this device is not compute capability 8.9, the tensor-core verify kernel is not used\nPASS\n");
         return 0;
     }
+    set_attn_tc_ntile_override(ntile_mask);
+    std::printf("tc suite: n-tile mask %d%s\n", attn_tc_ntile_mask(), with_accuracy ? "" : ", invariants only");
     size_t errors = 0;
     auto fail = [&](const char* what, int a = 0, int b = 0, int cc = 0) {
         if (++errors <= 30) std::printf("TC ERROR %s (%d, %d, %d)\n", what, a, b, cc);
@@ -1261,6 +1288,7 @@ int run_tc_suite(bool full) {
     size_t acc_cases = 0, dec_cases = 0, wide_cases = 0;   // decode-step shapes and 6..8-row shapes (each with 4 selections)
     std::vector<int> Ps = {0, 1, 2, 14, 15, 16, 17, 31, 32, 33, 127, 300, 1023, 1024, 1040, 2047, 4097, 12345, 19999};
     if (full) Ps.push_back(74999);
+    if (!with_accuracy) Ps.clear();
     for (int mode : {1, 3}) {
         for (int seed = 1; seed <= 2; ++seed) {
             c.fill_kv(mode, 9100 + mode * 10 + seed);
@@ -1328,7 +1356,7 @@ int run_tc_suite(bool full) {
     std::printf("fp32 reference kernel against the double reference: worst y/vn %.3g, max logit %.3g, log-sum %.3g (tol %.3g)\n",
                 ref_worst.y_vn.mx, ref_worst.dMn.mx, ref_worst.dlsen.mx, kTcTolRef);
     std::printf("tc accuracy shapes: %zu with 6..8 rows, %zu single-token decode steps (4 selections each)\n", wide_cases, dec_cases);
-    if (wide_cases == 0 || dec_cases == 0) fail("the accuracy suite has no 6..8-row case or no decode-step case");
+    if (with_accuracy && (wide_cases == 0 || dec_cases == 0)) fail("the accuracy suite has no 6..8-row case or no decode-step case");
 
     // ---- 3. Invariants, bit for bit ----
     size_t inv_cases = 0, row_proofs = 0, dec_proofs = 0;
@@ -1523,11 +1551,411 @@ int run_tc_suite(bool full) {
     }
     set_attn_global_fast_override(-1);
     set_attn_tc_decode_override(-1);
+    set_attn_tc_ntile_override(-1);
     std::printf("tc bit proofs: %zu rows of 6..8-row launches equal to the 1-row launch of their position, %zu decode steps equal "
                 "to the 1-row verify launch\n", row_proofs, dec_proofs);
     if (row_proofs == 0 || dec_proofs == 0) fail("no bit proof ran");
     std::printf("attn tc decode: %zu accuracy cases against the double reference, %zu invariant cases, %zu errors\n", acc_cases,
                 inv_cases, errors);
+    std::printf(errors ? "FAIL\n" : "PASS\n");
+    return errors ? 1 : 0;
+}
+
+// ---- Device probe: is an mma result independent of the operand that holds each factor? ----
+// PTX does not specify it, and the n-tile kernel needs it. For 16 vectors u_a and 16 vectors v_b of 16 BF16 values
+// and accumulators c[a][b], D[a][b] = c[a][b] + sum_k u_a[k] * v_b[k] over 1 or 2 mma steps is computed four times:
+//   d0: u in A (rows), v in B (columns)                      -- the roles of the row-tile kernels
+//   d1: v in A, u in B, the same k index for each product    -- the roles of the n-tile kernel; must equal d0
+//   d2, d3: roles of d0 with another k order (k halves exchanged; neighbours exchanged) -- controls: they show
+//           whether the inputs make an internal accumulation order visible
+// What would break d0 == d1: products that are not exact or not symmetric in their factors before the sum (for
+// example a truncated multiplier that treats multiplicand and multiplier differently), a sum whose rounding
+// depends on the (row, column) position of the element, or a sign-of-zero / NaN rule that names an operand.
+// Input classes (case % 8): 0 normal values; 1 any finite BF16 pattern (denormals, zeros, extremes); 2 exponents
+// over 130 binades; 3 denormal factors; 4 products that cancel in pairs, with small rests; 5 signed zeros in
+// factors and accumulators; 6 products in bands 12 binades apart (sticky bits) with large accumulators; 7 large
+// exponents (overflow, infinities, NaN).
+__device__ __forceinline__ void probe_mma(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+// u, v: [cases][2 steps][16 vectors][16 k] BF16 words; c, d0..d3: [cases][16][16]. One warp per case.
+__global__ void mma_swap_probe_kernel(const uint16_t* u, const uint16_t* v, const float* c, float* d0, float* d1, float* d2,
+                                      float* d3, int steps) {
+    const size_t cs = blockIdx.x;
+    const int lane = static_cast<int>(threadIdx.x), g = lane >> 2, t = lane & 3;
+    u += cs * 512;
+    v += cs * 512;
+    c += cs * 256;
+    auto pr = [](const uint16_t* p, int k) { return static_cast<uint32_t>(p[k]) | (static_cast<uint32_t>(p[k + 1]) << 16); };
+    auto sw = [](uint32_t x) { return (x >> 16) | (x << 16); };
+#pragma unroll
+    for (int hb = 0; hb < 2; ++hb) {
+        float r0[4], r1[4], r2[4], r3[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            r0[e] = r2[e] = r3[e] = c[(g + 8 * (e >> 1)) * 16 + 8 * hb + 2 * t + (e & 1)];   // rows u, columns v
+            r1[e] = c[(8 * hb + 2 * t + (e & 1)) * 16 + g + 8 * (e >> 1)];                    // rows v, columns u
+        }
+        for (int s = 0; s < steps; ++s) {
+            const uint16_t* us = u + s * 256;
+            const uint16_t* vs = v + s * 256;
+            const uint32_t ua0 = pr(us + g * 16, 2 * t), ua1 = pr(us + (g + 8) * 16, 2 * t);
+            const uint32_t ua2 = pr(us + g * 16, 8 + 2 * t), ua3 = pr(us + (g + 8) * 16, 8 + 2 * t);
+            const uint32_t vb0 = pr(vs + (8 * hb + g) * 16, 2 * t), vb1 = pr(vs + (8 * hb + g) * 16, 8 + 2 * t);
+            const uint32_t va0 = pr(vs + g * 16, 2 * t), va1 = pr(vs + (g + 8) * 16, 2 * t);
+            const uint32_t va2 = pr(vs + g * 16, 8 + 2 * t), va3 = pr(vs + (g + 8) * 16, 8 + 2 * t);
+            const uint32_t ub0 = pr(us + (8 * hb + g) * 16, 2 * t), ub1 = pr(us + (8 * hb + g) * 16, 8 + 2 * t);
+            probe_mma(r0, ua0, ua1, ua2, ua3, vb0, vb1);
+            probe_mma(r1, va0, va1, va2, va3, ub0, ub1);
+            probe_mma(r2, ua2, ua3, ua0, ua1, vb1, vb0);                                  // k halves exchanged
+            probe_mma(r3, sw(ua0), sw(ua1), sw(ua2), sw(ua3), sw(vb0), sw(vb1));          // k neighbours exchanged
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const size_t i0 = cs * 256 + (g + 8 * (e >> 1)) * 16 + 8 * hb + 2 * t + (e & 1);
+            d0[i0] = r0[e];
+            d2[i0] = r2[e];
+            d3[i0] = r3[e];
+            d1[cs * 256 + (8 * hb + 2 * t + (e & 1)) * 16 + g + 8 * (e >> 1)] = r1[e];
+        }
+    }
+}
+
+int run_tc_swap_probe(int total_cases) {
+    if (!device_is_sm89()) {
+        std::printf("tc-swap: this device is not compute capability 8.9, the tensor-core verify kernel is not used\nPASS\n");
+        return 0;
+    }
+    constexpr int kBatch = 8192;
+    std::vector<uint16_t> hu(static_cast<size_t>(kBatch) * 512), hv(hu.size());
+    std::vector<uint32_t> hc(static_cast<size_t>(kBatch) * 256), h0(hc.size()), h1(hc.size()), h2(hc.size()), h3(hc.size());
+    auto* du = dalloc<uint16_t>(hu.size());
+    auto* dv = dalloc<uint16_t>(hv.size());
+    auto* dc = dalloc<float>(hc.size());
+    float* dd[4];
+    for (auto& p : dd) p = dalloc<float>(hc.size());
+    std::mt19937_64 rng(0x6A77);
+    auto bfw = [&](uint32_t e_lo, uint32_t e_n) {   // random sign and mantissa, exponent e_lo .. e_lo + e_n - 1
+        const uint32_t r = static_cast<uint32_t>(rng());
+        return static_cast<uint16_t>((r & 0x8000u) | ((e_lo + (r >> 16) % e_n) << 7) | (r & 127u));
+    };
+    auto f32 = [&](uint32_t e_lo, uint32_t e_n) {
+        const uint32_t r = static_cast<uint32_t>(rng()), r2 = static_cast<uint32_t>(rng());
+        return (r & 0x80000000u) | ((e_lo + (r >> 8) % e_n) << 23) | (r2 & 0x7fffffu);
+    };
+    struct Tally { size_t elems = 0, diff = 0, diff_nonfinite = 0, nonfinite = 0, ctl_halves = 0, ctl_neigh = 0; } tl[8][2];
+    size_t done = 0;
+    while (done < static_cast<size_t>(total_cases)) {
+        for (int cs = 0; cs < kBatch; ++cs) {
+            const int cls = cs % 8;
+            uint16_t* u = &hu[static_cast<size_t>(cs) * 512];
+            uint16_t* v = &hv[static_cast<size_t>(cs) * 512];
+            uint32_t* c = &hc[static_cast<size_t>(cs) * 256];
+            for (int i = 0; i < 512; ++i) {
+                switch (cls) {
+                    case 0: u[i] = bfw(120, 15); v[i] = bfw(120, 15); break;
+                    case 1: u[i] = bfw(0, 255); v[i] = bfw(0, 255); break;
+                    case 2: u[i] = bfw(62, 130); v[i] = bfw(62, 130); break;
+                    case 3: u[i] = bfw(0, 3); v[i] = bfw((rng() & 1) ? 200 : 120, 30); break;
+                    case 4: u[i] = bfw(118, 20); v[i] = bfw(118, 20); break;
+                    case 5: u[i] = (rng() & 1) ? static_cast<uint16_t>(rng() & 0x8000u) : bfw(100, 60); v[i] = (rng() & 3) ? bfw(100, 60) : static_cast<uint16_t>(rng() & 0x8000u); break;
+                    case 6: u[i] = bfw(127 + 12 * static_cast<uint32_t>(rng() % 5), 1); v[i] = bfw(127, 1); break;
+                    default: u[i] = bfw(180, 75); v[i] = bfw(180, 75); break;
+                }
+            }
+            if (cls == 4) {   // u_a[k + 1] = -u_a[k] and v_b[k + 1] = v_b[k] for even k: the products cancel in pairs
+                for (int i = 0; i < 512; i += 2) {
+                    u[i + 1] = u[i] ^ 0x8000u;
+                    v[i + 1] = v[i];
+                }
+                for (int j = 0; j < 24; ++j) u[rng() % 512] = bfw(90, 40);   // small rests
+            }
+            for (int i = 0; i < 256; ++i) {
+                switch (cls) {
+                    case 1: c[i] = f32(0, 255); break;
+                    case 2: c[i] = f32(40, 170); break;
+                    case 3: c[i] = (rng() & 1) ? f32(0, 2) : f32(1, 60); break;
+                    case 4: c[i] = (rng() & 3) ? f32(90, 50) : 0u; break;
+                    case 5: c[i] = (rng() & 1) ? (static_cast<uint32_t>(rng()) & 0x80000000u) : f32(0, 40); break;
+                    case 6: c[i] = f32(127 + 24 * static_cast<uint32_t>(rng() % 4), 1); break;
+                    case 7: c[i] = f32(200, 55); break;
+                    default: c[i] = f32(118, 20); break;
+                }
+            }
+        }
+        CK(cudaMemcpy(du, hu.data(), hu.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dc, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice));
+        for (int steps = 1; steps <= 2; ++steps) {
+            mma_swap_probe_kernel<<<kBatch, 32>>>(du, dv, dc, dd[0], dd[1], dd[2], dd[3], steps);
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(h0.data(), dd[0], h0.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h1.data(), dd[1], h1.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h2.data(), dd[2], h2.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h3.data(), dd[3], h3.size() * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < h0.size(); ++i) {
+                Tally& t = tl[(i / 256) % 8][steps - 1];
+                const bool nf = (h0[i] & 0x7f800000u) == 0x7f800000u || (h1[i] & 0x7f800000u) == 0x7f800000u;
+                ++t.elems;
+                t.nonfinite += nf;
+                if (h0[i] != h1[i]) ++(nf ? t.diff_nonfinite : t.diff);
+                t.ctl_halves += h0[i] != h2[i];
+                t.ctl_neigh += h0[i] != h3[i];
+            }
+        }
+        done += kBatch;
+    }
+    for (void* p : {static_cast<void*>(du), static_cast<void*>(dv), static_cast<void*>(dc), static_cast<void*>(dd[0]),
+                    static_cast<void*>(dd[1]), static_cast<void*>(dd[2]), static_cast<void*>(dd[3])}) {
+        CK(cudaFree(p));
+    }
+    static const char* nm[8] = {"normal", "any finite pattern", "130 binades", "denormal factors", "cancellation", "signed zeros",
+                                "sticky bands", "overflow / inf / NaN"};
+    size_t bad = 0, ctl = 0, bad_nf = 0;
+    std::printf("tc-swap: mma result with exchanged operand roles (d1) against the usual roles (d0), %zu cases of 256 elements per step count\n", done);
+    std::printf("%-22s %5s | %10s %10s %12s %14s | %12s %12s\n", "class", "steps", "elements", "different", "non-finite", "diff non-finite", "ctl k halves", "ctl k neigh");
+    for (int cls = 0; cls < 8; ++cls) {
+        for (int st = 0; st < 2; ++st) {
+            const Tally& t = tl[cls][st];
+            std::printf("%-22s %5d | %10zu %10zu %12zu %14zu | %12zu %12zu\n", nm[cls], st + 1, t.elems, t.diff, t.nonfinite, t.diff_nonfinite,
+                        t.ctl_halves, t.ctl_neigh);
+            bad += t.diff;
+            bad_nf += t.diff_nonfinite;
+            ctl += t.ctl_halves + t.ctl_neigh;
+        }
+    }
+    std::printf("tc-swap: %zu different finite elements (must be 0), %zu different non-finite elements (reported, not an error: the "
+                "attention kernels have finite values), controls with another k order: %zu different elements\n", bad, bad_nf, ctl);
+    std::printf(bad ? "FAIL\n" : "PASS\n");
+    return bad ? 1 : 0;
+}
+
+// ---- n-tile kernel (INK4060_ATTN_TC_NTILE): switch, counter, and all output bits against the row-tile kernels ----
+// For each selection, position, position source, row count 1..8 and the decode step: the launch with the n-tile
+// kernel (mask 7: all row classes) has the split entries and the merged output of the launch with the row-tile
+// kernels (mask 0), bit for bit. KV content: the write kernel (mode 1) at all positions; raw byte modes 0, 2, 3, 4
+// (all byte values, zero scales, the largest scales) at a subset. Fused launches of 1..4 streams the same.
+// Ps_in: positions of a custom run (--tc-ntile --ps ..); the slab holds the largest position.
+int run_tc_ntile(bool full, const std::vector<int>& Ps_in) {
+    if (!device_is_sm89()) {
+        std::printf("tc-ntile: this device is not compute capability 8.9, the tensor-core verify kernel is not used\nPASS\n");
+        return 0;
+    }
+    size_t errors = 0, cases = 0, launches = 0;
+    auto fail = [&](const char* what, int a = 0, int b = 0, int cc = 0) {
+        if (++errors <= 30) std::printf("TC NTILE ERROR %s (%d, %d, %d)\n", what, a, b, cc);
+    };
+    std::vector<int> Ps = Ps_in;
+    if (Ps.empty()) {
+        Ps = {0, 1, 5, 15, 16, 17, 255, 256, 257, 1023, 1024, 1025, 2047, 4097, 12345, 19990};
+        if (full) Ps.push_back(74990);
+    }
+    const int max_p = *std::max_element(Ps.begin(), Ps.end());
+    Ctx c;
+    c.init(std::max(max_p, 20000) + BUFR + 16, max_p > 100000 ? 1 : 2, 4066);
+    Snap a, b;
+
+    // ---- 1. Switch and counter ----
+    c.fill_kv(1, 9301);
+    c.fill_inputs(9301);
+    {
+        const char* e = std::getenv("INK4060_ATTN_TC_NTILE");
+        const int env = e ? std::atoi(e) : kAttnTcNtileDefault;
+        const int env_mask = env > 0 ? (env & 7) : 0;
+        set_attn_tc_ntile_override(-1);
+        if (attn_tc_ntile_mask() != env_mask) fail("environment default of the n-tile mask", attn_tc_ntile_mask());
+        set_attn_tc_ntile_override(-5);   // a negative value is "environment"
+        if (attn_tc_ntile_mask() != env_mask) fail("negative override", attn_tc_ntile_mask());
+        const int ov[5][2] = {{0, 0}, {7, 7}, {8, 0}, {13, 5}, {2, 2}};
+        for (const auto& o : ov) {
+            set_attn_tc_ntile_override(o[0]);
+            if (attn_tc_ntile_mask() != o[1]) fail("override value of the n-tile mask", o[0], attn_tc_ntile_mask());
+        }
+        const int P = 5000;
+        for (int rows = 0; rows <= MAXR; ++rows) {   // rows 0 = the single-token decode step
+            const int kind = rows == 0 ? 0 : 1 + (rows & 1), nr = std::max(rows, 1);
+            const int row_bit = nr > kAttnTcTileRows ? 1 : nr <= 2 ? 2 : 4;
+            for (int mask = 0; mask <= 7; ++mask) {
+                set_attn_tc_ntile_override(mask);
+                const uint64_t n0 = attn_tc_decode_launches(), x0 = attn_tc_ntile_launches();
+                run_tc_snap(c, 1, 7, kind, P, nr, true, 0, a);
+                if (attn_tc_decode_launches() != n0 + 1) fail("tensor-core launch counter", rows, mask);
+                if (attn_tc_ntile_launches() != x0 + ((mask & row_bit) ? 1u : 0u)) fail("n-tile launch counter", rows, mask);
+                ++launches;
+            }
+            // the mask has no effect when the tensor-core path is off, under the master switch and with the fast
+            // switch off
+            set_attn_tc_ntile_override(7);
+            const uint64_t n1 = attn_tc_decode_launches(), x1 = attn_tc_ntile_launches();
+            run_tc_snap(c, 1, 0, kind, P, nr, true, 0, a);
+            run_tc_snap(c, 0, 0, kind, P, nr, true, 0, b);
+            if (!same_bits(a, b, 0, 0, MAXR)) fail("selection 0 with the n-tile mask is not the bit-identical path", rows);
+            set_reference_kernels_override(1);
+            run_tc_snap(c, 1, 7, kind, P, nr, true, 0, a);
+            set_reference_kernels_override(-1);
+            if (!same_bits(a, b, 0, 0, MAXR)) fail("master switch does not force the reference with the n-tile mask", rows);
+            run_tc_snap(c, 0, 7, kind, P, nr, true, 0, a);
+            if (!same_bits(a, b, 0, 0, MAXR)) fail("fast switch off does not force the reference with the n-tile mask", rows);
+            if (attn_tc_decode_launches() != n1 || attn_tc_ntile_launches() != x1) fail("an n-tile launch ran with the tensor-core path off", rows);
+        }
+    }
+
+    // Start-up self-check: it ran before the first n-tile launch and passed. A failed check (override 0) leaves the
+    // row-tile kernel in use: same bits, the fallback counter moves, the n-tile counter does not.
+    {
+        const int P = 5000;
+        std::printf("tc-ntile: self-check wall time %.2f ms (last selection checked), fallbacks so far %llu\n",
+                    static_cast<double>(attn_tc_ntile_selfcheck_ms()), static_cast<unsigned long long>(attn_tc_ntile_selfcheck_fallbacks()));
+        if (!(attn_tc_ntile_selfcheck_ms() > 0.0f)) fail("the self-check did not run");
+        if (attn_tc_ntile_selfcheck_fallbacks() != 0) fail("the self-check failed on this device");
+        for (int v : {1, 3, 5, 7}) {   // the check itself: equal inputs pass, perturbed inputs are found
+            if (!attn_tc_ntile_selfcheck_probe(v, false)) fail("self-check probe", v);
+            if (attn_tc_ntile_selfcheck_probe(v, true)) fail("the self-check did not find a perturbed n-tile launch", v);
+        }
+        for (int v : {1, 3, 5, 7}) {
+            for (int rows : {1, 4, 8}) {
+                set_attn_tc_ntile_override(0);
+                run_tc_snap(c, 1, v, 1, P, rows, true, 0, a);
+                set_attn_tc_ntile_override(7);
+                const uint64_t fb0 = attn_tc_ntile_selfcheck_fallbacks(), x0 = attn_tc_ntile_launches(), n0 = attn_tc_decode_launches();
+                run_tc_snap(c, 1, v, 1, P, rows, true, 0, b);
+                if (attn_tc_ntile_selfcheck_fallbacks() != fb0 || attn_tc_ntile_launches() != x0 + 1) fail("counters with a passed self-check", v, rows);
+                set_attn_tc_ntile_selfcheck_override(0);
+                run_tc_snap(c, 1, v, 1, P, rows, true, 0, b);
+                set_attn_tc_ntile_selfcheck_override(-1);
+                if (attn_tc_ntile_selfcheck_fallbacks() != fb0 + 1 || attn_tc_ntile_launches() != x0 + 1 || attn_tc_decode_launches() != n0 + 2) {
+                    fail("counters with a failed self-check", v, rows);
+                }
+                if (!same_bits(a, b, 0, 0, MAXR)) fail("the fallback after a failed self-check is not the row-tile result", v, rows);
+                set_attn_tc_ntile_override(0);
+                set_attn_tc_ntile_selfcheck_override(0);
+                run_tc_snap(c, 1, v, 1, P, rows, true, 0, b);
+                set_attn_tc_ntile_selfcheck_override(-1);
+                if (attn_tc_ntile_selfcheck_fallbacks() != fb0 + 1) fail("a fallback was counted with the mask off", v, rows);
+                launches += 4;
+            }
+        }
+    }
+
+    // ---- 2. All bits: n-tile kernel (mask 7) against the row-tile kernels (mask 0) ----
+    auto compare = [&](int v, int kind, int P, int rows, bool use_rel, int in_row, int mode) {
+        set_attn_tc_ntile_override(0);
+        const uint64_t x0 = attn_tc_ntile_launches();
+        run_tc_snap(c, 1, v, kind, P, rows, use_rel, in_row, a);
+        if (attn_tc_ntile_launches() != x0) fail("the row-tile launch used the n-tile kernel", P, rows, v);
+        set_attn_tc_ntile_override(7);
+        run_tc_snap(c, 1, v, kind, P, rows, use_rel, in_row, b);
+        if (attn_tc_ntile_launches() != x0 + 1) fail("the n-tile launch did not use the n-tile kernel", P, rows, v);
+        if (!same_bits(a, b, 0, 0, MAXR)) {
+            fail("the n-tile kernel differs from the row-tile kernel", P, rows * 10 + kind, v * 10 + mode);
+            if (errors <= 30) {
+                size_t first = 0;
+                const size_t npo = diff_count(a.po, b.po, &first), nml = diff_count(a.pml, b.pml, &first), nout = diff_count(a.out, b.out, &first);
+                std::printf("  mode=%d P=%d rows=%d kind=%d sel=%d rel=%d in_row=%d: different words part_o %zu, part_ml %zu, out %zu\n",
+                            mode, P, rows, kind, v, use_rel ? 1 : 0, in_row, npo, nml, nout);
+            }
+        }
+        size_t nz = 0;
+        for (size_t i = 0; i < static_cast<size_t>(rows) * H * 128; ++i) nz += b.out[i] != 0;
+        if (nz == 0) fail("the n-tile launch wrote no output", P, rows, v);
+        ++cases;
+        launches += 2;
+    };
+    for (int mode : {1, 0, 2, 3, 4}) {
+        c.fill_kv(mode, 9310 + mode);
+        c.fill_inputs(9310 + mode);
+        for (int v : {7, 1, 3, 5}) {
+            for (size_t pi = 0; pi < Ps.size(); ++pi) {
+                const int P = Ps[pi];
+                if (mode != 1 && (pi % 5) != static_cast<size_t>(mode)) continue;   // raw byte modes: a subset of the positions
+                for (int kind = 1; kind <= 2; ++kind) {
+                    for (int rows = 1; rows <= kAttnTcMaxRows; ++rows) {
+                        const bool use_rel = ((P + rows + kind) & 3) != 0;
+                        compare(v, kind, P, rows, use_rel, (P + rows) % (BUFR - MAXR + 1), mode);
+                    }
+                }
+                compare(v, 0, P, 1, (P & 1) == 0, P % BUFR, mode);   // the single-token decode step
+            }
+        }
+        std::printf("tc-ntile mode=%d done: %zu comparisons, %zu errors\n", mode, cases, errors);
+        std::fflush(stdout);
+    }
+
+    // ---- 3. Fused launches of 1..4 streams: all buffers, mask 7 against mask 0 ----
+    c.fill_kv(1, 9321);
+    c.fill_inputs(9321);
+    {
+        const int row_sets[5][4] = {{4, 1, 5, 4}, {7, 1, 6, 2}, {2, 1, 2, 1}, {8, 8, 8, 8}, {3, 8, 1, 5}};
+        const int sp[4] = {std::min(19000, max_p), 37, 4096, 12001};
+        const size_t wpo = static_cast<size_t>(H) * kAttnMaxSplits * 128, wml = static_cast<size_t>(H) * kAttnMaxSplits;
+        const size_t k2 = BUFR / MAXR;
+        DecodeStepMeta* dms = dalloc<DecodeStepMeta>(4);
+        std::vector<uint32_t> fpo[2], fml[2];
+        std::vector<uint16_t> fout[2];
+        for (int v : {7, 1, 3, 5}) {
+            for (const auto& sr : row_sets) {
+                for (int ns = 1; ns <= 4; ++ns) {
+                    int so[4] = {0, 0, 0, 0}, total = 0;
+                    for (int s2 = 0; s2 < ns; ++s2) {
+                        so[s2] = total;
+                        total += sr[s2];
+                    }
+                    if (total > BUFR) continue;
+                    AttnTcVerifyArgs ta{};
+                    AttnTcVerifyOut to[4];
+                    DecodeStepMeta hm[4];
+                    int max_rows = 0;
+                    for (int s2 = 0; s2 < ns; ++s2) {
+                        hm[s2] = DecodeStepMeta{sp[s2], sp[s2] + 1};
+                        const bool meta = (s2 & 1) != 0;
+                        ta.s[s2] = AttnTcVerifyStream{c.q + static_cast<size_t>(so[s2]) * H * 128, c.rel + static_cast<size_t>(so[s2]) * H * REXT, c.bt,
+                                                      c.po + so[s2] * wpo, c.pml + so[s2] * wml, meta ? dms + s2 : nullptr,
+                                                      meta ? -777 : sp[s2], sr[s2]};
+                        to[s2] = AttnTcVerifyOut{c.sink + static_cast<size_t>(so[s2]) * H, c.gate + static_cast<size_t>(so[s2]) * H * 128,
+                                                 c.out + static_cast<size_t>(so[s2]) * H * 128};
+                        max_rows = std::max(max_rows, sr[s2]);
+                    }
+                    CK(cudaMemcpy(dms, hm, sizeof(hm), cudaMemcpyHostToDevice));
+                    for (int k = 0; k < 2; ++k) {
+                        CK(cudaMemset(c.po, 0, c.n_po * k2 * 4));
+                        CK(cudaMemset(c.pml, 0, c.n_pml * k2 * 8));
+                        CK(cudaMemset(c.out, 0, c.n_q * 2));
+                        set_attn_global_fast_override(1);
+                        set_attn_tc_decode_override(v);
+                        set_attn_tc_ntile_override(k ? 7 : 0);
+                        const uint64_t n1 = attn_tc_decode_launches(), x1 = attn_tc_ntile_launches();
+                        const bool ran = launch_attn_k3v3_global_verify_tc_multi(ta, to, ns, c.qs, c.slab, c.visit, c.visits, H, KVH, REXT,
+                                                                                 QK_CLIP, FLOOR_POS, ALPHA, nullptr, nullptr, CODE);
+                        CK(cudaDeviceSynchronize());
+                        set_attn_tc_decode_override(0);
+                        if (!ran || attn_tc_decode_launches() != n1 + 1) fail("fused launch did not run", ns, v, k);
+                        if (attn_tc_ntile_launches() != x1 + static_cast<uint64_t>(k)) fail("n-tile counter of a fused launch", ns, v, k);
+                        fpo[k].resize(c.n_po * k2);
+                        fml[k].resize(c.n_pml * 2 * k2);
+                        fout[k].resize(c.n_q);
+                        CK(cudaMemcpy(fpo[k].data(), c.po, c.n_po * k2 * 4, cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(fml[k].data(), c.pml, c.n_pml * k2 * 8, cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(fout[k].data(), c.out, c.n_q * 2, cudaMemcpyDeviceToHost));
+                        ++launches;
+                    }
+                    if (fpo[0] != fpo[1] || fml[0] != fml[1] || fout[0] != fout[1]) fail("a fused n-tile launch differs from the fused row-tile launch", ns, v, max_rows);
+                    ++cases;
+                }
+            }
+        }
+        CK(cudaFree(dms));
+    }
+    set_attn_global_fast_override(-1);
+    set_attn_tc_decode_override(-1);
+    set_attn_tc_ntile_override(-1);
+    c.release();
+    std::printf("tc-ntile: %zu bit comparisons of the n-tile kernel with the row-tile kernels (%zu positions up to %d, rows 1..8, "
+                "decode step, 4 selections, 5 KV modes, fused 1..4 streams), %zu launches, %zu errors\n", cases, Ps.size(), max_p,
+                launches, errors);
     std::printf(errors ? "FAIL\n" : "PASS\n");
     return errors ? 1 : 0;
 }
@@ -1809,9 +2237,10 @@ int run_tc_bench(const std::vector<int>& Ps_in, int rounds, const std::vector<in
         c.set_meta(P);
         // One timed configuration: per_round launches of `rows` rows (0 = decode step) with selection v;
         // split = two launches (kAttnTcTileRows rows and the rest) for one set of rows.
-        auto time_cfg = [&](int rows, int per_round, int v, bool split, int n_rounds) {
+        auto time_cfg = [&](int rows, int per_round, int v, bool split, int n_rounds, int ntile_mask = 0) {
             set_attn_global_fast_override(1);
             set_attn_tc_decode_override(v);
+            set_attn_tc_ntile_override(ntile_mask);
             auto round = [&](int rnd) {
                 for (int i = 0; i < per_round; ++i) {
                     const int k = rnd * per_round + i;
@@ -1858,14 +2287,17 @@ int run_tc_bench(const std::vector<int>& Ps_in, int rounds, const std::vector<in
         for (const Shape& sh : shapes) {
             const int rows = sh.rows, per_round = 8 * sh.streams;
             double base = 0.0;
-            for (int cfg = 0; cfg < 7; ++cfg) {   // 0: fp32; 1..4: selections 1, 3, 5, 7; 5, 6: selections 1, 7 as two launches
-                const bool split = cfg >= 5;
+            // 0: fp32; 1..4: selections 1, 3, 5, 7 with the row-tile kernels; 5, 6: selections 1, 7 as two launches;
+            // 7..10: selections 1, 3, 5, 7 with the n-tile kernel (same bits); 11: selection 7 row-tile again (drift)
+            for (int cfg = 0; cfg < 12; ++cfg) {
+                const bool split = cfg == 5 || cfg == 6;
                 if (split && rows <= kAttnTcTileRows) continue;
-                const int v = cfg == 0 ? 0 : cfg <= 4 ? 2 * cfg - 1 : (cfg == 5 ? 1 : 7);
-                const double best = time_cfg(rows, per_round, v, split, rounds);
+                const int v = cfg == 0 ? 0 : cfg <= 4 ? 2 * cfg - 1 : cfg == 5 ? 1 : cfg == 6 ? 7 : cfg <= 10 ? 2 * (cfg - 6) - 1 : 7;
+                const double best = time_cfg(rows, per_round, v, split, rounds, (cfg >= 7 && cfg <= 10) ? 7 : 0);
                 if (cfg == 0) base = best;
-                static const char* nm[7] = {"fp32 fast (production)", "tc sel 1", "tc sel 3", "tc sel 5", "tc sel 7",
-                                            "tc sel 1, 2 launches", "tc sel 7, 2 launches"};
+                static const char* nm[12] = {"fp32 fast (production)", "tc sel 1", "tc sel 3", "tc sel 5", "tc sel 7",
+                                             "tc sel 1, 2 launches", "tc sel 7, 2 launches", "tc sel 1 ntile", "tc sel 3 ntile",
+                                             "tc sel 5 ntile", "tc sel 7 ntile", "tc sel 7 (again)"};
                 std::printf("%7d %4d %7d %6.0f | %-22s | %10.4f %10.3f | %7.1f%%\n", P, rows, sh.streams,
                             static_cast<double>(P) * TOK * per_round / 1e6, nm[cfg], best / per_round, best,
                             100.0 * (best - base) / base);
@@ -1874,6 +2306,7 @@ int run_tc_bench(const std::vector<int>& Ps_in, int rounds, const std::vector<in
         }
         std::printf("%7d %4d %7d %6s | %-22s | %10.4f %10s | %8s\n", P, 4, 1, "", "cal: tc sel 1 (after)", time_cfg(4, 8, 1, false, rounds) / 8, "", "");
         set_attn_tc_decode_override(-1);
+        set_attn_tc_ntile_override(-1);
         set_attn_global_fast_override(-1);
         c.release();
     }
@@ -2053,6 +2486,120 @@ int run_tc_var(const std::vector<int>& Ps_in, int rounds) {
     }
     return 0;
 }
+
+// ---- Phase ablation (--tc-abl), standalone build only: the row-tile kernel (10c) and the n-tile kernel (10c-n) with
+// the ABL phase switches, one stream, rows per launch from --tc-rows (default 8, 4, 2). Cumulative phases:
+// loop only (31), fetch only (30), + K/V decode (28), + Q K^T mma (24), + softmax (16), + P V mma (0 = the full
+// kernel), and the full compute without the fetch (1). Outputs are not valid with ABL != 0.
+struct AblVar {
+    const char* name;
+    int rows_lo, rows_hi;   // row counts that the instance takes
+    void (*launch)(const AttnTcVerifyArgs&, const Ctx&, int);
+};
+template <int L, int M, int A, int MT>
+void abl_old(const AttnTcVerifyArgs& a, const Ctx& c, int visit) {
+    static const bool ok = cudaFuncSetAttribute(attn_k3v3_global_verify_tc_kernel<8, L, M, A, MT>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, tcv_smem_bytes(8, L, MT)) == cudaSuccess;
+    if (!ok) std::exit(2);
+    attn_k3v3_global_verify_tc_kernel<8, L, M, A, MT><<<dim3(KVH, kAttnTcSplits, 1), 256, tcv_smem_bytes(8, L, MT)>>>(
+        a, c.qs, c.slab, kAttnTcSplits, visit, c.visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA);
+}
+template <int L, int M, int A, int NT>
+void abl_new(const AttnTcVerifyArgs& a, const Ctx& c, int visit) {
+    static const bool ok = cudaFuncSetAttribute(attn_k3v3_global_verify_tcn_kernel<8, L, M, A, NT>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, tcn_smem_bytes(8, L, NT)) == cudaSuccess;
+    if (!ok) std::exit(2);
+    attn_k3v3_global_verify_tcn_kernel<8, L, M, A, NT><<<dim3(KVH, kAttnTcSplits, 1), 256, tcn_smem_bytes(8, L, NT)>>>(
+        a, c.qs, c.slab, kAttnTcSplits, visit, c.visits, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA);
+}
+
+int run_tc_abl(const std::vector<int>& Ps_in, int rounds, const std::vector<int>& rows_in) {
+    const std::vector<int> Ps = Ps_in.empty() ? std::vector<int>{72000} : Ps_in;
+    const std::vector<int> rows_list = rows_in.empty() ? std::vector<int>{8, 4, 2} : rows_in;
+#define PH(FN, LO, HI, L, M, T, TXT)                                                                          \
+    AblVar{TXT ": full", LO, HI, &FN<L, M, 0, T>}, AblVar{TXT ": loop only", LO, HI, &FN<L, M, 31, T>},        \
+    AblVar{TXT ": fetch only", LO, HI, &FN<L, M, 30, T>}, AblVar{TXT ": + K/V decode", LO, HI, &FN<L, M, 28, T>}, \
+    AblVar{TXT ": + QK mma", LO, HI, &FN<L, M, 24, T>}, AblVar{TXT ": + softmax", LO, HI, &FN<L, M, 16, T>},   \
+    AblVar{TXT ": full, no fetch", LO, HI, &FN<L, M, 1, T>}
+    const AblVar vars[] = {
+        PH(abl_old, 6, 8, 2, 3, 2, "sel 7 row-tile MT2"),
+        PH(abl_new, 6, 8, 2, 3, 3, "sel 7 n-tile NT3"),
+        PH(abl_old, 1, 5, 2, 3, 1, "sel 7 row-tile MT1"),
+        PH(abl_new, 3, 5, 2, 3, 2, "sel 7 n-tile NT2"),
+        PH(abl_new, 1, 2, 2, 3, 1, "sel 7 n-tile NT1"),
+        AblVar{"sel 1 row-tile MT2: full", 6, 8, &abl_old<2, 0, 0, 2>},
+        AblVar{"sel 1 n-tile NT3: full", 6, 8, &abl_new<2, 0, 0, 3>},
+        AblVar{"sel 1 n-tile NT3: full, no fetch", 6, 8, &abl_new<2, 0, 1, 3>},
+        AblVar{"sel 1 row-tile MT1: full", 1, 5, &abl_old<2, 0, 0, 1>},
+        AblVar{"sel 1 row-tile MT1: full, no fetch", 1, 5, &abl_old<2, 0, 1, 1>},
+        AblVar{"sel 1 n-tile NT2: full", 3, 5, &abl_new<2, 0, 0, 2>},
+        AblVar{"sel 1 n-tile NT1: full", 1, 2, &abl_new<2, 0, 0, 1>},
+        AblVar{"sel 7 n-tile NT3 lead 1: full", 6, 8, &abl_new<1, 3, 0, 3>},
+        AblVar{"sel 7 n-tile NT3 lead 3: full", 6, 8, &abl_new<3, 3, 0, 3>},
+        AblVar{"sel 7 n-tile NT2 lead 1: full", 3, 5, &abl_new<1, 3, 0, 2>},
+        AblVar{"sel 7 n-tile NT1 lead 1: full", 1, 2, &abl_new<1, 3, 0, 1>},
+        AblVar{"sel 7 n-tile NT1 lead 3: full", 1, 2, &abl_new<3, 3, 0, 1>},
+        AblVar{"sel 1 n-tile NT3 lead 1: full", 6, 8, &abl_new<1, 0, 0, 3>},
+        AblVar{"sel 7 row-tile MT2 lead 1: full", 6, 8, &abl_old<1, 3, 0, 2>},
+        AblVar{"sel 7 row-tile MT1 lead 1: full", 1, 5, &abl_old<1, 3, 0, 1>},
+        AblVar{"sel 7 n-tile NT3: full (again)", 6, 8, &abl_new<2, 3, 0, 3>},
+        AblVar{"sel 7 n-tile NT3 lead 1: full (again)", 6, 8, &abl_new<1, 3, 0, 3>},
+        AblVar{"sel 7 row-tile MT2: full (again)", 6, 8, &abl_old<2, 3, 0, 2>},
+        AblVar{"sel 7 row-tile MT1: full (again)", 1, 5, &abl_old<2, 3, 0, 1>},
+    };
+#undef PH
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    std::printf("tc-abl: direct kernel launches (kernel + merge), 1 stream, best of 3 x %d rounds of 8 launches\n", rounds);
+    for (int P : Ps) {
+        const int visits = (P >= 40000) ? 1 : (P >= 8000) ? 2 : 8;
+        const int nreg = std::max(2, static_cast<int>(100e6 / (static_cast<double>(P) * TOK * visits)));
+        Ctx c;
+        const int span = ((P + BUFR + 16 + 15) / 16) * 16;
+        c.init(span * nreg, visits, 4067);
+        for (int v = 0; v < visits; ++v) {
+            c.visit = v;
+            c.fill_kv(1, 9700 + v);
+        }
+        c.fill_inputs(9700);
+        auto time_var = [&](const AblVar& var, int rows, int n_rounds) {
+            auto round = [&](int rnd) {
+                for (int i = 0; i < 8; ++i) {
+                    const int k = rnd * 8 + i;
+                    AttnTcVerifyArgs ta{};
+                    ta.s[0] = AttnTcVerifyStream{c.q, c.rel, c.bt + static_cast<size_t>((k / visits) % nreg) * (span / 16), c.po, c.pml, nullptr, P, rows};
+                    var.launch(ta, c, k % visits);
+                    attn_k8v4_global_verify_merge_kernel<<<dim3(H, rows), 128>>>(c.po, c.pml, c.sink, c.gate, c.out, H, kAttnTcSplits);
+                }
+            };
+            round(0);
+            CK(cudaDeviceSynchronize());
+            double best = 1e30;
+            for (int rep = 0; rep < 3; ++rep) {
+                CK(cudaEventRecord(e0));
+                for (int rnd = 0; rnd < n_rounds; ++rnd) round(rnd + 1);
+                CK(cudaEventRecord(e1));
+                CK(cudaEventSynchronize(e1));
+                float tm = 0.0f;
+                CK(cudaEventElapsedTime(&tm, e0, e1));
+                best = std::min(best, static_cast<double>(tm) / n_rounds);
+            }
+            return best / 8;
+        };
+        for (int i = 0; i < 6; ++i) time_var(vars[14], 4, std::max(4, 120000 / std::max(P, 1200)));   // warm-up, about 2 s
+        for (int rows : rows_list) {
+            std::printf("%7s %4s | %-36s | %10s\n", "P", "rows", "variant", "ms/launch");
+            for (const AblVar& var : vars) {
+                if (rows < var.rows_lo || rows > var.rows_hi) continue;
+                std::printf("%7d %4d | %-36s | %10.4f\n", P, rows, var.name, time_var(var, rows, rounds));
+                std::fflush(stdout);
+            }
+        }
+        c.release();
+    }
+    return 0;
+}
 #endif   // INK4060_TC_VARIANT_BENCH
 
 }  // namespace
@@ -2062,7 +2609,8 @@ using namespace attn_fast_test;
 
 int main(int argc, char** argv) {
     bool full = false, bench = false, big = false, tc = false, tc_dev = false, tc_bench = false, tc_var = false;
-    bool tc_graph = false;
+    bool tc_graph = false, tc_ntile = false, tc_abl = false;
+    int tc_swap = 0;
     int visits = 8, only_mode = -1, only_rows = 0, only_ctx = 0, repeat = 1, rounds = 4;
     std::vector<int> ps, tc_rows;
     std::vector<std::string> replay;
@@ -2080,6 +2628,9 @@ int main(int argc, char** argv) {
         else if (a == "--tc-dev") tc_dev = true;
         else if (a == "--tc-bench") tc_bench = true;
         else if (a == "--tc-var") tc_var = true;
+        else if (a == "--tc-ntile") tc_ntile = true;
+        else if (a == "--tc-abl") tc_abl = true;
+        else if (a == "--tc-swap") tc_swap = (i + 1 < argc && argv[i + 1][0] != '-') ? std::max(1, std::atoi(argv[++i])) : 65536;
         else if (a == "--tc-dump-synth" && i + 1 < argc) dump_synth = argv[++i];
         else if (a == "--tc-replay" && i + 1 < argc) {
             std::string v = argv[++i];
@@ -2110,21 +2661,34 @@ int main(int argc, char** argv) {
     if (tc_bench) return run_tc_bench(ps, rounds, tc_rows);
 #ifdef INK4060_TC_VARIANT_BENCH
     if (tc_var) return run_tc_var(ps, rounds);
+    if (tc_abl) return run_tc_abl(ps, rounds, tc_rows);
 #endif
-    if (tc_var) {
-        std::printf("--tc-var needs the standalone build with -DINK4060_TC_VARIANT_BENCH\n");
+    if (tc_var || tc_abl) {
+        std::printf("--tc-var and --tc-abl need the standalone build with -DINK4060_TC_VARIANT_BENCH\n");
         return 2;
     }
     if (tc_graph) return run_tc_graph();
-    // the graph test must see the first tensor-core launch of the process
-    if (tc) return run_tc_graph() != 0 ? 1 : run_tc_suite(full);
+    if (tc_swap) return run_tc_swap_probe(tc_swap);
+    if (tc_ntile) return run_tc_ntile(full, ps);
+    // The graph test must see the first tensor-core launch of the process. Then the suite with the default n-tile
+    // mask, its invariants with the row-tile kernels only (mask 0) and with the n-tile kernel for all row classes
+    // (mask 7), and the bit comparison of the two kernel families.
+    auto tc_all = [&](bool f) {
+        int r = run_tc_graph();
+        if (r == 0) r = run_tc_suite(f);
+        if (r == 0) r = run_tc_suite(f, 0, false);
+        if (r == 0) r = run_tc_suite(f, 7, false);
+        if (r == 0) r = run_tc_swap_probe(f ? 262144 : 16384);
+        if (r == 0) r = run_tc_ntile(f, {});
+        return r;
+    };
+    if (tc) return tc_all(full);
     int rc = 0;
     for (int r = 0; r < repeat && rc == 0; ++r) {
         if (repeat > 1) std::printf("== repeat %d of %d\n", r + 1, repeat);
         rc = big ? run_big() : run_suite(full, only_mode);
     }
-    // the default run (CTest) also runs the tensor-core suite
-    if (rc == 0 && !big && !full && only_mode < 0) rc = run_tc_graph();
-    if (rc == 0 && !big && !full && only_mode < 0) rc = run_tc_suite(false);
+    // the default run (CTest) also runs the tensor-core suites
+    if (rc == 0 && !big && !full && only_mode < 0) rc = tc_all(false);
     return rc;
 }
