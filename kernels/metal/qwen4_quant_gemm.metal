@@ -5464,7 +5464,22 @@ kernel void qwen4_gemv_multi_chunks_tmpl(
     #pragma unroll
     for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
 
-    if (args.bits == 6) {
+    if (args.bits == 4) {
+        const device uint2* w2 = reinterpret_cast<const device uint2*>(w_u32 + size_t(n) * size_t(args.packed_k_u32));
+        const device bfloat* srow = scales + size_t(n) * size_t(args.groups_per_row);
+        const device bfloat* brow = biases + size_t(n) * size_t(args.groups_per_row);
+        for (int k = int(lane) * 16; k < K; k += 512) {
+            const int g = k >> gs_shift;
+            float4 fw0, fw1, fw2, fw3;
+            unpack_q4_u2(w2[k >> 4], float(srow[g]), float(brow[g]), fw0, fw1, fw2, fw3);
+            const int v4 = k >> 2;
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                const device bfloat4* xm = reinterpret_cast<const device bfloat4*>(x + size_t(m) * size_t(K));
+                acc[m] += dot16_f4(fw0, fw1, fw2, fw3, xm, v4);
+            }
+        }
+    } else if (args.bits == 6) {
         const device uint* wrow = w_u32 + size_t(n) * size_t(args.packed_k_u32);
         const device bfloat* srow = scales + size_t(n) * size_t(args.groups_per_row);
         const device bfloat* brow = biases + size_t(n) * size_t(args.groups_per_row);

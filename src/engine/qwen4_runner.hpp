@@ -106,8 +106,9 @@ struct MultiMtpDecodeItem {
     Qwen4StreamState* state = nullptr;
     int32_t anchor_token = 0;
     SamplingParams sp{};
-    std::vector<int32_t>* out_emitted_tokens = nullptr;  // receives 1 (reject) or 2 (accept) tokens
+    std::vector<int32_t>* out_emitted_tokens = nullptr;  // receives 1..1+K tokens
     const std::unordered_map<int32_t, int>* token_counts = nullptr;
+    int max_draft_k = 0;  // 0 = uncapped (runner default), >=1 caps speculative drafts per stream
 };
 
 // Optional diagnostic hook: called synchronously with (tag, data_bf16, num_elems) when set.

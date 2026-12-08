@@ -3504,6 +3504,236 @@ void test_r2_tree_and_multi_verify_k_exact() {
     }
 }
 
+void test_review_regressions() {
+    // 1. Blocker #4 regression: qwen4_qsa_indexer_scores_paged_regred_kernel with ODD max_blocks!
+    //    T=32 (16 <= T < 64) and max_blocks=641 (< 4096, odd) forces regred path with fast_tile candidate tiles.
+    {
+        const int T = 32, max_blocks = 641, idx_qh = 4, idx_D = 128, comp = 4, btopk = 512;
+        const int num_pages = (max_blocks + 3) / 4;
+        const int pos_offset = max_blocks * comp - T;
+        std::mt19937 rng(9604);
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+        auto* pk_pool = static_cast<bf16_t*>(metal_alloc_shared(size_t(num_pages) * 4ULL * idx_D * sizeof(bf16_t)));
+        auto* bt = static_cast<int32_t*>(metal_alloc_shared(size_t(num_pages) * sizeof(int32_t)));
+        auto* iq = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * idx_qh * idx_D * sizeof(bf16_t)));
+        auto* sc = static_cast<float*>(metal_alloc_shared(size_t(T) * max_blocks * sizeof(float)));
+        auto* sel = static_cast<int32_t*>(metal_alloc_shared(size_t(T) * btopk * sizeof(int32_t)));
+        for (int p = 0; p < num_pages; ++p) bt[p] = (p * 23 + 5) % num_pages;
+        for (size_t i = 0; i < size_t(num_pages) * 4ULL * idx_D; ++i) pk_pool[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(T) * idx_qh * idx_D; ++i) iq[i] = f32_to_bf16(dist(rng));
+
+        metal_begin_step_batch();
+        op_qsa_indexer_select_paged(sel, sc, iq, pk_pool, size_t(num_pages) * 4ULL * idx_D * sizeof(bf16_t),
+                                    bt, num_pages, T, pos_offset, max_blocks, idx_qh, idx_D, comp, btopk);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        const float inv_s = 1.0f / std::sqrt(float(idx_D));
+        std::vector<float> ref, got;
+        for (int t : {0, 1, 15, 16, 17, 31}) {
+            const int valid_b = std::min(max_blocks, (pos_offset + t + 1) / comp);
+            for (int b = 0; b < valid_b; ++b) {
+                const int pg = bt[b >> 2], sub = b & 3;
+                const bf16_t* kp = pk_pool + (size_t(pg) * 4ULL + sub) * idx_D;
+                float tot = 0.0f;
+                for (int h = 0; h < idx_qh; ++h) {
+                    const bf16_t* qp = iq + (size_t(t) * idx_qh + h) * idx_D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < idx_D; ++d) dot += bf16_to_f32(qp[d]) * bf16_to_f32(kp[d]);
+                    if (dot > 0.0f) tot += dot;
+                }
+                ref.push_back(tot * inv_s);
+                got.push_back(sc[size_t(t) * max_blocks + b]);
+            }
+        }
+        check_close("reg_qsa_idx_regred_odd_max_blocks_641", got, ref, 2e-2f);
+        metal_free_shared(pk_pool); metal_free_shared(bt); metal_free_shared(iq);
+        metal_free_shared(sc); metal_free_shared(sel);
+    }
+
+    // 2. Blocker #5 regression: 4-bit op_linear_chunks_f32 (M=1 and M=4 with w_bf16=nullptr)
+    {
+        const int N = 12288 + 300;
+        const int K = 512, bits = 4, gs = 64;
+        const int pk = (K * bits) / 32, grps = K / gs;
+        const int M = 4;
+        const int32_t chunks[3] = {0, 2, 3};
+        const int num_chunks = 3;
+        const int local_n = num_chunks * 4096;
+        std::mt19937 rng(9605);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+        auto* x = static_cast<bf16_t*>(metal_alloc_shared(size_t(M) * K * sizeof(bf16_t)));
+        auto* w = static_cast<uint32_t*>(metal_alloc_shared(size_t(N) * pk * sizeof(uint32_t)));
+        auto* sc = static_cast<bf16_t*>(metal_alloc_shared(size_t(N) * grps * sizeof(bf16_t)));
+        auto* bi = static_cast<bf16_t*>(metal_alloc_shared(size_t(N) * grps * sizeof(bf16_t)));
+        auto* y_full = static_cast<float*>(metal_alloc_shared(size_t(M) * N * sizeof(float)));
+        auto* y_ch = static_cast<float*>(metal_alloc_shared(size_t(M) * local_n * sizeof(float)));
+        auto* d_ids = static_cast<int32_t*>(metal_alloc_shared(16 * sizeof(int32_t)));
+        auto* d_pv = static_cast<float*>(metal_alloc_shared(16 * 64 * sizeof(float)));
+        auto* d_pi = static_cast<int32_t*>(metal_alloc_shared(16 * 64 * sizeof(int32_t)));
+
+        for (size_t i = 0; i < size_t(M) * K; ++i) x[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(N) * pk; ++i) w[i] = rng();
+        for (size_t i = 0; i < size_t(N) * grps; ++i) {
+            sc[i] = f32_to_bf16(0.02f + 0.01f * std::fabs(dist(rng)));
+            bi[i] = f32_to_bf16(dist(rng) * 0.1f);
+        }
+        QuantLinear ql{};
+        ql.weight = w; ql.scales = sc; ql.biases = bi;
+        ql.E = 1; ql.N = N; ql.K = K; ql.bits = bits; ql.group_size = gs;
+        ql.packed_k_u32 = pk; ql.groups_per_row = grps;
+
+        metal_begin_step_batch();
+        op_linear(nullptr, y_full, x, ql, M, true);
+        op_linear_chunks_f32(y_ch, x, ql, M, chunks, num_chunks);
+        op_argmax_indexed(d_ids, 0, d_pv, d_pi, y_ch, M, local_n, chunks, num_chunks);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        float max_e = 0.0f;
+        int id_mm = 0;
+        for (int m = 0; m < M; ++m) {
+            int br = -1;
+            float bv = -1e30f;
+            for (int ci = 0; ci < num_chunks; ++ci) {
+                for (int o = 0; o < 4096; ++o) {
+                    const int rn = chunks[ci] * 4096 + o;
+                    const int ln = ci * 4096 + o;
+                    if (rn < N) {
+                        const float gv = y_ch[size_t(m) * local_n + ln];
+                        const float rv = y_full[size_t(m) * N + rn];
+                        max_e = std::max(max_e, std::fabs(gv - rv));
+                        if (rv > bv) { bv = rv; br = rn; }
+                    } else {
+                        const float gv = y_ch[size_t(m) * local_n + ln];
+                        if (!std::isinf(gv) || gv > 0.0f) max_e = 999.0f;
+                    }
+                }
+            }
+            if (d_ids[m] != br) ++id_mm;
+        }
+        if (max_e > 1e-4f || id_mm > 0) {
+            std::fprintf(stderr, "[FAIL] reg_q4_chunks_m4: err=%.6f id_mm=%d\n", max_e, id_mm);
+            ++g_failures;
+        } else {
+            std::printf("[PASS] reg_q4_chunks_m4 + argmax_indexed: err=%.6f id_mm=0\n", max_e);
+        }
+        metal_free_shared(x); metal_free_shared(w); metal_free_shared(sc); metal_free_shared(bi);
+        metal_free_shared(y_full); metal_free_shared(y_ch);
+        metal_free_shared(d_ids); metal_free_shared(d_pv); metal_free_shared(d_pi);
+    }
+
+    // 3. Blocker #3 regression: contiguous op_qsa_decode_attn skip_pos at sparse boundary
+    //    (a) mpos1=2050 -> kv_len=2052, skip_pos=2050, block_topk=513 (dense, sel_blocks=nullptr)
+    //    (b) mpos1=2054 -> kv_len=2056, skip_pos=2054, block_topk=512 (sparse, tail=[2052,2053,2055])
+    {
+        const int n_q = 8, n_kv = 1, D = 256, comp = 4;
+        const int max_kv = 2056;
+        std::mt19937 rng(9603);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+        auto* q_buf = static_cast<bf16_t*>(metal_alloc_shared(size_t(n_q) * D * sizeof(bf16_t)));
+        auto* g_buf = static_cast<bf16_t*>(metal_alloc_shared(size_t(n_q) * D * sizeof(bf16_t)));
+        auto* k_cache = static_cast<bf16_t*>(metal_alloc_shared(size_t(max_kv) * n_kv * D * sizeof(bf16_t)));
+        auto* v_cache = static_cast<bf16_t*>(metal_alloc_shared(size_t(max_kv) * n_kv * D * sizeof(bf16_t)));
+        auto* out_buf = static_cast<bf16_t*>(metal_alloc_shared(size_t(n_q) * D * sizeof(bf16_t)));
+        auto* sel = static_cast<int32_t*>(metal_alloc_shared(512 * sizeof(int32_t)));
+
+        for (int i = 0; i < n_q * D; ++i) {
+            q_buf[i] = f32_to_bf16(dist(rng));
+            g_buf[i] = f32_to_bf16(dist(rng));
+        }
+        for (int i = 0; i < max_kv * n_kv * D; ++i) {
+            k_cache[i] = f32_to_bf16(dist(rng));
+            v_cache[i] = f32_to_bf16(dist(rng));
+        }
+        // Strongly amplify skip_pos (2050, 2054) AND self-token (2051, 2055) so skipping or dropping either fails loudly!
+        for (int d = 0; d < D; ++d) {
+            k_cache[size_t(2050) * D + d] = f32_to_bf16(2.0f);
+            v_cache[size_t(2050) * D + d] = f32_to_bf16(-5.0f);
+            k_cache[size_t(2051) * D + d] = f32_to_bf16(1.5f);
+            v_cache[size_t(2051) * D + d] = f32_to_bf16(3.0f);
+            k_cache[size_t(2054) * D + d] = f32_to_bf16(2.0f);
+            v_cache[size_t(2054) * D + d] = f32_to_bf16(-5.0f);
+            k_cache[size_t(2055) * D + d] = f32_to_bf16(1.5f);
+            v_cache[size_t(2055) * D + d] = f32_to_bf16(3.0f);
+        }
+        for (int b = 0; b < 512; ++b) sel[b] = b + 1;  // blocks 1..512 (out of m_comp0=513 blocks 0..512)
+
+        auto cpu_qsa_ref = [&](const std::vector<int>& positions) {
+            std::vector<float> ref(size_t(n_q) * D, 0.0f);
+            const float scale = 1.0f / std::sqrt(float(D));
+            for (int qh = 0; qh < n_q; ++qh) {
+                float m = -1e30f;
+                std::vector<float> scs(positions.size());
+                for (size_t i = 0; i < positions.size(); ++i) {
+                    const int pos = positions[i];
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) {
+                        dot += bf16_to_f32(q_buf[size_t(qh) * D + d]) * bf16_to_f32(k_cache[size_t(pos) * D + d]);
+                    }
+                    scs[i] = dot * scale;
+                    if (scs[i] > m) m = scs[i];
+                }
+                float sum_e = 0.0f;
+                std::vector<float> acc(D, 0.0f);
+                for (size_t i = 0; i < positions.size(); ++i) {
+                    const float p = std::exp(scs[i] - m);
+                    sum_e += p;
+                    const int pos = positions[i];
+                    for (int d = 0; d < D; ++d) acc[d] += p * bf16_to_f32(v_cache[size_t(pos) * D + d]);
+                }
+                const float inv = 1.0f / sum_e;
+                for (int d = 0; d < D; ++d) {
+                    const float gv = bf16_to_f32(g_buf[size_t(qh) * D + d]);
+                    const float sig = 1.0f / (1.0f + std::exp(-gv));
+                    ref[size_t(qh) * D + d] = bf16_to_f32(f32_to_bf16(acc[d] * inv * sig));
+                }
+            }
+            return ref;
+        };
+
+        // Case (a): mpos1=2050 -> kv_len=2052, skip_pos=2050, topk_b=513 (dense, sel=nullptr!)
+        metal_begin_step_batch();
+        op_qsa_decode_attn(out_buf, q_buf, g_buf, k_cache, v_cache, nullptr, 2052, n_q, n_kv, D, comp, 513, 2050);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+        {
+            std::vector<int> pos_a;
+            pos_a.reserve(2051);
+            for (int p = 0; p < 2052; ++p) if (p != 2050) pos_a.push_back(p);
+            std::vector<float> got(size_t(n_q) * D);
+            for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(out_buf[i]);
+            check_close("reg_qsa_skip_pos_2050_dense", got, cpu_qsa_ref(pos_a), 2e-2f);
+        }
+
+        // Case (b): mpos1=2054 -> kv_len=2056, skip_pos=2054, topk_b=512 (sparse + 4-token shifted tail!)
+        metal_begin_step_batch();
+        op_qsa_decode_attn(out_buf, q_buf, g_buf, k_cache, v_cache, sel, 2056, n_q, n_kv, D, comp, 512, 2054);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+        {
+            std::vector<int> pos_b;
+            pos_b.reserve(512 * 4 + 3);
+            for (int b = 0; b < 512; ++b) {
+                for (int o = 0; o < 4; ++o) pos_b.push_back(sel[b] * 4 + o);
+            }
+            pos_b.push_back(2052);
+            pos_b.push_back(2053);
+            pos_b.push_back(2055);  // 2054 skipped, 2055 self-token included!
+            std::vector<float> got(size_t(n_q) * D);
+            for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(out_buf[i]);
+            check_close("reg_qsa_skip_pos_2054_sparse_tail", got, cpu_qsa_ref(pos_b), 2e-2f);
+        }
+
+        metal_free_shared(q_buf); metal_free_shared(g_buf);
+        metal_free_shared(k_cache); metal_free_shared(v_cache);
+        metal_free_shared(out_buf); metal_free_shared(sel);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3551,6 +3781,7 @@ int main(int argc, char** argv) {
     test_spec_verify_k_and_shortlist_kernels();
     test_s3_smallm_verify_and_2r_gemv();
     test_r2_tree_and_multi_verify_k_exact();
+    test_review_regressions();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d test(s)\n", g_failures);

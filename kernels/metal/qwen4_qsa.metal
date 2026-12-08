@@ -443,8 +443,14 @@ kernel void qwen4_qsa_decode_splitk_kernel(
     const int D = args.head_dim;  // 256
     const int gqa_kv_stride = args.n_kv_heads * D;
 
-    const int complete_tokens = (args.kv_len / args.compress_ratio) * args.compress_ratio;
-    const int tail_tokens = args.kv_len - complete_tokens;
+    int complete_tokens = (args.kv_len / args.compress_ratio) * args.compress_ratio;
+    int tail_tokens = args.kv_len - complete_tokens;
+    if (args.use_sparse && args.skip_pos >= 0 &&
+        args.skip_pos == args.kv_len - 2 && tail_tokens == 0 &&
+        complete_tokens >= args.compress_ratio) {
+        complete_tokens -= args.compress_ratio;
+        tail_tokens = args.compress_ratio;
+    }
     const int total_attended = args.use_sparse
                                    ? (args.block_topk * args.compress_ratio + tail_tokens)
                                    : args.kv_len;
@@ -4816,7 +4822,7 @@ kernel void qwen4_qsa_indexer_scores_paged_regred_kernel(
     const int c_loc = int((((lane >> 3) & 1u) << 2) | ((lane & 1u) << 1));
     const bool is_head0 = ((lane & 6u) == 0u);
     const int min_vb = (args.pos_offset + t0 + 1) / args.compress_ratio;
-    const bool fast_tile = (t0 + 16 <= args.T) && (b0 + 64 <= min_vb);
+    const bool fast_tile = (t0 + 16 <= args.T) && (b0 + 64 <= min_vb) && ((args.max_blocks & 1) == 0);
 
     #define RED_REG_TILE(MAT, RM, CN) { \
         const int gt = t0 + ((sg_m + (RM)) >> 2) + q_sub; \

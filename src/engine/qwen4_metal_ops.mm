@@ -1420,7 +1420,11 @@ void op_qsa_decode_attn(bf16_t* out, const bf16_t* q_in, const bf16_t* gate_in,
     if (!pso_sp || !pso_rd) return;
 
     const bool use_sparse = (kv_len / compress_ratio) > block_topk;
-    const int attended = use_sparse ? (block_topk * compress_ratio + (kv_len % compress_ratio)) : kv_len;
+    const int extra_tail = (use_sparse && skip_pos >= 0 && skip_pos == kv_len - 2 &&
+                            (kv_len % compress_ratio) == 0 && kv_len >= compress_ratio)
+                               ? compress_ratio
+                               : 0;
+    const int attended = use_sparse ? (block_topk * compress_ratio + (kv_len % compress_ratio) + extra_tail) : kv_len;
     const int num_splits = std::clamp((attended + 127) / 128, 1, 16);
     const auto slot = c->qsa_split_slot(c->next_split_slot());
     if (!slot) return;
