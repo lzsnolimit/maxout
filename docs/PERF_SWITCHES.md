@@ -123,11 +123,11 @@ The production configuration (MoE pair prefill with a lower headroom, `INK4060_A
 
 | Switch (default) | Effect |
 |---|---|
-| `INK4060_SPEC_DEPTH=4..7` (off = 3) | Largest draft count of a stream in a fused round: up to 7 drafts = 8 verify rows for each stream, 32 rows for each round. The master switch `INK4060_REFERENCE_KERNELS=1` forces 3. The row buffers are sized at start for the depth: `7` takes 13.16 MiB from the KV pool at `--chunk 1024` (2,080 tokens with `k4v4-g3`); the default takes nothing. `/metrics`: `ink4060_spec_depth`, `ink4060_spec_deep_rounds_total` (rounds above 16 rows), `ink4060_spec_split_launches_total` |
-| `INK4060_MULTI_NS=1..depth` | Fixed draft count for all streams (no allocator) |
-| `INK4060_SPEC_ALLOC` (on) | `0`: every stream has `depth` drafts. On: the row allocator sets the draft count of each stream for each round (expected tokens for each ms of the model round time, `src/engine/draft_policy.hpp`), greedy streams only |
+| `INK4060_SPEC_DEPTH=4..7` (off = 3) | Largest draft count of a stream in a fused round: up to 7 drafts = 8 verify rows for each stream, 32 rows for each round. The master switch `INK4060_REFERENCE_KERNELS` (a number other than 0) forces 3, and so does a prefill chunk below 64 rows. The row buffers are sized at start for the depth: `7` takes 13.16 MiB from the KV pool at `--chunk 1024` (2,080 tokens with `k4v4-g3`); the default takes nothing. `/metrics`: `ink4060_spec_depth`, `ink4060_spec_deep_rounds_total` (rounds above 16 rows), `ink4060_spec_split_launches_total` |
+| `INK4060_MULTI_NS=1..depth` | Fixed draft count for all streams (no allocator). `1..3`: as before. `4..7`: cut to the row class of the round when the class is kept (3 streams: 4 drafts, 2 streams: 3 drafts) |
+| `INK4060_SPEC_ALLOC` (on) | `0`: every stream has `depth` drafts, cut to the row class as above. On: the row allocator sets the draft count of each stream for each round (expected tokens for each ms of the model round time, `src/engine/draft_policy.hpp`), greedy streams only (rounds with a sampling stream keep 3 drafts) |
 | `INK4060_SPEC_CLASS` (keep) | `free`: the total row count of a round can leave the row class of the `n x 4` row round of today. Keep: 4 streams use 16..32 rows, 3 streams 9..15 rows, 2 streams 2..8 rows (with the default `INK4060_MOE_M16_MIN_ROWS`) |
-| `INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow"` | Time model of the allocator in ms (`SpecCostModel`); an empty item keeps its default |
+| `INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow,deep"` | Time model of the allocator in ms (`SpecCostModel`); an empty item keeps its default. `deep` (2.5 ms for a round above 16 rows) is an estimate until such rounds are measured |
 
 Row classes: the total row count of a fused round selects kernel families with other arithmetic (2..8 rows: batched
 GEMV for the dense linears; 9 rows or more: tensor-core GEMM; MoE on the tensor-core kernels from
@@ -135,7 +135,8 @@ GEMV for the dense linears; 9 rows or more: tensor-core GEMM; MoE on the tensor-
 round. With the switch on and the class kept, each row has the bits that it has in the `n x 4` row round of today:
 rounds above 16 rows run the row-dot and the loop-gate launches in two halves of at most 16 rows, because these
 launchers select other kernels above 16 rows (`tests/test_e2e_mini.cu` GATE 3d compares tokens and taps of rounds
-with 5..8 rows for each stream with the 4-row rounds). The draft position counters of `/metrics`
+with 5..8 rows for each stream with the 4-row rounds, on the mini model). The drafter with 4..7 drafts in fused
+rounds has no test without the full model. The draft position counters of `/metrics`
 (`ink4060_dspark_pos<k>_proposed_total`, `_tested_total`, `_accepted_total`, `ink4060_dspark_rounds_drafts<d>_total`)
 are always on.
 

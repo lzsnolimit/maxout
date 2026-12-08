@@ -101,10 +101,12 @@ inline size_t dspark_spec_extra_bytes(const InklingConfig& cfg, int max_prefill_
            std::max(ingest, dspark_draft_phase_bytes(cfg, kSpecDefaultDrafts, attn_splits));
 }
 
-// VRAM that INK4060_SPEC_DEPTH takes from the KV pool: runner + drafter (0 at the default depth).
+// VRAM that INK4060_SPEC_DEPTH takes from the KV pool: runner + drafter (0 at the default depth, and with a
+// prefill chunk below kSpecMinChunk, which keeps the default depth).
 inline size_t spec_depth_extra_bytes(const InklingConfig& cfg, int max_prefill_chunk, bool enable_dspark, int drafts) {
     if (!enable_dspark) return 0;
-    return runner_spec_extra_bytes(cfg, max_prefill_chunk, true, drafts) + dspark_spec_extra_bytes(cfg, max_prefill_chunk, drafts);
+    const int d = spec_depth_for_chunk(drafts, max_prefill_chunk);
+    return runner_spec_extra_bytes(cfg, max_prefill_chunk, true, d) + dspark_spec_extra_bytes(cfg, max_prefill_chunk, d);
 }
 
 }  // namespace ink4060

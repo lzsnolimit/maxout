@@ -56,10 +56,18 @@ inline int parse_spec_depth(const char* s) {
 }
 
 // Depth in force: `depth_text` (INK4060_SPEC_DEPTH) unless the master switch text (INK4060_REFERENCE_KERNELS)
-// is exactly "1".
+// is a number other than 0 (the rule of reference_kernels_forced()).
 inline int spec_depth_in_force(const char* depth_text, const char* reference_text) {
-    if (reference_text && reference_text[0] == '1' && reference_text[1] == '\0') return kSpecDefaultDrafts;
+    if (reference_text && std::atoi(reference_text) != 0) return kSpecDefaultDrafts;
     return parse_spec_depth(depth_text);
+}
+
+// The row buffers of the runner and of the drafter hold one prefill chunk of rows, and the MoE item buffer of a
+// 32-row round needs a chunk of 64 rows. A smaller chunk keeps the default depth.
+constexpr int kSpecMinChunk = 64;
+inline int spec_depth_for_chunk(int drafts, int max_prefill_chunk) {
+    const int d = std::clamp(drafts, kSpecDefaultDrafts, kSpecMaxDrafts);
+    return max_prefill_chunk >= kSpecMinChunk ? d : kSpecDefaultDrafts;
 }
 
 // Row classes of a fused verify round. The total row count of a round selects kernel families with other
@@ -160,6 +168,10 @@ inline std::string draft_depth_metrics(const DraftDepthHist& h) {
 struct PosAcceptEst {
     float num[kSpecMaxDrafts] = {};
     float den[kSpecMaxDrafts] = {};
+    // Start estimate of the pooled acceptance: 0.85 with the weight of 4 tested positions. The replay on the
+    // recorded texts is best near 0.85..0.9 (the first rounds of a stream decide with this value); the mean
+    // acceptance of real traffic was 0.896 for each position (road-to-250 3.3).
+    float prior_num = 3.4f, prior_den = 4.0f;
 
     void update(int drafted, int accepted, float decay = 0.92f) {
         const int d = std::clamp(drafted, 0, kSpecMaxDrafts);
@@ -173,9 +185,9 @@ struct PosAcceptEst {
             }
         }
     }
-    // Acceptance over all positions, with the start estimate 3 / 4 (as DSparkSeqState::ds_acc_*).
+    // Acceptance over all positions, with the start estimate prior_num / prior_den.
     float pooled() const {
-        float sn = 3.0f, sd = 4.0f;
+        float sn = prior_num, sd = prior_den;
         for (int k = 0; k < kSpecMaxDrafts; ++k) {
             sn += num[k];
             sd += den[k];
@@ -194,6 +206,8 @@ struct PosAcceptEst {
 // without the MoE; one Markov step 0.21 ms; a stream with 6..8 rows uses the 2-tile global attention (7.9 ms for
 // 4 streams at 72K); a round of 8 rows or fewer has the slower dense path (52.06 ms measured at 8 rows against
 // 46.2 ms of this model); the FP32 MoE kernels take 1.53 times the tensor-core time (54.97 against 35.93 ms).
+// deep_ms is an estimate, not a measurement: a round above 16 rows runs the row-dot and loop-gate launches in two
+// halves, has no fused small-kernel launches (node-d10) and no batched drafter ingest (16 rows, 4 for each stream).
 struct SpecCostModel {
     float base_ms = 60.7f;           // 16 rows, 4 streams, no context
     float ctx_ms_per_k = 0.0354f;    // for each stream and 1000 context tokens
@@ -203,18 +217,20 @@ struct SpecCostModel {
     float tile2_ms_per_k = 0.0274f;  // for each stream with 6..8 rows and 1000 context tokens
     float gemv_ms = 5.9f;            // rounds of 8 rows or fewer
     float moe_slow = 1.53f;          // rounds below moe_tc_min_rows
+    float deep_ms = 2.5f;            // rounds above 16 rows (estimate)
     int moe_tc_min_rows = 16;
 };
 
-// INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow": values of SpecCostModel in this order. An empty or
-// invalid item keeps its default; items after the eighth are ignored.
+// INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow,deep": values of SpecCostModel in this order. An empty
+// or invalid item keeps its default; items after the ninth are ignored.
 inline SpecCostModel parse_spec_cost(const char* s) {
     SpecCostModel m;
-    float* f[8] = {&m.base_ms, &m.ctx_ms_per_k, &m.moe_ms, &m.row_ms, &m.markov_ms, &m.tile2_ms_per_k, &m.gemv_ms, &m.moe_slow};
-    for (int i = 0; s && i < 8; ++i) {
+    float* f[9] = {&m.base_ms, &m.ctx_ms_per_k, &m.moe_ms, &m.row_ms, &m.markov_ms, &m.tile2_ms_per_k, &m.gemv_ms,
+                   &m.moe_slow, &m.deep_ms};
+    for (int i = 0; s && i < 9; ++i) {
         char* end = nullptr;
         const float v = std::strtof(s, &end);
-        if (end != s && v >= 0.0f && (*end == ',' || *end == '\0')) *f[i] = v;
+        if (end != s && v >= 0.0f && v < 1e6f && (*end == ',' || *end == '\0')) *f[i] = v;
         while (*s && *s != ',') ++s;
         if (*s == '\0') break;
         ++s;
@@ -249,6 +265,7 @@ inline float spec_round_ms(const SpecCostModel& m, int n, const int* drafts, con
     ms += m.moe_ms * (moe - 1.0f) + m.row_ms * static_cast<float>(rows - 16) +
           m.markov_ms * static_cast<float>(deepest - kSpecDefaultDrafts);
     if (rows <= 8) ms += m.gemv_ms;
+    if (rows > 16) ms += m.deep_ms;
     return ms;
 }
 
@@ -325,7 +342,8 @@ inline float spec_allocate(const SpecCostModel& m, const SpecAllocIn& in, int* o
     return best_rate;
 }
 
-// Settings of the deeper speculation rounds. INK4060_SPEC_ALLOC=0: every stream has `depth` drafts (no allocator).
+// Settings of the deeper speculation rounds. INK4060_SPEC_ALLOC=0: every stream has the same draft count, `depth`
+// or the largest count that the row class of the round allows (no allocator).
 // INK4060_SPEC_CLASS=free: the total row count of a round can leave the row class of the n x 4 row round of today
 // (faster rounds for 2 and 3 streams; the output bits of those rounds change to those of another class).
 // INK4060_SPEC_COST: time model (parse_spec_cost).
@@ -361,7 +379,8 @@ inline void spec_plan_round(const SpecRoundCfg& c, int n, const PosAcceptEst* co
         for (int k = 0; k < kSpecMaxDrafts; ++k) in.q[s][k] = est[s]->q(k + 1);
         in.ctx_k[s] = 1e-3f * static_cast<float>(pos0[s]);
         in.prev[s] = ns[s];
-        ns[s] = std::clamp(c.depth, 1, kSpecMaxDrafts);
+        // no allocator: the same count for each stream, inside the row range (the n x 4 row round is always inside)
+        ns[s] = std::clamp(std::min(c.depth, in.max_rows / std::max(1, n) - 1), 1, kSpecMaxDrafts);
     }
     if (c.alloc) spec_allocate(c.cost, in, ns);
 }

@@ -373,8 +373,8 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     }
 
     // 3. Scratch workspace (~15 MiB with disjoint phase union between ingest_context_taps and draft_block!)
-    multi_drafts_ = std::clamp(multi_drafts_cfg_ > 0 ? multi_drafts_cfg_ : ModelRunner::spec_depth_env(),
-                               kDefaultMultiDraftsPerStream, kMaxMultiDraftsPerStream);
+    multi_drafts_ = spec_depth_for_chunk(multi_drafts_cfg_ > 0 ? multi_drafts_cfg_ : ModelRunner::spec_depth_env(),
+                                         max_prefill_chunk);
     static_assert(kAttnMaxSplits == 16, "engine/spec_scratch.hpp mirrors the drafter scratch plan with 16 attention splits");
     const size_t kMaxMultiNS = dspark_markov_rows(multi_drafts_);  // single-stream 7, multi 4 x drafts
     size_t off = 0;
@@ -1970,18 +1970,21 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         }
     }
 
-    // INK4060_SPEC_DEPTH=4..7, greedy streams, no fixed INK4060_MULTI_NS: the draft count of each stream comes
+    // INK4060_SPEC_DEPTH=4..7, greedy streams, no INK4060_MULTI_NS of 1..3: the draft count of each stream comes
     // from the row allocator (expected tokens for each ms of the model round time; engine/draft_policy.hpp).
-    // INK4060_SPEC_ALLOC=0: every stream has `depth` drafts. INK4060_SPEC_CLASS=free: the total row count can
-    // leave the row class of the n x 4 row round of today (other output bits, see ModelRunner::fused_row_class).
+    // INK4060_SPEC_ALLOC=0 or INK4060_MULTI_NS=4..7: the same count for every stream (the depth or the fixed
+    // count), cut to the row class. INK4060_SPEC_CLASS=free: the total row count can leave the row class of the
+    // n x 4 row round of today (other output bits, see ModelRunner::fused_row_class).
     // INK4060_SPEC_COST: time model (spec_round_cfg). The verify still checks every drafted token.
-    const bool spec_round = depth > kDefaultMultiDraftsPerStream && all_greedy && fixed_ns == 0;
+    const bool spec_round = depth > kDefaultMultiDraftsPerStream && all_greedy &&
+                            (fixed_ns == 0 || fixed_ns > kDefaultMultiDraftsPerStream);
     if (spec_round) {
         static const SpecRoundCfg s_spec_cfg =
             spec_round_cfg(std::getenv("INK4060_SPEC_ALLOC"), std::getenv("INK4060_SPEC_CLASS"),
                            std::getenv("INK4060_SPEC_COST"), ModelRunner::moe_tc_min_rows_in_force());
         SpecRoundCfg rc = s_spec_cfg;
-        rc.depth = depth;
+        rc.depth = fixed_ns ? fixed_ns : depth;
+        rc.alloc = rc.alloc && fixed_ns == 0;
         const PosAcceptEst* est[4] = {};
         for (int s = 0; s < num_streams; ++s) {
             est[s] = &dseqs[s]->pos_acc;

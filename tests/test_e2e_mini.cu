@@ -1172,8 +1172,8 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     CHECK(r7.init(weights, pool, cuda_be, c7, &err));
     CHECK(r3.multi_drafts_per_stream() == 3 && r3.multi_rows_per_stream() == 4 && r3.multi_verify_rows() == 16);
     CHECK(r7.multi_drafts_per_stream() == 7 && r7.multi_rows_per_stream() == 8 && r7.multi_verify_rows() == 32);
-    // Scratch of the depth: the number that sizes the KV pool (also with a small chunk, where the logits of 32 rows
-    // are the largest phase of the union, and with the pair prefill scratch)
+    // Scratch of the depth: the number that sizes the KV pool (also with the smallest chunk that the depth
+    // accepts and with the pair prefill scratch). A chunk below kSpecMinChunk keeps the default depth.
     CHECK(r7.scratch_vram_bytes() - r3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, 128, true, 7));
     {
         RunnerConfig s3 = c3, s7 = c7;
@@ -1181,7 +1181,13 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
         ModelRunner q3, q7;
         CHECK(q3.init(weights, pool, cuda_be, s3, &err));
         CHECK(q7.init(weights, pool, cuda_be, s7, &err));
-        CHECK(q7.scratch_vram_bytes() - q3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, 8, true, 7));
+        CHECK(q7.multi_drafts_per_stream() == 3 && q7.scratch_vram_bytes() == q3.scratch_vram_bytes());
+        s3.max_prefill_chunk = s7.max_prefill_chunk = kSpecMinChunk;
+        ModelRunner m3, m7;
+        CHECK(m3.init(weights, pool, cuda_be, s3, &err));
+        CHECK(m7.init(weights, pool, cuda_be, s7, &err));
+        CHECK(m7.multi_drafts_per_stream() == 7);
+        CHECK(m7.scratch_vram_bytes() - m3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, kSpecMinChunk, true, 7));
         RunnerConfig p3 = c3, p5 = c3;
         p3.moe_prefill_batch = p5.moe_prefill_batch = true;
         p5.multi_drafts_per_stream = 5;
@@ -1238,6 +1244,8 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     };
     const int kRounds = 5;
     const uint64_t deep0 = ModelRunner::spec_deep_rounds(), split0 = ModelRunner::spec_split_launches();
+    const uint64_t wide0 = dense_pf_wide_launches(), tc0 = attn_tc_decode_launches(), fast0 = attn_global_fast_launches(),
+                   d10f0 = d10_launches(3), local0 = decfix_launches(0);
     uint64_t deep_want = 0;
     size_t d_tok = 0, d_tap = 0;
     for (const Shape& sh : shapes) {
@@ -1265,6 +1273,52 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     std::printf("[%s] 5..8 rows per stream, 16..32 rows per round (9 shapes, with and without rejected drafts): %zu token values and "
                 "%zu position taps identical to the 4 x 4 row rounds; %llu rounds above 16 rows\n",
                 label, d_tok, d_tap, static_cast<unsigned long long>(deep_want));
+    // Kernel paths that these rounds queued (a CUDA graph capture counts once): wide-tile dense GEMM above 16 rows,
+    // tensor-core / FP32 fast global verify attention, fused small-kernel launches (16 rows or fewer), fast local
+    // attention. Report only: the mini model does not reach every production path.
+    std::printf("[%s] launches queued by the deep shapes: dense wide-tile %llu, global attention tensor-core %llu / fast FP32 %llu, "
+                "node-d10 fused %llu, fast local attention %llu, row-dot / loop-gate halves %llu\n",
+                label, static_cast<unsigned long long>(dense_pf_wide_launches() - wide0),
+                static_cast<unsigned long long>(attn_tc_decode_launches() - tc0),
+                static_cast<unsigned long long>(attn_global_fast_launches() - fast0),
+                static_cast<unsigned long long>(d10_launches(3) - d10f0),
+                static_cast<unsigned long long>(decfix_launches(0) - local0),
+                static_cast<unsigned long long>(ModelRunner::spec_split_launches() - split0));
+
+    // Row classes of fewer streams (INK4060_SPEC_CLASS kept): shapes inside the row class of the 3 x 4 row round
+    // and of the 2 x 4 row round must give the tokens and taps of that round.
+    {
+        const Shape in_class[] = {
+            {3, {0, 1, 2, 0}, {5, 5, 5, 0}}, {3, {0, 1, 2, 0}, {8, 4, 3, 0}}, {3, {0, 1, 2, 0}, {7, 1, 1, 0}},
+            {2, {0, 1, 0, 0}, {5, 3, 0, 0}}, {2, {0, 1, 0, 0}, {7, 1, 0, 0}}, {2, {0, 1, 0, 0}, {4, 2, 0, 0}},
+        };
+        for (int n = 3; n >= 2; --n) {
+            int lo = 0, hi = 0;
+            ModelRunner::fused_row_class(4 * n, &lo, &hi);
+            SpecSched disc_n, ref_n;
+            CHECK(run_spec_sched(r3, pool, cfg, prompt, n, ids4, c4, 48, nullptr, 0, disc_n, err));
+            CHECK(run_spec_sched(r3, pool, cfg, prompt, n, ids4, c4, 11, &disc_n.emitted, 0, ref_n, err));
+            size_t c_tok = 0, c_tap = 0;
+            int n_shapes = 0;
+            for (const Shape& sh : in_class) {
+                int rows = 0;
+                for (int i = 0; i < sh.n; ++i) rows += sh.counts[i];
+                if (sh.n != n || rows < lo || rows > hi) continue;
+                for (int wrong_mod = 0; wrong_mod <= 5; wrong_mod += 5) {
+                    SpecSched x;
+                    CHECK(run_spec_sched(r7, pool, cfg, prompt, sh.n, sh.ids, sh.counts, kRounds, &disc_n.emitted, wrong_mod, x, err));
+                    if (!spec_same(x, ref_n, sh.n, sh.ids, &c_tok, &c_tap)) {
+                        std::fprintf(stderr, "[%s] FAIL: %d streams, %d rows (%d %d %d), wrong_mod %d: tokens or taps differ from the %d x 4 row round "
+                                     "(row class %d..%d)\n", label, sh.n, rows, sh.counts[0], sh.counts[1], sh.counts[2], wrong_mod, n, lo, hi);
+                        return 1;
+                    }
+                }
+                ++n_shapes;
+            }
+            std::printf("[%s] %d streams, row class %d..%d: %d shapes, %zu token values and %zu position taps identical to the %d x 4 row rounds\n",
+                        label, n, lo, hi, n_shapes, c_tok, c_tap, n);
+        }
+    }
 
     // Report only (no assertion): shapes of another row class, and the kernels that the launchers select above 16
     // rows when the round is not split into halves.

@@ -671,8 +671,8 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     cfg_ = weights.config();
     rcfg_ = rcfg;
     stream_ = cuda_backend_->stream();
-    multi_drafts_ = std::clamp(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
-                               kDefaultMultiDraftsPerStream, kMaxMultiDraftsPerStream);
+    multi_drafts_ = spec_depth_for_chunk(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
+                                         rcfg.max_prefill_chunk);
 
     if (!bind_weights(err)) return false;
     if (!alloc_scratch(err)) return false;
@@ -3054,7 +3054,7 @@ bool ModelRunner::verify_block_multi(VerifyStreamSlice* slices,
     ActiveLocalSlot* slots[4] = {};
 
     for (int s = 0; s < num_streams; ++s) {
-        // The SWA backup of a stream holds multi_rows_per_stream() rows (streams 1..3)
+        // The SWA backup of streams 1..3 holds multi_rows_per_stream() rows; stream 0 has the same limit
         if (!slices[s].seq || slices[s].count <= 0 || slices[s].count > multi_rows_per_stream()) {
             if (err) *err = "ModelRunner::verify_block_multi: invalid slice count";
             return false;

@@ -45,8 +45,11 @@ int test_depth_switch() {
     CHECK(parse_spec_depth("4") == 4 && parse_spec_depth("7") == 7);
     CHECK(parse_spec_depth("8") == 3 && parse_spec_depth("70") == 3 && parse_spec_depth("x") == 3);
     CHECK(spec_depth_in_force("7", nullptr) == 7 && spec_depth_in_force("7", "0") == 7);
-    CHECK(spec_depth_in_force("7", "1") == 3 && spec_depth_in_force("7", "10") == 7);
+    CHECK(spec_depth_in_force("7", "1") == 3 && spec_depth_in_force("7", "2") == 3 && spec_depth_in_force("7", "x") == 7);
     CHECK(spec_depth_in_force(nullptr, nullptr) == 3);
+    // a prefill chunk below 64 rows keeps the default depth
+    CHECK(spec_depth_for_chunk(7, 1024) == 7 && spec_depth_for_chunk(7, 64) == 7 && spec_depth_for_chunk(7, 63) == 3);
+    CHECK(spec_depth_for_chunk(9, 64) == 7 && spec_depth_for_chunk(0, 64) == 3 && spec_depth_for_chunk(3, 8) == 3);
     return 0;
 }
 
@@ -112,16 +115,20 @@ int test_hist() {
 
 int test_estimator() {
     PosAcceptEst e;
-    CHECK(near(e.pooled(), 0.75f) && near(e.q(1), 0.75f) && near(e.q(7), 0.75f));
+    CHECK(near(e.pooled(), 0.85f) && near(e.q(1), 0.85f) && near(e.q(7), 0.85f));
     CHECK(e.q(0) == 0.0f && e.q(8) == 0.0f);
     e.update(7, 2, 1.0f);   // positions 1, 2 accepted, position 3 tested and rejected, 4..7 not tested
     CHECK(e.num[0] == 1.0f && e.den[0] == 1.0f && e.num[1] == 1.0f && e.den[1] == 1.0f);
     CHECK(e.num[2] == 0.0f && e.den[2] == 1.0f && e.den[3] == 0.0f && e.den[6] == 0.0f);
-    CHECK(near(e.pooled(), 5.0f / 7.0f));
-    CHECK(near(e.q(1), (1.0f + 4.0f * 5.0f / 7.0f) / 5.0f));
-    CHECK(near(e.q(3), (4.0f * 5.0f / 7.0f) / 5.0f));
-    CHECK(near(e.q(3, 2.0f), (2.0f * 5.0f / 7.0f) / 3.0f));
-    CHECK(near(e.q(4), 5.0f / 7.0f));       // no data: the pooled estimate
+    const float pool = 5.4f / 7.0f;         // (3.4 + 2 accepted) / (4 + 3 tested)
+    CHECK(near(e.pooled(), pool));
+    CHECK(near(e.q(1), (1.0f + 4.0f * pool) / 5.0f));
+    CHECK(near(e.q(3), (4.0f * pool) / 5.0f));
+    CHECK(near(e.q(3, 2.0f), (2.0f * pool) / 3.0f));
+    CHECK(near(e.q(4), pool));              // no data: the pooled estimate
+    PosAcceptEst low;
+    low.prior_num = 1.0f;
+    CHECK(near(low.pooled(), 0.25f) && near(low.q(2), 0.25f));
     e.update(3, 3, 0.5f);   // all 3 accepted; all positions decay
     CHECK(near(e.num[0], 1.5f) && near(e.den[0], 1.5f) && near(e.num[2], 1.0f) && near(e.den[2], 1.5f));
     CHECK(e.den[3] == 0.0f);
@@ -143,12 +150,13 @@ int test_cost_model() {
     const SpecCostModel d;
     SpecCostModel m = parse_spec_cost(nullptr);
     CHECK(m.base_ms == d.base_ms && m.moe_slow == d.moe_slow);
-    m = parse_spec_cost("50,0.1,30,0.5,0.3,0.02,4,1.2,99");
+    m = parse_spec_cost("50,0.1,30,0.5,0.3,0.02,4,1.2,1.5,99");
     CHECK(m.base_ms == 50.0f && m.ctx_ms_per_k == 0.1f && m.moe_ms == 30.0f && m.row_ms == 0.5f);
-    CHECK(m.markov_ms == 0.3f && m.tile2_ms_per_k == 0.02f && m.gemv_ms == 4.0f && m.moe_slow == 1.2f);
-    m = parse_spec_cost("55,,x,-1,0.4z,0.03");   // empty, text, negative and trailing text keep the default
+    CHECK(m.markov_ms == 0.3f && m.tile2_ms_per_k == 0.02f && m.gemv_ms == 4.0f && m.moe_slow == 1.2f && m.deep_ms == 1.5f);
+    m = parse_spec_cost("55,,x,-1,0.4z,0.03,inf,nan");   // empty, text, negative, trailing text, inf and nan keep the default
     CHECK(m.base_ms == 55.0f && m.ctx_ms_per_k == d.ctx_ms_per_k && m.moe_ms == d.moe_ms && m.row_ms == d.row_ms);
-    CHECK(m.markov_ms == d.markov_ms && m.tile2_ms_per_k == 0.03f && m.gemv_ms == d.gemv_ms);
+    CHECK(m.markov_ms == d.markov_ms && m.tile2_ms_per_k == 0.03f && m.gemv_ms == d.gemv_ms && m.moe_slow == d.moe_slow);
+    CHECK(m.deep_ms == d.deep_ms);
     m = parse_spec_cost("");
     CHECK(m.base_ms == d.base_ms);
 
@@ -158,12 +166,13 @@ int test_cost_model() {
     for (int r = 1; r <= 32; ++r) CHECK(spec_moe_union(r) > spec_moe_union(r - 1));
 
     // window 1 anchors: 16 rows at 4 x 1.2K = 60.87 ms, at 4 x 72K = 70.90 ms; projection for 32 rows at 72K 96.6 ms
+    // plus the estimate deep_ms for rounds above 16 rows
     const int d3[4] = {3, 3, 3, 3}, d7[4] = {7, 7, 7, 7}, d4[4] = {4, 4, 4, 4}, d2[4] = {2, 2, 2, 2}, d1[4] = {1, 1, 1, 1};
     const float c1[4] = {1.2f, 1.2f, 1.2f, 1.2f}, c72[4] = {72.0f, 72.0f, 72.0f, 72.0f};
     CHECK(near(spec_round_ms(d, 4, d3, c1), 60.87f, 0.1f));
     CHECK(near(spec_round_ms(d, 4, d3, c72), 70.9f, 0.1f));
-    CHECK(near(spec_round_ms(d, 4, d7, c72), 96.6f, 0.3f));
-    CHECK(near(spec_round_ms(d, 4, d4, c72), 76.4f, 0.3f));     // 5 rows: no 2-tile attention
+    CHECK(near(spec_round_ms(d, 4, d7, c72), 96.6f + d.deep_ms, 0.3f));
+    CHECK(near(spec_round_ms(d, 4, d4, c72), 76.4f + d.deep_ms, 0.3f));     // 5 rows: no 2-tile attention
     // 12 rows: FP32 MoE below 16 rows by default (measured 74.63), tensor-core MoE with the threshold at 2 (55.71)
     CHECK(near(spec_round_ms(d, 4, d2, c1), 74.63f, 1.5f));
     SpecCostModel x7 = d;
@@ -330,11 +339,23 @@ int test_plan_round() {
     int ns2[4] = {7, 7, 7, 2};
     spec_plan_round(c, 4, est, pos0, ns2);
     CHECK(ns2[3] == 2);
-    // allocator off: the full depth for every stream (cut to 7)
+    // allocator off: the full depth for every stream (cut to 7), inside the row class of the round
     c.alloc = false;
     c.depth = 9;
     spec_plan_round(c, 4, est, pos0, ns);
     CHECK(ns[0] == 7 && ns[3] == 7);
+    int n3[3] = {0, 0, 0};
+    spec_plan_round(c, 3, est, pos0, n3);       // 3 streams: 9..15 rows -> 4 drafts
+    CHECK(n3[0] == 4 && n3[1] == 4 && n3[2] == 4);
+    int nf[2] = {0, 0};
+    spec_plan_round(c, 2, est, pos0, nf);       // 2 streams: 2..8 rows -> 3 drafts
+    CHECK(nf[0] == 3 && nf[1] == 3);
+    c.class_free = true;
+    spec_plan_round(c, 3, est, pos0, n3);
+    CHECK(n3[0] == 7 && n3[2] == 7);
+    c.depth = 5;
+    spec_plan_round(c, 2, est, pos0, nf);
+    CHECK(nf[0] == 5 && nf[1] == 5);
     // 2 streams: the class of the 8-row round keeps 8 rows or fewer; free: up to 16 rows
     c = spec_round_cfg(nullptr, nullptr, nullptr, 16);
     c.depth = 7;
@@ -367,6 +388,7 @@ int test_scratch() {
     CHECK(runner_spec_extra_bytes(cfg, 1024, true, 3) == 0 && runner_spec_extra_bytes(cfg, 1024, false, 7) == 0);
     CHECK(dspark_spec_extra_bytes(cfg, 1024, 3) == 0 && spec_depth_extra_bytes(cfg, 1024, false, 7) == 0);
     CHECK(spec_depth_extra_bytes(cfg, 1024, true, 3) == 0);
+    CHECK(spec_depth_extra_bytes(cfg, 63, true, 7) == 0 && spec_depth_extra_bytes(cfg, 64, true, 7) > 0);
     // chunk 1024: the logits phase is inside the phase union, so the runner adds the SWA backups and the top-1 only
     CHECK(runner_phase_union_abc(cfg, 1024) > spec_align_256(V * 4) + spec_align_256(32 * V * 4));
     const size_t swa = [&](int rows) { return spec_align_256(40ULL * rows * KVH * 208ULL); }(8) -
