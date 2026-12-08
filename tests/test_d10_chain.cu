@@ -189,6 +189,48 @@ void test_rel_table() {
             }
         }
     }
+    // perf/node-p7a: a launch of one stream without verify meta uses the kernel without a stack frame
+    // (rel_nostack_launches); set_rel_nostack_override(0) gives the kernel with the argument structure
+    for (int ns = 0; ns < 2; ++ns) {
+        set_rel_nostack_override(ns);
+        for (int rows : {7, 17, 40}) {
+            for (int pos0 : {5, REXT - 1, 36000}) {
+                for (int glob = 0; glob < 2; ++glob) {
+                    const Fn f = [&] {
+                        launch_rel_table_prefill(rr, rs, rp, pos0, rt, rows, H, DREL, REXT, glob, 8.0f, 8192.0f, 0.1f, g_stream, nullptr);
+                    };
+                    const bool fast = !(rows > 16 && pos0 + 1 < REXT);
+                    const uint64_t c0 = rel_nostack_launches();
+                    compare("rel table prefill, no stack frame", f, f, {{rt, static_cast<size_t>(rows) * H * REXT * 2}}, kD10Rel, fast);
+                    if (rel_nostack_launches() - c0 != ((ns && fast) ? 1u : 0u)) fail("rel table prefill, no stack frame", "launch count");
+                }
+            }
+        }
+        {
+            const uint64_t c0 = rel_nostack_launches();
+            const Fn fm = [&] { launch_rel_table_prefill(rr, rs, rp, 1000, rt, 4, H, DREL, REXT, 1, 8.0f, 8192.0f, 0.1f, g_stream, meta); };
+            compare("rel table with meta", fm, fm, {{rt, 4ULL * H * REXT * 2}}, kD10Rel);
+            if (rel_nostack_launches() != c0) fail("rel table with meta", "the kernel without meta was used");
+            const Fn f1 = [&] {
+                RelMultiArgs ra{};
+                ra.num_streams = 1;
+                ra.pos0[0] = 5000;
+                launch_rel_table_multi(rr, rs, rp, ra, 5, rt, H, DREL, REXT, 1, 8.0f, 8192.0f, 0.1f, g_stream);
+            };
+            compare("rel table, one stream", f1, f1, {{rt, 5ULL * H * REXT * 2}}, kD10Rel);
+            if (rel_nostack_launches() - c0 != static_cast<uint64_t>(ns)) fail("rel table, one stream", "launch count");
+        }
+    }
+    set_rel_nostack_override(-1);
+    {
+        // the environment value: default on, INK4060_REL_NOSTACK=0 off
+        const char* e = std::getenv("INK4060_REL_NOSTACK");
+        const bool want = !(e && e[0]) || std::atoi(e) != 0;
+        const uint64_t c0 = rel_nostack_launches();
+        const Fn f = [&] { launch_rel_table_prefill(rr, rs, rp, 3000, rt, 3, H, DREL, REXT, 0, 8.0f, 8192.0f, 0.1f, g_stream, nullptr); };
+        compare("rel table, environment value", f, f, {{rt, 3ULL * H * REXT * 2}}, kD10Rel);
+        if (rel_nostack_launches() - c0 != (want ? 1u : 0u)) fail("rel table, environment value", "launch count");
+    }
     // fewer rel dimensions than 16
     {
         const Fn f = [&] { launch_rel_table_prefill(rr, rs, rp, 500, rt, 3, H, 12, REXT, 1, 8.0f, 8192.0f, 0.1f, g_stream, nullptr); };
@@ -709,6 +751,220 @@ void test_prefill_gate() {
     }
 }
 
+// ---- perf/node-p7a: fused prefill loop controller (launch_loop_ctrl_prefill) against the reference launches of a
+// role: launch_loop_messages_role + launch_loop_gate (rows above 16) + launch_rms_norm_bf16 ----
+void test_ctrl_prefill() {
+    const int C = 2304, RANK = 64;
+    const int full = (1 << kD10NumBits) - 1;
+    // last tile with 1, 1, 15, 16 and 4 valid rows
+    for (int R : {17, 33, 47, 48, 100}) {
+        for (int stress = 0; stress < 2; ++stress) {
+            const size_t RC = static_cast<size_t>(R) * C;
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<__nv_bfloat16> b0(RC), b1(RC);
+            std::vector<float> hh[3];
+            for (auto& v : b0) v = __float2bfloat16(nd(g_rng));
+            for (auto& v : b1) v = __float2bfloat16(nd(g_rng));
+            for (auto& h : hh) {
+                h.resize(RC);
+                for (auto& v : h) v = nd(g_rng);
+            }
+            if (stress) {
+                // rows with a zero bank, two zero banks, equal banks, zero / huge / tiny / denormal h, negative zeros
+                for (int row = 0; row < R; ++row) {
+                    const int kind = row % 11;
+                    for (int i = 0; i < C; ++i) {
+                        const size_t o = static_cast<size_t>(row) * C + i;
+                        if (kind == 1 || kind == 2) b0[o] = __float2bfloat16(0.0f);
+                        if (kind == 2) b1[o] = __float2bfloat16(0.0f);
+                        if (kind == 3) b1[o] = b0[o];
+                        if (kind == 4) hh[0][o] = hh[1][o] = hh[2][o] = 0.0f;
+                        if (kind == 5) { hh[0][o] *= 1e-20f; hh[1][o] *= 1e20f; hh[2][o] *= 1e-30f; }
+                        if (kind == 6) b0[o] = __float2bfloat16(__bfloat162float(b0[o]) * 1e4f);
+                        if (kind == 7) b1[o] = __float2bfloat16(__bfloat162float(b1[o]) * 1e-18f);
+                        if (kind == 8 && i % 7 == 0) hh[0][o] = hh[1][o] = -0.0f;
+                        if (kind == 9) { hh[0][o] = 1e-42f; hh[1][o] = -1e-41f; }
+                    }
+                }
+            }
+            __nv_bfloat16* bank0 = upload(b0);
+            __nv_bfloat16* bank1 = upload(b1);
+            float* h[3];
+            const float* q[3];
+            const __nv_bfloat16 *down[3], *forget[3], *gain[3], *normw[3];
+            __nv_bfloat16* u[3];
+            for (int r = 0; r < 3; ++r) {
+                h[r] = upload(hh[r]);
+                q[r] = rand_f(C, stress ? 3.0f : 0.05f);
+                down[r] = rand_bf(static_cast<size_t>(RANK) * 2 * C, stress ? 0.2f : 0.02f);
+                forget[r] = rand_bf(static_cast<size_t>(C) * RANK, 0.05f);
+                gain[r] = rand_bf(static_cast<size_t>(C) * RANK, 0.05f);
+                normw[r] = rand_bf(C, 1.0f);
+                u[r] = dalloc<__nv_bfloat16>(RC);
+            }
+            float* h_work = dalloc<float>(RC);        // input and output of the in-place case
+            float* msg = dalloc<float>(RC);
+            __nv_bfloat16* concat = dalloc<__nv_bfloat16>(2 * RC);
+            __nv_bfloat16* zeta = dalloc<__nv_bfloat16>(static_cast<size_t>(R) * RANK);
+            float* gated = dalloc<float>(RC);
+            __nv_bfloat16* zeta_tmp = dalloc<__nv_bfloat16>(static_cast<size_t>(R) * RANK);
+            float* gated_tmp = dalloc<float>(RC);
+
+            // one case: reference launches (d10 mask ref_mask) against the fused launch; outs are compared bit for bit
+            const auto run_case = [&](const char* name, const Fn& ref, const std::function<bool()>& fused, const std::vector<Out>& outs,
+                                      int ref_mask) {
+                ++g_cases;
+                for (const Out& o : outs) CUDA_CHECK(cudaMemset(o.p, 0x5a, o.bytes));
+                CUDA_CHECK(cudaMemcpy(h_work, h[1], RC * 4, cudaMemcpyDeviceToDevice));
+                set_d10_override(ref_mask);
+                const uint64_t n0 = ctrl_pf_launches();
+                ref();
+                const auto a = grab_all(outs);
+                const uint64_t n1 = ctrl_pf_launches();
+                for (const Out& o : outs) CUDA_CHECK(cudaMemset(o.p, 0x5a, o.bytes));
+                CUDA_CHECK(cudaMemcpy(h_work, h[1], RC * 4, cudaMemcpyDeviceToDevice));
+                set_ctrl_pf_override(1);
+                const bool ok = fused();
+                const auto b = grab_all(outs);
+                const uint64_t n2 = ctrl_pf_launches();
+                set_ctrl_pf_override(-1);
+                set_d10_override(0);
+                if (n1 != n0) fail(name, "the reference run used the fused kernel");
+                if (!ok || n2 != n1 + 1) fail(name, "the fused launch did not run");
+                if (a != b) {
+                    size_t ndiff = 0, first = 0;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        if (a[i] != b[i]) {
+                            if (!ndiff) first = i;
+                            ++ndiff;
+                        }
+                    }
+                    char m[128];
+                    std::snprintf(m, sizeof(m), "%zu of %zu bytes differ (first at %zu), rows %d stress %d", ndiff, a.size(), first, R, stress);
+                    fail(name, m);
+                }
+            };
+            // reference chain of role r: gate input hin, gate output gout (may be hin)
+            const auto ref_role = [&](int r, const float* hin, float* gout, __nv_bfloat16* z) {
+                launch_loop_messages_role(bank0, bank1, q[r], msg, R, C, kEps, g_stream);
+                launch_loop_gate(hin, msg, down[r], forget[r], gain[r], z, gout, R, C, RANK, kEps, g_stream, concat);
+                launch_rms_norm_bf16(nullptr, gout, normw[r], u[r], R, C, kEps, g_stream);
+            };
+            const auto fill = [&](CtrlPfArgs& a, int slot, int r, const float* hin) {
+                a.query[slot] = q[r];
+                a.h[slot] = hin;
+                a.down[slot] = down[r];
+                a.forget[slot] = forget[r];
+                a.gain[slot] = gain[r];
+                a.norm_w[slot] = normw[r];
+                a.u[slot] = u[r];
+            };
+            for (int ref_mask : {full, 0}) {
+                // one role with zeta and the gate output
+                run_case("prefill controller, zeta and gate output", [&] { ref_role(0, h[0], gated, zeta); },
+                         [&] {
+                             CtrlPfArgs a{};
+                             fill(a, 0, 0, h[0]);
+                             a.zeta[0] = zeta;
+                             a.gated[0] = gated;
+                             return launch_loop_ctrl_prefill(bank0, bank1, a, 1, R, C, RANK, kEps, g_stream);
+                         },
+                         {{u[0], RC * 2}, {zeta, static_cast<size_t>(R) * RANK * 2}, {gated, RC * 4}}, ref_mask);
+                // one role, gate output in place
+                run_case("prefill controller, in place", [&] { ref_role(1, h_work, h_work, zeta_tmp); },
+                         [&] {
+                             CtrlPfArgs a{};
+                             fill(a, 0, 1, h_work);
+                             a.gated[0] = h_work;
+                             return launch_loop_ctrl_prefill(bank0, bank1, a, 1, R, C, RANK, kEps, g_stream);
+                         },
+                         {{u[1], RC * 2}, {h_work, RC * 4}}, ref_mask);
+                // one role, no optional output
+                run_case("prefill controller, u only", [&] { ref_role(2, h[2], gated_tmp, zeta_tmp); },
+                         [&] {
+                             CtrlPfArgs a{};
+                             fill(a, 0, 2, h[2]);
+                             return launch_loop_ctrl_prefill(bank0, bank1, a, 1, R, C, RANK, kEps, g_stream);
+                         },
+                         {{u[2], RC * 2}}, ref_mask);
+                // two and three roles in one launch, own h and shared h
+                for (int roles = 2; roles <= 3; ++roles) {
+                    for (int shared = 0; shared < 2; ++shared) {
+                        run_case("prefill controller, roles in one launch",
+                                 [&] {
+                                     for (int r = 0; r < roles; ++r) ref_role(r, shared ? h[0] : h[r], gated_tmp, zeta_tmp);
+                                 },
+                                 [&] {
+                                     CtrlPfArgs a{};
+                                     for (int r = 0; r < roles; ++r) fill(a, r, r, shared ? h[0] : h[r]);
+                                     return launch_loop_ctrl_prefill(bank0, bank1, a, roles, R, C, RANK, kEps, g_stream);
+                                 },
+                                 {{u[0], RC * 2}, {u[1], RC * 2}, {u[2], RC * 2}}, ref_mask);
+                    }
+                }
+            }
+            // requests that the launcher must refuse (nothing launched, no count)
+            if (R == 33 && !stress) {
+                CtrlPfArgs ok3{};
+                for (int r = 0; r < 3; ++r) fill(ok3, r, r, h[r]);
+                const uint64_t n0 = ctrl_pf_launches();
+                int launched = 0;
+                const auto refuse = [&](const CtrlPfArgs& a, int roles, int rows, int c, int rank, const __nv_bfloat16* bk0, const __nv_bfloat16* bk1) {
+                    ++g_cases;
+                    if (launch_loop_ctrl_prefill(bk0, bk1, a, roles, rows, c, rank, kEps, g_stream)) ++launched;
+                };
+                set_ctrl_pf_override(1);
+                refuse(ok3, 0, R, C, RANK, bank0, bank1);
+                refuse(ok3, 4, R, C, RANK, bank0, bank1);
+                refuse(ok3, 3, 16, C, RANK, bank0, bank1);
+                refuse(ok3, 3, R, 2288, RANK, bank0, bank1);
+                refuse(ok3, 3, R, C, 32, bank0, bank1);
+                refuse(ok3, 3, R, C, RANK, nullptr, bank1);
+                refuse(ok3, 3, R, C, RANK, bank0, nullptr);
+                refuse(ok3, 3, R, C, RANK, bank0 + 1, bank1);
+                refuse(ok3, 3, R, C, RANK, bank0, bank1 + 1);
+                {
+                    CtrlPfArgs a = ok3; a.query[1] = nullptr; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.h[2] = nullptr; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.down[0] = nullptr; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.forget[0] = nullptr; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.gain[1] = nullptr; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.norm_w[2] = nullptr; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.u[2] = nullptr; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.query[0] = q[0] + 1; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.h[0] = h[0] + 1; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.down[1] = down[1] + 1; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.forget[1] = forget[1] + 1; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.gain[2] = gain[2] + 1; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.norm_w[0] = normw[0] + 1; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.u[1] = u[1] + 1; refuse(a, 3, R, C, RANK, bank0, bank1);
+                    a = ok3; a.gated[0] = gated + 1; refuse(a, 1, R, C, RANK, bank0, bank1);
+                    a = ok3; a.zeta[0] = zeta + 1; refuse(a, 1, R, C, RANK, bank0, bank1);
+                    a = ok3; a.gated[1] = gated; refuse(a, 3, R, C, RANK, bank0, bank1);    // optional output with more than one role
+                    a = ok3; a.zeta[0] = zeta; refuse(a, 2, R, C, RANK, bank0, bank1);
+                }
+                set_ctrl_pf_override(0);
+                refuse(ok3, 3, R, C, RANK, bank0, bank1);                                   // switch off
+                set_ctrl_pf_override(1);
+                set_reference_kernels_override(1);
+                refuse(ok3, 3, R, C, RANK, bank0, bank1);                                   // master switch
+                set_reference_kernels_override(-1);
+                set_ctrl_pf_override(-1);
+                if (launched || ctrl_pf_launches() != n0) fail("prefill controller", "an unsupported request was launched");
+                // the environment value: default on, INK4060_CTRL_PF=0 off, off under the master switch
+                ++g_cases;
+                const char* e = std::getenv("INK4060_CTRL_PF");
+                const char* m = std::getenv("INK4060_REFERENCE_KERNELS");
+                const bool want = !(m && std::atoi(m) != 0) && (!(e && e[0]) || std::atoi(e) != 0);
+                const bool got = launch_loop_ctrl_prefill(bank0, bank1, ok3, 3, R, C, RANK, kEps, g_stream);
+                CUDA_CHECK(cudaStreamSynchronize(g_stream));
+                if (got != want || ctrl_pf_launches() != n0 + (want ? 1 : 0)) fail("prefill controller", "environment value");
+            }
+            free_all();
+        }
+    }
+}
+
 // ---- switch semantics ----
 void test_switch() {
     ++g_cases;
@@ -749,6 +1005,7 @@ int main() {
     test_ar_norm();
     test_ctrl();
     test_prefill_gate();
+    test_ctrl_prefill();
     cudaStreamDestroy(g_stream);
     if (g_fail) {
         std::printf("D10 TESTS FAILED: %d failures in %d cases\n", g_fail, g_cases);

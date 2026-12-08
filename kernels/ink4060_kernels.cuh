@@ -1303,7 +1303,7 @@ bool launch_loop_ctrl_multi(
     const __nv_bfloat16* bank0, const __nv_bfloat16* bank1, const CtrlMultiArgs& a, int roles,
     int rows, int C, int rank, float eps, cudaStream_t stream);
 
-// =============================================================================
+// ======================================================================
 // perf/node-speck: fused verify rounds of 17..32 rows (4 streams x 5..8 rows)
 // =============================================================================
 // Row class: while a VerifyRows32Scope is open on the calling thread, each launch of 17..kVerifyClassMaxRows rows
@@ -1328,5 +1328,37 @@ struct VerifyRows32Scope {
     VerifyRows32Scope& operator=(const VerifyRows32Scope&) = delete;
 };
 bool verify_rows32_active();
+=======
+// perf/node-p7a: loop controller of 1..3 roles of a prefill chunk (rows > 16, C = 2304, rank = 64) in one launch:
+// one block per role and 16-row tile makes the message, the gate (down and up GEMM on tensor cores) and the RMSNorm
+// of the gate output. Replaces, per role, launch_loop_messages_role + launch_loop_gate + launch_rms_norm_bf16
+// (fp32 input) with the same output bits in u[r]. The message and the norm-concat input are not written.
+// gated[r] (optional, one role per launch): the gate output [rows, C], may be h[r]. zeta[r] (optional, one role per
+// launch): [rows, rank]. The u buffers of different roles must not overlap; no u buffer may overlap an input.
+// Returns false (nothing launched) when the path is off or the shape is not supported: the caller then makes the
+// reference launches. Switch: INK4060_CTRL_PF=0 (default on), set_ctrl_pf_override (-1 environment, 0 off, 1 on);
+// off under INK4060_REFERENCE_KERNELS=1. Counter: ctrl_pf_launches().
+struct CtrlPfArgs {
+    const float* query[3];            // [C] message query of role r
+    const float* h[3];                // [rows, C] gate input
+    const __nv_bfloat16* down[3];     // [rank, 2C]
+    const __nv_bfloat16* forget[3];   // [C, rank]
+    const __nv_bfloat16* gain[3];     // [C, rank]
+    const __nv_bfloat16* norm_w[3];   // [C] RMSNorm weight
+    __nv_bfloat16* u[3];              // [rows, C] RMSNorm output
+    float* gated[3];                  // [rows, C] gate output or nullptr
+    __nv_bfloat16* zeta[3];           // [rows, rank] or nullptr
+};
+bool launch_loop_ctrl_prefill(
+    const __nv_bfloat16* bank0, const __nv_bfloat16* bank1, const CtrlPfArgs& a, int roles,
+    int rows, int C, int rank, float eps, cudaStream_t stream);
+void set_ctrl_pf_override(int mode);
+uint64_t ctrl_pf_launches();
+
+// perf/node-p7a: the 8-distance rel table kernel without a stack frame, for a launch of one stream without verify
+// meta (the prefill chunk). Part of bit 0 of INK4060_D10; INK4060_REL_NOSTACK=0 (default on) gives the kernel with
+// the RelMultiArgs argument again. Same output bits.
+void set_rel_nostack_override(int mode);
+uint64_t rel_nostack_launches();
 
 }  // namespace ink4060
