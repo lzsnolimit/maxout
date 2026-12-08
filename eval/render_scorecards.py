@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render scorecards/README.md leaderboard directly from scorecards/*/latest.json."""
+"""Render scorecards/README.md leaderboard directly from scorecards/*/*/latest.json."""
 
 import json
 import pathlib
@@ -18,13 +18,13 @@ def fmt(v, suffix=""):
 def main() -> int:
     hw_map = load_hardware()
     cards = []
-    for p in sorted(SCORECARDS_DIR.glob("*/latest.json")):
+    for p in sorted(SCORECARDS_DIR.glob("*/*/latest.json")):
         cards.append(json.loads(p.read_text(encoding="utf-8")))
 
     lines = [
         "# Maxout Scorecards Leaderboard",
         "",
-        "Auto-generated from `scorecards/*/latest.json` by `python3 eval/render_scorecards.py`.",
+        "Auto-generated from `scorecards/*/*/latest.json` by `python3 eval/render_scorecards.py`.",
         "",
         "## Cross-Engine Performance, Quality & Quantization Matrix",
         "",
@@ -67,8 +67,8 @@ def main() -> int:
         "",
         "## History & Schema",
         "",
-        "Each engine stores its authoritative latest snapshot at `scorecards/<engine_id>/latest.json` "
-        "and an append-only milestone log at `scorecards/<engine_id>/history.jsonl`.",
+        "Each engine stores its authoritative latest snapshot at `scorecards/<hardware>/<model>/latest.json` "
+        "and an append-only milestone log at `scorecards/<hardware>/<model>/history.jsonl`.",
         "",
     ])
     out = SCORECARDS_DIR / "README.md"

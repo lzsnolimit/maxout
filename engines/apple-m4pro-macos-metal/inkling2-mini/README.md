@@ -43,9 +43,9 @@ Profile: `ink4060-12g-tight-dq6-pi.ik4060`, `--kv-mib 6144 --chunk 2048`, `KV=bf
 
 ```bash
 # From repository root:
-make test ENGINE=inkling2-mini--m4pro-mac-metal
+make test ENGINE=apple-m4pro-macos-metal/inkling2-mini
 
-./build/inkling2-mini--m4pro-mac-metal/ink4060_server \
+./build/apple-m4pro-macos-metal/inkling2-mini/ink4060_server \
   --model /path/to/ink4060-12g-tight-dq6-pi.ik4060 \
   --host 127.0.0.1 --port 18080 \
   --kv-mib 6144 --chunk 2048 --max-active 8 --resident-slots 8

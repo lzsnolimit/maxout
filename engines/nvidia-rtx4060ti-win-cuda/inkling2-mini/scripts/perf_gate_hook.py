@@ -24,7 +24,7 @@ def hook(repo):
             "elif [ $grc -ne 0 ]; then review+=(\"perf gate did not run (rc $grc, see $O/perf_gate.out)\"); fi\n") % repo
 
 
-def add_gate(postcheck_text, repo="/home/jolu/Workplace/ink4060"):
+def add_gate(postcheck_text, repo="."):
     """Returns the postcheck text with the gate hook. The text must have the anchor line one time and no hook."""
     if MARK in postcheck_text:
         raise ValueError("the postcheck text already has the gate hook")

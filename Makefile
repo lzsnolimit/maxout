@@ -1,4 +1,4 @@
-ENGINE ?= qwen4-35b-a3b--m4pro-mac-metal
+ENGINE ?= apple-m4pro-macos-metal/qwen4-35b-a3b
 BUILD_TYPE ?= Release
 BUILD_DIR := build/$(ENGINE)
 
@@ -6,16 +6,16 @@ BUILD_DIR := build/$(ENGINE)
 
 help:
 	@echo "Maxout monorepo targets:"
-	@echo "  make list                           List available engines"
-	@echo "  make build ENGINE=<id>              Configure & build one engine into build/<id>"
-	@echo "  make test ENGINE=<id>               Run CTest for one engine"
-	@echo "  make quality ENGINE=<id>            Run standardized quality gate"
-	@echo "  make speed ENGINE=<id>              Run standardized speed benchmark"
-	@echo "  make quant ENGINE=<id>              Run standardized quantization audit"
-	@echo "  make scorecards                     Render scorecards/README.md from latest.json files"
+	@echo "  make list                               List available <hardware>/<model> engines"
+	@echo "  make build ENGINE=<hw>/<model>          Configure & build one engine into build/<hw>/<model>"
+	@echo "  make test ENGINE=<hw>/<model>           Run CTest for one engine"
+	@echo "  make quality ENGINE=<hw>/<model>        Run standardized quality gate"
+	@echo "  make speed ENGINE=<hw>/<model>          Run standardized speed benchmark"
+	@echo "  make quant ENGINE=<hw>/<model>          Run standardized quantization audit"
+	@echo "  make scorecards                         Render scorecards/README.md from latest.json files"
 
 list:
-	@ls -1 engines
+	@find engines -mindepth 2 -maxdepth 2 -type d | sed 's|^engines/||' | sort
 
 build:
 	cmake -S engines/$(ENGINE) -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE)

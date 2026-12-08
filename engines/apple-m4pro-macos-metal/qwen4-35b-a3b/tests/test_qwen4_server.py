@@ -69,7 +69,7 @@ def get_rss_mib(pid: int) -> float:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--server", default="/Users/jolu/Workplace/qwen4-metal/build/qwen4_server")
+    ap.add_argument("--server", default="build/apple-m4pro-macos-metal/qwen4-35b-a3b/qwen4_server")
     ap.add_argument("--model", required=True)
     ap.add_argument("--port", type=int, default=18095)
     ap.add_argument("--kv-tokens", type=int, default=16384)

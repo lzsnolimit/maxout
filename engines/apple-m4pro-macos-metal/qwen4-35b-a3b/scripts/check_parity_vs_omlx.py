@@ -52,7 +52,7 @@ def kl_divergence(logits_ref: np.ndarray, logits_test: np.ndarray) -> float:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--cli", default="/Users/jolu/Workplace/qwen4-metal/build/qwen4_cli")
+    ap.add_argument("--cli", default="build/apple-m4pro-macos-metal/qwen4-35b-a3b/qwen4_cli")
     ap.add_argument("--tokens", default="248045,872,198,3838,374,220,17,10,17,30,248046,198,248045,77091,198")
     ap.add_argument("--max-tokens", type=int, default=16)
     ap.add_argument("--dump-dir", default="/tmp/qwen4_parity_metal")

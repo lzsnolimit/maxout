@@ -12,7 +12,7 @@
     "measured_mps_peak_tflops": 7.19,
     "sram_occupancy_cliff_kib": 16,
     "slc_mib": 24,
-    "doc": "docs/hardware/apple-m4pro-macos.md"
+    "doc": "engines/apple-m4pro-macos-metal/README.md"
   },
   "nvidia-rtx4060ti-16g": {
     "name": "NVIDIA GeForce RTX 4060 Ti 16 GB",
@@ -24,6 +24,6 @@
     "measured_compute_peak_tflops_fp16": 88.2,
     "vram_gib": 16.0,
     "l2_mib": 32,
-    "doc": "docs/hardware/nvidia-rtx4060ti-win.md"
+    "doc": "engines/nvidia-rtx4060ti-win-cuda/README.md"
   }
 }

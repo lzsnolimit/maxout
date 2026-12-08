@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "engine_id": "inkling2-mini--rtx4060ti-win-cuda",
+  "engine_id": "nvidia-rtx4060ti-win-cuda/inkling2-mini",
   "timestamp_utc": "2026-12-08T23:40:00Z",
   "git_sha": "5cf0180",
   "git_dirty": false,

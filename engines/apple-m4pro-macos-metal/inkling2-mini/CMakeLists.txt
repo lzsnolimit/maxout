@@ -8,11 +8,11 @@ set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 
 if (NOT APPLE)
-    message(FATAL_ERROR "inkling2-mini--m4pro-mac-metal is dedicated to macOS Apple Silicon (Metal).")
+    message(FATAL_ERROR "apple-m4pro-macos-metal/inkling2-mini is dedicated to macOS Apple Silicon (Metal).")
 endif()
 
 # Core C++20 engine library
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/maxout_common")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../common" "${CMAKE_BINARY_DIR}/maxout_common")
 
 add_library(ink4060_core STATIC
     src/core/config.cpp

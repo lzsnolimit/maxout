@@ -141,7 +141,7 @@ def load_qwen4_tiktoken(model_dir: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--cli", default="/Users/jolu/Workplace/qwen4-metal/build/qwen4_cli")
+    ap.add_argument("--cli", default="build/apple-m4pro-macos-metal/qwen4-35b-a3b/qwen4_cli")
     ap.add_argument("--skip-speed", action="store_true")
     args = ap.parse_args()
 

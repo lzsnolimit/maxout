@@ -1,0 +1,51 @@
+# NVIDIA GeForce RTX 4060 Ti 16 GB (Windows 11 x64 WDDM, Ada `sm_89` CUDA)
+
+Hardware optimization handbook and verified model engines for **NVIDIA GeForce RTX 4060 Ti 16 GB (`sm_89` Ada Lovelace, 16 GiB GDDR6 @ 288 GB/s nominal / ~255 GB/s effective, 32 MiB L2 cache, Windows 11 x64 WDDM)**.
+
+*(Experimental compiled fatbin support for RTX 5060 Ti 16 GB `sm_120a` Blackwell native NVFP4 MMA is also included; untested on physical 5060 Ti hardware.)*
+
+## Models on This Hardware
+
+| Model Engine | Quant / KV Pool | Prefill (`2K -> 64K -> 150K`) | Plain 1-Way | DSpark 1-Way | 4-Way Fused Decode |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| [**`inkling2-mini`**](inkling2-mini/README.md) | `12g-tight + k4v4-g3 (312K)` | **`1,956 -> 1,497 -> 1,136 tok/s`** | `50.8 -> 46.0 tok/s` | **`53 - 68 tok/s`** (`67.3` code) | **`89.1 - 111.6`** live / **`161.3`** CLI |
+
+---
+
+## 1. Empirically Measured Hardware Characteristics
+
+- **Compute vs. Bandwidth Asymmetry**: Ada `sm_89` has huge FP16/BF16 Tensor Core compute (`~88 TFLOPS`) paired with a relatively narrow `128-bit` GDDR6 memory bus (`288 GB/s` nominal, `~255 GB/s` effective streaming), bridged by a large **`32 MiB` L2 cache**.
+  - **Prefill** flies (`1,136 - 1,956 tok/s`) as long as GEMMs stay Tensor Core-bound and avoid PCIe weight spilling.
+  - **Decode** is strictly GDDR6-bandwidth-bound (`~5.5 GB / 255 GB/s = ~21.5 ms/step`), making **speculative batching (`M <= 16`)** and **L2 residency** the primary throughput levers.
+- **Hard `16 GiB` Discrete VRAM Wall (Windows WDDM)**:
+  - Windows DWM + WDDM overhead consumes `~0.6 - 1.0 GiB` VRAM, leaving `~15.0 GiB` usable.
+  - Even a single MiB of expert spilling across PCIe Gen4 x8/x16 craters decode speed (`39.5` vs `68+ tok/s`). Zero-spill weight fitting is mandatory.
+- **High Windows WDDM Launch Latency**:
+  - Eager per-kernel launches across 48 layer visits incur massive CPU/WDDM submission overhead (`10-20 us` per launch). Capturing entire decode / draft / verify rounds into **shape-keyed CUDA Graphs (`cudaGraphExec_t`)** is non-negotiable on Windows.
+
+---
+
+## 2. How to Optimize Any LLM Engine on RTX 4060 Ti 16 GB (Playbook)
+
+1. **Zero-Spill Mixed-Precision VRAM Budget (`<= 12.6 GiB` Weights + Drafter)**:
+   - Keep loop-critical or hot layers lossless/high-precision (`Loop-Core L6..17` in native `NVFP4`, dense attention + unembed in `Q6_G32`) and compress cold outer experts (`NF3_G32_E4M3`, 3.25 bpw).
+   - Keep multimodal encoders (`Vision`) at **`0 MiB` permanent VRAM** (lazy-load on demand, `~200 ms` warm).
+   - Use **disjoint phase-union scratch aliasing** (`ModelRunner` + `DSparkDrafter`) and compressed paged KV (`k4v4` / `k4v4-g3`) to fit **`201K - 312K` full-VRAM context tokens** in the remaining `~2.4 - 3.0 GiB` VRAM.
+2. **Full-Loop WDDM CUDA Graphs (`M = 1..16`)**:
+   - Capture single-stream decode, multi-stream draft, and `1..4`-way joint speculative verify (`N x 4 <= 16` rows) into shape-keyed CUDA Graphs so the GPU executes 48 visits with near-zero WDDM host overhead.
+   - Use `cudaStreamAttrValue` **L2 persistence pinning** (within the `32 MiB` L2 budget) for hot norms, routers, and small recurrent/conv buffers.
+3. **Table-Decode `m16` MoE & Small-M Tensor Core Verify**:
+   - Use lookup-table decode in `m16` MoE kernels (`NVFP4`: `215 -> 236 GB/s`, `NF3`: `150 -> 198 GB/s`) and small-M Tensor Core verify kernels so verifying `4 x 4 = 16` speculative rows amortizes all 48 visits of dense Q6 + MoE weights (`89.1 - 111.6 tok/s` live 4-way, `161.3 tok/s` CLI).
+   - Fuse per-stream `ShortConv`, relative-position table, and local SWA attention inside 4-way verify; keep fused decode rounds running concurrently while new requests prefill (`prefill_pairing` + `stream_outbox`).
+4. **3-Tier Prefix Cache (`VRAM <-> 25% Host RAM <-> 200 GiB SSD`)**:
+   - Persist quantized KV blocks + checkpoints across RAM and NVMe SSD (`99%+` prefix reuse; `4.9 s` restore for `64K`, `9.2 s` for `150K`, bit-exact warm vs cold).
+5. **Supply-Chain & Static Distribution Hygiene**:
+   - Single-file `.ik4060` container audited for overlapping spans and trailing bytes past EOF, zero Python/Pickle/Jinja2, statically linked `/MT` + `cudart_static` so Windows users need only a recent NVIDIA driver.
+
+---
+
+## 3. Confirmed Dead Ends on RTX 4060 Ti 16 GB WDDM
+
+- **Spilling MoE experts over PCIe**: Immediately drops throughput below `40 tok/s`; always tighten outer-layer quantization (`NF3_G32`) before spilling a single expert.
+- **Uncaptured eager kernel dispatch on Windows WDDM**: Wastes `~8-15 ms/step` in driver submission overhead; keep `INK4060_SINGLE_GRAPH=0` strictly as a diagnostic switch.
+- **Holding Vision tower permanently in VRAM**: Costs `~600 MiB` (~40K KV tokens) for zero gain on text/code turns.

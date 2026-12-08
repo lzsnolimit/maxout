@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "engine_id": "qwen4-35b-a3b--m4pro-mac-metal",
+  "engine_id": "apple-m4pro-macos-metal/qwen4-35b-a3b",
   "timestamp_utc": "2026-12-08T23:40:00Z",
   "git_sha": "ea29480",
   "git_dirty": false,

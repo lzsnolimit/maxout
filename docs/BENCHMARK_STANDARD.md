@@ -1,6 +1,6 @@
 # Maxout Standardized Evaluation Contract (Speed + Quality + Quantization)
 
-Every engine under `engines/<engine_id>/` must ship an `engine.json` manifest and pass three standardized gates before any optimization merges to `main`.
+Every engine under `engines/<hardware>/<model>/` must ship an `engine.json` manifest and pass three standardized gates before any optimization merges to `main`.
 
 ## 1. Speed (`eval/bench_speed.py`)
 - **Protocol A (`llama-bench` Offline)**: Prompt processing (`pp512`, `pp2048`, `pp4096`, `pp8192`, `pp16384`, `pp32768`, `pp65536`, plus max-context) and plain autoregressive generation (`tg128`, speculation OFF) across context depths `d = 0, 512, 4K, 16K, 64K`.
@@ -18,7 +18,7 @@ Every engine under `engines/<engine_id>/` must ship an `engine.json` manifest an
 - Static artifact audit: exact size, SHA-256, per-tensor SQNR (dB) and cosine similarity, zero trailing-payload / zero Jinja2 supply-chain check.
 - Dynamic quality vs. lossless reference: Logit KLD, `delta_ppl`, Top-1 / Top-5 agreement, and long-context Needle-in-a-Haystack retrieval on `eval/datasets/long_context_source.txt`.
 
-## 4. Scorecards (`scorecards/<engine_id>/`)
+## 4. Scorecards (`scorecards/<hardware>/<model>/`)
 - `latest.json`: authoritative latest snapshot (`schema_version: 1`).
 - `history.jsonl`: append-only milestone log tracking speed, quality, quantization, and Roofline utilization over time.
 - `scorecards/README.md`: auto-rendered by `python3 eval/render_scorecards.py`.

@@ -15,7 +15,8 @@ HARDWARE_FILE = REPO_ROOT / "eval" / "hardware.json"
 CORPUS_MIXED = (
     REPO_ROOT
     / "engines"
-    / "inkling2-mini--rtx4060ti-win-cuda"
+    / "nvidia-rtx4060ti-win-cuda"
+    / "inkling2-mini"
     / "tests"
     / "data"
     / "realistic_mixed_corpus.txt"
@@ -23,7 +24,8 @@ CORPUS_MIXED = (
 CORPUS_LONG = (
     REPO_ROOT
     / "engines"
-    / "inkling2-mini--rtx4060ti-win-cuda"
+    / "nvidia-rtx4060ti-win-cuda"
+    / "inkling2-mini"
     / "tests"
     / "data"
     / "long_context_source.txt"

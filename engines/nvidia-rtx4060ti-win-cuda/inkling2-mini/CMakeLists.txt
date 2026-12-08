@@ -21,7 +21,7 @@ if (INK4060_STATIC_RUNTIME)
 endif()
 
 # Core C++20 engine library (config, sampling, dynamic KV pool, 3-tier prefix/SSD cache, .ik4060 loader, BPE tokenizer, vision CPU, protocol/log utils)
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../common" "${CMAKE_BINARY_DIR}/maxout_common")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../common" "${CMAKE_BINARY_DIR}/maxout_common")
 
 add_library(ink4060_core STATIC
     src/core/config.cpp

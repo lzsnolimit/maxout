@@ -1,8 +1,8 @@
 # quant/ik4060
 
 Canonical offline CPU-only quantizer and container format specification (`ik4060_format.hpp`, `quantize_ik4060.cpp`) shared by both Inkling-2-Mini engines:
-- `engines/inkling2-mini--m4pro-mac-metal`
-- `engines/inkling2-mini--rtx4060ti-win-cuda`
+- `engines/apple-m4pro-macos-metal/inkling2-mini`
+- `engines/nvidia-rtx4060ti-win-cuda/inkling2-mini`
 
 ## Format & Precision Allocation (`12g-tight`)
 - **Loop-Core MoE (`L6..17`, executed `3x/token`)**: Lossless native `NVFP4` (`SQNR = inf`, `cos = 1.000000`).
