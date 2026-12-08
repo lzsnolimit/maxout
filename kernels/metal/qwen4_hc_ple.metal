@@ -483,3 +483,62 @@ kernel void qwen4_ple_dilated_conv_add_multi_kernel(
     for (int i = 0; i < S - 1; ++i) conv_state[size_t(i) * C + size_t(c)] = bfloat(ring[i + 1]);
     conv_state[size_t(S - 1) * C + size_t(c)] = bfloat(cur);
 }
+
+// Zero-backup Multi-Stream (W = 1..8) MTP Verify-2 PLE dilated Conv1D + residual add!
+// Blocked layout [2*W, C]: rows [0..W-1] = anchor (commits conv_state in-place),
+// rows [W..2*W-1] = speculative draft (read-only from post-anchor ring, ZERO state mutation!).
+// Grid: ((C + 255) / 256, W, 1), TG: (256, 1, 1)
+kernel void qwen4_ple_dilated_conv_add_multi_verify2_kernel(
+    device bfloat* hidden_states [[buffer(0)]],  // [2*W, C] updated in-place
+    const device bfloat* gated_val [[buffer(1)]],
+    const device bfloat* normed_conv [[buffer(2)]],
+    const device bfloat* conv_w [[buffer(3)]],
+    device bfloat* st0 [[buffer(4)]],
+    device bfloat* st1 [[buffer(5)]],
+    device bfloat* st2 [[buffer(6)]],
+    device bfloat* st3 [[buffer(7)]],
+    device bfloat* st4 [[buffer(8)]],
+    device bfloat* st5 [[buffer(9)]],
+    device bfloat* st6 [[buffer(10)]],
+    device bfloat* st7 [[buffer(11)]],
+    constant PleConvMultiArgs& args [[buffer(12)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int s = int(gid.y);
+    if (c >= args.C || s >= args.W) return;
+
+    device bfloat* conv_state = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                              : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+    const int K = args.K;
+    const int D = args.dilation;
+    const int S = args.state_len;
+    const size_t C = size_t(args.C);
+
+    float w[4];
+    for (int k = 0; k < K; ++k) w[k] = float(conv_w[size_t(c) * size_t(K) + size_t(k)]);
+    float ring[12];
+    for (int i = 0; i < S; ++i) ring[i] = float(conv_state[size_t(i) * C + size_t(c)]);
+
+    // Step 0: Anchor row s -> compute & commit conv_state in-place!
+    const size_t idx0 = size_t(s) * C + size_t(c);
+    const float cur0 = float(normed_conv[idx0]);
+    float acc0 = 0.0f;
+    for (int k = 0; k < K - 1; ++k) acc0 += ring[k * D] * w[k];
+    acc0 += cur0 * w[K - 1];
+    hidden_states[idx0] = bfloat(float(hidden_states[idx0]) + float(gated_val[idx0]) + fast_silu(float(bfloat(acc0))));
+
+    for (int i = 0; i < S - 1; ++i) {
+        ring[i] = ring[i + 1];
+        conv_state[size_t(i) * C + size_t(c)] = bfloat(ring[i]);
+    }
+    ring[S - 1] = cur0;
+    conv_state[size_t(S - 1) * C + size_t(c)] = bfloat(cur0);
+
+    // Step 1: Draft row (W + s) -> READ-ONLY from post-anchor ring (NO state mutation!)
+    const size_t idx1 = size_t(args.W + s) * C + size_t(c);
+    const float cur1 = float(normed_conv[idx1]);
+    float acc1 = 0.0f;
+    for (int k = 0; k < K - 1; ++k) acc1 += ring[k * D] * w[k];
+    acc1 += cur1 * w[K - 1];
+    hidden_states[idx1] = bfloat(float(hidden_states[idx1]) + float(gated_val[idx1]) + fast_silu(float(bfloat(acc1))));
+}

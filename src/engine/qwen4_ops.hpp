@@ -159,6 +159,18 @@ void op_gdn_recurrence_multi(bf16_t* y_out, float* const* ssm_states, int W,
                              const bf16_t* conv_out, const float* g_in, const float* beta_in,
                              int Hk, int Dk, int Hv, int Dv);
 
+// Zero-backup Multi-Stream (W = 1..8) MTP Verify-2 Ops (blocked [2*W]: rows 0..W-1 anchor in-place, W..2W-1 draft read-only!)
+void op_ple_dilated_conv_add_multi_verify2(bf16_t* hidden_io, bf16_t* const* conv_states, int W,
+                                           const bf16_t* gated_val, const bf16_t* normed_conv,
+                                           const bf16_t* conv_w, int C, int K, int dilation);
+
+void op_gdn_conv_silu_multi_verify2(bf16_t* conv_out, bf16_t* const* conv_states, int W,
+                                    const bf16_t* mixed_qkv, const bf16_t* conv_w, int C, int K);
+
+void op_gdn_recurrence_multi_verify2(bf16_t* y_out, float* const* ssm_states, int W,
+                                     const bf16_t* conv_out, const float* g_in, const float* beta_in,
+                                     int Hk, int Dk, int Hv, int Dv);
+
 void op_qsa_qkv_prep_paged_multi(bf16_t* q_out, bf16_t* gate_out,
                                  bf16_t* k_pool, bf16_t* v_pool, size_t kv_pool_bytes,
                                  bf16_t* pk_pool, size_t pk_pool_bytes,

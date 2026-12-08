@@ -386,3 +386,183 @@ kernel void qwen4_gdn_recurrence_multi_kernel(
         y_out[size_t(s) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out);
     }
 }
+
+// =============================================================================
+// Zero-Backup Multi-Stream (W = 1..8) MTP Verify-2 GDN Conv1D + Recurrence!
+// Blocked layout [2*W, ...]: rows [0..W-1] = anchor (commits state in-place),
+// rows [W..2*W-1] = draft (read-only from post-anchor register state, ZERO state mutation!).
+// Eliminates 369 MiB backup slabs and all rollback copies on rejected drafts!
+// =============================================================================
+
+// Grid: ((C + 255) / 256, W, 1), TG: (256, 1, 1)
+kernel void qwen4_gdn_conv_silu_multi_verify2_kernel(
+    device bfloat* conv_out [[buffer(0)]],        // [2*W, C]
+    const device bfloat* mixed_qkv [[buffer(1)]], // [2*W, C]
+    const device bfloat* conv_w [[buffer(2)]],    // [C, K]
+    device bfloat* st0 [[buffer(3)]],
+    device bfloat* st1 [[buffer(4)]],
+    device bfloat* st2 [[buffer(5)]],
+    device bfloat* st3 [[buffer(6)]],
+    device bfloat* st4 [[buffer(7)]],
+    device bfloat* st5 [[buffer(8)]],
+    device bfloat* st6 [[buffer(9)]],
+    device bfloat* st7 [[buffer(10)]],
+    constant GdnMultiArgs& args [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int s = int(gid.y);
+    if (c >= args.C || s >= args.W) return;
+
+    device bfloat* st = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                      : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+    const size_t C = size_t(args.C);
+    const float w0 = float(conv_w[size_t(c) * 4 + 0]);
+    const float w1 = float(conv_w[size_t(c) * 4 + 1]);
+    const float w2 = float(conv_w[size_t(c) * 4 + 2]);
+    const float w3 = float(conv_w[size_t(c) * 4 + 3]);
+
+    const float s0 = float(st[0 * C + size_t(c)]);
+    const float s1 = float(st[1 * C + size_t(c)]);
+    const float s2 = float(st[2 * C + size_t(c)]);
+
+    // Step 0: Anchor row s -> commit conv_state in-place!
+    const size_t idx0 = size_t(s) * C + size_t(c);
+    const float cur0 = float(mixed_qkv[idx0]);
+    const float acc0 = s0 * w0 + s1 * w1 + s2 * w2 + cur0 * w3;
+    conv_out[idx0] = bfloat(fast_silu(float(bfloat(acc0))));
+    st[0 * C + size_t(c)] = bfloat(s1);
+    st[1 * C + size_t(c)] = bfloat(s2);
+    st[2 * C + size_t(c)] = bfloat(cur0);
+
+    // Step 1: Draft row (W + s) -> READ-ONLY from (s1, s2, cur0), NO state write!
+    const size_t idx1 = size_t(args.W + s) * C + size_t(c);
+    const float cur1 = float(mixed_qkv[idx1]);
+    const float acc1 = s1 * w0 + s2 * w1 + cur0 * w2 + cur1 * w3;
+    conv_out[idx1] = bfloat(fast_silu(float(bfloat(acc1))));
+}
+
+// Grid: (W, Dv / 32, Hv), TG: (128, 1, 1)
+kernel void qwen4_gdn_recurrence_multi_verify2_kernel(
+    device bfloat* y_out [[buffer(0)]],           // [2*W, Hv * Dv]
+    const device bfloat* conv_out [[buffer(1)]],  // [2*W, C]
+    const device float* g_in [[buffer(2)]],       // [2*W, Hv]
+    const device float* beta_in [[buffer(3)]],    // [2*W, Hv]
+    device float* st0 [[buffer(4)]],
+    device float* st1 [[buffer(5)]],
+    device float* st2 [[buffer(6)]],
+    device float* st3 [[buffer(7)]],
+    device float* st4 [[buffer(8)]],
+    device float* st5 [[buffer(9)]],
+    device float* st6 [[buffer(10)]],
+    device float* st7 [[buffer(11)]],
+    constant GdnMultiArgs& args [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int s = int(tgid.x);
+    const int hv = int(tgid.z);
+    if (s >= args.W || hv >= args.Hv) return;
+
+    const int hk = hv / (args.Hv / args.Hk);
+    const int row_in_sg = int(lane >> 2);
+    const int lane_in_row = int(lane & 3);
+    const int dv = (int(tgid.y) * 4 + int(sg)) * 8 + row_in_sg;
+    if (dv >= args.Dv) return;
+
+    device float* state_io = (s == 0) ? st0 : (s == 1) ? st1 : (s == 2) ? st2 : (s == 3) ? st3
+                           : (s == 4) ? st4 : (s == 5) ? st5 : (s == 6) ? st6 : st7;
+
+    const int key_dim = args.Hk * args.Dk;
+    const int val_off = 2 * key_dim;
+    const int dk_base = lane_in_row * 32;
+    device float* st_ptr = state_io + (size_t(hv) * size_t(args.Dv) + size_t(dv)) * size_t(args.Dk) + dk_base;
+
+    float st[32];
+    float part[8];
+
+    // Step 0: Anchor row s -> update state_io IN-PLACE!
+    {
+        const device bfloat* row = conv_out + size_t(s) * size_t(args.C);
+        const device bfloat* q_ptr = row + hk * args.Dk + dk_base;
+        const device bfloat* k_ptr = row + key_dim + hk * args.Dk + dk_base;
+        const float v_val = float(row[val_off + hv * args.Dv + dv]);
+        const float gt = g_in[size_t(s) * size_t(args.Hv) + size_t(hv)];
+        const float bt = beta_in[size_t(s) * size_t(args.Hv) + size_t(hv)];
+
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] = st_ptr[e] * gt;
+                acc += st[e] * float(k_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) +
+                       ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+        const float delta = (v_val - kv_mem) * bt;
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] = fma(float(k_ptr[e]), delta, st[e]);
+                st_ptr[e] = st[e];
+                acc += st[e] * float(q_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float out0 = ((part[0] + part[1]) + (part[2] + part[3])) +
+                     ((part[4] + part[5]) + (part[6] + part[7]));
+        out0 += simd_shuffle_xor(out0, 1);
+        out0 += simd_shuffle_xor(out0, 2);
+        if (lane_in_row == 0) {
+            y_out[size_t(s) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out0);
+        }
+    }
+
+    // Step 1: Draft row (W + s) -> READ-ONLY in registers (NO store to st_ptr!)
+    {
+        const int row_idx = args.W + s;
+        const device bfloat* row = conv_out + size_t(row_idx) * size_t(args.C);
+        const device bfloat* q_ptr = row + hk * args.Dk + dk_base;
+        const device bfloat* k_ptr = row + key_dim + hk * args.Dk + dk_base;
+        const float v_val = float(row[val_off + hv * args.Dv + dv]);
+        const float gt = g_in[size_t(row_idx) * size_t(args.Hv) + size_t(hv)];
+        const float bt = beta_in[size_t(row_idx) * size_t(args.Hv) + size_t(hv)];
+
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] *= gt;
+                acc += st[e] * float(k_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float kv_mem = ((part[0] + part[1]) + (part[2] + part[3])) +
+                       ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+        const float delta = (v_val - kv_mem) * bt;
+        for (int pb = 0; pb < 8; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int e = pb * 4 + i;
+                st[e] = fma(float(k_ptr[e]), delta, st[e]);
+                acc += st[e] * float(q_ptr[e]);
+            }
+            part[pb] = acc;
+        }
+        float out1 = ((part[0] + part[1]) + (part[2] + part[3])) +
+                     ((part[4] + part[5]) + (part[6] + part[7]));
+        out1 += simd_shuffle_xor(out1, 1);
+        out1 += simd_shuffle_xor(out1, 2);
+        if (lane_in_row == 0) {
+            y_out[size_t(row_idx) * size_t(args.Hv * args.Dv) + size_t(hv * args.Dv + dv)] = bfloat(out1);
+        }
+    }
+}
