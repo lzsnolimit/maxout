@@ -2,6 +2,7 @@
 #include "engine/attn_dump.hpp"
 #include "engine/spec_scratch.hpp"
 
+#include <optional>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -55,9 +56,17 @@ static int moe_tc_min_rows() {
 // (launch_rowdot_bf16, launch_loop_gate) in two halves, so each row keeps the bits of the 16-row round.
 // The node-d10 fused small-kernel launches (launch_ar_norm, launch_loop_ctrl_multi) serve rounds up to
 // kD10FuseMaxRows rows; above it the reference launches run. Kernels for 17..32 rows with the per-row bits of
-// the 16-row launch (node SPEC-K) raise both constants to 32.
+// the 16-row launch (node SPEC-K, VerifyRows32Scope) replace both for rounds of 17..32 rows: one launch, fused small
+// kernels. INK4060_SPEC_ROWS32=0 keeps the halves (the route without the SPEC-K kernels).
 constexpr int kRowClassChunk = 16;
 constexpr int kD10FuseMaxRows = 16;
+static bool spec_rows32_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("INK4060_SPEC_ROWS32");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
 static std::atomic<int> g_spec_split_override{-1};
 static std::atomic<uint64_t> g_spec_deep_rounds{0};
 static std::atomic<uint64_t> g_spec_split_launches{0};
@@ -2167,12 +2176,24 @@ void ModelRunner::enqueue_48_visits_multi(int num_streams,
     // own message / concat / zeta / gate buffers: role r uses rows [16 r, 16 r + 16) of the chunk-sized scratch.
     // Each launcher returns false when its path is off or the shape is not supported; the reference launches follow.
     const size_t kD10RoleRows = (rows <= 16) ? 16 : static_cast<size_t>(kMaxMultiVerifyRows);
-    const bool d10_fuse = d10_on(kD10Fuse) && rows >= 1 && rows <= kD10FuseMaxRows &&
+    // Rounds of 17..32 rows: inside a VerifyRows32Scope (node SPEC-K) every launcher keeps the per-row bits of the
+    // 16-row launch, the fused small-kernel launches take the rows and the dense linears use their 17..32 row shapes.
+    // The 3 controller roles then need 3 x 32 rows of the chunk-sized scratch (kD10RoleRows above; a smaller chunk
+    // keeps the halves and the reference launches). The scope acts when a launch is selected, so it is open for the
+    // eager round and for the graph capture. Test override (set_spec_split_override): 2 = scope, 1 = halves,
+    // 0 = one launch without the scope (other bits, diagnostic).
+    static_assert(kVerifyClassMaxRows == kMaxMultiVerifyRows, "the scope must cover every row count of a fused round");
+    const int split_mode = g_spec_split_override.load(std::memory_order_relaxed);
+    const bool rows32 = rows > 16 && rows <= kVerifyClassMaxRows && static_cast<size_t>(rcfg_.max_prefill_chunk) >= 3 * kD10RoleRows &&
+                        (split_mode == 2 || (split_mode < 0 && spec_rows32_env()));
+    std::optional<VerifyRows32Scope> rows32_scope;
+    if (rows32) rows32_scope.emplace();
+    const bool d10_fuse = d10_on(kD10Fuse) && rows >= 1 && rows <= (rows32 ? kVerifyClassMaxRows : kD10FuseMaxRows) &&
                           static_cast<size_t>(rcfg_.max_prefill_chunk) >= 3 * kD10RoleRows;
     // INK4060_SPEC_DEPTH rounds above kRowClassChunk rows: the row-dot and the loop-gate launchers select other
     // kernels (tensor-core GEMM, other fp32 operation order) above 16 rows. Both make each output row from its own
     // input row only, so two launches of at most 16 rows give each row the bits it has in a 16-row round.
-    const RowChunks rch = spec_row_chunks(rows, (g_spec_split_override.load(std::memory_order_relaxed) != 0) ? kRowClassChunk : rows);
+    const RowChunks rch = spec_row_chunks(rows, (rows32 || split_mode == 0) ? rows : kRowClassChunk);
     auto rowdot = [&](const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out_bf16, float* out_fp32, int J, int act) {
         for (int c = 0; c < rch.n; ++c) {
             const size_t r0 = static_cast<size_t>(rch.r0[c]);

@@ -1205,9 +1205,10 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     c3.multi_drafts_per_stream = 3;
     RunnerConfig c7 = c3;
     c7.multi_drafts_per_stream = 7;
-    ModelRunner r3, r7;
+    ModelRunner r3, r7, r7h;   // r7h: the route without the SPEC-K kernels (halves), its own graph cache
     CHECK(r3.init(weights, pool, cuda_be, c3, &err));
     CHECK(r7.init(weights, pool, cuda_be, c7, &err));
+    CHECK(r7h.init(weights, pool, cuda_be, c7, &err));
     CHECK(r3.multi_drafts_per_stream() == 3 && r3.multi_rows_per_stream() == 4 && r3.multi_verify_rows() == 16);
     CHECK(r7.multi_drafts_per_stream() == 7 && r7.multi_rows_per_stream() == 8 && r7.multi_verify_rows() == 32);
     // Scratch of the depth: the number that sizes the KV pool (also with the smallest chunk that the depth
@@ -1305,11 +1306,27 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     const uint64_t wide0 = dense_pf_wide_launches(), tc0 = attn_tc_decode_launches(), fast0 = attn_global_fast_launches(),
                    d10f0 = d10_launches(3), local0 = decfix_launches(0);
     uint64_t deep_want = 0;
-    size_t d_tok = 0, d_tap = 0;
+    size_t d_tok = 0, d_tap = 0, h_tok = 0, h_tap = 0;
+    const uint64_t sk0 = speck_launches(0), sk1 = speck_launches(1), sk2 = speck_launches(2);
     for (const Shape& sh : shapes) {
         int rows = 0;
         for (int i = 0; i < sh.n; ++i) rows += sh.counts[i];
         for (int wrong_mod = 0; wrong_mod <= 5; wrong_mod += 5) {
+            // the halves route first (must give the same bits), then the default route (VerifyRows32Scope)
+            {
+                SpecSched half;
+                ModelRunner::set_spec_split_override(1);
+                const bool h_ok = run_spec_sched(r7h, pool, cfg, prompt, sh.n, sh.ids, sh.counts, kRounds, &disc.emitted, wrong_mod, half, err);
+                ModelRunner::set_spec_split_override(-1);
+                CHECK(h_ok);
+                if (!spec_same(half, ref, sh.n, sh.ids, &h_tok, &h_tap, td)) {
+                    std::fprintf(stderr, "[%s] FAIL (halves route): %d streams, %d rows, wrong_mod %d: tokens or taps differ from the 16-row round\n",
+                                 label, sh.n, rows, wrong_mod);
+                    spec_diff_report(label, half, ref, sh.n, sh.ids, 1);
+                    if (!diag_on) return 1;
+                    pre_fail = 1;
+                }
+            }
             SpecSched deep;
             if (!run_spec_sched(r7, pool, cfg, prompt, sh.n, sh.ids, sh.counts, kRounds, &disc.emitted, wrong_mod, deep, err)) {
                 std::fprintf(stderr, "[%s] %d rows failed: %s\n", label, rows, err.c_str());
@@ -1326,11 +1343,16 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
             for (int i = 0; i < sh.n && wrong_mod == 0; ++i) {   // every draft accepted
                 CHECK(deep.emitted[static_cast<size_t>(sh.ids[i])].size() == static_cast<size_t>(1 + kRounds * sh.counts[i]));
             }
-            if (rows > 16) deep_want += kRounds;
+            if (rows > 16) deep_want += 2 * kRounds;   // both routes
         }
     }
     CHECK(ModelRunner::spec_deep_rounds() - deep0 == deep_want);
     CHECK(ModelRunner::spec_split_launches() > split0);
+    CHECK(speck_launches(0) > sk0);   // the default route ran the 16-row class kernels of node SPEC-K above 16 rows
+    std::printf("[%s] routes above 16 rows: default = VerifyRows32Scope (SPEC-K launches: class %llu, fused %llu, dense %llu); halves route: "
+                "%zu token values and %zu position taps identical to the 4 x 4 row rounds\n", label,
+                static_cast<unsigned long long>(speck_launches(0) - sk0), static_cast<unsigned long long>(speck_launches(1) - sk1),
+                static_cast<unsigned long long>(speck_launches(2) - sk2), h_tok, h_tap);
     std::printf("[%s] 5..8 rows per stream, 16..32 rows per round (9 shapes, with and without rejected drafts): %zu token values and "
                 "%zu position taps identical to the 4 x 4 row rounds; %llu rounds above 16 rows; taps different and not asserted: %zu\n",
                 label, d_tok, d_tap, static_cast<unsigned long long>(deep_want), tap_diff);
@@ -1420,8 +1442,8 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
                     label, eager_ref_same ? "EQUAL to" : "DIFFER from", eager_deep_same ? "EQUAL to" : "DIFFER from");
         const bool eager_same = spec_same(e_split, ref, big.n, big.ids, &t, &tp);
         const bool whole_same = spec_same(e_whole, e_split, big.n, big.ids, &t, &tp);
-        std::printf("[%s] probe: 32 rows eager (host positions): %s the graph rounds; row-dot and loop gate in one launch above "
-                    "16 rows: %s the two-half launches\n",
+        std::printf("[%s] probe: 32 rows eager (host positions): %s the graph rounds; row-dot and loop gate in one launch without the scope above "
+                    "16 rows: %s the class-keeping launches\n",
                     label, eager_same ? "EQUAL to" : "DIFFER from", whole_same ? "EQUAL to" : "DIFFER from");
         r7.set_cuda_graph(true);
     }
