@@ -2,7 +2,7 @@ ENGINE ?= apple-m4pro-macos-metal/qwen4-35b-a3b
 BUILD_TYPE ?= Release
 BUILD_DIR := build/$(ENGINE)
 
-.PHONY: help list build test clean speed quality quant scorecards
+.PHONY: help list build test clean speed quality quant scorecards setup-hooks
 
 help:
 	@echo "Maxout monorepo targets:"
@@ -13,6 +13,7 @@ help:
 	@echo "  make speed ENGINE=<hw>/<model>          Run standardized speed benchmark"
 	@echo "  make quant ENGINE=<hw>/<model>          Run standardized quantization audit"
 	@echo "  make scorecards                         Render scorecards/README.md from latest.json files"
+	@echo "  make setup-hooks                        Configure local git identity and .githooks guard"
 
 list:
 	@find engines -mindepth 2 -maxdepth 2 -type d | sed 's|^engines/||' | sort
@@ -38,3 +39,10 @@ quant:
 
 scorecards:
 	python3 eval/render_scorecards.py
+
+setup-hooks:
+	git config user.name "lzsnolimit"
+	git config user.email "lzsnolimit@gmail.com"
+	git config core.hooksPath .githooks
+	chmod +x .githooks/pre-commit .githooks/commit-msg .githooks/pre-push .githooks/check_identity.py
+	@echo "Configured local git identity (lzsnolimit) and .githooks contributor guard."

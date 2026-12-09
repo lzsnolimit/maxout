@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+STDIN_DATA="$(cat)"
+printf '%s\n' "$STDIN_DATA" | python3 "$HOOK_DIR/check_identity.py" --mode pre-push
+if [ -x "${HOME}/.git-hooks/pre-push" ]; then
+    printf '%s\n' "$STDIN_DATA" | "${HOME}/.git-hooks/pre-push" "$@"
+fi

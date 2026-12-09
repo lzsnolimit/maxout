@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+python3 "$HOOK_DIR/check_identity.py" --mode pre-commit
+if [ -x "${HOME}/.git-hooks/pre-commit" ]; then
+    "${HOME}/.git-hooks/pre-commit" "$@"
+fi
