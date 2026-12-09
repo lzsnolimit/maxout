@@ -1,68 +1,336 @@
 {
   "schema_version": 1,
   "engine_id": "nvidia-rtx4060ti-win-cuda/inkling2-mini",
-  "timestamp_utc": "2026-12-08T23:40:00Z",
-  "git_sha": "5cf0180",
+  "timestamp_utc": "2026-12-09T03:26:08Z",
+  "git_sha": "85c0d42",
   "git_dirty": false,
   "hardware": {
     "device": "nvidia-rtx4060ti-16g",
     "os": "windows",
     "backend": "cuda",
     "peak_bw_gbs": 255.0,
-    "peak_tflops_fp16": 88.2,
+    "peak_tflops_fp16": null,
+    "peak_tflops_bf16": 48.6,
     "active_weight_gb": 5.5
   },
   "artifact": {
     "model_id": "ink4060-inkling-2-mini",
-    "quant_profile": "12g-tight + k4v4-g3 (312K)",
+    "quant_profile": "12g-tight-dq6-pi + k4v4-g3 (297K)",
+    "file": "ink4060-12g-tight-dq6-pi.ik4060",
     "size_bytes": 14682033040,
-    "sha256": "601c1198670b"
+    "sha256": "601c119866d34112e1ba3796c863fdaf5388054b85afd363788f580a7d4f670b",
+    "kv_pool_tokens": 297264,
+    "kv_pool_tokens_cli": 379808
   },
   "speed": {
     "pp_tps": {
-      "2048": 1956.0,
-      "16384": 1810.0,
-      "65536": 1497.0,
-      "100000": 1316.0,
-      "150000": 1136.0
+      "512": 1912.6,
+      "2048": 2994.6,
+      "4096": 2950.0,
+      "8192": 2895.0,
+      "16384": 2802.5,
+      "32768": 2645.0,
+      "65536": 2379.0
     },
     "tg_tps": {
-      "1way_d512": 50.8,
-      "1way_d65536": 46.0
+      "1way_d512": 51.86,
+      "1way_d2048": 50.51,
+      "1way_d4096": 50.08,
+      "1way_d8192": 49.2,
+      "1way_d16384": 47.88,
+      "1way_d32768": 44.83,
+      "1way_d65536": 40.79
     },
-    "roofline_bw_pct": 95.0,
+    "roofline_bw_pct": 111.9,
     "spec": {
-      "mode": "dspark-block8-cuda-graph",
-      "code_1way_tps": 67.28,
-      "math_1way_tps": 65.64,
-      "multi_4way_fused_tps": 161.31,
-      "summary": "`53-68` short (`46-55` @ 64K)"
+      "mode": "dspark-block8",
+      "cases": {
+        "code_adaptk": {
+          "plain_tps": 53.43,
+          "spec_tps": 70.32,
+          "speedup": 1.32,
+          "tpot_ms": 14.22,
+          "accept_pct": 49.3,
+          "tokens_per_round": 3.13,
+          "exact": false
+        },
+        "code_fixed8": {
+          "plain_tps": 53.43,
+          "spec_tps": 54.31,
+          "speedup": 1.02,
+          "tpot_ms": 18.41,
+          "accept_pct": 30.5,
+          "tokens_per_round": 3.13,
+          "exact": false
+        },
+        "math_adaptk": {
+          "plain_tps": 53.63,
+          "spec_tps": 69.95,
+          "speedup": 1.3,
+          "tpot_ms": 14.3,
+          "accept_pct": 47.1,
+          "tokens_per_round": 3.06,
+          "exact": false
+        },
+        "math_fixed8": {
+          "plain_tps": 53.63,
+          "spec_tps": 49.64,
+          "speedup": 0.93,
+          "tpot_ms": 20.15,
+          "accept_pct": 26.3,
+          "tokens_per_round": 2.84,
+          "exact": false
+        }
+      },
+      "multi": [
+        {
+          "label": "2-Way code+math",
+          "ways": 2,
+          "rows": 8,
+          "effort": "none",
+          "fused_tps": 92.27,
+          "per_stream_tps": 46.14,
+          "ms_per_round": 57.99,
+          "tokens_per_round": 5.35,
+          "e2e_total_tps": 91.99
+        },
+        {
+          "label": "2-Way code x2",
+          "ways": 2,
+          "rows": 8,
+          "effort": "none",
+          "fused_tps": 97.01,
+          "per_stream_tps": 48.51,
+          "ms_per_round": 55.93,
+          "tokens_per_round": 5.43,
+          "e2e_total_tps": 97.01
+        },
+        {
+          "label": "3-Way mixed x3",
+          "ways": 3,
+          "rows": 12,
+          "effort": "none",
+          "fused_tps": 116.14,
+          "per_stream_tps": 38.71,
+          "ms_per_round": 66.78,
+          "tokens_per_round": 7.76,
+          "e2e_total_tps": 114.74
+        },
+        {
+          "label": "3-Way code x3",
+          "ways": 3,
+          "rows": 12,
+          "effort": "none",
+          "fused_tps": 118.42,
+          "per_stream_tps": 39.47,
+          "ms_per_round": 64.49,
+          "tokens_per_round": 7.64,
+          "e2e_total_tps": 117.82
+        },
+        {
+          "label": "4-Way mixed x4",
+          "ways": 4,
+          "rows": 16,
+          "effort": "none",
+          "fused_tps": 208.04,
+          "per_stream_tps": 52.01,
+          "ms_per_round": 53.6,
+          "tokens_per_round": 11.15,
+          "e2e_total_tps": 191.36
+        },
+        {
+          "label": "4-Way code x4",
+          "ways": 4,
+          "rows": 16,
+          "effort": "none",
+          "fused_tps": 233.11,
+          "per_stream_tps": 58.28,
+          "ms_per_round": 49.56,
+          "tokens_per_round": 11.55,
+          "e2e_total_tps": 226.56
+        }
+      ],
+      "parity_exact": false,
+      "wrap_rewind_exact": true,
+      "summary": "`49.6-70.3` (not exact)"
     },
     "http": {
-      "c4_total_tps": 93.0,
-      "summary": "`89.1-111.6` W=4 (`161.3` CLI)"
+      "c1": {
+        "ways": 1,
+        "ttft_p50_ms": 732.29,
+        "tpot_p50_ms": 17.16,
+        "per_stream_tps": 58.29,
+        "total_tps": 43.9,
+        "ttft_cold_p50_ms": 732.29,
+        "ttft_warm_p50_ms": 553.85,
+        "cached_tokens_cold": 0,
+        "cached_tokens_warm": 64,
+        "prompt_tokens": 66,
+        "completion_tokens_min": 128,
+        "completion_tokens_max": 128,
+        "queued_streams": 0
+      },
+      "c4": {
+        "ways": 4,
+        "ttft_p50_ms": 1313.04,
+        "tpot_p50_ms": 23.34,
+        "per_stream_tps": 42.9,
+        "total_tps": 109.72,
+        "ttft_cold_p50_ms": 1313.04,
+        "ttft_warm_p50_ms": 721.5,
+        "cached_tokens_cold": 0,
+        "cached_tokens_warm": 208,
+        "prompt_tokens": 250,
+        "completion_tokens_min": 128,
+        "completion_tokens_max": 128,
+        "queued_streams": 0
+      },
+      "c6": {
+        "ways": 6,
+        "ttft_p50_ms": 1361.12,
+        "tpot_p50_ms": 25.84,
+        "per_stream_tps": 38.7,
+        "total_tps": 93.15,
+        "ttft_cold_p50_ms": 1361.12,
+        "ttft_warm_p50_ms": 721.63,
+        "cached_tokens_cold": 0,
+        "cached_tokens_warm": 336,
+        "prompt_tokens": 382,
+        "completion_tokens_min": 128,
+        "completion_tokens_max": 128,
+        "queued_streams": 2
+      },
+      "max_active_requests": 4,
+      "prefix_cache": {
+        "prompt_tokens": 15140,
+        "cold_ttft_ms": 6661.18,
+        "cold_cached_tokens": 0,
+        "warm_ttft_ms": 1114.7,
+        "warm_cached_tokens": 15136
+      }
     },
-    "ab_vs_prev_pct": null
+    "ab_vs_prev_pct": null,
+    "not_run": [
+      "protocol_a.max_context"
+    ]
   },
   "quality": {
-    "ctest_pass": true,
+    "ctest_pass": false,
     "sanitizers_pass": null,
-    "corpus_tokens": 10000,
-    "nll": 0.7374,
-    "ppl": 2.0905,
+    "corpus_tokens": 1024,
+    "nll": 0.25934,
+    "ppl": 1.2961,
     "delta_nll_vs_ref": 0.0,
-    "spec_parity_exact": true,
+    "spec_parity_exact": false,
     "server_e2e_pass": true,
-    "gate_pass": true
+    "gate_pass": false,
+    "ctest": {
+      "default": {
+        "total": 21,
+        "failed": 2,
+        "failed_tests": [
+          "core_cache",
+          "e2e_mini"
+        ],
+        "pass": false
+      }
+    },
+    "wrap_rewind_exact": true,
+    "server_e2e": {
+      "health": true,
+      "openai_sse": true,
+      "anthropic_sse": true,
+      "tool_call": true,
+      "warm_exact_count": "4/4",
+      "warm_exact_detail": [
+        {
+          "cold_cached_tokens": 0,
+          "warm_cached_tokens": 48,
+          "output_chars": 393,
+          "first_diff_char": -1
+        },
+        {
+          "cold_cached_tokens": 0,
+          "warm_cached_tokens": 32,
+          "output_chars": 457,
+          "first_diff_char": -1
+        },
+        {
+          "cold_cached_tokens": 0,
+          "warm_cached_tokens": 48,
+          "output_chars": 323,
+          "first_diff_char": -1
+        },
+        {
+          "cold_cached_tokens": 0,
+          "warm_cached_tokens": 32,
+          "output_chars": 378,
+          "first_diff_char": -1
+        }
+      ],
+      "warm_exact": true
+    },
+    "levels": {
+      "L0": "fail",
+      "L1": "pass",
+      "L2": "fail",
+      "L3": "pass (partial)"
+    },
+    "gate_pass_partial": false
   },
   "quant": {
     "ref_id": "sq15-lossless-pi",
-    "kld": 0.0216,
-    "delta_ppl": 0.045,
-    "top1_agree": 96.9,
-    "top5_agree": 100.0,
-    "min_tensor_sqnr_db": 15.8,
-    "min_tensor_cos": 0.987,
+    "kld": 0.032229,
+    "delta_ppl": null,
+    "top1_agree": 95.65,
+    "top5_agree": 99.95,
+    "min_tensor_sqnr_db": null,
+    "min_tensor_cos": null,
     "needle_pass": true
+  },
+  "provenance": {
+    "artifact": {
+      "basis": "File size and SHA-256 of the weights file that production serves (deploy records of 2026-12-02 and 2026-12-08; size read again on the host on 2026-12-09). kv_pool_tokens: /api/status of the production server after the deploy of 2026-12-08 (--dspark-kv-window 16384, --vram-headroom-mib 152); the pool is sized from the free VRAM at each start (295,056..297,280 on that day)."
+    },
+    "quant": {
+      "measured_utc": "2026-12-02",
+      "basis": "docs/BASELINES.md section 11.1 of the engine: this weights file against the reference sq15-lossless-pi, 10K tokens of tests/data/realistic_mixed_corpus.txt, KV k4v4-g3, DSpark on, INK4060_MULTI_FUSE=0, build of 2026-12-02 (not the production binary of today). needle_pass: --test-needle 295000 of the same section (293,483-token prompt, warm reuse bit-exact). delta_ppl, per-tensor SQNR and cosine: to be measured with the standard."
+    },
+    "protocol_c": {
+      "measured_utc": "2026-12-09T03:23:51Z",
+      "binary_sha256": "E499DFE233FCAC01460C137AB340A49CADE0D4849583E0F324B0924C636777AF",
+      "binary_commit": "014f040",
+      "basis": "HTTP SSE /v1/chat/completions, max_tokens 128, greedy, streams 1,4,6, cold pass (new prefix for each stream) then the same requests again (warm), 1 run; copy of the production server, code defaults (no INK4060 variable), options of the production start command on port 18081, new SSD cache directory, client on another machine through an ssh tunnel"
+    },
+    "protocol_a": {
+      "measured_utc": "2026-12-09T02:30:16Z",
+      "binary_sha256": "DF641EA7D9CA94C4C48E4FD2389E949064C8F8EC93479935D1CEE027D59843DF",
+      "binary_commit": "014f040",
+      "basis": "CLI --ctx-only, 1 stream, synthetic context, prefill from position 0 (no cache), 128 plain greedy decode steps at each depth, 1 run; copy of the production CLI, code defaults (no INK4060 variable), live server stopped"
+    },
+    "protocol_b": {
+      "measured_utc": "2026-12-09T02:28:39Z",
+      "binary_sha256": "DF641EA7D9CA94C4C48E4FD2389E949064C8F8EC93479935D1CEE027D59843DF",
+      "binary_commit": "014f040",
+      "basis": "CLI --test-dspark, built-in prompts (code, math; 256 tokens), greedy, fused rounds of 2..4 streams with a fixed schedule, 1 run; copy of the production CLI, code defaults (no INK4060 variable), live server stopped"
+    },
+    "quality": {
+      "measured_utc": "2026-12-09T03:24:14Z",
+      "binary_sha256": "server E499DFE233FCAC01460C137AB340A49CADE0D4849583E0F324B0924C636777AF, CLI DF641EA7D9CA94C4C48E4FD2389E949064C8F8EC93479935D1CEE027D59843DF",
+      "binary_commit": "014f040",
+      "basis": "L0 saved CTest output; L1 teacher-forced NLL of 1024 corpus tokens (--nll-tokens 1024; 0 = all), saved CLI output; L2 saved CLI output of --test-dspark; L3 live server; copies of the production binaries, code defaults (no INK4060 variable), live server stopped; unit tests of the same build (ctest --timeout 600), CLI and CTest runs of 2026-12-09T01:58Z..02:35Z, L3 on the test port 18081"
+    }
+  },
+  "unsupported": {
+    "quality.l0.ctest_reference": "not supported by this engine: unit tests that can run with INK4060_REFERENCE_KERNELS=1 (the kernel tests assert the launch counters of the fast paths and compare each fast path with its reference themselves; in the run of 2026-12-09 with the switch set, kernels_sm89, attn_global_fast, decfix_round, dspark_kernels, d10_chain and speck_rows failed on these assertions)",
+    "quality.l0.sanitizers": "not supported by this engine: a CMake option for ASan / UBSan builds",
+    "quality.l0.zero_warning_build": "not supported by this engine: a build option that fails on a compiler warning",
+    "quality.l2.monte_carlo_tvd": "not supported by this engine: a CLI or test mode that samples speculative and plain decode and reports the total variation distance",
+    "quality.l3.memory_leak_check": "not supported by this engine: a leak counter or a sanitizer build of the server",
+    "quality.l3.warm_exact_concurrent": "not supported by this engine: a fixed round schedule over HTTP (the bits of a token depend on the stream count of its round, so 4 requests at the same time do not repeat; the harness checks warm against cold one stream at a time)",
+    "speed.protocol_a.tg_d0": "not supported by this engine: a CLI decode bench with no context (--ctx-only measures decode after a prefill; the smallest depth of the harness is 512)",
+    "speed.protocol_b.named_workloads": "not supported by this engine: a CLI option that takes workload files (--test-dspark runs its built-in prompts 'code' and 'math' and built-in 2..4-way prompts; novel_prose, coding_refactor, agent_json_edit and code_class_edit cannot be given)",
+    "speed.protocol_c.c6_no_queue": "not supported by this engine: more than 4 active requests (the server runs 4 streams; at C = 6 two requests wait and their TTFT holds queue time)",
+    "speed.protocol_c.fixed_output_length": "not supported by this engine: a request field such as ignore_eos or min_tokens (max_tokens 128 is a limit; the harness reports the real output length)"
   }
 }
