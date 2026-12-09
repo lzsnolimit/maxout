@@ -142,3 +142,20 @@ Facts behind the decision (code study of `engines/nvidia-rtx4060ti-win-cuda/inkl
 5. Prefill of short prompts without JIT time.
 6. The scratch memory of the new core (1 GiB is an estimate).
 7. Each number is from one run. Run-to-run noise was not measured.
+
+## 9. Correction of 2026-12-09, about 09:30 UTC: measured distinct experts (plain decode)
+
+Measured with a hook in the generic engine vLLM (plain decode, 100 to 255 rounds per cell, 256 tokens per stream, different text per stream; tool `tools/meas/`, one run per cell) [M]. Mean number of distinct experts per layer application, of 128:
+
+| Rows per round | chat 0.65K | code 6.8K | agent 19K | agent 83K | uniform routing (section 1) |
+|---|---|---|---|---|---|
+| 4 | 24.8 | 24.7 | 22.5 | 23.0 | 29.1 |
+| 8 | 38.5 | 38.0 | 35.3 | 34.8 | 51.6 |
+| 16 | 57.7 | 54.9 | 49.8 | 50.6 | 82.4 |
+
+- At 16 rows the real expert bytes are 60 to 70 % of the uniform value: 11.4 to 13.3 GB per round, not 18.9 GB [C from M]. The first 6 layers use more experts (61 to 66 at 16 rows) than the looped layers (47 to 59).
+- Corrected floor of one plain round at 0.65K context [C]: 4 streams 6.42 ms, 8 streams 8.75 ms, 16 streams 12.2 ms. The generic engine is at 158 %, 149 % and 140 % of these floors (10.13, 13.00 and 17.09 ms [M]). At 16 streams x 19K context: floor 17.5 ms against 22.0 ms (126 %); at 16 x 83K: 39.5 ms against 44.0 ms (111 %).
+- This replaces conclusion 1 of section 0 and rows 4 to 6 of the table in section 2: plain decode at 16 streams is not at the floor; about 29 % of the round time is recoverable at short context, and less at long context, where the KV bytes are the largest part.
+- Not measured yet: the same count for speculative rounds (rows = streams x 8). Section 3 still uses the uniform value, which is an upper value. The hook has an internal check against the routing kernel output that did not agree; the meaning of that check is not resolved, so these counts have this limit.
+- Run-to-run noise of the generic engine [M, 5 repeats, tool `tools/meas/a_noise_chain.sh`]: round time p50 0.1 to 2.7 % (plain) and 0.8 to 4.6 % (draft model); aggregate rate with the draft model 4 to 23 % at 4 to 16 streams, because the accepted tokens change with the text. Working thresholds for this target: a decode change counts only above 3 % of the round time (about twice the larger plain range is 5 %; use 5 % for one run per side, 3 % with 3 runs per side); judge speculative changes on round time and accepted tokens per round, not on the aggregate rate of one run.
+- Cold prefill of short prompts in the generic engine, without JIT time [M]: 21K to 23K tokens/s for prompts of 6.8K to 19K tokens (15.3K for 83K prompts).

@@ -1,0 +1,38 @@
+{
+  "engine_id": "nvidia-rtxpro6000bw-linux-cuda/inkling2-mini",
+  "display_name": "Inkling-2-Mini, official precision (RTX PRO 6000 Blackwell 96GB / Linux CUDA)",
+  "model": "thinkingmachines/Inkling-2-Mini at commit fcd43a42 (NVFP4 and MXFP8 experts, BF16 dense weights)",
+  "hardware_id": "nvidia-rtxpro6000bw-96g",
+  "os": "linux",
+  "backend": "cuda",
+  "status": "stage 1: reference path only (one stream, text, token id files); no server, no fast kernels, no draft model",
+  "build_command": "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure",
+  "build_dir": "build",
+  "build_generator": "Ninja",
+  "cuda_gencode": "arch=compute_120a,code=sm_120a",
+  "cli_bin": "build/mx_ref",
+  "server_bin": null,
+  "ref_env": {},
+  "ref_note": "The only path of this stage is the reference path. The REF=1 switch is added with the first fast kernel.",
+  "cli_family": "mx_ref",
+  "cli_modes": {
+    "checksum": "--model {model_dir} --chunk 16 --max-ctx 1024 --checksum",
+    "gemm_selftest": "--model {model_dir} --chunk 16 --max-ctx 1024 --gemm-selftest",
+    "dump_logits": "--model {model_dir} --chunk 256 --max-ctx {ctx} --dump-logits {ids} --out {out_npz}",
+    "generate": "--model {model_dir} --chunk 256 --max-ctx {ctx} --generate {ids} --n {tokens}",
+    "profile": "--model {model_dir} --chunk 256 --max-ctx {ctx} --profile {ids} --rounds 8"
+  },
+  "model_dir_note": "Directory of the Hugging Face snapshot with model-00001-of-00001.safetensors. The file is read as stored; there is no conversion step.",
+  "tests": {
+    "host": "ctest --test-dir build --output-on-failure",
+    "python": "python3 -m pytest -q -p no:cacheprovider tests/test_compare_logits.py",
+    "card": "tools/card_test.sh build {model_dir} {ids}"
+  },
+  "unsupported": {
+    "speed": "no timing claim comes from this stage (reference kernels)",
+    "server": "no HTTP service",
+    "tokenizer": "token ids come from a file (tools/make_token_ids.py uses the tokenizer of the checkpoint)",
+    "vision": "the vision tower is not loaded",
+    "draft_model": "mtp.safetensors is not loaded"
+  }
+}
