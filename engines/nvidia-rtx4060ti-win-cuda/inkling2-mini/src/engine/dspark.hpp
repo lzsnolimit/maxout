@@ -32,6 +32,13 @@ struct DSparkSpecCounters {
     uint64_t small_deep2 = 0;
     uint64_t small_deep3 = 0;
     uint64_t small_switches = 0;
+    // INK4060_DRAFT_CONF_RULE: 1-stream steps that took their draft count from the confidence of the drafter, and
+    // the drafts of these steps that the verify launch did not get.
+    uint64_t conf_steps = 0;
+    uint64_t conf_cut = 0;
+    // The same for the streams of rounds of 2 and 3 streams (bit 1 of the switch).
+    uint64_t conf_fused_streams = 0;
+    uint64_t conf_fused_cut = 0;
 };
 DSparkSpecCounters dspark_spec_counters();
 
@@ -159,9 +166,15 @@ public:
     // INK4060_SPEC_SMALL mode (0, 1, 16). Call before init(). -1 (default) = ModelRunner::spec_small_env().
     void set_spec_small(int mode) { spec_small_cfg_ = mode < 0 ? -1 : spec_small_norm(mode); }
     int spec_small() const { return small_cfg_.mode; }
+    // INK4060_DRAFT_CONF_RULE (engine/draft_policy.hpp). Call before init(). -1 (default) = the environment, 0..3 =
+    // the bits of the switch (tests and tools; the caller must have INK4060_ROWCLASS16 in force).
+    void set_conf_rule(int flags) { conf_rule_cfg_ = flags < 0 ? -1 : (flags & 3); }
+    int conf_rule() const { return conf_cfg_.flags; }
     // Measurement tools only (ink4060_cli --spec-phases): rule of the rounds of 1..3 streams. mode -1 = the
     // configuration, 0 = the rules of today, 1 = the rule of INK4060_SPEC_SMALL (needs the mode at init), 2 = the
-    // fixed draft counts ns[0..n-1] for rounds of exactly n streams (inside the buffers of the mode).
+    // fixed draft counts ns[0..n-1] for rounds of exactly n streams (inside the buffers of the mode), 3 = as 1 with
+    // the rows of rounds of 2 and 3 streams from the confidence of the drafter (needs bit 1 of
+    // INK4060_DRAFT_CONF_RULE at init). Modes 1 and 3 use the confidence rule of 1-stream steps when bit 0 is set.
     void set_small_override(int mode, const int* ns = nullptr, int n = 0) {
         small_override_ = mode;
         small_fixed_n_ = 0;
@@ -216,7 +229,8 @@ public:
                      std::vector<int32_t>& out_draft_tokens,
                      std::vector<std::vector<float>>* out_draft_probs = nullptr,
                      std::string* err = nullptr,
-                     int num_draft_steps = 7);
+                     int num_draft_steps = 7,
+                     float* out_conf = nullptr);
 
     // Convenience: one full speculative round (draft N tokens -> target verify N+1 -> exact rewind -> ingest accepted taps).
     // `fixed_draft_steps == 0` uses adaptive horizon in [3..7] based on rolling acceptance rate.
@@ -287,7 +301,8 @@ public:
                            std::vector<int32_t>* out_draft_tokens,
                            const int* ns_arr,
                            int num_streams,
-                           std::string* err = nullptr);
+                           std::string* err = nullptr,
+                           float (*out_conf)[kSpecMaxDrafts] = nullptr);
 
     // N-Way (2 <= num_streams <= 4) Fused Joint Speculative Round (draft N*3 -> verify N*4<=16 rows -> rewind -> ingest taps).
     // With INK4060_SPEC_DEPTH=4..7 a stream has up to that many drafts (up to 32 verify rows): a fixed count with
@@ -343,6 +358,11 @@ private:
     int small_fixed_ns_[4] = {};
     float accept_prior_num_ = 0.0f, accept_prior_den_ = 0.0f; // decayed acceptance of all greedy streams (start estimate)
     FILE* spec_trace_ = nullptr;                              // INK4060_SPEC_TRACE
+    // INK4060_DRAFT_CONF_RULE: with the rule on, each Markov step of a greedy draft has its own part of the top-1
+    // scratch (block maxima), and the draft copies these parts to h_conf_vals_ when the caller asks.
+    int conf_rule_cfg_ = -1;                                  // set_conf_rule()
+    ConfRuleCfg conf_cfg_;
+    std::vector<float> h_conf_vals_;                          // [draft positions of a round][blocks of 32 vocabulary rows]
     void apply_global_window(DSparkSeqState& dseq);
     // Fused-round ingest of up to 4 streams with the rows of all streams gathered per layer (same per-row kernels,
     // same bits as ingest_context_taps per stream). *handled = false: not applicable, nothing done, use the loop.
