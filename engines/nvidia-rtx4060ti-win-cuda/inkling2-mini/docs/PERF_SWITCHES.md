@@ -274,6 +274,42 @@ rounds change the time at which a stream ends and rounds of 2, 3 and 4 streams h
 | `INK4060_SPEC_ROWS32` (on) | Fused rounds of 17..32 rows (`INK4060_SPEC_DEPTH`) run inside `VerifyRows32Scope` (node SPEC-K kernels: 16-row class in one launch, fused small kernels, dense shapes for 17..32 rows; needs a prefill chunk of 96 rows or more). `0`: row-dot and loop gate in two halves and the reference small-kernel launches. Same output bits in both |
 | `INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow,deep"` | Time model of the allocator in ms (`SpecCostModel`); an empty item keeps its default. The defaults are measured values of the integration build of 2026-12-08 (source text, `INK4060_ATTN_TC_DECODE=7`, n-tile kernel, moe2 kernels): `61.2,0.0271,38.8,0.225,0.21,0.0105,4.6,1.53,6.5` |
 
+### Rounds of 2 and 3 streams inside the 16-row budget (`INK4060_SPEC_SMALL`, off by default)
+
+Measured in the pi-wave window c1 of 2026-12-09 (CLI fixed schedule, full model, source text, 8K context for each
+stream, production flags; one run for each cell, 40..135 rounds for each setting). The switch is not set on the
+production server.
+
+| Switch (default) | Effect |
+|---|---|
+| `INK4060_SPEC_SMALL` (off) | `1`: the row class of each round is kept, so the output tokens do not change: a 3-stream round uses 4 + 4 + 4 drafts (15 rows) when the rule below finds a gain; 2-stream rounds do not change (8 rows is the limit of their class). `16`: budget of 16 rows without the class rule: 2 streams use 7 + 7 drafts and 3 streams 5 + 4 + 4 drafts (16 rows = the kernel class of the 4-stream round, so **the output tokens of 2- and 3-stream rounds change** to those of that class). With `INK4060_ROWCLASS16=1`, `1` has the shapes of `16` and changes the speed only (one class for 1..16 rows). Greedy rounds only; `INK4060_SPEC_DEPTH`, `INK4060_MULTI_NS`, `INK4060_ADAPT_ROWS` and `INK4060_NGRAM` rounds keep their rules. 1-stream steps keep the rule of today. Off under `INK4060_REFERENCE_KERNELS` and with a prefill chunk below 64. VRAM from the KV pool at `--chunk 1024`: `1` = 199,680 B (32 tokens: SWA backups of 5 rows for each stream); `16` = 4,048,896 B (3.86 MiB, about 624 tokens: SWA backups of 8 rows and 4 more Markov head rows). Counters: `ink4060_spec_small_mode`, `ink4060_spec_small_deep2_rounds_total`, `ink4060_spec_small_deep3_rounds_total`, `ink4060_spec_small_switches_total` |
+| `INK4060_SPEC_SMALL_FAIR="fair,gain_in,gain_out,min_rounds,dwell"` (`0.05,0.04,0.01,4,2`) | Rule of the deep shape (`spec_small_plan`): used at once when its model time is not above the time of the round of today (the case of `16` with the kernels of today); else when, for `dwell` consecutive rounds, every stream has `min_rounds` rounds of evidence, keeps `1 - fair` of its expected rate and all streams together gain `gain_in` |
+| `INK4060_SPEC_SMALL_COST="k8b,k8r,k15b,k15r,k16,c16b,c16r,c16hi,stream,ctx,deep"` | Time model in ms (`SmallCostModel`): base and row cost of 2..8 rows and of 9..15 rows, the 16-row round, base and row cost with `INK4060_ROWCLASS16=1` (to 8 rows and above), each more stream, 1000 context tokens of a stream, each stream with more than 4 rows. Defaults = the measured points below. Measure again when the kernels of a class change |
+| `INK4060_SPEC_SMALL_FIX=<digits>`, `INK4060_SPEC_TRACE=<file>`, `INK4060_DRAFT_CONF=1` | Measurement only. Fixed draft counts, one digit for each stream, for rounds of that stream count (`7`: 1-stream steps with 7 drafts). Trace: one line for each greedy stream-round (`R streams index state position drafts accepted round_ms time_ms`). With the trace, `INK4060_DRAFT_CONF=1` adds the top-1 probability of the drafter at each draft position of a 1-stream step (lines `C`; about 9 ms of host time for each step) |
+
+Round times of window c1 (ms for each round; tokens for each round depend on the text):
+
+| Shape | Rows | Kernels of today | `INK4060_ROWCLASS16=1` |
+|---|---|---|---|
+| 1 stream, 1 / 2 / 3 / 4 / 5 / 6 / 7 drafts | 2..8 | 30.0 / 35.7 / 40.7 / 46.2 / 51.4 / 56.1 / 61.9 | - / - / 31.9 / - / 38.1 / - / 42.7 |
+| 2 streams, 3 + 3 (today) | 8 | 64.6 | 44.9 |
+| 2 streams, 4 + 4 / 5 + 5 | 10 / 12 | not run (9..15 row class) | 49.0 / 52.3 |
+| 2 streams, 7 + 7 | 16 | 58.2 (16-row class) | 58.6 |
+| 3 streams, 3 + 3 + 3 (today) | 12 | 74.7 | 55.2 |
+| 3 streams, 4 + 3 + 3 / 4 + 4 + 3 / 4 + 4 + 4 | 13 / 14 / 15 | 77.7 / 84.3 / 87.5 | - / - / 62.7 |
+| 3 streams, 5 + 4 + 4 | 16 | 64.2 (16-row class) | 64.7 |
+
+- Class kept, kernels of today: a row of the 9..15 row class costs 4.3 ms (FP32 expert kernels). 4 + 4 + 4 drafts
+  gave 131.6 tok/s against 142.0 with 3 + 3 + 3 on this text; with the acceptance of the pi session (0.89 for each
+  position) the computed gain is +1 %. So `1` alone is not a gain; the rule keeps the round of today on such text.
+- `16` with the kernels of today: 2 streams 102.1 -> 141.0 tok/s (+38 %), 3 streams 136.5 -> 159.9 tok/s (+17 %) on
+  this text (4.3 accepted drafts of 7). The 16-row round is shorter than the 8-row and the 12-row round of today.
+- Token identity (fixed schedule, full model): `1` against the production CLI: 3 streams with 12..15 rows 712 / 913 /
+  900 tokens equal; 1-stream steps with 1..7 drafts 1,792 tokens equal. `INK4060_ROWCLASS16=1` with and without the
+  switch: 2 streams 1,281 / 1,332 tokens equal, 3 streams 639 / 713 / 700 tokens equal. Mini model:
+  `tests/test_e2e_mini.cu` GATE 3d (3 x 5 rows against the 3 x 4 row round; 2 x 8 and 6 + 5 + 5 rows against the
+  4 x 4 row round: tokens and taps).
+
 Row classes: the total row count of a fused round selects kernel families with other arithmetic (2..8 rows: batched
 GEMV for the dense linears; 9 rows or more: tensor-core GEMM; MoE on the tensor-core kernels from
 `INK4060_MOE_M16_MIN_ROWS` rows). A token is always the token that the verify model gives for the row class of its
