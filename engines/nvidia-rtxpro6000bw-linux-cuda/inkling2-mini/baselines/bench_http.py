@@ -12,6 +12,13 @@ engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/scripts/bench_realistic.py:
     content chunks is used and the run is labelled "token_source": "stream_chunks_fallback".
   * cold pass: each request starts with a unique header line, so no prefix cache hit is possible.
     warm pass (--warm): the same requests again.
+  * a stream that ends without a finish_reason is an error (a truncated stream is not a success).
+  * all-streams decode window: from the latest first chunk to the earliest finish of the pass; in it every
+    stream decodes. agg_decode_tps_all_streams counts the tokens of all streams inside this window only, so
+    prefill and queue time of other streams are not in it.
+  * card exclusivity: the compute processes on the card before and after each cell (nvidia-smi
+    --query-compute-apps, or --card-procs CMD) and the server process ids (--server-pids, with their child
+    processes) go into the cell JSON ("card"); a cell with another process on the card is marked "shared".
 
 Workloads (sizes are targets; the measured prompt_tokens are in the result):
   chat      ~0.5K prompt tokens: one window of data/realistic_mixed_corpus.txt and a question
@@ -35,6 +42,7 @@ import http.client
 import json
 import math
 import os
+import shlex
 import shutil
 import socket
 import statistics
@@ -44,7 +52,9 @@ import threading
 import time
 import urllib.parse
 
-TOOL_VERSION = "bench_http 1"
+TOOL_VERSION = "bench_http 2"
+CARD_PROCS_CMD = "nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader"
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKLOADS = {
     # name: (target prompt tokens, builder name)
@@ -206,7 +216,7 @@ def get_json(url, path, api_key, timeout=10.0):
 def stream_chat(url, api_key, body, timeout, t0):
     """One streaming request. Times are seconds since t0 (time.monotonic)."""
     scheme, host, port, prefix = parse_base(url)
-    row = {"error": None, "finish_reason": None, "usage": None, "chunk_t": [], "chunk_kinds": {},
+    row = {"error": None, "finish_reason": None, "t_finish": None, "usage": None, "chunk_t": [], "chunk_kinds": {},
            "content_chars": 0, "reasoning_chars": 0, "text_head": ""}
     head = []
     cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
@@ -254,8 +264,12 @@ def stream_chat(url, api_key, body, timeout, t0):
                         head.append(c or rc or "")
                 if ch.get("finish_reason"):
                     row["finish_reason"] = ch["finish_reason"]
+                    if row.get("t_finish") is None:
+                        row["t_finish"] = now
             if ev.get("usage"):
                 row["usage"] = ev["usage"]
+        if row["error"] is None and not row["finish_reason"]:
+            row["error"] = "stream ended without finish_reason"
     except (OSError, http.client.HTTPException, socket.timeout) as e:
         row["error"] = "%s: %s" % (type(e).__name__, e)
     finally:
@@ -286,6 +300,12 @@ def finalize(row):
     row["decode_tps"] = (row["decode_tokens"] / row["decode_s"]) if row["decode_s"] else None
     row["tpot_ms"] = (row["decode_s"] * 1000.0 / row["decode_tokens"]) if row["decode_s"] and row["decode_tokens"] else None
     row["itl_ms"] = [(b - a) * 1000.0 for a, b in zip(ct, ct[1:])]
+    # Window end = the finish chunk (or the end of the response): tokens without a visible delta at the end
+    # of a stream (special tokens, buffered tool JSON) then use window time too.
+    row["t_stop"] = row.get("t_finish") if row.get("t_finish") is not None else row.get("t_end")
+    span = (row["t_stop"] - ct[0]) if (ct and row["t_stop"] is not None) else None
+    row["decode_to_finish_s"] = span if (span and span > 0 and len(ct) > 1) else None
+    row["decode_tps_to_finish"] = (row["decode_tokens"] / row["decode_to_finish_s"]) if row["decode_to_finish_s"] else None
     pt = row["prompt_tokens"]
     row["prefill_est_tps"] = (pt / row["ttft_s"]) if (pt and row["ttft_s"]) else None
     unc = (pt - (row["cached_tokens"] or 0)) if pt else None
@@ -355,7 +375,43 @@ def summarize(rows):
         s["agg_prefill_est_tps"] = (sum(pts) / max(ttfts)) if (ttfts and all(p is not None for p in pts)) else None
         if ok and all(r["prompt_tokens"] for r in ok):
             s["chars_per_prompt_token"] = statistics.mean(r["prompt_chars"] / r["prompt_tokens"] for r in ok)
+    s["prompt_tokens_total"] = (sum(r["prompt_tokens"] for r in ok)
+                                if ok and all(r["prompt_tokens"] is not None for r in ok) else None)
+    s["per_stream_decode_tps_to_finish"] = dist([r.get("decode_tps_to_finish") for r in ok])
+    s["all_decode_window"] = all_streams_window(rows)
+    s["agg_decode_tps_all_streams"] = s["all_decode_window"]["tps"]
     return s
+
+
+def all_streams_window(rows):
+    """Aggregate decode rate in the window in which every stream decodes: latest first chunk .. earliest finish.
+
+    Tokens of a stream in the window = its chunks with w0 < t <= w1 times its tokens per chunk after the first
+    chunk ((tokens - 1) / (chunks - 1)); "exact" is true when every stream has one token per chunk. Defined only
+    when every request of the pass is ok, has two or more chunks, and each stream has one request (rounds 1).
+    """
+    out = {"t0": None, "t1": None, "s": None, "tokens": None, "tps": None, "exact": None, "reason": None}
+    streams = [r.get("stream") for r in rows]
+    if not rows:
+        out["reason"] = "no request"
+    elif any(r["error"] or len(r["chunk_t"]) < 2 for r in rows):
+        out["reason"] = "a request failed or has fewer than 2 chunks"
+    elif None not in streams and len(set(streams)) != len(streams):
+        out["reason"] = "more than one request per stream (rounds > 1)"
+    else:
+        w0 = max(r["chunk_t"][0] for r in rows)
+        w1 = min(r["t_stop"] for r in rows)
+        out.update(t0=w0, t1=w1, s=w1 - w0)
+        if w1 <= w0:
+            out["reason"] = "no common window: a stream finished before the last stream got its first token"
+        else:
+            tok, exact = 0.0, True
+            for r in rows:
+                ratio = r["decode_tokens"] / float(len(r["chunk_t"]) - 1)
+                exact = exact and ratio == 1.0
+                tok += ratio * sum(1 for t in r["chunk_t"] if w0 < t <= w1)
+            out.update(tokens=tok, tps=tok / (w1 - w0), exact=exact)
+    return out
 
 
 METRIC_NOTES = {
@@ -374,6 +430,14 @@ METRIC_NOTES = {
     "token_source": "usage = completion_tokens of the server usage field; stream_chunks_fallback = count of "
                     "content chunks (equals tokens only at 1 token per chunk)",
     "percentiles": "nearest-rank",
+    "per_stream_decode_tps_to_finish": "per request: (completion_tokens - 1) / (finish chunk, else response end, "
+                                       "- first chunk)",
+    "agg_decode_tps_all_streams": "tokens of all streams inside the window from the latest first chunk to the "
+                                  "earliest finish (all streams decode in it) / window length; see all_decode_window "
+                                  "(exact false: tokens per chunk estimated per stream from its usage)",
+    "prompt_tokens_total": "sum of usage.prompt_tokens of the ok requests (null when a server sends no usage)",
+    "card": "compute processes on the card before and after the cell and the server process tree; status "
+            "exclusive | shared | unverified | off",
 }
 
 
@@ -381,11 +445,14 @@ METRIC_NOTES = {
 # GPU sample
 # ---------------------------------------------------------------------------
 
+def all_local(urls):
+    return all(parse_base(u)[1] in LOCAL_HOSTS for u in urls)
+
+
 def gpu_sample(mode, urls):
     if mode == "off":
         return None
-    local = all(parse_base(u)[1] in ("127.0.0.1", "localhost", "::1", "0.0.0.0") for u in urls)
-    if mode == "auto" and not local:
+    if mode == "auto" and not all_local(urls):
         return None
     exe = shutil.which("nvidia-smi")
     if not exe:
@@ -403,6 +470,90 @@ def gpu_sample(mode, urls):
             gpus.append({"index": p[0], "name": p[1], "memory_used_mib": p[2], "memory_total_mib": p[3],
                          "util_pct": p[4], "power_w": p[5]})
     return {"t_utc": utc_now(), "gpus": gpus, "rc": r.returncode}
+
+
+def card_procs_cmd(setting, urls):
+    """The command that lists the compute processes on the card, or None. setting: auto | off | a command."""
+    if setting == "off":
+        return None
+    if setting == "auto":
+        return CARD_PROCS_CMD if all_local(urls) else None
+    return setting
+
+
+def card_procs(cmd):
+    """Run cmd (no shell); lines 'pid, used_memory'. Returns {"cmd", "t_utc", "procs": [{"pid", "used"}], ...}."""
+    out = {"cmd": cmd, "t_utc": utc_now(), "procs": [], "unparsed": [], "error": None}
+    try:
+        r = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        out["error"] = "%s: %s" % (type(e).__name__, e)
+        return out
+    if r.returncode != 0:
+        out["error"] = "rc %d: %s" % (r.returncode, r.stderr.strip()[:200])
+        return out
+    for line in r.stdout.strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if p[0].isdigit():
+            out["procs"].append({"pid": int(p[0]), "used": p[1] if len(p) > 1 else None})
+        elif line.strip():
+            out["unparsed"].append(line.strip()[:200])
+    return out
+
+
+def pid_tree(pids, proc_dir="/proc"):
+    """The given pids and all their descendants (from proc_dir/*/stat). Without proc_dir: the given pids only."""
+    tree = set(pids)
+    if not os.path.isdir(proc_dir):
+        return tree
+    parent = {}
+    for name in os.listdir(proc_dir):
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_dir, name, "stat")) as f:
+                stat = f.read()
+            parent[int(name)] = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    grew = True
+    while grew:
+        new = {p for p, pp in parent.items() if pp in tree and p not in tree}
+        tree |= new
+        grew = bool(new)
+    return tree
+
+
+def card_status(cmd, before, after, server_pids, proc_dir="/proc"):
+    """Exclusivity record of one cell. status: off | unverified | shared | exclusive."""
+    rec = {"cmd": cmd, "before": before, "after": after, "server_pids": sorted(server_pids),
+           "server_tree": None, "foreign_pids": None, "status": "off", "reason": "no process check"}
+    if cmd is None:
+        return rec
+    errs = [x["error"] for x in (before, after) if x["error"]]
+    if errs:
+        rec.update(status="unverified", reason="process list failed: %s" % errs[0])
+        return rec
+    seen = sorted({p["pid"] for x in (before, after) for p in x["procs"]})
+    if not seen:
+        rec.update(status="unverified", reason="no compute process listed (the list cannot see the server, "
+                                               "for example in a container)")
+        return rec
+    if not server_pids:
+        if len(seen) > 1:
+            rec.update(status="shared", foreign_pids=None,
+                       reason="%d compute processes and no --server-pids" % len(seen))
+        else:
+            rec.update(status="unverified", reason="one compute process and no --server-pids to identify it")
+        return rec
+    tree = pid_tree(server_pids, proc_dir)
+    foreign = [p for p in seen if p not in tree]
+    rec.update(server_tree=sorted(tree), foreign_pids=foreign)
+    if foreign:
+        rec.update(status="shared", reason="processes not of the server: %s" % foreign)
+    else:
+        rec.update(status="exclusive", reason="")
+    return rec
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +616,8 @@ def slim(rows):
     keep = ("stream", "round", "prompt_n", "prompt_chars", "prompt_sha256", "error", "finish_reason",
             "token_source", "tokens", "usage_completion_tokens", "stream_chunks", "chunk_kinds", "prompt_tokens",
             "cached_tokens", "t_send", "t_first", "t_last", "t_end", "ttft_s", "decode_s", "decode_tps",
-            "tpot_ms", "prefill_est_tps", "content_chars", "reasoning_chars", "text_head")
+            "tpot_ms", "prefill_est_tps", "content_chars", "reasoning_chars", "text_head", "t_finish",
+            "decode_tps_to_finish")
     return [{k: r.get(k) for k in keep} for r in rows]
 
 
@@ -473,18 +625,19 @@ def fmt(v, nd=1):
     return "-" if v is None else "%.*f" % (nd, v)
 
 
-TABLE_HEAD = ("%-10s %-4s %-9s %4s %4s %-5s %4s %8s %8s %7s %7s %8s %9s %9s %9s %6s %s" % (
+TABLE_HEAD = ("%-10s %-4s %-9s %4s %4s %-5s %4s %8s %8s %7s %7s %8s %9s %9s %9s %9s %6s %-7s %s" % (
     "label", "rep", "workload", "C", "max", "pass", "err", "TTFT50", "TTFT95", "ITL50", "ITL95", "dec/s50",
-    "agg+ttft", "agg-ttft", "pf_est50", "ptok", "tok_src"))
+    "agg+ttft", "agg-ttft", "agg_all", "pf_est50", "ptok", "tok_src", "card"))
 
 
-def table_line(label, rep, workload, conc, mt, phase, s):
-    return "%-10s %-4d %-9s %4d %4d %-5s %4d %8s %8s %7s %7s %8s %9s %9s %9s %6s %s" % (
+def table_line(label, rep, workload, conc, mt, phase, s, card="off"):
+    mark = {"shared": "SHARED", "exclusive": "excl", "unverified": "unverif"}.get(card, card)
+    return "%-10s %-4d %-9s %4d %4d %-5s %4d %8s %8s %7s %7s %8s %9s %9s %9s %9s %6s %-7s %s" % (
         label[:10], rep, workload, conc, mt, phase, s["errors"], fmt(s["ttft_ms"]["p50"], 0),
         fmt(s["ttft_ms"]["p95"], 0), fmt(s["itl_chunk_ms"]["p50"], 2), fmt(s["itl_chunk_ms"]["p95"], 2),
         fmt(s["per_stream_decode_tps"]["p50"]), fmt(s.get("agg_output_tps_incl_ttft")),
-        fmt(s.get("agg_decode_tps_excl_ttft")), fmt(s["prefill_est_tps"]["p50"], 0),
-        fmt(s["prompt_tokens"]["p50"], 0), ",".join(s["token_source"]))
+        fmt(s.get("agg_decode_tps_excl_ttft")), fmt(s.get("agg_decode_tps_all_streams")),
+        fmt(s["prefill_est_tps"]["p50"], 0), fmt(s["prompt_tokens"]["p50"], 0), ",".join(s["token_source"]), mark)
 
 
 def detect_model(url, api_key):
@@ -541,6 +694,17 @@ def main(argv=None):
     ap.add_argument("--run-tag", default="", help="text in the unique request header (default: start time)")
     ap.add_argument("--skip-done", action="store_true", help="skip a run whose JSON exists and is complete")
     ap.add_argument("--note", default="", help="free text stored in each JSON (for example the server variant)")
+    ap.add_argument("--card-procs", default="auto",
+                    help="command that lists the compute processes on the card before and after each cell "
+                         "(lines 'pid, used_memory'); auto = '%s' when all targets are on this host, else off; "
+                         "off = no check" % CARD_PROCS_CMD)
+    ap.add_argument("--server-pids", default="",
+                    help="comma list of server process ids; their child processes count as the server too")
+    ap.add_argument("--rep-offset", type=int, default=0,
+                    help="first repeat index in the file names and headers (claim runs: one call per repeat)")
+    ap.add_argument("--neutral-header", action="store_true",
+                    help="leave the label out of the request header, so that every engine gets the same prompt "
+                         "text (and the same prompt token count) in the same repeat")
     ap.add_argument("--list-workloads", action="store_true", help="print the prompt sizes and exit")
     args = ap.parse_args(argv)
     try:
@@ -550,6 +714,12 @@ def main(argv=None):
         ap.error("--extra-body must be a JSON object")
     if args.rounds < 1:
         ap.error("--rounds must be >= 1")
+    if args.rep_offset < 0:
+        ap.error("--rep-offset must be >= 0")
+    try:
+        server_pids = [int(x) for x in args.server_pids.split(",") if x.strip()]
+    except ValueError:
+        ap.error("--server-pids must be a comma list of integers")
     workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
     bad = [w for w in workloads if w not in WORKLOADS]
     if bad:
@@ -605,7 +775,7 @@ def main(argv=None):
     for w in workloads:
         for mt in mts:
             for c in concs:
-                for rep, lab in enumerate(order):
+                for rep, lab in enumerate(order, args.rep_offset):
                     name = "%s_rep%d_%s_c%d_m%d.json" % (lab, rep, w, c, mt)
                     path = os.path.join(out_dir, name)
                     if args.skip_done and os.path.exists(path):
@@ -619,7 +789,12 @@ def main(argv=None):
                         except ValueError:
                             pass
                     url = url_of[lab]
-                    header = "bench %s %s rep%d %s c%d m%d" % (run_tag, lab, rep, w, c, mt)
+                    if args.neutral_header:
+                        header = "bench %s rep%d %s c%d m%d" % (run_tag, rep, w, c, mt)
+                    else:
+                        header = "bench %s %s rep%d %s c%d m%d" % (run_tag, lab, rep, w, c, mt)
+                    pcmd = card_procs_cmd(args.card_procs, [url])
+                    procs_before = card_procs(pcmd) if pcmd else None
                     reqs = cell_requests(args, data, models[lab], w, c, mt, header)
                     rec = {"tool": TOOL_VERSION, "started_utc": utc_now(), "label": lab, "rep": rep, "url": url,
                            "model": models[lab], "workload": w, "workload_target_prompt_tokens": WORKLOADS[w][0],
@@ -636,6 +811,7 @@ def main(argv=None):
                         wrows = run_pass(args, url, reqs)
                         rec["warm"] = {"summary": summarize(wrows), "rows": slim(wrows)}
                     rec["gpu_after"] = gpu_sample(args.nvidia_smi, [url])
+                    rec["card"] = card_status(pcmd, procs_before, card_procs(pcmd) if pcmd else None, server_pids)
                     rec["finished_utc"] = utc_now()
                     rec["complete"] = True
                     tmp = path + ".tmp"
@@ -646,7 +822,7 @@ def main(argv=None):
                         if rec[phase]:
                             s = rec[phase]["summary"]
                             n_err += s["errors"]
-                            line = table_line(lab, rep, w, c, mt, phase, s)
+                            line = table_line(lab, rep, w, c, mt, phase, s, rec["card"]["status"])
                             print(line, flush=True)
                             sf.write(line + "\n")
                             sf.flush()
@@ -662,27 +838,38 @@ def main(argv=None):
 
 
 def ab_table(recs, labels):
-    """Per cell and label: median over repeats of agg output tok/s (cold); and whether the ranges overlap."""
-    cells = {}
+    """Survey table of the protocol D metric (docs/PROTOCOL.md: warm agg_decode_tps_excl_ttft).
+
+    Per cell and label: median [min..max] over the repeats; the label with the highest median; and whether its
+    range is above the range of every other label. Runs with errors in the warm pass, without a warm pass or
+    on a shared card are left out (and counted). The claim verdict is tools/protocol/verdict.py."""
+    cells, left_out = {}, {}
     for r in recs:
         key = (r["workload"], r["concurrency"], r["max_tokens"])
-        v = r["cold"]["summary"].get("agg_output_tps_incl_ttft")
-        if v is not None:
-            cells.setdefault(key, {}).setdefault(r["label"], []).append(v)
-    out = ["", "A/B (cold agg_output_tps_incl_ttft, median of repeats [min..max]):"]
-    for key in sorted(cells):
-        d = cells[key]
+        s = (r.get("warm") or {}).get("summary") or {}
+        v = s.get("agg_decode_tps_excl_ttft")
+        if v is None or s.get("errors") or (r.get("card") or {}).get("status") == "shared":
+            left_out[key] = left_out.get(key, 0) + 1
+            continue
+        cells.setdefault(key, {}).setdefault(r["label"], []).append(v)
+    out = ["", "A/B (protocol D: warm agg_decode_tps_excl_ttft, median [min..max] of the repeats; "
+               "claim verdict: tools/protocol/verdict.py):"]
+    for key in sorted(set(cells) | set(left_out)):
+        d = cells.get(key, {})
         parts = []
         for lab in labels:
             if lab in d:
                 parts.append("%s %s [%s..%s] n=%d" % (lab, fmt(statistics.median(d[lab])), fmt(min(d[lab])),
                                                        fmt(max(d[lab])), len(d[lab])))
-        sep = ""
-        present = [l for l in labels if l in d]
+        tail = ""
+        present = sorted(d, key=lambda l: -statistics.median(d[l]))
         if len(present) >= 2:
-            a, b = d[present[0]], d[present[1]]
-            sep = "  non_overlap=%s" % (min(b) > max(a) or max(b) < min(a))
-        out.append("%-9s c%-3d m%-4d %s%s" % (key[0], key[1], key[2], " | ".join(parts), sep))
+            top = present[0]
+            above = all(min(d[top]) > max(d[l]) for l in present[1:])
+            tail += "  higher=%s above_all_ranges=%s" % (top, above)
+        if key in left_out:
+            tail += "  left_out=%d" % left_out[key]
+        out.append("%-9s c%-3d m%-4d %s%s" % (key[0], key[1], key[2], " | ".join(parts), tail))
     return out
 
 

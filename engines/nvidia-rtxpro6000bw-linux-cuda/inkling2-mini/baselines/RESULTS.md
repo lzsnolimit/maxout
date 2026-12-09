@@ -11,6 +11,10 @@ Card: NVIDIA RTX PRO 6000 Blackwell Server Edition 96 GB, one Colab G4 VM (drive
 | `sglang-balanced` | SGLang pull request 51926 (commit `ffc106df`), torch 2.14.1, flashinfer 0.7.4, sglang-kernel 0.4.11 | `sglang serve --model-path thinkingmachines/Inkling-2-Mini --revision fcd43a42 --tp 1 --ep 1 --attention-backend fa4 --dtype bfloat16 --page-size 128 --grammar-backend xgrammar --reasoning-parser inkling --tool-call-parser inkling2` (official "Balanced" recipe for this card, without `--enable-multimodal`) |
 | `sglang-dspark` | same | the same, with `--speculative-algorithm DSPARK --speculative-num-draft-tokens 8 --max-running-requests 4` and the four `SGLANG_OPT_*` variables of the official "DSpark" recipe for this card |
 
+Note 2026-12-09: the defaults of `serve_vllm.sh`, `serve_sglang.sh` and `run_baselines.sh` now give these commands and cells (before, the scripts needed the flags as environment settings; see the head of each script).
+
+Precision labels (added 2026-12-09, review): `vllm-dspark` uses `draft_sample_method: probabilistic` and is treated as output-changing; its lossless-equivalent row is `vllm-plain`. The SGLang DSpark output was not compared with the plain output.
+
 Differences from the published recipes, and why:
 
 - **Text only** in both engines. The vision path of the vLLM wheel fails on this driver: `CUDA error: the provided PTX was compiled with an unsupported toolchain` (the wheel is built with CUDA 13.2, the driver supports 13.0, and the attention extension of the vision tower has no binary for this card). `--limit-mm-per-prompt` with 0 images avoids this path.
@@ -23,8 +27,8 @@ Differences from the published recipes, and why:
 
 | Engine | Weights and runtime | KV pool as the engine reports it |
 |---|---|---|
-| `vllm-plain` | 17.8 GiB + 1.78 GiB peak activation | 466,265 tokens; 66.48 GiB of KV memory. The token value is a bound of its planner: 16 streams x 83K tokens ran together |
-| `vllm-dspark` | 18.78 GiB + 1.87 GiB | 403,063 tokens; 65.02 GiB. With 16 streams x 83K tokens the pool is too small: requests wait and the rate falls to 62 tokens/s |
+| `vllm-plain` | 17.8 GiB + 1.78 GiB peak activation | 466,265 tokens; 66.48 GiB of KV memory. The token value is a bound of its planner: 16 streams x 83K tokens ran together. Correction 2026-12-09 (independent review): this planner value is not the pool. The vLLM log of the 16 x 83,387-token cell shows "Running: 16 reqs, Waiting: 0 reqs, GPU KV cache usage: 88.0%", that is about 1.33M tokens at 88 % of the cache, so the pool at memory fraction 0.93 is about 1.5M tokens [C from M]. A larger fraction gives more (not measured) |
+| `vllm-dspark` | 18.78 GiB + 1.87 GiB | 403,063 tokens; 65.02 GiB. With 16 streams x 83K tokens the pool is too small: requests wait and the rate falls to 62 tokens/s. Note 2026-12-09: the token value is a planner value as in the row above; the real pool of this variant was not derived |
 | `sglang-balanced` | 17.87 GB | 1,251,072 full-length tokens (38.2 GB) and 125,056 window tokens (19.1 GB); 11.4 GB left free |
 | `sglang-dspark` | 17.87 + 1.27 GB (draft model) | 1,047,296 full-length tokens and 104,704 window tokens (48.0 GB), plus 4.8 GB for the draft model; 20.1 GB left free |
 
@@ -142,11 +146,12 @@ Differences from the published recipes, and why:
 1. Plain decode: the two engines have nearly the same round time (1 / 4 / 8 / 16 streams at 0.65K context: 6.8 / 10.1 / 13.0 / 17.2 ms and 7.3 / 10.6 / 13.5 / 17.5 ms).
 2. Best aggregate decode rate at 8 and 16 streams: `vllm-dspark`, 933..991 tokens/s at 8 streams and 1,418..1,598 at 16 streams for contexts up to 19K.
 3. At 83K context and 16 streams no generic configuration holds its rate: `vllm-plain` gives 366 tokens/s, `vllm-dspark` and both SGLang variants fall to 62..113 tokens/s because requests wait for pool memory (16 x 83K = 1.33M tokens).
-4. Cold prefill of an 83K prompt: 15.3K tokens/s for one stream and 13.5K..15.7K in aggregate, in both engines.
+4. Cold prefill of an 83K prompt: 15.3K tokens/s for one stream and 13.5K..15.7K in aggregate, in both engines. Correction 2026-12-09 (independent review): the best rival prefill of one 83K prompt is 16,274 tokens/s (`vllm-dspark`, 1 stream, 83,388 tokens in 5.124 s; the table above), not 15.3K. 15.3K is `sglang-balanced`; `vllm-plain` gives 10.8K, because its cold value holds kernel compilation.
 
 ## Not measured
 
 - Run-to-run noise (one run per cell).
 - Image input.
-- SGLang with the draft model and more than 4 running requests (not a published recipe for this card).
+- SGLang with the draft model and more than 4 running requests (not a published recipe for this card). Note 2026-12-09: the 8- and 16-stream values of `sglang-dspark` are limits of its admission cap, not of the engine; docs/PROTOCOL.md requires a run with the cap removed (`SGL_DSPARK_MAX_RUNNING=16`) before a claim at 8 and 16 streams.
+- The largest KV pool of each engine (cell K of docs/PROTOCOL.md): the pools above are those of the measured configurations (vLLM at memory fraction 0.93 and a 131,072-token length limit, SGLang at its default memory fraction with 11.4 GB left free).
 - Output equality between the engines, and between speculative and plain decode.

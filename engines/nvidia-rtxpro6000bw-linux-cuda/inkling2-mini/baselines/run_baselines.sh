@@ -7,9 +7,9 @@
 #   VARIANTS      (default "vllm:plain vllm:dspark sglang:balanced sglang:dspark")
 #   WORKLOADS     (default "chat code agent16k agent64k")
 #   CONCURRENCY   (default "1 4 8 16")
-#   MAX_TOKENS    (default "128 512")
+#   MAX_TOKENS    (default "256": RESULTS.md and docs/PROTOCOL.md; was "128 512" before 2026-12-09)
 #   CELL_TIMEOUT  (default 1800 s per cell)
-#   BENCH_ARGS    (default "--warm"; for example "--warm --rounds 2 --ignore-eos")
+#   BENCH_ARGS    (default "--warm --ignore-eos": RESULTS.md and docs/PROTOCOL.md; was "--warm" before 2026-12-09)
 #   PYTHON        (default python3: the client needs only the standard library)
 set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
@@ -19,9 +19,9 @@ RESULTS_DIR=${RESULTS_DIR:-$RUN_DIR/results}
 VARIANTS=${VARIANTS:-"vllm:plain vllm:dspark sglang:balanced sglang:dspark"}
 WORKLOADS=${WORKLOADS:-"chat code agent16k agent64k"}
 CONCURRENCY=${CONCURRENCY:-"1 4 8 16"}
-MAX_TOKENS=${MAX_TOKENS:-"128 512"}
+MAX_TOKENS=${MAX_TOKENS:-"256"}
 CELL_TIMEOUT=${CELL_TIMEOUT:-1800}
-BENCH_ARGS=${BENCH_ARGS:-"--warm"}
+BENCH_ARGS=${BENCH_ARGS:-"--warm --ignore-eos"}
 PYTHON=${PYTHON:-python3}
 mkdir -p "$RESULTS_DIR"
 CELLS_LOG="$RESULTS_DIR/cells.log"

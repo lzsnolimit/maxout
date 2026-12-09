@@ -1,20 +1,27 @@
 #!/usr/bin/env bash
 # Start vLLM detached and wait until it is healthy.
 #   serve_vllm.sh [VARIANT]     VARIANT: plain | dspark | plain-fp8kv | dspark-fp8kv   (default plain)
-# The flags come from the recipe (collected 2026-12-09, NOT verified on this card). Change them here:
-#   VLLM_BASE_FLAGS   flags of every variant (default: --tensor-parallel-size 1 --reasoning-parser inkling)
+# The defaults give the commands of RESULTS.md (measured on this card on 2026-12-09; defaults set 2026-12-09
+# after the review: before, the defaults lacked the memory, length and text-only flags and the start failed).
+# Change them here:
+#   MODEL_REVISION    default fcd43a42 (the commit of RESULTS.md); "main" leaves --revision out
+#   VLLM_BASE_FLAGS   flags of every variant (default: --tensor-parallel-size 1 --reasoning-parser inkling
+#                     --max-model-len 131072 --max-num-seqs 16 --gpu-memory-utilization 0.93
+#                     --limit-mm-per-prompt {"image":0,"video":0}; text only: the vision path fails on this driver)
 #   VLLM_SPEC_CONFIG  JSON of --speculative-config for the dspark variants
 #   VLLM_KV_FP8_FLAGS flags of the -fp8kv variants (OFF by default: an FP8 KV cache changes the output)
-#   VLLM_EXTRA_FLAGS  more flags at the end (for example --max-model-len 131072 --gpu-memory-utilization 0.92)
+#   VLLM_EXTRA_FLAGS  more flags at the end; a later flag wins (cell K, docs/PROTOCOL.md: for example
+#                     --gpu-memory-utilization 0.97 --max-model-len 262144)
 #   VLLM_PORT, SERVER_NAME, HEALTH_TIMEOUT, HF_HUB_OFFLINE (default 1: use only the shared cache)
 # The effective command line is at the top of $RUN_DIR/servers/$SERVER_NAME.log. Stop: stop_server.sh vllm
 set -euo pipefail
+MODEL_REVISION=${MODEL_REVISION:-fcd43a42}
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 source "$BASELINES_DIR/serve_lib.sh"
 
 VARIANT=${1:-${VLLM_VARIANT:-plain}}
 NAME=${SERVER_NAME:-vllm}
-VLLM_BASE_FLAGS=${VLLM_BASE_FLAGS:-"--tensor-parallel-size 1 --reasoning-parser inkling"}
+VLLM_BASE_FLAGS=${VLLM_BASE_FLAGS:-'--tensor-parallel-size 1 --reasoning-parser inkling --max-model-len 131072 --max-num-seqs 16 --gpu-memory-utilization 0.93 --limit-mm-per-prompt {"image":0,"video":0}'}
 VLLM_SPEC_CONFIG=${VLLM_SPEC_CONFIG:-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'}
 VLLM_KV_FP8_FLAGS=${VLLM_KV_FP8_FLAGS:-"--kv-cache-dtype fp8"}
 VLLM_EXTRA_FLAGS=${VLLM_EXTRA_FLAGS:-}

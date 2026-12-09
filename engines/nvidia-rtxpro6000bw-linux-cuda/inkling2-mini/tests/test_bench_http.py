@@ -367,7 +367,9 @@ def test_slim_fmt_table_line():
     summ = b.summarize([r])
     line = b.table_line("averylonglabel", 2, "chat", 4, 128, "cold", summ)
     assert line.startswith("averylongl 2    chat         4  128 cold     0 ")
-    assert line.endswith(" usage") and len(b.TABLE_HEAD.split()) == len(line.split())
+    assert line.endswith(" usage   off") and len(b.TABLE_HEAD.split()) == len(line.split())
+    for status, mark in (("shared", "SHARED"), ("exclusive", "excl"), ("unverified", "unverif")):
+        assert b.table_line("x", 0, "chat", 1, 8, "warm", summ, status).endswith(" " + mark)
 
 
 def test_parse_targets_and_int_list():
@@ -380,18 +382,26 @@ def test_parse_targets_and_int_list():
     assert b.int_list("1, 4,,8") == [1, 4, 8]
 
 
-def test_ab_table():
-    def rec(lab, v, w="chat", c=1, m=8):
-        return {"label": lab, "workload": w, "concurrency": c, "max_tokens": m,
-                "cold": {"summary": {"agg_output_tps_incl_ttft": v}}}
+def test_ab_table_uses_protocol_metric_and_leaves_out_bad_runs():
+    def rec(lab, v, w="chat", c=1, m=8, errors=0, card="exclusive", warm=True):
+        r = {"label": lab, "workload": w, "concurrency": c, "max_tokens": m, "card": {"status": card},
+             "cold": {"summary": {"agg_output_tps_incl_ttft": 999.0, "agg_decode_tps_excl_ttft": 999.0}},
+             "warm": {"summary": {"agg_decode_tps_excl_ttft": v, "errors": errors}} if warm else None}
+        return r
 
     recs = [rec("A", 10.0), rec("B", 20.0), rec("B", 22.0), rec("A", 12.0), rec("A", None),
-            rec("A", 5.0, c=4), rec("B", 6.0, c=4), rec("B", 4.0, c=4), rec("B", 7.0, w="code")]
+            rec("A", 5.0, c=4), rec("B", 6.0, c=4), rec("B", 4.0, c=4), rec("B", 7.0, w="code"),
+            rec("A", 50.0, errors=1), rec("A", 60.0, card="shared"), rec("A", 1.0, warm=False),
+            rec("A", 3.0, w="agent16k", card="shared")]
+    recs[1].pop("card")  # older JSON without the card field: counted as not shared
     out = b.ab_table(recs, ["A", "B"])
-    assert out[:2] == ["", "A/B (cold agg_output_tps_incl_ttft, median of repeats [min..max]):"]
-    assert out[2] == "chat      c1   m8    A 11.0 [10.0..12.0] n=2 | B 21.0 [20.0..22.0] n=2  non_overlap=True"
-    assert out[3] == "chat      c4   m8    A 5.0 [5.0..5.0] n=1 | B 5.0 [4.0..6.0] n=2  non_overlap=False"
-    assert out[4] == "code      c1   m8    B 7.0 [7.0..7.0] n=1"
+    assert out[:2] == ["", "A/B (protocol D: warm agg_decode_tps_excl_ttft, median [min..max] of the repeats; "
+                           "claim verdict: tools/protocol/verdict.py):"]
+    assert out[2] == "agent16k  c1   m8      left_out=1"
+    assert out[3] == ("chat      c1   m8    A 11.0 [10.0..12.0] n=2 | B 21.0 [20.0..22.0] n=2  higher=B "
+                      "above_all_ranges=True  left_out=4")
+    assert out[4] == "chat      c4   m8    A 5.0 [5.0..5.0] n=1 | B 5.0 [4.0..6.0] n=2  higher=A above_all_ranges=False"
+    assert out[5] == "code      c1   m8    B 7.0 [7.0..7.0] n=1"
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +432,8 @@ def test_main_ab_order_files_and_fields(servers, tmp_path):
     out_dir = tmp_path / "res"
     argv = ["--targets", "A=%s,B=%s" % (a.url, bb.url), "--ab", "--workloads", "chat", "--concurrency", "1,2",
             "--max-tokens", "8", "--out-dir", str(out_dir), "--run-tag", "T1", "--nvidia-smi", "off",
-            "--note", "variant x", "--api-key", "sekret", "--extra-body", "{\"top_p\": 0.5}"]
+            "--note", "variant x", "--api-key", "sekret", "--extra-body", "{\"top_p\": 0.5}",
+            "--card-procs", "%s -c \"print('111, 10 MiB')\"" % sys.executable, "--server-pids", "111"]
     rc, out, err = run_main(argv)
     assert rc == 0, err
     log = a.state["log"]
@@ -447,6 +458,8 @@ def test_main_ab_order_files_and_fields(servers, tmp_path):
     assert rec["request_fields"] == {"model": "fake-model-B", "stream": True, "max_tokens": 8, "temperature": 0.0,
                                      "seed": 1234, "stream_options": {"include_usage": True}, "top_p": 0.5}
     assert rec["gpu_before"] is None and rec["gpu_after"] is None
+    assert rec["card"]["status"] == "exclusive" and rec["card"]["before"]["procs"] == [{"pid": 111, "used": "10 MiB"}]
+    assert rec["card"]["server_pids"] == [111]
     assert rec["metric_notes"] == b.METRIC_NOTES
     for k in ("started_utc", "finished_utc", "client"):
         assert rec[k]
@@ -458,8 +471,8 @@ def test_main_ab_order_files_and_fields(servers, tmp_path):
     assert all(r["tokens"] == 4 and r["stream_chunks"] == 4 and r["finish_reason"] == "length" for r in rows)
     summary = (out_dir / "summary.txt").read_text().splitlines()
     assert summary[0] == b.TABLE_HEAD and len([s for s in summary if " cold " in s]) == 12
-    assert any(s.startswith("A/B (cold") for s in summary)
-    assert any(s.startswith("chat      c2   m8    A ") and "non_overlap=" in s for s in summary)
+    assert any(s.startswith("A/B (protocol D") for s in summary)
+    assert any(s.startswith("chat      c2   m8 ") and "left_out=6" in s for s in summary)  # no warm pass
     assert "results: %s" % out_dir in out
 
 
@@ -535,3 +548,157 @@ def test_script_entry_point(monkeypatch, capsys):
         runpy.run_path(os.path.join(str(BASELINES), "bench_http.py"), run_name="__main__")
     assert e.value.code == 0
     assert capsys.readouterr().out.startswith("chat ")
+
+
+# ---------------------------------------------------------------------------
+# Review items of 2026-12-09: finish signal, decode windows, prompt tokens, card exclusivity, repeats
+# ---------------------------------------------------------------------------
+
+def test_stream_without_finish_reason_is_an_error(server):
+    def events(body, st):
+        return [sse({"choices": [{"delta": {"content": "a"}}]}), sse({"choices": [{"delta": {"content": "b"}}]}),
+                sse("[DONE]")]
+
+    server.state.update(mode="custom", events=events)
+    r = b.stream_chat(server.url, "", {"messages": []}, 5.0, 0.0)
+    assert r["error"] == "stream ended without finish_reason" and r["t_finish"] is None
+    s = b.summarize([b.finalize(dict(r, prompt_chars=1))])
+    assert s["ok"] == 0 and s["errors"] == 1
+
+
+def test_t_finish_is_the_first_finish_chunk(server):
+    def events(body, st):
+        return [sse({"choices": [{"delta": {"content": "a"}}]}),
+                sse({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+                sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})]
+
+    server.state.update(mode="custom", events=events)
+    r = b.stream_chat(server.url, "", {"messages": []}, 5.0, 0.0)
+    assert r["error"] is None and r["finish_reason"] == "stop"
+    assert r["chunk_t"][0] <= r["t_finish"] <= r["t_end"]
+
+
+def test_finalize_decode_to_finish():
+    r = row([1.0, 2.0, 3.0], usage={"completion_tokens": 9})
+    r2 = b.finalize(dict(r, t_finish=5.0))
+    assert r2["t_stop"] == 5.0 and r2["decode_to_finish_s"] == pytest.approx(4.0)
+    assert r2["decode_tps_to_finish"] == pytest.approx(8 / 4.0)
+    assert r["t_stop"] == pytest.approx(3.01)  # no finish time: the response end
+    assert b.finalize(dict(r, t_finish=1.0))["decode_tps_to_finish"] is None  # zero span
+    assert row([1.0])["decode_tps_to_finish"] is None  # one chunk
+
+
+def test_all_streams_window():
+    def mk(ct, tokens, stream, t_finish=None, error=None):
+        r = row(ct, usage={"completion_tokens": tokens, "prompt_tokens": 10}, error=error)
+        r["stream"] = stream
+        if t_finish is not None:
+            r = b.finalize(dict(r, t_finish=t_finish))
+        return r
+
+    # stream 0 decodes 0..9, stream 1 starts at 4 (its prefill was later); window 4..9.01
+    a = mk([float(t) for t in range(10)], 10, 0)
+    c = mk([4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], 7, 1)
+    w = b.all_streams_window([a, c])
+    assert (w["t0"], w["t1"]) == (4.0, pytest.approx(9.01)) and w["exact"] is True
+    # stream 0: chunks 5..9 (5); stream 1: chunks 5..9 (5)
+    assert w["tokens"] == pytest.approx(10.0) and w["tps"] == pytest.approx(10.0 / 5.01)
+    s = b.summarize([a, c])
+    assert s["agg_decode_tps_all_streams"] == w["tps"] and s["all_decode_window"] == w
+    assert s["prompt_tokens_total"] == 20
+    assert s["per_stream_decode_tps_to_finish"]["n"] == 2
+    # two tokens per chunk after the first chunk: not exact
+    sp = mk([0.0, 1.0, 2.0], 5, 0)
+    w2 = b.all_streams_window([sp])
+    assert w2["exact"] is False and w2["tokens"] == pytest.approx(4.0)
+    # the window ends at the earliest finish chunk
+    early = mk([0.0, 1.0, 2.0, 3.0], 4, 0, t_finish=1.5)
+    assert b.all_streams_window([early])["t1"] == 1.5
+    # no common window
+    late = mk([20.0, 21.0], 2, 1)
+    w3 = b.all_streams_window([a, late])
+    assert w3["tps"] is None and w3["reason"].startswith("no common window") and w3["s"] < 0
+    # failed request, too few chunks, more than one request per stream, nothing
+    assert b.all_streams_window([a, mk([1.0, 2.0], 2, 1, error="x")])["reason"].startswith("a request failed")
+    assert b.all_streams_window([a, mk([1.0], 1, 1)])["reason"].startswith("a request failed")
+    assert b.all_streams_window([a, mk([1.0, 2.0], 2, 0)])["reason"].startswith("more than one request")
+    assert b.all_streams_window([])["reason"] == "no request"
+    assert b.summarize([])["agg_decode_tps_all_streams"] is None
+    # rows without a stream number (unit helpers) are taken as separate streams
+    assert b.all_streams_window([row([0.0, 1.0], usage={"completion_tokens": 2})])["tps"] is not None
+
+
+def test_card_procs_cmd_and_card_procs(monkeypatch):
+    assert b.card_procs_cmd("off", ["http://127.0.0.1:1"]) is None
+    assert b.card_procs_cmd("auto", ["http://127.0.0.1:1"]) == b.CARD_PROCS_CMD
+    assert b.card_procs_cmd("auto", ["http://remote.invalid:1"]) is None
+    assert b.card_procs_cmd("my cmd", ["http://remote.invalid:1"]) == "my cmd"
+    ok = b.card_procs("%s -c \"print('12, 100 MiB'); print('No running processes found'); print(''); "
+                      "print('13')\"" % sys.executable)
+    assert ok["error"] is None and ok["procs"] == [{"pid": 12, "used": "100 MiB"}, {"pid": 13, "used": None}]
+    assert ok["unparsed"] == ["No running processes found"]
+    bad = b.card_procs("%s -c \"import sys; sys.stderr.write('no driver'); sys.exit(3)\"" % sys.executable)
+    assert bad["error"] == "rc 3: no driver"
+    assert b.card_procs("/nonexistent/nvidia-smi-x")["error"].startswith("FileNotFoundError")
+    assert b.card_procs("unbalanced 'quote")["error"].startswith("ValueError")
+
+
+def test_pid_tree(tmp_path):
+    proc = tmp_path / "proc"
+    for pid, ppid, comm in ((10, 1, "srv"), (11, 10, "engine core (x)"), (12, 11, "w"), (20, 1, "other")):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "stat").write_text("%d (%s) S %d 0 0" % (pid, comm, ppid))
+    (proc / "self").mkdir()
+    (proc / "30").mkdir()  # no stat file: skipped
+    (proc / "31").mkdir()
+    (proc / "31" / "stat").write_text("garbage")
+    assert b.pid_tree([10], str(proc)) == {10, 11, 12}
+    assert b.pid_tree([20], str(proc)) == {20}
+    assert b.pid_tree([5], str(tmp_path / "none")) == {5}
+
+
+def test_card_status(tmp_path):
+    def lst(*pids, error=None):
+        return {"procs": [{"pid": p, "used": "1"} for p in pids], "error": error}
+
+    nop = str(tmp_path / "none")
+    assert b.card_status(None, None, None, [])["status"] == "off"
+    r = b.card_status("c", lst(error="rc 1: x"), lst(), [1], nop)
+    assert r["status"] == "unverified" and "rc 1: x" in r["reason"]
+    assert b.card_status("c", lst(), lst(), [1], nop)["status"] == "unverified"
+    r = b.card_status("c", lst(1), lst(2), [], nop)
+    assert r["status"] == "shared" and "no --server-pids" in r["reason"]
+    assert b.card_status("c", lst(1), lst(1), [], nop)["status"] == "unverified"
+    r = b.card_status("c", lst(1, 7), lst(1), [1], nop)
+    assert r["status"] == "shared" and r["foreign_pids"] == [7] and r["server_tree"] == [1]
+    r = b.card_status("c", lst(1), lst(1), [1], nop)
+    assert r["status"] == "exclusive" and r["foreign_pids"] == [] and r["reason"] == ""
+
+
+def test_main_rep_offset_neutral_header_and_shared_mark(servers, tmp_path):
+    a, bb = servers("A", "B")
+    out_dir = tmp_path / "res"
+    procs = "%s -c \"print('111, 10 MiB'); print('222, 5 MiB')\"" % sys.executable
+    argv = ["--targets", "A=%s,B=%s" % (a.url, bb.url), "--order", "A,B", "--workloads", "chat",
+            "--concurrency", "1", "--max-tokens", "8", "--out-dir", str(out_dir), "--run-tag", "T2",
+            "--nvidia-smi", "off", "--no-warmup", "--rep-offset", "4", "--neutral-header", "--warm",
+            "--card-procs", procs, "--server-pids", "111"]
+    rc, out, err = run_main(argv)
+    assert rc == 0, err
+    assert sorted(p.name for p in out_dir.glob("*.json")) == ["A_rep4_chat_c1_m8.json", "B_rep5_chat_c1_m8.json"]
+    heads = [r["body"]["messages"][0]["content"].split("\n")[0] for r in a.state["log"]]
+    # one shared log: A cold, A warm, then B cold, B warm; no label in the header
+    assert heads == ["[bench T2 rep4 chat c1 m8 s0 r0]"] * 2 + ["[bench T2 rep5 chat c1 m8 s0 r0]"] * 2
+    rec = json.loads((out_dir / "A_rep4_chat_c1_m8.json").read_text())
+    assert rec["rep"] == 4 and rec["card"]["status"] == "shared" and rec["card"]["foreign_pids"] == [222]
+    assert rec["cold"]["summary"]["prompt_tokens_total"] == 40
+    assert rec["warm"]["summary"]["all_decode_window"]["exact"] is True
+    summary = (out_dir / "summary.txt").read_text()
+    assert summary.count("SHARED") == 4 and "left_out=2" in summary
+
+
+def test_main_new_argument_errors(capsys):
+    for argv, msg in ((["--rep-offset", "-1"], "--rep-offset"), (["--server-pids", "1,x"], "--server-pids")):
+        with pytest.raises(SystemExit) as e:
+            b.main(argv)
+        assert e.value.code == 2 and msg in capsys.readouterr().err
