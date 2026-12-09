@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
         }
         prompt.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
     }
-    if ((bench_spec || bench_spec_multi) && mtp_k <= 0) mtp_k = 2;
+    if ((bench_spec || bench_spec_multi) && mtp_k <= 0) mtp_k = 3;
 
     std::printf("[qwen4-metal] Device: %s\n", metal_device_name().c_str());
     size_t free_b = 0, tot_b = 0;

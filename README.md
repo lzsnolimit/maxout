@@ -15,9 +15,9 @@
 
 </div>
 
-| **`2.2x - 3.6x` Faster Prefill** | **`1.6x - 4.5x` Faster Decode** | **`3.0x - 5.0x` Concurrent Throughput** | **`94% - 97%` Silicon Ceiling** |
+| **`2.2x - 3.6x` Faster Prefill** | **`1.6x - 4.6x` Faster Decode** | **`3.0x - 5.0x` Concurrent Throughput** | **`94% - 97%` Silicon Ceiling** |
 | :---: | :---: | :---: | :---: |
-| `950 -> 905 tok/s` (`2K->64K`) vs `250-450` on generic M4 Pro engines (`2.3x` vs same-machine `oMLX`) | `90 - 150 tok/s` real coding/JSON (`217` @ `66K`, lossless spec) vs `40 - 60 tok/s` generic (`+23%` plain) | `194 - 241 tok/s` W=4 on M4 Pro & `135 - 203 tok/s` `4 x 72K` on 16 GB RTX 4060 Ti (`3x` KV capacity) | `7.52/8.00 TFLOPS` (`94%`), `7.25/7.57 TF` Metal 4 (`96%`), `96.8%` DRAM peak, zero quality loss |
+| `950 -> 905 tok/s` (`2K->64K`) vs `250-450` on generic M4 Pro engines (`2.3x` vs same-machine `oMLX`) | `95 - 157 tok/s` real coding/JSON (`222` @ `66K`, lossless `1207` MTP) vs `40 - 60 tok/s` generic (`+23%` plain) | `197 - 241 tok/s` W=4 on M4 Pro & `135 - 203 tok/s` `4 x 72K` on 16 GB RTX 4060 Ti (`3x` KV capacity) | `7.52/8.00 TFLOPS` (`94%`), `7.25/7.57 TF` Metal 4 (`96%`), `96.8%` DRAM peak, zero quality loss |
 
 ---
 
@@ -34,8 +34,8 @@ Direct same-machine, same-weights comparison against installed **`oMLX` (Apple M
 | **`pp512` Short Prefill** | `627 tok/s` (`oMLX` same-machine) / `250 - 450` (`mlx-lm`, `llama.cpp`, `Ollama`) | **`801.7 tok/s`** | **`1.28x`** vs `oMLX` / **`1.8x - 3.2x`** vs generic |
 | **Long-Context Prefill (`2K -> 64K`)** | `407.4 tok/s` (`oMLX` @ `2.5K` same-machine) | **`949.7 -> 905.3 tok/s`** (`796.6` @ `300K`) | **`2.2x - 2.3x`** vs `oMLX` (flat `-4.7%` to `64K`) |
 | **1-Way Plain Decode (No Spec)** | `48.0 tok/s` (`oMLX` same-machine) / `40 - 58` (`llama.cpp`, `Ollama`) | **`59.23 tok/s`** (`57.29` @ `64K`, `-3.3%`) | **`1.23x`** vs `oMLX` (`+23.3%`) |
-| **1-Way Lossless Speculative (Default)** | `48.0` plain `oMLX` (`~55 - 77` community MTP) | **`76.5`** (prose) / **`90.2`** (code) / **`138 - 150`** (JSON/C++ edit) / **`217.1`** (`66K`) | **`1.6x - 4.5x`** vs plain `oMLX` (**`1.8x - 2.9x`** vs MTP) |
-| **Multi-Way Serving (`W=4` / HTTP SSE)** | Single-stream focused (`~48 - 60 tok/s`) | **`194.5 - 241.1 tok/s`** CLI / **`138.7 - 148.2`** HTTP SSE | **`2.9x - 5.0x`** aggregate throughput |
+| **1-Way Lossless Speculative (`1207` MTP, `K=3`)** | `48.0` plain `oMLX` (`~55 - 77` community MTP) | **`76.7`** (prose) / **`95.4`** (code) / **`156 - 157`** (JSON/C++ edit) / **`222.4`** (`66K`) | **`1.6x - 4.6x`** vs plain `oMLX` (**`2.0x - 3.0x`** vs MTP) |
+| **Multi-Way Serving (`W=4` / HTTP SSE)** | Single-stream focused (`~48 - 60 tok/s`) | **`197.1 - 241.1 tok/s`** CLI / **`138.7 - 148.2`** HTTP SSE | **`2.9x - 5.0x`** aggregate throughput |
 | **Warm `10.7K` Multi-Turn TTFT** | Cold re-prefill (`~12.6 s` - `26 s`) | **`154.1 ms`** (`99.7%` CoW Hybrid Prefix Trie hit) | **`82.1x`** faster TTFT |
 | **Quality Parity (Multi-Domain PPL)** | `7.7996` (`oMLX` same-machine) | **`7.6005`** (`Top-1 95.7%`, Needle `PASS`, bit-exact greedy spec) | **Zero quality loss** |
 
@@ -55,7 +55,7 @@ Direct same-card comparison on Windows 11 WDDM against reference runtime **`Stra
 
 - **Hardware-exact kernel math**: On Apple M4 Pro, `maxout` uses native Metal 4.0 `mpp::tensor_ops::matmul2d` (`7.68 TF`), enforces Apple9's `<= 16 KiB` threadgroup SRAM cliff, aligns `T=1024` prefill chunks to the `24 MiB` SLC, and repacks Q8 weights to the exact Apple9 `8x8` lane map (`94% - 96%` of silicon peak).
 - **Zero-copy OS/memory budgeting**: On RTX 4060 Ti 16 GB Windows WDDM, `maxout` packs all `26.4B` weights + drafter into `12.26 GiB` (`0` PCIe spill), captures fused multi-stream WDDM CUDA Graphs, pins hot tensors in the `32 MiB` L2, and runs a 3-tier `VRAM <-> RAM <-> SSD` prefix cache.
-- **Lossless speculative + continuous batching fused into the target model**: Suffix/N-gram + active-chunk MTP + Top-2 Tree verify (`Qwen4`) and fused 4-way DSpark Block-8 (`Inkling-2-Mini`) turn spare decode compute into **`1.6x - 4.5x`** real speedup with exact mathematical parity.
+- **Lossless speculative + continuous batching fused into the target model**: Suffix/N-gram + active-chunk linear `K=3` `1207` MTP (`Qwen4`, `+20%` pure-MTP speedup vs legacy `1204` MTP) and fused 4-way DSpark Block-8 (`Inkling-2-Mini`) turn spare decode compute into **`1.6x - 4.6x`** real speedup with exact mathematical parity.
 
 ---
 
@@ -65,7 +65,7 @@ Every engine lives under `engines/<hardware>/<model>/`, targets **one exact `(Ha
 
 | Engine (`<hardware>/<model>`) | Target Hardware & OS | Quant / KV Pool | Prefill (`2K -> 64K`) | Plain 1-Way (`tg128`) | Lossless Speculative 1-Way | Multi-Way / HTTP SSE | Quality & Quant Fidelity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| [**`apple-m4pro-macos-metal/qwen4-35b-a3b`**](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `oQ4e + Q8 KV (500K)` | **`950 -> 905 tok/s`** (`797` @ `300K`) | **`59.2 -> 57.3 tok/s`** (`-3.3%` over `128x` ctx) | **`76.5 - 150.0 tok/s`** (`217.1` @ `66K`) | **`138.7 - 148.2`** HTTP / **`194 - 241`** W=4 (`154 ms` 10K warm) | **PASS** (`Top-1 95.7%`, Needle `PASS`, ASan clean) |
+| [**`apple-m4pro-macos-metal/qwen4-35b-a3b`**](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `oQ4e-1207 + Q8 KV (500K)` | **`950 -> 905 tok/s`** (`797` @ `300K`) | **`59.2 -> 57.3 tok/s`** (`-3.3%` over `128x` ctx) | **`76.7 - 157.3 tok/s`** (`222.4` @ `66K`) | **`138.7 - 148.2`** HTTP / **`197 - 241`** W=4 (`154 ms` 10K warm) | **PASS** (`Top-1 95.7%`, Needle `PASS`, ASan clean) |
 | [**`apple-m4pro-macos-metal/inkling2-mini`**](engines/apple-m4pro-macos-metal/inkling2-mini/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `12g-tight-dq6 + k8v4 (484K)` | **`566 -> 412 tok/s`** (`555` @ `4K`) | **`46.7 -> 31.7 tok/s`** (`96.8%` DRAM peak) | **`53.4 - 77.3 tok/s`** (`40.1` @ `64K`) | **`91.3 - 101.1`** HTTP (`337 ms` 28.8K warm `178x`) | **PASS** (`KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%`) |
 | [**`nvidia-rtx4060ti-win-cuda/inkling2-mini`**](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `12g-tight-dq6-pi + k4v4-g3 (297K)` | **`2,995 -> 2,379 tok/s`** | **`51.9 -> 40.8 tok/s`** | **`49.6 - 70.3 tok/s`** (`0.93x - 1.32x`, not exact) | **`110`** HTTP `C=4` / **`208 - 233`** CLI fused `W=4` | Gate **FAIL**: L0 (`19/21` unit tests), L2 (speculative tokens differ from plain decode); L1 pass (`dNLL +0.0000`), L3 pass (partial); `KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%` |
 

@@ -15,7 +15,7 @@
   "ref_env": {"QWEN4_REF": "1"},
   "cli_modes": {
     "pp_tg": "--model {model} --prefill-len {pp} --max-tokens {tg} --max-seq-len 70000 --kv-quant q8 --mtp 0",
-    "spec_1way": "--model {model} --bench-spec --kv-quant q8 --mtp 2 --max-tokens 128",
+    "spec_1way": "--model {model} --bench-spec --kv-quant q8 --mtp 3 --max-tokens 128",
     "spec_4way": "--model {model} --bench-spec-multi --kv-quant q8 --max-tokens 128",
     "ppl": "--model {model} --prompt-file {corpus} --eval-ppl --kv-quant q8 --mtp 0"
   },

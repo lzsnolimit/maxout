@@ -13,9 +13,9 @@
 
 </div>
 
-| `950 -> 905 tok/s` (`2K -> 64K` Prefill) | `59.2 -> 57.3 tok/s` (`512 -> 64K` Plain Decode) | `76.5 - 217.1 tok/s` (Lossless Speculative) | `154 ms` Warm `10K` TTFT (`82x`) |
+| `950 -> 905 tok/s` (`2K -> 64K` Prefill) | `59.2 -> 57.3 tok/s` (`512 -> 64K` Plain Decode) | `76.7 - 222.4 tok/s` (Lossless `1207` MTP) | `154 ms` Warm `10K` TTFT (`82x`) |
 | :---: | :---: | :---: | :---: |
-| `796.6 tok/s` even at `300K` (`T=1024`) | Only `-3.3%` decode drop over `128x` context | `138 - 150 tok/s` on real JSON/code edits (`2.3x-2.5x`) | `500,000-tok` Q8 Paged KV + CoW Hybrid Prefix Trie |
+| `796.6 tok/s` even at `300K` (`T=1024`) | Only `-3.3%` decode drop over `128x` context | `156 - 157 tok/s` on real JSON/code edits (`2.6x-2.7x`) | `500,000-tok` Q8 Paged KV + CoW Hybrid Prefix Trie |
 
 ---
 
@@ -26,7 +26,7 @@ To make performance directly comparable with community benchmarks (`llama-bench`
 1. **`llama-bench` Style (`ppN` / `tg128` across context depth `d`)**:
    - **`ppN` (Prompt Processing, tok/s)**: Pure prefill throughput at `N = 512, 2048, 4096, 8192, 16384, 32768, 65536` (and `300K`), with `--kv-quant q8 --mtp 0`.
    - **`tg128 @ d` (Plain Token Generation, tok/s & TPOT ms/tok)**: Pure autoregressive 1-way generation of 128 tokens with **speculation OFF (`--mtp 0`)** at `d = 0, 512, 4K, 16K, 64K`. This measures raw memory-bandwidth decode speed independent of prompt predictability.
-2. **Lossless Speculative Decoding (`--mtp 2`, 4 Workload Profiles + Multi-Way)**:
+2. **Lossless Speculative Decoding (`--mtp 3`, `1207` MTP Weights, 4 Workload Profiles + Multi-Way)**:
    - Speculative acceptance depends strongly on workload predictability, so results are broken out honestly across **open-ended prose** (`novel_prose`), **algorithmic code** (`coding_refactor`), **agent JSON editing** (`agent_json_edit`), **C++ class editing** (`code_class_edit`), **long-context continuation** (`66K`), and **4-way concurrent coding/JSON** (`--bench-spec-multi`).
 3. **OpenAI HTTP SSE Serving (`vLLM` / `mlx-lm` / `ollama` API Style)**:
    - Live streaming `POST /v1/chat/completions` (`stream: true`, `temperature: 0.0`, `max_tokens: 128`) measuring end-to-end **TTFT** (Time To First Token), **TPOT / ITL** (Time Per Output Token / Inter-Token Latency), **Cold vs. Warm Prefix-Cache TTFT**, and **Concurrent Throughput** at `C = 1, 4, 6`.
@@ -39,7 +39,7 @@ To make performance directly comparable with community benchmarks (`llama-bench`
 - **Hardware**: Apple M4 Pro (20-core GPU, 48 GiB Unified Memory, 273 GB/s nominal / `265.4 GB/s` measured DRAM peak, `8.00 TFLOPS` measured FP16/BF16 silicon peak)
 - **OS / Toolchain**: macOS 26.4 (`Build 25E246`), Apple Clang C++20, Metal 3.1 + Metal 4.0 (`mpp::tensor_ops::matmul2d`)
 - **Model**: `Qwen4-35B-A3B-oQ4e-mtp` (40 layers: 30 GDN linear attention + 10 QSA sparse attention, 256 routed experts Top-8 + 1 shared expert, 1-layer native MTP drafter, 248,320 vocab; Q4 MoE + Q8 dense + Q6 `lm_head`; `--kv-quant q8`, 500K paged KV pool)
-- **Isolation**: CLI benchmarks run with GPU idle (`mac-llm off`); HTTP benchmarks run against live `qwen4_server` on `127.0.0.1:18090` (`--kv-tokens 500000 --kv-quant q8 --mtp-draft 2`).
+- **Isolation**: CLI benchmarks run with GPU idle (`mac-llm off`); HTTP benchmarks run against live `qwen4_server` on `127.0.0.1:18090` (`--kv-tokens 500000 --kv-quant q8 --mtp-draft 3`).
 
 ### 2.1 `llama-bench` Style: Prompt Processing (`pp`) & Plain Decode (`tg128`, `--mtp 0`)
 
@@ -57,20 +57,32 @@ To make performance directly comparable with community benchmarks (`llama-bench`
 
 > **Flat Long-Context Scaling**: Because 30/40 layers are O(1)-state GDN linear attention and 10/40 layers are block-sparse QSA (`top-512` blocks = `2,048` active KV tokens), prefill drops only **`-4.7%`** from `2K` to `64K`, and plain 1-way decode drops only **`-3.3%`** (`59.23 -> 57.29 tok/s`) across a **`128x`** context increase.
 
-### 2.2 Zero-Loss Hybrid Speculative Decoding (`--mtp 2`, Default Engine)
+### 2.2 Zero-Loss Hybrid Speculative Decoding (`--mtp 3`, `1207` MTP Default Engine)
 
-Combines zero-GPU-cost Suffix/N-gram drafting, 64K active-chunk MTP drafting, 4-node Top-2 Tree MTP, and multi-way Multi-Token Suffix-K, verified against the full 248,320-vocab target model with exact greedy & rejection sampling:
+Combines zero-GPU-cost Suffix/N-gram drafting with **single-CB chained linear `K=3` Active-Chunk Native MTP** (`M=4` verify batch, 64K active-chunk draft `lm_head`, zero-backup GDN/PLE verify), tuned specifically for the **`2026-12-07` (`1207`) updated Qwen4 MTP weights** (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp@b2ba2a33a3`, where step-2/step-3 acceptance jumped from `~49%/16%` to `~68%/54%`). Top-2 Tree MTP remains available via `QWEN4_SPEC_TREE_MTP=1` for legacy `1204` weights.
 
-| Workload (`128` output tokens) | Plain (`--mtp 0`) | Lossless Spec (`--mtp 2`) | Speedup | TPOT (ms/tok) | Avg Emit / Round | Greedy Parity |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`novel_prose`** (1-way open-ended prose) | `57.80 tok/s` | **`76.52 tok/s`** | **`1.32x`** | `13.07` | `2.23` | Lossless |
-| **`coding_refactor`** (1-way algorithm code) | `57.59 tok/s` | **`90.22 tok/s`** | **`1.57x`** | `11.08` | `2.65` | Lossless |
-| **`agent_json_edit`** (1-way Agent JSON edit) | `59.45 tok/s` | **`138.26 tok/s`** | **`2.33x`** | `7.23` | `4.54` | **128/128 BIT-EXACT** |
-| **`code_class_edit`** (1-way C++ class edit) | `59.60 tok/s` | **`149.99 tok/s`** | **`2.52x`** | `6.67` | `5.29` | **128/128 BIT-EXACT** |
-| **`66K` Long-Context (`GUARD W=1 MTP=2`)** | `~57.3 tok/s` | **`217.08 tok/s`** | **`3.79x`** | `4.61` | -- | Lossless (`2.69x` vs Pass 3) |
-| **`W=4` Concurrent Coding/JSON (`--bench-spec-multi`)** | `151.59 tok/s` | **`194.47 tok/s`** (`48.6/stream`) | **`1.28x`** | `20.57` /stream | `2.70` /stream | **4/4 Streams EXACT** |
-| **`W=4` Long-Context (`DEC-MTP W=4 @ 66K`)** | `145.99 tok/s` | **`241.06 tok/s`** (`60.3/stream`) | **`1.65x`** | `16.59` /stream | -- | Lossless (`+45%` vs Pass 3) |
-| **`W=6` Long-Context (`67K / 300K` Plain)** | **`171.9 / 169.2 tok/s`** | **`189.9 tok/s`** (`66K` MTP) | -- | -- | -- | Lossless |
+| Workload (`128` output tokens) | Plain (`--mtp 0`) | Old `1204` MTP (`d2` Tree) | **`1207` MTP Linear `K=3` (Default)** | Speedup vs Plain | TPOT (ms/tok) | Avg Emit / Round | Greedy Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`novel_prose`** (1-way open-ended prose) | `57.75 tok/s` | `76.07 tok/s` | **`76.73 tok/s`** (`77.63` w/ `g2r=0`) | **`1.33x`** | `13.03` | `2.31` | Lossless |
+| **`coding_refactor`** (1-way algorithm code) | `57.85 tok/s` | `87.86 tok/s` | **`95.36 tok/s`** (`102.0` w/ Tree `d2`) | **`1.65x`** | `10.49` | `2.89` | Lossless |
+| **`agent_json_edit`** (1-way Agent JSON edit) | `58.39 tok/s` | `131.59 tok/s` | **`157.31 tok/s`** (`+19.5%` vs `1204`) | **`2.69x`** | `6.36` | `5.29` | **128/128 BIT-EXACT** |
+| **`code_class_edit`** (1-way C++ class edit) | `59.36 tok/s` | `148.40 tok/s` | **`156.36 tok/s`** (`157.5` @ `K=4`) | **`2.63x`** | `6.40` | `5.52` | **128/128 BIT-EXACT** |
+| **`66K` Long-Context (`GUARD W=1 MTP=3`)** | `~57.3 tok/s` | `217.08 tok/s` | **`222.40 tok/s`** | **`3.88x`** | `4.50` | -- | Lossless |
+| **`W=4` Concurrent Coding/JSON (`--bench-spec-multi`)** | `151.92 tok/s` | `195.74 tok/s` | **`197.10 tok/s`** (`49.3/stream`) | **`1.30x`** | `20.29` /stream | `2.70` /stream | **4/4 Streams EXACT** |
+| **`W=4` Long-Context (`DEC-MTP W=4 @ 66K`)** | `145.99 tok/s` | `241.06 tok/s` | **`241.06 tok/s`** (`60.3/stream`) | **`1.65x`** | `16.59` /stream | -- | Lossless |
+| **`W=6` Long-Context (`67K / 300K` Plain)** | **`171.9 / 169.2 tok/s`** | `189.9 tok/s` | **`189.9 tok/s`** (`66K` MTP) | -- | -- | -- | Lossless |
+
+#### Why Linear `K=3` Beats Tree MTP on `1207` Weights (Pure MTP `QWEN4_SPEC_SUFFIX=0` Sweep)
+
+| Configuration (Pure MTP, `SUFFIX=0`) | `novel_prose` | `coding_refactor` | `agent_json_edit` | `code_class_edit` | 4-Workload Avg |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Old `1204` MTP (`TREE_MODE=1`, 4-node `d2`, `K=2`) | `73.42` | `83.49` | `91.79` | `85.26` | `83.49 tok/s` |
+| New `1207` MTP (`TREE_MODE=1`, 4-node `d2`, `K=2`) | `74.43` | `92.53` | `101.89` | `94.22` | `90.77 tok/s` (`+8.7%`) |
+| New `1207` MTP (`TREE_MODE=2`, 6-node `d3`, `K=3`) | `66.85` | `83.18` | `103.71` | `84.12` | `84.47 tok/s` (`T=6` overhead) |
+| **New `1207` MTP (Linear `K=3`, `TREE=0`, Default)** | **`76.46`** | `92.26` | **`130.97`** (`96%` acc) | **`101.02`** | **`100.18 tok/s` (`+20.0%`)** |
+| New `1207` MTP (Linear `K=4`, `TREE=0`) | `72.28` | **`93.41`** | **`137.10`** (`4.54/rnd`) | **`102.00`** | **`101.20 tok/s` (`+21.2%`)** |
+
+Because `1207` MTP achieves `80%-96%` acceptance on code/JSON through step 3, a straight `K=3` chain (`T=4` verify = `0.98x` of `M=1` on M4 Pro) beats both `4-node d2` (`+10.4%`) and `6-node d3` (`+18.6%`, avoiding `T=6` verify cost), while also accelerating stochastic (`temperature > 0`) requests uniformly.
 
 ### 2.3 OpenAI HTTP SSE Serving (`POST /v1/chat/completions`, `stream: true`)
 
@@ -78,7 +90,7 @@ Measured end-to-end over HTTP SSE against live `qwen4_server` (`--kv-tokens 5000
 
 | Scenario | Prompt Tokens | Cached Tokens | TTFT (p50) | TPOT / ITL (p50) | Per-Stream Decode | Aggregate Output (E2E) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`C=1` Short Coding** | `~40` | `0` | -- | **`11.82 ms/tok`** | **`84.61 tok/s`** | -- |
+| **`C=1` Short Coding** | `~40` | `0` | `209.7 ms` | **`11.68 ms/tok`** | **`85.59 tok/s`** | `75.45 tok/s` |
 | **`C=1` Cold `~0.8K`** | `817` | `0` | `1,082.6 ms` | `15.20 ms/tok` | `65.79 tok/s` | -- |
 | **`C=1` Cold `~6.6K`** | `6,580` | `0` | `7,861.5 ms` | `15.70 ms/tok` | `63.70 tok/s` | -- |
 | **`C=1` Cold `~27K`** | `27,013` | `0` | `32,269.5 ms` | `14.91 ms/tok` | `67.06 tok/s` | -- |
@@ -98,7 +110,7 @@ Measured on this exact Apple M4 Pro 48 GiB machine against the installed native 
 | **`pp512` Prefill** | `627.15 tok/s` | **`801.65 tok/s`** | **`+27.8%`** |
 | **Long-Context Sparse Prefill** | `407.4 tok/s` (`2,527 tok`) | **`949.7 -> 905.3 tok/s`** (`2K -> 64K`) | **`2.2x - 2.3x`** |
 | **1-Way Plain Decode (No Spec)** | `48.03 tok/s` (`20.82 ms/tok`) | **`59.23 tok/s`** (`57.29` @ `64K`) | **`+23.3%`** |
-| **1-Way Default Speculative (`--mtp 2`)** | No Suffix/Tree (community MTP `~55-75`) | **`76.5`** (prose) / **`90.2`** (code) / **`138-150`** (edit) / **`217`** (`66K`) | **`1.6x - 4.5x`** |
+| **1-Way Default Speculative (`--mtp 3`, `1207` MTP)** | No Suffix/Hybrid (community MTP `~55-75`) | **`76.7`** (prose) / **`95.4`** (code) / **`156-157`** (edit) / **`222.4`** (`66K`) | **`1.6x - 4.6x`** |
 | **Multi-Way Serving (`W=4 / W=6`)** | Single-stream focused | **`194.5 - 241.1 tok/s`** (HTTP SSE `138.7 - 148.2`) | Architectural |
 | **Quality Parity (47-tok Multi-Domain PPL)** | `7.7996` | **`7.6005`** (`Top-1 95.7%`, Needle `PASS`) | Zero loss |
 
@@ -108,7 +120,7 @@ Public community benchmarks on Apple M4 Pro (48 GiB, 273 GB/s) across common run
 
 | Engine | Backend / Format | `pp512` / Long Prefill | 1-Way Plain Decode (`tg128`) | 1-Way with MTP / Spec | Long Context & Serving |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`qwen4-metal` (This Repo)** | Native C++20 + Metal 3.1 / 4.0 MPP (`oQ4e-mtp`) | **`802`** (`pp512`), **`950->905`** (`2K->64K`), **`797`** (`300K`) | **`56.9 - 59.2 tok/s`** (`57.3` @ `64K`) | **`76.5 - 150.0 tok/s`** (`217` @ `66K`) | `500K` Q8 paged pool, `154 ms` warm `10.7K` TTFT, `W=4/6` batched spec |
+| **`qwen4-metal` (This Repo)** | Native C++20 + Metal 3.1 / 4.0 MPP (`oQ4e-mtp 1207`) | **`802`** (`pp512`), **`950->905`** (`2K->64K`), **`797`** (`300K`) | **`56.9 - 59.2 tok/s`** (`57.3` @ `64K`) | **`76.7 - 157.3 tok/s`** (`222` @ `66K`) | `500K` Q8 paged pool, `154 ms` warm `10.7K` TTFT, `W=4/6` batched spec |
 | **`oMLX`** (Same-machine + community) | Apple MLX (`oQ4e-mtp`) | `627` (`pp512`), `407` (`2.5K` local); community peak `~790` | `48.0 tok/s` (local) | `~55 - 75 tok/s` (native MTP) | SSD mmap Engram; no multi-way Suffix-K batching |
 | **`mlx-lm`** (Community) | Apple MLX 4-bit | `~300 - 450 tok/s` (`pp512`) | `~45 - 60 tok/s` | Experimental MTP | Single-stream focused |
 | **`llama.cpp` Metal** (Community) | GGUF `Q4_K_M` / `UD-IQ4_XS` | `~370 - 440 tok/s` (`pp512`); tuned batch `~600 - 800` | `~42 - 58 tok/s` | `~55 - 77 tok/s` (`+15%-39%` MTP) | No built-in Suffix + Top-2 Tree + multi-way Suffix-K |
@@ -189,7 +201,7 @@ cmake --build build -j
   --model ./weights/Qwen4-35B-A3B-oQ4e-mtp \
   --host 127.0.0.1 --port 18090 \
   --kv-tokens 500000 --kv-quant q8 \
-  --mtp-draft 2 --default-reasoning-effort low
+  --mtp-draft 3 --default-reasoning-effort low
 ```
 
 - Health check: `curl -sf http://127.0.0.1:18090/health`
@@ -206,11 +218,11 @@ cmake --build build -j
 ./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --prefill-len 65536 --max-tokens 128 --max-seq-len 70000 --kv-quant q8 --mtp 0
 
 # 2. Lossless speculative parity + speed across 4 real workloads (1-way & 4-way)
-./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-spec --kv-quant q8 --mtp 2 --max-tokens 128
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-spec --kv-quant q8 --mtp 3 --max-tokens 128
 ./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-spec-multi --kv-quant q8 --max-tokens 128
 
 # 3. Full 64K & 300K HLO benchmark suites
-./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-hlo --kv-quant q8 --mtp 2
+./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-hlo --kv-quant q8 --mtp 3
 ./build/qwen4_cli --model ./weights/Qwen4-35B-A3B-oQ4e-mtp --bench-hlo-300k --kv-quant q8
 
 # 4. Server E2E & CoW prefix-cache verification
