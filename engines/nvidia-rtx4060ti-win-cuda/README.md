@@ -8,14 +8,21 @@ Hardware optimization handbook and verified model engines for **NVIDIA GeForce R
 
 | Model Engine | Quant / KV Pool | Prefill (`2K -> 64K -> 150K`) | Plain 1-Way | DSpark 1-Way | 4-Way Fused Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| [**`inkling2-mini`**](inkling2-mini/README.md) | `12g-tight + k4v4-g3 (312K)` | **`1,956 -> 1,497 -> 1,136 tok/s`** | `50.8 -> 46.0 tok/s` | **`53 - 68 tok/s`** (`67.3` code) | **`89.1 - 111.6`** live / **`161.3`** CLI |
+| [**`inkling2-mini`**](inkling2-mini/README.md) | `12g-tight-dq6-pi + k4v4-g3 (297K)` | **`2,995 -> 2,379 tok/s`** (`150K`: to be measured with the standard) | `51.9 -> 40.8 tok/s` | **`49.6 - 70.3 tok/s`** (`70.3` code; not exact) | **`110`** HTTP `C=4` / **`208 - 233`** CLI |
+
+Basis of this row: [`scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json`](../../scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json), measured on 2026-12-09 with `eval/bench_speed.py` on copies of the production binaries (built from `014f040`), code defaults (no `INK4060_*` variable), one run each.
+- Prefill and plain decode: CLI `--ctx-only`, 1 stream, prefill from position 0 (no cache), `2K -> 64K`; 128 plain decode steps at depth `512 -> 64K`.
+- DSpark 1-way: CLI `--test-dspark`, built-in prompts `code` and `math`, `Adapt-K` and `Fixed-8`. The speculative tokens are not the plain greedy tokens in the 4 cases (`parity_exact: false`), so quality level L2 of the standard fails for this engine.
+- 4-way: HTTP SSE, `C = 4`, `max_tokens 128`, cold, aggregate with TTFT (`C = 1`: `43.9`; `C = 6`: `93.2`, 2 requests wait); CLI fused 4-way rounds with a fixed schedule (`mixed x4` / `code x4`).
+- Roofline of the harness formula (`active_weight_gb x tg128 / peak bandwidth` = `5.5 x 51.86 / 255`): `111.9 %`. A value above `100 %` shows that the `5.5 GB` active weight or the `255 GB/s` ceiling is not exact for this engine; the two inputs are to be measured again.
+- KV pool: `297,264` tokens on the production server after the deploy of 2026-12-08 (the pool is sized from the free VRAM at each start).
 
 ---
 
 ## 1. Empirically Measured Hardware Characteristics
 
-- **Compute vs. Bandwidth Asymmetry**: Ada `sm_89` has huge FP16/BF16 Tensor Core compute (`~88 TFLOPS`) paired with a relatively narrow `128-bit` GDDR6 memory bus (`288 GB/s` nominal, `~255 GB/s` effective streaming), bridged by a large **`32 MiB` L2 cache**.
-  - **Prefill** flies (`1,136 - 1,956 tok/s`) as long as GEMMs stay Tensor Core-bound and avoid PCIe weight spilling.
+- **Compute vs. Bandwidth Asymmetry**: Ada `sm_89` has large BF16 Tensor Core compute (`48.6 TFLOPS` measured mma peak with FP32 accumulate at an SM clock of `2.80 GHz`) paired with a relatively narrow `128-bit` GDDR6 memory bus (`288 GB/s` nominal, `~255 GB/s` effective streaming), bridged by a large **`32 MiB` L2 cache**.
+  - **Prefill** flies (`2,379 - 2,995 tok/s` at `64K - 2K`) as long as GEMMs stay Tensor Core-bound and avoid PCIe weight spilling.
   - **Decode** is strictly GDDR6-bandwidth-bound (`~5.5 GB / 255 GB/s = ~21.5 ms/step`), making **speculative batching (`M <= 16`)** and **L2 residency** the primary throughput levers.
 - **Hard `16 GiB` Discrete VRAM Wall (Windows WDDM)**:
   - Windows DWM + WDDM overhead consumes `~0.6 - 1.0 GiB` VRAM, leaving `~15.0 GiB` usable.
@@ -30,12 +37,12 @@ Hardware optimization handbook and verified model engines for **NVIDIA GeForce R
 1. **Zero-Spill Mixed-Precision VRAM Budget (`<= 12.6 GiB` Weights + Drafter)**:
    - Keep loop-critical or hot layers lossless/high-precision (`Loop-Core L6..17` in native `NVFP4`, dense attention + unembed in `Q6_G32`) and compress cold outer experts (`NF3_G32_E4M3`, 3.25 bpw).
    - Keep multimodal encoders (`Vision`) at **`0 MiB` permanent VRAM** (lazy-load on demand, `~200 ms` warm).
-   - Use **disjoint phase-union scratch aliasing** (`ModelRunner` + `DSparkDrafter`) and compressed paged KV (`k4v4` / `k4v4-g3`) to fit **`201K - 312K` full-VRAM context tokens** in the remaining `~2.4 - 3.0 GiB` VRAM.
+   - Use **disjoint phase-union scratch aliasing** (`ModelRunner` + `DSparkDrafter`) and compressed paged KV (`k4v4` / `k4v4-g3`) to fit **`201K - 297K` full-VRAM context tokens** in the remaining `~2.4 - 3.0 GiB` VRAM.
 2. **Full-Loop WDDM CUDA Graphs (`M = 1..16`)**:
    - Capture single-stream decode, multi-stream draft, and `1..4`-way joint speculative verify (`N x 4 <= 16` rows) into shape-keyed CUDA Graphs so the GPU executes 48 visits with near-zero WDDM host overhead.
    - Use `cudaStreamAttrValue` **L2 persistence pinning** (within the `32 MiB` L2 budget) for hot norms, routers, and small recurrent/conv buffers.
 3. **Table-Decode `m16` MoE & Small-M Tensor Core Verify**:
-   - Use lookup-table decode in `m16` MoE kernels (`NVFP4`: `215 -> 236 GB/s`, `NF3`: `150 -> 198 GB/s`) and small-M Tensor Core verify kernels so verifying `4 x 4 = 16` speculative rows amortizes all 48 visits of dense Q6 + MoE weights (`89.1 - 111.6 tok/s` live 4-way, `161.3 tok/s` CLI).
+   - Use lookup-table decode in `m16` MoE kernels (`NVFP4`: `215 -> 236 GB/s`, `NF3`: `150 -> 198 GB/s`) and small-M Tensor Core verify kernels so verifying `4 x 4 = 16` speculative rows amortizes all 48 visits of dense Q6 + MoE weights (`208 - 233 tok/s` CLI fused 4-way, `110 tok/s` HTTP `C = 4` with TTFT).
    - Fuse per-stream `ShortConv`, relative-position table, and local SWA attention inside 4-way verify; keep fused decode rounds running concurrently while new requests prefill (`prefill_pairing` + `stream_outbox`).
 4. **3-Tier Prefix Cache (`VRAM <-> 25% Host RAM <-> 200 GiB SSD`)**:
    - Persist quantized KV blocks + checkpoints across RAM and NVMe SSD (`99%+` prefix reuse; `4.9 s` restore for `64K`, `9.2 s` for `150K`, bit-exact warm vs cold).
