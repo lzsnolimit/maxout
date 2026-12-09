@@ -1465,6 +1465,48 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
         }
     }
 
+    // INK4060_SPEC_SMALL (RunnerConfig::spec_small): the depth of the depth rules stays 3; the row buffers of a
+    // stream hold 5 rows (mode 1, class kept) or 8 rows (mode 16, budget of 16 rows). 3 x 5 rows give the tokens and
+    // taps of the 3 x 4 row round; 2 x 8 rows and 6 + 5 + 5 rows are 16-row rounds (tokens and taps of the 4 x 4 row round).
+    {
+        RunnerConfig cs1 = c3, cs16 = c3;
+        cs1.spec_small = 1;
+        cs16.spec_small = 16;
+        ModelRunner rs1, rs16;
+        CHECK(rs1.init(weights, pool, cuda_be, cs1, &err));
+        CHECK(rs16.init(weights, pool, cuda_be, cs16, &err));
+        CHECK(r3.spec_small() == 0 && rs1.spec_small() == 1 && rs16.spec_small() == 16);
+        CHECK(rs1.multi_drafts_per_stream() == 3 && rs1.multi_rows_per_stream() == 5 && rs1.multi_verify_rows() == 20);
+        CHECK(rs16.multi_drafts_per_stream() == 3 && rs16.multi_rows_per_stream() == 8 && rs16.multi_verify_rows() == 32);
+        CHECK(rs1.scratch_vram_bytes() - r3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, 128, true, 4));
+        CHECK(rs16.scratch_vram_bytes() - r3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, 128, true, 7));
+        {
+            RunnerConfig tiny = cs16;   // a chunk below kSpecMinChunk keeps the default buffers
+            tiny.max_prefill_chunk = 8;
+            ModelRunner rt;
+            CHECK(rt.init(weights, pool, cuda_be, tiny, &err));
+            CHECK(rt.spec_small() == 0 && rt.multi_rows_per_stream() == 4);
+        }
+        const int c555[4] = {5, 5, 5, 0}, c655[4] = {6, 5, 5, 0}, c88[4] = {8, 8, 0, 0};
+        SpecSched d3s, r3s, x555, x655, x88, bad;
+        CHECK(run_spec_sched(r3, pool, cfg, prompt, 3, ids4, c4, 48, nullptr, 0, d3s, err));
+        CHECK(run_spec_sched(r3, pool, cfg, prompt, 3, ids4, c4, 11, &d3s.emitted, 0, r3s, err));
+        size_t s_tok = 0, s_tap = 0;
+        for (int wrong_mod = 0; wrong_mod <= 5; wrong_mod += 5) {
+            CHECK(run_spec_sched(rs1, pool, cfg, prompt, 3, ids4, c555, kRounds, &d3s.emitted, wrong_mod, x555, err));
+            CHECK(spec_same(x555, r3s, 3, ids4, &s_tok, &s_tap, td));
+            CHECK(run_spec_sched(rs16, pool, cfg, prompt, 2, ids4, c88, kRounds, &disc.emitted, wrong_mod, x88, err));
+            CHECK(spec_same(x88, ref, 2, ids4, &s_tok, &s_tap, td));
+            CHECK(run_spec_sched(rs16, pool, cfg, prompt, 3, ids4, c655, kRounds, &disc.emitted, wrong_mod, x655, err));
+            CHECK(spec_same(x655, ref, 3, ids4, &s_tok, &s_tap, td));
+        }
+        std::string e6;
+        CHECK(!run_spec_sched(rs1, pool, cfg, prompt, 3, ids4, c655, 1, &d3s.emitted, 0, bad, e6));
+        CHECK(e6.find("invalid slice count") != std::string::npos);
+        std::printf("[%s] INK4060_SPEC_SMALL runners: 3 x 5 rows (mode 1), 2 x 8 and 6 + 5 + 5 rows (mode 16): %zu token values and %zu position "
+                    "taps identical to the rounds of their row class\n", label, s_tok, s_tap);
+    }
+
     // Report only (no assertion): shapes of another row class, and the kernels that the launchers select above 16
     // rows when the round is not split into halves.
     {

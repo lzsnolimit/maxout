@@ -1337,6 +1337,7 @@ int main(int argc, char** argv) {
     KldOptions kld_opt;
     bool round_profile = false;
     std::string dump_attn_prefix;  // --dump-attn PREFIX (with --multi-ctx and --round-profile): see engine/attn_dump.hpp
+    std::string spec_phases2;      // --spec-phases2 L: a second list after --spec-phases
     std::string spec_phases;       // --spec-phases L (with --multi-ctx): more fused decode phases on the same prefill, see the block
     int spec_cycles = 1;           // --spec-cycles N
     int spec_phase_gen = 0;        // --spec-phase-gen L (0 = min(ctx-gen, 256))
@@ -1404,6 +1405,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-gen") dump_gen_path = next_val();
         else if (a == "--round-profile") round_profile = true;
         else if (a == "--spec-phases") spec_phases = next_val();
+        else if (a == "--spec-phases2") spec_phases2 = next_val();
         else if (a == "--spec-cycles") spec_cycles = std::max(1, std::atoi(next_val().c_str()));
         else if (a == "--spec-phase-gen") spec_phase_gen = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--multi-ctx-list") multi_ctx_list = next_val();
@@ -1927,11 +1929,20 @@ int main(int argc, char** argv) {
         // so with several cycles each setting samples text positions over the whole stretch. A number = that fixed draft
         // count for all streams, "a" = the row allocator, "h" before it = the halves route above 16 rows, "p" after it =
         // 16 eager rounds with the class profile after the last cycle. The tokens stay the greedy sequence.
-        if (!spec_phases.empty() && !multi_mixed) {
+        auto run_phases = [&](const std::string& phase_list, const char* ptag) -> int {
+            if (phase_list.empty() || multi_mixed) return 0;
+            {
+                std::printf("  [SPEC-PHASES %s START] phases=%s len=", ptag, phase_list.c_str());
+                for (int s = 0; s < n_use; ++s) std::printf("%s%zu", s ? "," : "", gens[s].size());
+                std::printf("\n");
+            }
             struct PhaseSet {
                 std::string name;
                 bool halves = false, prof = false, alloc = false;
                 int ns = 0;
+                // INK4060_SPEC_SMALL items: "o" = the rules of today, "r" = the rule of the switch, "f" + one digit
+                // for each stream = fixed draft counts (for example f444, f77, f5): small = 0 / 1 / 2, else -1.
+                int small = -1, small_n = 0, small_ns[4] = {};
                 RoundProfiler rp;
                 int rounds = 0, emitted = 0;
                 uint64_t drafted = 0;
@@ -1939,10 +1950,10 @@ int main(int argc, char** argv) {
             };
             std::vector<std::unique_ptr<PhaseSet>> sets;
             size_t p0 = 0;
-            while (p0 < spec_phases.size()) {
-                size_t p1 = spec_phases.find(',', p0);
-                if (p1 == std::string::npos) p1 = spec_phases.size();
-                std::string item = spec_phases.substr(p0, p1 - p0);
+            while (p0 < phase_list.size()) {
+                size_t p1 = phase_list.find(',', p0);
+                if (p1 == std::string::npos) p1 = phase_list.size();
+                std::string item = phase_list.substr(p0, p1 - p0);
                 p0 = p1 + 1;
                 if (item.empty()) continue;
                 auto ps = std::make_unique<PhaseSet>();
@@ -1953,6 +1964,14 @@ int main(int argc, char** argv) {
                 if (ps->prof) item.pop_back();
                 ps->alloc = item == "a";
                 ps->ns = ps->alloc ? 0 : std::atoi(item.c_str());
+                if (item == "o" || item == "r") {
+                    ps->small = item == "o" ? 0 : 1;
+                    ps->ns = -1;
+                } else if (item.size() >= 2 && item.size() <= 5 && item.front() == 'f') {
+                    ps->small = 2;
+                    ps->ns = -1;
+                    for (size_t k = 1; k < item.size(); ++k) ps->small_ns[ps->small_n++] = std::clamp(item[k] - '0', 1, kSpecMaxDrafts);
+                }
                 sets.push_back(std::move(ps));
             }
             const int phase_gen = spec_phase_gen > 0 ? spec_phase_gen : std::min(gen_target, 256);
@@ -1997,7 +2016,13 @@ int main(int argc, char** argv) {
             for (int cyc = 0; cyc < std::max(1, spec_cycles) && !stop; ++cyc) {
                 for (auto& ps : sets) {
                     ModelRunner::set_spec_split_override(ps->halves ? 1 : -1);
-                    drafter->set_spec_round_override(ps->ns, ps->alloc ? 1 : 0);
+                    if (ps->small >= 0) {
+                        drafter->set_spec_round_override(-1, -1);
+                        drafter->set_small_override(ps->small, ps->small_ns, ps->small_n);
+                    } else {
+                        drafter->set_spec_round_override(ps->ns, ps->alloc ? 1 : 0);
+                        drafter->set_small_override(-1);
+                    }
                     runner.set_round_profiler(&ps->rp);
                     drafter->set_round_profiler(&ps->rp);
                     size_t goal[4] = {};
@@ -2046,9 +2071,15 @@ int main(int argc, char** argv) {
             print_spec("phases", 0, 0);
             ModelRunner::set_spec_split_override(-1);
             drafter->set_spec_round_override(-1, -1);
+            drafter->set_small_override(-1);
             print_mc_hashes("MULTI-CTX-HASH-AFTER-PHASES");
-            dump_gens("S", "a");
-        }
+            dump_gens(ptag, "a");
+            return 0;
+        };
+        // --spec-phases2: a second list, run after the first one (for settings that change the row class of the
+        // rounds: the tokens before its start line are those of the first list).
+        if (run_phases(spec_phases, "S") != 0) return 1;
+        if (run_phases(spec_phases2, "T") != 0) return 1;
         if (lookup_on) {
             uint64_t lk_r = 0, lk_d = 0, lk_a = 0;
             for (int s = 0; s < n_use; ++s) {

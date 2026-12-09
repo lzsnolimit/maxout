@@ -436,6 +436,18 @@ int test_scratch() {
     // an ingest phase larger than the draft phase hides the growth (huge chunk)
     CHECK(dspark_ingest_phase_bytes(cfg, 1 << 20) > dspark_draft_phase_bytes(cfg, 7));
     CHECK(dspark_spec_extra_bytes(cfg, 1 << 20, 7) == 0);
+    // INK4060_SPEC_SMALL: runner rows and Markov head rows are sized apart. "1" = runner depth 4, Markov depth 3
+    // (0.19 MiB); "16" = runner depth 7, Markov depth 4 (3.86 MiB); equal counts give spec_depth_extra_bytes.
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 3, 3) == 0 && spec_depth_extra_bytes2(cfg, 1024, false, 7, 4) == 0);
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 4, 3) == runner_spec_extra_bytes(cfg, 1024, true, 4));
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 4, 3) == 3 * (spec_align_256(40ULL * 5 * KVH * 208ULL) - spec_align_256(40ULL * 4 * KVH * 208ULL)) +
+                                                               2 * (spec_align_256(20 * 4) - spec_align_256(16 * 4)));
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 7, 4) == runner_spec_extra_bytes(cfg, 1024, true, 7) + dspark_spec_extra_bytes(cfg, 1024, 4));
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 7, 4) < spec_depth_extra_bytes(cfg, 1024, true, 7) / 3);
+    CHECK(spec_depth_extra_bytes2(cfg, 1024, true, 5, 5) == spec_depth_extra_bytes(cfg, 1024, true, 5));
+    CHECK(spec_depth_extra_bytes2(cfg, 63, true, 7, 4) == 0);
+    std::printf("  INK4060_SPEC_SMALL scratch at chunk 1024: mode 1 = %zu B, mode 16 = %zu B\n",
+                spec_depth_extra_bytes2(cfg, 1024, true, 4, 3), spec_depth_extra_bytes2(cfg, 1024, true, 7, 4));
     return 0;
 }
 
@@ -1461,6 +1473,210 @@ int test_graph_budget() {
     return 0;
 }
 
+// INK4060_SPEC_SMALL: switch text, buffers, time model, deep shapes, rule of 2 and 3 streams, seed, fixed shapes.
+int test_small_rule() {
+    CHECK(parse_spec_small(nullptr) == 0 && parse_spec_small("") == 0 && parse_spec_small("0") == 0);
+    CHECK(parse_spec_small("1") == 1 && parse_spec_small("16") == 16 && parse_spec_small("2") == 0);
+    CHECK(parse_spec_small("11") == 0 && parse_spec_small("160") == 0 && parse_spec_small("x") == 0);
+    CHECK(spec_small_in_force("1", nullptr, false) == 1 && spec_small_in_force("1", "0", false) == 1);
+    CHECK(spec_small_in_force("1", nullptr, true) == 16 && spec_small_in_force("16", nullptr, false) == 16);
+    CHECK(spec_small_in_force("1", "1", false) == 0 && spec_small_in_force("16", "2", true) == 0);
+    CHECK(spec_small_in_force(nullptr, nullptr, true) == 0 && spec_small_in_force("0", nullptr, true) == 0);
+    CHECK(spec_small_runner_drafts(0) == 3 && spec_small_runner_drafts(1) == 4 && spec_small_runner_drafts(16) == 7);
+    CHECK(spec_small_markov_drafts(0) == 3 && spec_small_markov_drafts(1) == 3 && spec_small_markov_drafts(16) == 4);
+
+    // time model: a line inside each class, the 16-row point, the stream and the context terms
+    SmallCostModel m;
+    CHECK(near(small_round_ms(m, false, 1, 4, 0.0f), m.keep8_base + 4 * m.keep8_row, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 1, 8, 0.0f), m.keep8_base + 8 * m.keep8_row, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 3, 12, 0.0f), m.keep15_base + 12 * m.keep15_row + 2 * m.stream_ms, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 3, 15, 30.0f), m.keep15_base + 15 * m.keep15_row + 2 * m.stream_ms + 30 * m.ctx_ms_per_k, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 2, 16, 0.0f), m.keep16_ms + m.stream_ms, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 2, 16, 0.0f, 2), m.keep16_ms + m.stream_ms + 2 * m.deep_stream_ms, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 3, 15, 0.0f, 3), small_round_ms(m, false, 3, 15, 0.0f)));   // no deep term below 16 rows
+    CHECK(near(small_round_ms(m, false, 1, 8, 0.0f, -1), small_round_ms(m, false, 1, 8, 0.0f)));
+    CHECK(near(small_round_ms(m, true, 1, 4, 0.0f), m.c16_base + 4 * m.c16_row, 1e-3f));
+    CHECK(near(small_round_ms(m, true, 2, 16, 0.0f), m.c16_base + 8 * m.c16_row + 8 * m.c16_row_hi + m.stream_ms, 1e-3f));
+    CHECK(near(small_round_ms(m, true, 3, 15, 0.0f, 3), m.c16_base + 8 * m.c16_row + 7 * m.c16_row_hi + 2 * m.stream_ms + 3 * m.deep_stream_ms, 1e-3f));
+    // the measured points of the window c1 (2026-12-09), within 2 ms
+    CHECK(std::fabs(small_round_ms(m, false, 1, 2, 0.0f) - 30.04f) < 2.0f && std::fabs(small_round_ms(m, false, 1, 8, 0.0f) - 61.94f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, false, 2, 8, 0.0f) - 64.61f) < 2.0f && std::fabs(small_round_ms(m, false, 3, 12, 0.0f) - 74.66f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, false, 3, 15, 0.0f) - 87.49f) < 2.0f && std::fabs(small_round_ms(m, false, 2, 16, 0.0f, 2) - 58.23f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, false, 3, 16, 0.0f, 3) - 64.23f) < 2.0f && std::fabs(small_round_ms(m, true, 1, 8, 0.0f) - 42.71f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, true, 2, 8, 0.0f) - 44.92f) < 2.0f && std::fabs(small_round_ms(m, true, 2, 16, 0.0f, 2) - 58.63f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, true, 2, 12, 0.0f, 2) - 52.26f) < 2.0f && std::fabs(small_round_ms(m, true, 3, 12, 0.0f) - 55.20f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, true, 3, 15, 0.0f, 3) - 62.68f) < 2.0f && std::fabs(small_round_ms(m, true, 3, 16, 0.0f, 3) - 64.67f) < 2.0f);
+    CHECK(near(small_round_ms(m, true, 1, 40, 0.0f), small_round_ms(m, true, 1, 16, 0.0f)));   // rows cut to the budget
+    CHECK(near(small_round_ms(m, false, 0, 0, 0.0f), small_round_ms(m, false, 1, 1, 0.0f)));
+    const SmallCostModel pm = parse_small_cost("1,2,3,4,5,6,7,8,9,0.5,11,12");
+    CHECK(pm.keep8_base == 1.0f && pm.keep8_row == 2.0f && pm.keep15_base == 3.0f && pm.keep15_row == 4.0f && pm.keep16_ms == 5.0f);
+    CHECK(pm.c16_base == 6.0f && pm.c16_row == 7.0f && pm.c16_row_hi == 8.0f && pm.stream_ms == 9.0f && pm.ctx_ms_per_k == 0.5f);
+    CHECK(pm.deep_stream_ms == 11.0f);
+    const SmallCostModel pd = parse_small_cost(",x,-1,44");
+    CHECK(pd.keep8_base == m.keep8_base && pd.keep8_row == m.keep8_row && pd.keep15_base == m.keep15_base && pd.keep15_row == 44.0f);
+    CHECK(parse_small_cost(nullptr).keep16_ms == m.keep16_ms && parse_small_cost("7").keep8_base == 7.0f);
+
+    // settings
+    const SmallRoundCfg c0 = small_round_cfg(1, false, 12, nullptr, nullptr);
+    CHECK(c0.mode == 1 && !c0.c16 && c0.markov_rows == 12 && c0.min_rounds == 4 && c0.dwell == 2 && near(c0.fair, 0.05f));
+    const SmallRoundCfg c1 = small_round_cfg(16, true, 16, "9", "0.2,0.3,0.5,6,0,0.07");
+    CHECK(c1.mode == 16 && c1.c16 && c1.cost.keep8_base == 9.0f && near(c1.fair, 0.2f) && near(c1.gain_in, 0.3f));
+    CHECK(near(c1.gain_out, 0.3f) && c1.min_rounds == 6 && c1.dwell == 1);   // gain_out <= gain_in, dwell >= 1
+    CHECK(near(small_round_cfg(1, false, 12, nullptr, "3").fair, 1.0f));
+    CHECK(near(small_round_cfg(1, false, 12, nullptr, "x,,0.02").gain_out, 0.02f));
+
+    // deep shapes and the Markov head rows
+    {
+        int d[4] = {};
+        CHECK(!spec_small_deep_shape(small_round_cfg(0, false, 16, nullptr, nullptr), 3, d));
+        CHECK(!spec_small_deep_shape(c0, 2, d) && !spec_small_deep_shape(c0, 1, d) && !spec_small_deep_shape(c0, 4, d));
+        CHECK(spec_small_deep_shape(c0, 3, d) && d[0] == 4 && d[1] == 4 && d[2] == 4);
+        CHECK(!spec_small_deep_shape(small_round_cfg(1, false, 11, nullptr, nullptr), 3, d));
+        const SmallRoundCfg b = small_round_cfg(16, false, 16, nullptr, nullptr);
+        CHECK(spec_small_deep_shape(b, 2, d) && d[0] == 7 && d[1] == 7);
+        CHECK(spec_small_deep_shape(b, 3, d) && d[0] == 5 && d[1] == 4 && d[2] == 4);
+        CHECK(!spec_small_deep_shape(small_round_cfg(16, false, 12, nullptr, nullptr), 2, d));
+        CHECK(!spec_small_deep_shape(small_round_cfg(16, false, 12, nullptr, nullptr), 3, d));
+    }
+
+    // rule of 3 streams, class kept: deep after min_rounds of evidence and `dwell` rounds; a weak stream stops it
+    {
+        SmallRoundCfg c = c0;
+        c.cost = parse_small_cost("18.84,5.525,20.5,2.0");   // 15 rows cost 6 ms more than 12 rows
+        PosAcceptEst good[3], weak;
+        const PosAcceptEst* est[3] = {&good[0], &good[1], &good[2]};
+        const int pos0[3] = {20000, 20000, 20000};
+        SpecModeState st;
+        int ns[3] = {};
+        CHECK(!spec_small_plan(c, 3, est, pos0, &st, ns) && ns[0] == 3 && ns[2] == 3 && st.streak == 0);   // no evidence
+        for (int r = 0; r < 4; ++r) {
+            for (PosAcceptEst& e : good) e.update(3, 3);
+        }
+        CHECK(!spec_small_plan(c, 3, est, pos0, &st, ns) && st.streak == 1);
+        CHECK(spec_small_plan(c, 3, est, pos0, &st, ns) && ns[0] == 4 && ns[1] == 4 && ns[2] == 4);
+        CHECK(st.deep && st.switches == 1 && st.deep_rounds == 1 && st.streak == 0);
+        CHECK(spec_small_plan(c, 3, est, pos0, &st, ns) && st.deep_rounds == 2 && st.switches == 1);
+        for (int r = 0; r < 30; ++r) weak.update(4, 0);
+        est[1] = &weak;
+        CHECK(!spec_small_plan(c, 3, est, pos0, &st, ns) && ns[1] == 3 && !st.deep && st.switches == 2);
+        // a stream without evidence stops deep rounds that are on
+        est[1] = &good[1];
+        CHECK(!spec_small_plan(c, 3, est, pos0, &st, ns));
+        CHECK(spec_small_plan(c, 3, est, pos0, &st, ns));
+        PosAcceptEst fresh;
+        est[2] = &fresh;
+        CHECK(!spec_small_plan(c, 3, est, pos0, &st, ns) && st.switches == 4);
+        // rows that cost too much: no deep round with the same estimates
+        est[2] = &good[2];
+        SmallRoundCfg dear = c0;
+        dear.cost = parse_small_cost("18.84,5.525,20.5,9.0");
+        SpecModeState st2;
+        for (int r = 0; r < 6; ++r) CHECK(!spec_small_plan(dear, 3, est, pos0, &st2, ns));
+        CHECK(st2.switches == 0 && st2.deep_rounds == 0);
+        // 2 streams with the class kept: the round of today; the streak of the state is cleared
+        st2.streak = 3;
+        CHECK(!spec_small_plan(c, 2, est, pos0, &st2, ns) && ns[0] == 3 && ns[1] == 3 && st2.streak == 0);
+    }
+
+    // budget of 16 rows with the kernels of today: the 16-row round is not slower than the round of today, so the
+    // deep shape is used at once and for every estimate
+    {
+        const SmallRoundCfg b = small_round_cfg(16, false, 16, nullptr, nullptr);
+        PosAcceptEst weak[3];
+        for (PosAcceptEst& e : weak) {
+            for (int r = 0; r < 30; ++r) e.update(3, 0);
+        }
+        const PosAcceptEst* est[3] = {&weak[0], &weak[1], &weak[2]};
+        const int pos0[3] = {1000, 1000, 1000};
+        SpecModeState st;
+        int ns[3] = {};
+        CHECK(spec_small_plan(b, 2, est, pos0, &st, ns) && ns[0] == 7 && ns[1] == 7 && st.switches == 1);
+        SpecModeState st3;
+        CHECK(spec_small_plan(b, 3, est, pos0, &st3, ns) && ns[0] == 5 && ns[1] == 4 && ns[2] == 4);
+        // INK4060_ROWCLASS16=1: 16 rows cost more than 8, so weak streams keep the round of today and good streams go deep
+        const SmallRoundCfg k = small_round_cfg(16, true, 16, nullptr, nullptr);
+        SpecModeState sk;
+        for (int r = 0; r < 6; ++r) CHECK(!spec_small_plan(k, 2, est, pos0, &sk, ns) && ns[0] == 3);
+        PosAcceptEst good[2];
+        for (PosAcceptEst& e : good) {
+            for (int r = 0; r < 30; ++r) e.update(7, 7);
+        }
+        const PosAcceptEst* eg[2] = {&good[0], &good[1]};
+        CHECK(!spec_small_plan(k, 2, eg, pos0, &sk, ns));
+        CHECK(spec_small_plan(k, 2, eg, pos0, &sk, ns) && ns[0] == 7 && ns[1] == 7);
+        // the weak stream of a pair would lose more than `fair`: no deep round
+        const PosAcceptEst* mix[2] = {&good[0], &weak[0]};
+        SpecModeState sm;
+        for (int r = 0; r < 6; ++r) CHECK(!spec_small_plan(k, 2, mix, pos0, &sm, ns));
+    }
+
+    // start estimate of a new stream
+    {
+        PosAcceptEst e;
+        spec_small_seed(&e, 0.95f, 0.0f);
+        CHECK(near(e.pooled(), 0.85f));
+        spec_small_seed(&e, 0.95f, 32.0f);
+        CHECK(near(e.pooled(), 0.90f));
+        spec_small_seed(&e, 0.95f, 640.0f);
+        CHECK(near(e.pooled(), 0.95f));
+        spec_small_seed(&e, 0.10f, 640.0f);
+        CHECK(near(e.pooled(), 0.5f));
+        spec_small_seed(&e, 1.0f, 640.0f);
+        CHECK(near(e.pooled(), 0.97f));
+    }
+    // values of a configuration field, and the fit of planned or fixed counts to the buffers
+    CHECK(spec_small_norm(0) == 0 && spec_small_norm(1) == 1 && spec_small_norm(16) == 16 && spec_small_norm(5) == 0 && spec_small_norm(-1) == 0);
+    CHECK(small_round_cfg(5, false, 12, nullptr, nullptr).mode == 0);
+    {
+        const int a[3] = {4, 4, 4}, b[2] = {7, 7}, c[3] = {5, 4, 4}, one[1] = {7}, zero[2] = {0, 3}, big[1] = {8};
+        CHECK(spec_small_fits(a, 3, 4, 12) && !spec_small_fits(a, 3, 3, 12) && !spec_small_fits(a, 3, 4, 11));
+        CHECK(spec_small_fits(b, 2, 7, 16) && !spec_small_fits(b, 2, 7, 12) && !spec_small_fits(b, 2, 6, 16));
+        CHECK(spec_small_fits(c, 3, 7, 16) && !spec_small_fits(c, 3, 4, 16));
+        CHECK(spec_small_fits(one, 1, 3, 0) && !spec_small_fits(big, 1, 7, 99) && !spec_small_fits(zero, 2, 7, 16) && !spec_small_fits(a, 0, 4, 12));
+    }
+    // class kept needs 12 and 15 rows in one row class: not with INK4060_MOE_M16_MIN_ROWS = 13..15
+    {
+        int d[4] = {};
+        for (int cut : {13, 14, 15}) CHECK(!spec_small_deep_shape(small_round_cfg(1, false, 12, nullptr, nullptr, cut), 3, d));
+        for (int cut : {2, 9, 12, 16, 33}) CHECK(spec_small_deep_shape(small_round_cfg(1, false, 12, nullptr, nullptr, cut), 3, d));
+        CHECK(spec_small_deep_shape(small_round_cfg(16, false, 16, nullptr, nullptr, 14), 3, d) && d[0] == 5);   // budget 16: no class rule
+    }
+    // stay rule: deep rounds go on with a gain between gain_out and gain_in, and end below gain_out
+    {
+        SmallRoundCfg c = small_round_cfg(1, false, 12, "18.84,5.525,20.5,1.0", "0.5,0.10,0.02,0,1");
+        PosAcceptEst e[3];
+        for (PosAcceptEst& x : e) {
+            for (int r = 0; r < 40; ++r) x.update(4, 4);
+        }
+        const PosAcceptEst* est[3] = {&e[0], &e[1], &e[2]};
+        const int pos0[3] = {1000, 1000, 1000};
+        SpecModeState st;
+        int ns[3] = {};
+        CHECK(spec_small_plan(c, 3, est, pos0, &st, ns) && st.deep);          // high acceptance: gain above gain_in
+        c.cost = parse_small_cost("18.84,5.525,20.5,3.6");                      // rows cost more: gain about +7 %
+        SpecModeState fresh;
+        CHECK(!spec_small_plan(c, 3, est, pos0, &fresh, ns));                    // below gain_in: no start
+        CHECK(spec_small_plan(c, 3, est, pos0, &st, ns) && st.switches == 1);    // above gain_out: deep rounds go on
+        c.cost = parse_small_cost("18.84,5.525,0,10");                          // gain below gain_out
+        CHECK(!spec_small_plan(c, 3, est, pos0, &st, ns) && st.switches == 2);
+    }
+    // fixed shapes of a measurement run
+    {
+        int ns[4] = {9, 9, 9, 9};
+        CHECK(parse_small_fix(nullptr, ns) == 0 && parse_small_fix("", ns) == 0);
+        CHECK(parse_small_fix("7", ns) == 1 && ns[0] == 7);
+        CHECK(parse_small_fix("544", ns) == 3 && ns[0] == 5 && ns[1] == 4 && ns[2] == 4);
+        CHECK(parse_small_fix("1234", ns) == 4 && ns[3] == 4);
+        CHECK(parse_small_fix("12345", ns) == 0 && parse_small_fix("8", ns) == 0 && parse_small_fix("0", ns) == 0 && parse_small_fix("4x", ns) == 0);
+    }
+    const std::string mt = spec_small_metrics(16, 6, 7, 8);
+    CHECK(mt.find("ink4060_spec_small_mode 16\n") != std::string::npos &&
+          mt.find("ink4060_spec_small_deep2_rounds_total 6\n") != std::string::npos &&
+          mt.find("ink4060_spec_small_deep3_rounds_total 7\n") != std::string::npos &&
+          mt.find("ink4060_spec_small_switches_total 8\n") != std::string::npos);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1483,7 +1699,8 @@ int main(int argc, char** argv) {
     if (test_bounded_rule() != 0) return 1;
     if (test_round_glue() != 0) return 1;
     if (test_graph_budget() != 0) return 1;
+    if (test_small_rule() != 0) return 1;
     std::printf("[PASS] draft policy: depth switch, row classes, histogram, estimator, cost model, allocator, scratch sizes, "
-                "prompt lookup, bounded depth rule, fused round glue, graph byte budget\n");
+                "prompt lookup, bounded depth rule, fused round glue, graph byte budget, rule of 2 and 3 streams\n");
     return 0;
 }

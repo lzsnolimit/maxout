@@ -295,6 +295,23 @@ static int test_context_budget_rule(const std::string& cfg_path) {
             CHECK(lost >= static_cast<int>(more / blk) * kKvBlockTokens && lost <= static_cast<int>(more / blk + 1) * kKvBlockTokens);
             last = spec;
         }
+        // INK4060_SPEC_SMALL: runner rows of depth 4 ("1") or 7 ("16") and Markov head rows of depth 3 or 4 come out
+        // of the pool; with a depth in force the larger count of each part is used; a chunk below 64 keeps the default.
+        auto small_for = [&](int drafts, int small, int chunk) {
+            return compute_auto_context_budget_for(free_b, total_b, true, cfg, true, 4, chunk, 0, 0, 152, true, 0, true, 8192, 5, drafts, 0, small);
+        };
+        CHECK(small_for(3, 0, 1024).max_total_context_tokens == d3.max_total_context_tokens && small_for(3, 0, 1024).spec_depth_extra_bytes == 0);
+        const AutoContextBudget s1 = small_for(3, 1, 1024), s16 = small_for(3, 16, 1024);
+        CHECK(s1.spec_depth_extra_bytes == spec_depth_extra_bytes2(cfg, 1024, true, 4, 3) && s1.spec_depth_extra_bytes > 0);
+        CHECK(s16.spec_depth_extra_bytes == spec_depth_extra_bytes2(cfg, 1024, true, 7, 4) && s16.spec_depth_extra_bytes > s1.spec_depth_extra_bytes);
+        CHECK(s1.moe_pf_batch_extra_bytes == ModelRunner::moe_prefill_batch_extra_bytes(cfg, 1024, true, 4));
+        CHECK(s16.moe_pf_batch_extra_bytes == ModelRunner::moe_prefill_batch_extra_bytes(cfg, 1024, true, 7));
+        CHECK(d3.max_total_context_tokens - s1.max_total_context_tokens <= 3 * kKvBlockTokens);
+        CHECK(d3.max_total_context_tokens - s16.max_total_context_tokens <= 41 * kKvBlockTokens);
+        CHECK(s16.max_total_context_tokens > depth_for(7).max_total_context_tokens);
+        CHECK(small_for(7, 16, 1024).spec_depth_extra_bytes == depth_for(7).spec_depth_extra_bytes);
+        CHECK(small_for(5, 16, 1024).spec_depth_extra_bytes == spec_depth_extra_bytes2(cfg, 1024, true, 7, 5));
+        CHECK(small_for(3, 16, 32).spec_depth_extra_bytes == 0);
         // Byte budget of the decode CUDA graphs (engine/graph_budget.hpp): bytes that the server charges
         // (INK4060_GRAPH_CACHE_CHARGE=1 only) are a part of the reserve and come out of the pool; nothing charged
         // (the default) = the sizing of today.
