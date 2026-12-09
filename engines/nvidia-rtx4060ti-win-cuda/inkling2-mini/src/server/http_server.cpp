@@ -762,7 +762,7 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"finishes\":" << p.finishes
       << ",\"graph_captures\":" << p.graph_captures
       << ",\"graph_capture_ms_sum\":" << p.graph_capture_ms
-      << ",\"host\":" << host_times_json(p.host, p.runner_host, p.cache_host) << "}";
+      << ",\"host\":" << host_times_json(p.host, p.runner_host, p.cache_host, p.has_dspark_turn ? &p.dspark_turn : nullptr) << "}";
     return o.str();
 }
 
@@ -823,6 +823,10 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
     if (const char* e = std::getenv("INK4060_RESTORE_ASYNC"); e && std::string(e) == "0") {
         restore_async_ = false;
         std::printf("[SCHED] INK4060_RESTORE_ASYNC=0: cache hits with SSD data use the synchronous acquire\n");
+    }
+    if (turn_fast_env() != kTurnFastAll) {
+        std::printf("[SCHED] INK4060_TURN_FAST mask in force: %d (default %d; 0 = the turn-start host paths of before)\n",
+                    turn_fast_env(), kTurnFastAll);
     }
     if (const char* e = std::getenv("INK4060_ROUND_PROFILE"); e && std::string(e) == "1" && drafter_) {
         rprof_ = std::make_unique<RoundProfiler>();
@@ -934,6 +938,10 @@ ServerMetricsSnapshot ContinuousScheduler::metrics() const {
     snap.sched.graph_capture_ms = DecodeCudaGraph::total_capture_ms();
     snap.sched.runner_host = ModelRunner::host_times();
     snap.sched.cache_host = pcache_.host_stats();
+    if (drafter_) {
+        snap.sched.dspark_turn = drafter_->turn_stats();
+        snap.sched.has_dspark_turn = true;
+    }
     snap.kv_stats = pool_.stats();
     snap.prefix_stats = pcache_.stats();
     query_gpu_vram_mib(snap.vram_used_mib, snap.vram_total_mib);
@@ -1183,6 +1191,8 @@ void ContinuousScheduler::complete_admit(std::unique_ptr<ActiveJob> job, const P
             bool restored_dspark = false;
             if (acq.reused_tokens > 0 && job->all_cache_keys.size() >= static_cast<size_t>(acq.reused_tokens)) {
                 const uint64_t ph = DSparkDrafter::hash_prefix_tokens(job->all_cache_keys.data(), static_cast<size_t>(acq.reused_tokens));
+                ScopedMs dspark_timer(host_times_.admit_dspark_ms);
+                ++host_times_.admit_dspark_restores;
                 restored_dspark = drafter_->restore_prefix_checkpoint(ph, job->dseq, acq.reused_tokens);
             }
             if (!restored_dspark) {
@@ -1213,6 +1223,8 @@ void ContinuousScheduler::complete_admit(std::unique_ptr<ActiveJob> job, const P
             bool restored_dspark = false;
             if (acq.reused_tokens > 0 && key_src.size() >= static_cast<size_t>(acq.reused_tokens)) {
                 const uint64_t ph = DSparkDrafter::hash_prefix_tokens(key_src.data(), static_cast<size_t>(acq.reused_tokens));
+                ScopedMs dspark_timer(host_times_.admit_dspark_ms);
+                ++host_times_.admit_dspark_restores;
                 restored_dspark = drafter_->restore_prefix_checkpoint(ph, job->dseq, acq.reused_tokens);
             }
             if (!restored_dspark) {

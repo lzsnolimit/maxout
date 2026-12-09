@@ -5,6 +5,7 @@
 // Header only, no CUDA: tests/test_host_path.cpp covers it.
 
 #include "cache/prefix_cache.hpp"
+#include "core/turn_fast.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -37,6 +38,8 @@ struct SchedHostTimes {
     uint64_t ckpt_inserts = 0;
     uint64_t dspark_ckpt_saves = 0;
     uint64_t taps = 0;
+    double admit_dspark_ms = 0.0;     // admission: drafter checkpoint restore (part of sched.admit_ms_sum)
+    uint64_t admit_dspark_restores = 0;
 };
 
 // Runner calls, sums in ns. enqueue = from the start of the call to the last launch (host time; the GPU runs
@@ -53,7 +56,9 @@ struct RunnerHostTimes {
     uint64_t single_sync_ns = 0;
 };
 
-inline std::string host_times_json(const SchedHostTimes& s, const RunnerHostTimes& r, const PrefixCacheHostStats& c) {
+// `turn`: counters of the INK4060_TURN_FAST drafter paths (nullptr: not in the output).
+inline std::string host_times_json(const SchedHostTimes& s, const RunnerHostTimes& r, const PrefixCacheHostStats& c,
+                                   const DSparkTurnStats* turn = nullptr) {
     const auto ms = [](uint64_t ns) { return static_cast<double>(ns) / 1.0e6; };
     std::ostringstream o;
     o << "{\"prepare_ms_sum\":" << s.prepare_ms
@@ -67,6 +72,8 @@ inline std::string host_times_json(const SchedHostTimes& s, const RunnerHostTime
       << ",\"ckpt_inserts\":" << s.ckpt_inserts
       << ",\"dspark_ckpt_saves\":" << s.dspark_ckpt_saves
       << ",\"taps\":" << s.taps
+      << ",\"admit_dspark_ms_sum\":" << s.admit_dspark_ms
+      << ",\"admit_dspark_restores\":" << s.admit_dspark_restores
       << ",\"embed_calls\":" << r.embed_calls
       << ",\"embed_rows\":" << r.embed_rows
       << ",\"embed_ms_sum\":" << ms(r.embed_ns)
@@ -99,7 +106,10 @@ inline std::string host_times_json(const SchedHostTimes& s, const RunnerHostTime
       << ",\"persist_pump_ms_sum\":" << ms(c.persist_pump_ns)
       << ",\"persist_wait_ms_sum\":" << ms(c.persist_wait_ns)
       << ",\"persist_stage_allocs\":" << c.persist_stage_allocs
-      << ",\"persist_pending\":" << c.persist_pending << "}";
+      << ",\"persist_stage_keeps\":" << c.persist_stage_keeps
+      << ",\"persist_pending\":" << c.persist_pending;
+    if (turn) o << ",\"turn_fast\":" << turn_stats_json(*turn);
+    o << "}";
     return o.str();
 }
 

@@ -1,4 +1,5 @@
 #include "cache/prefix_cache.hpp"
+#include "core/turn_fast.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -186,6 +187,7 @@ PrefixCacheTuning PrefixCacheTuning::from_env() {
         const long n = std::strtol(e, nullptr, 10);
         t.persist_pump_bufs = (n > 0) ? static_cast<size_t>(std::min<long>(n, 16)) : 0;
     }
+    t.persist_stage_keep = (turn_fast_env() & kTurnFastStageKeep) != 0;
     return t;
 }
 
@@ -195,6 +197,7 @@ PrefixCache::PrefixCache(DynamicKvPool& pool, size_t ram_budget_bytes)
 void PrefixCache::set_tuning(const PrefixCacheTuning& t) {
     std::lock_guard<std::mutex> lk(mu_);
     persist_drain_locked();
+    persist_release_stage_locked(/*force=*/true);  // kept buffers: the new tuning can have another count
     tuning_ = t;
     if (!tuning_.lru_index) tuning_.lru_index_check = false;
     rebuild_lru_locked();
@@ -397,8 +400,13 @@ void PrefixCache::persist_finish_locked(std::shared_ptr<PersistJob> job) {
     if (failed) ++host_.persist_failed;
 }
 
-void PrefixCache::persist_release_stage_locked() {
+void PrefixCache::persist_release_stage_locked(bool force) {
     if (persist_keep_stage_) return;  // insert_checkpoint is making a job that uses the buffers
+    // INK4060_TURN_FAST bit 1: the buffers stay for the next insert_checkpoint call (each one is free now).
+    if (tuning_.persist_stage_keep && !force) {
+        if (!persist_stage_.empty()) ++host_.persist_stage_keeps;
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(persist_mu_);
         persist_free_bufs_.clear();
@@ -640,6 +648,7 @@ PrefixCache::~PrefixCache() {
     pack_to_nodes_.clear();
     for (void* p : ram_block_free_) pool_.backend().free_pinned_ram(p);
     ram_block_free_.clear();
+    persist_release_stage_locked(/*force=*/true);
 }
 
 void PrefixCache::update_node_index_sets_locked(CachedNode& node) {
@@ -868,6 +877,7 @@ void PrefixCache::restore_checkpoint_to_slot(ActiveLocalSlot* slot,
 size_t PrefixCache::attach_ssd_store(std::shared_ptr<SsdCacheStore> store, bool write_through) {
     std::lock_guard<std::mutex> lk(mu_);
     persist_drain_locked();
+    persist_release_stage_locked(/*force=*/true);  // kept buffers have the stage size of the store before
     ssd_store_ = std::move(store);
     ssd_write_through_ = write_through;
     if (!ssd_store_ || !ssd_store_->is_open()) return 0;

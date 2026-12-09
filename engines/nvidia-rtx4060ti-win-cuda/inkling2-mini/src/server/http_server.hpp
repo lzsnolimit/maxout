@@ -173,6 +173,8 @@ struct SchedProfileStats {
     SchedHostTimes host{};
     RunnerHostTimes runner_host{};
     PrefixCacheHostStats cache_host{};
+    DSparkTurnStats dspark_turn{};
+    bool has_dspark_turn = false;
 };
 
 struct ServerMetricsSnapshot {

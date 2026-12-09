@@ -3,11 +3,14 @@
 #include "cache/cuda_backend.hpp"
 #include "cache/ssd_cache.hpp"
 #include "core/config.hpp"
+#include "core/turn_fast.hpp"
 #include "engine/cuda_graph.hpp"
+#include "engine/dspark_ckpt_io.hpp"
 #include "engine/model_runner.hpp"
 #include "format/ik4060_loader.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -16,6 +19,7 @@
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ink4060 {
@@ -194,6 +198,10 @@ public:
     bool restore_prefix_checkpoint(uint64_t prefix_hash, DSparkSeqState& dseq,
                                    int expected_ctx_len = -1);
     size_t prefix_cache_entries() const { return prefix_cache_map_.size(); }
+    // Counters of the INK4060_TURN_FAST paths of the checkpoint save and restore (any thread).
+    DSparkTurnStats turn_stats() const;
+    // Returns when the writer thread has no checkpoint file in work (INK4060_TURN_FAST bit 8).
+    void drain_ssd_writes() { ssd_writer_.drain(); }
 
     // Ingest `count` target tap vectors [count, 4, C] (already on GPU in runner.d_tap_buf())
     // at absolute positions [pos0 .. pos0 + count - 1], storing context K/V into draft layers 0..2
@@ -458,6 +466,14 @@ private:
     size_t prefix_cache_bytes_ = 0;
     std::shared_ptr<SsdCacheStore> ssd_store_;
     bool upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSparkSeqState& dseq);
+    // INK4060_TURN_FAST: pinned stage buffer of the checkpoint copies, writer thread of the checkpoint file
+    // (its job reads one entry of prefix_cache_lru_: no entry is erased while a job is in work) and counters.
+    bool write_checkpoint_file(SsdCacheStore& store, const PrefixCheckpoint& ckpt,
+                               const std::unordered_set<uint64_t>* protected_pack_ids, uint64_t protected_ckpt_hash) const;
+    DSparkCkptStage ckpt_stage_;
+    SingleSlotWriter ssd_writer_;
+    std::atomic<uint64_t> ts_save_stage_{0}, ts_save_plain_{0}, ts_upload_stage_{0}, ts_upload_plain_{0};
+    std::atomic<uint64_t> ts_ssd_async_{0}, ts_ssd_sync_{0}, ts_ssd_async_failed_{0}, ts_stage_bytes_{0};
 };
 
 }  // namespace ink4060

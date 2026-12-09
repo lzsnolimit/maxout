@@ -125,6 +125,11 @@ target_include_directories(ink4060_test_draft_policy PRIVATE ${CMAKE_CURRENT_SOU
 add_executable(ink4060_test_cuda_cache tests/test_cuda_cache_sm89.cu)
 target_link_libraries(ink4060_test_cuda_cache PRIVATE ink4060_cuda)
 
+# Step 1c: INK4060_TURN_FAST (turn-start host paths): switch, writer thread, pinned stage buffer of the drafter
+# checkpoint against the block-by-block copies; about 1 MiB of VRAM
+add_executable(ink4060_test_turn_fast tests/test_turn_fast.cu)
+target_link_libraries(ink4060_test_turn_fast PRIVATE ink4060_cuda)
+
 # Step 2: Native C++20 multithreaded streaming IK4060-12G quantizer
 add_executable(ink4060_quantize tools/quantize_ik4060.cpp)
 target_link_libraries(ink4060_quantize PRIVATE ink4060_core)
@@ -208,6 +213,7 @@ add_test(NAME tokenizer COMMAND ink4060_test_tokenizer)
 add_test(NAME protocols_and_logs COMMAND ink4060_test_protocols)
 add_test(NAME server_http COMMAND ink4060_test_server_http)
 add_test(NAME cuda_cache COMMAND ink4060_test_cuda_cache)
+add_test(NAME turn_fast COMMAND ink4060_test_turn_fast)
 add_test(NAME kernels_sm89 COMMAND ink4060_test_kernels)
 add_test(NAME attn_global_fast COMMAND ink4060_test_attn_fast)
 add_test(NAME decfix_round COMMAND ink4060_test_decfix)

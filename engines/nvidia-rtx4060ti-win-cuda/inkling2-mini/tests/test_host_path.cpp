@@ -1249,6 +1249,66 @@ void set_env(const char* name, const char* value) {
 #endif
 }
 
+// INK4060_TURN_FAST bit 1: the stage buffers stay between the deferred writes. Same counters, files and data as
+// the path that frees them after each write; only the allocation count differs.
+int test_stage_keep() {
+    PrefixCacheTuning tk = tuning(4);
+    tk.persist_stage_keep = true;
+    Env k, f;
+    CHECK(k.open(64, 1 << 20, 64ULL << 20, tk));
+    CHECK(f.open(64, 1 << 20, 64ULL << 20, tuning(4)));
+    CHECK(k.cache->tuning().persist_stage_keep && !f.cache->tuning().persist_stage_keep);
+    for (int round = 0; round < 3; ++round) {
+        const auto toks = make_tokens(4 + round, 1000 * (round + 1));
+        for (Env* e : {&k, &f}) {
+            SequenceKvState seq;
+            CHECK(e->make_seq(seq, toks) && e->cache->insert_checkpoint(toks, seq) == static_cast<int>(toks.size()));
+            e->pump_all();
+            seq.release_all(*e->pool);
+        }
+        const PrefixCacheHostStats hk = k.cache->host_stats(), hf = f.cache->host_stats();
+        CHECK(hk.persist_stage_allocs == 4 && hk.persist_stage_keeps == static_cast<uint64_t>(round + 1));
+        CHECK(hf.persist_stage_allocs == static_cast<uint64_t>(4 * (round + 1)) && hf.persist_stage_keeps == 0);
+        CHECK(hk.persist_done == hf.persist_done && hk.persist_blocks == hf.persist_blocks && hk.persist_failed == 0);
+        const PrefixCacheStats ck = k.cache->stats(), cf = f.cache->stats();
+        CHECK(ck.ssd_blocks_stored == cf.ssd_blocks_stored && ck.ssd_used_bytes == cf.ssd_used_bytes);
+        CHECK(ck.total_ssd_bytes_written == cf.total_ssd_bytes_written && ck.ram_used_bytes == cf.ram_used_bytes);
+        CHECK(count_files(k.root, "blk_") == count_files(f.root, "blk_"));
+        CHECK(count_files(k.root, "ckpt_") == count_files(f.root, "ckpt_"));
+    }
+    // The data that went through the kept buffers: from SSD after a restart of the cache state.
+    for (Env* e : {&k, &f}) {
+        const auto toks = make_tokens(6, 3000);
+        e->cache->evict_vram_to_ram(64);
+        e->cache->evict_ram_lru(1 << 20);
+        CHECK(e->check_hit(toks) == 0);
+    }
+    // A new tuning and a new store free the kept buffers (the next write takes new ones).
+    k.cache->set_tuning(tk);
+    {
+        const auto toks = make_tokens(5, 9000);
+        SequenceKvState seq;
+        CHECK(k.make_seq(seq, toks) && k.cache->insert_checkpoint(toks, seq) > 0);
+        k.pump_all();
+        seq.release_all(*k.pool);
+        CHECK(k.cache->host_stats().persist_stage_allocs == 8);
+    }
+    k.cache->attach_ssd_store(k.ssd, true);
+    {
+        const auto toks = make_tokens(5, 12000);
+        SequenceKvState seq;
+        CHECK(k.make_seq(seq, toks) && k.cache->insert_checkpoint(toks, seq) > 0);
+        k.pump_all();
+        seq.release_all(*k.pool);
+        CHECK(k.cache->host_stats().persist_stage_allocs == 12);
+    }
+    // The environment value of the process is the value of from_env.
+    CHECK(PrefixCacheTuning::from_env().persist_stage_keep == ((turn_fast_env() & kTurnFastStageKeep) != 0));
+    CHECK(!PrefixCacheTuning{}.persist_stage_keep);
+    std::printf("[PASS] test_stage_keep\n");
+    return 0;
+}
+
 int test_tuning_from_env() {
     const char* names[] = {"INK4060_EVICT_INDEX", "INK4060_EVICT_RECYCLE", "INK4060_EVICT_BATCH_COPY", "INK4060_CKPT_ASYNC",
                            "INK4060_CKPT_PUMP_BUFS"};
@@ -1479,6 +1539,7 @@ int main(int argc, char** argv) {
     if (test_deferred_write_with_restore() != 0) return 1;
     if (test_persist_notify_removed() != 0) return 1;
     if (test_evict_recycle_and_batch_copy() != 0) return 1;
+    if (test_stage_keep() != 0) return 1;
     if (test_tuning_from_env() != 0) return 1;
     if (test_host_times() != 0) return 1;
     std::printf("\nALL HOST-PATH TESTS PASSED\n");
