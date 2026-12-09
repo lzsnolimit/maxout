@@ -1,0 +1,67 @@
+# Optimisation contract: maxout engine, RTX PRO 6000 Blackwell 96 GB + Inkling 2 Mini (official precision)
+
+Last change: 2026-12-09. Labels: [M] measured in this work, [M*] measured earlier (source given), [C] computed, [E] estimate, [H] hypothesis.
+
+## Target
+
+- Hardware: one NVIDIA RTX PRO 6000 Blackwell Server Edition, 97,887 MiB, compute capability 12.0 (`sm_120`), power limit 600 W (default = maximum), maximum SM clock 2,430 MHz, PCIe x16 [M, `nvidia-smi` on the Colab G4 VM, 2026-12-09]. Host of the measurements: Colab G4 VM, AMD EPYC 9B45, 48 logical CPUs, 176 GiB RAM, 236 GiB overlay disk, Ubuntu 24.04, kernel 6.6, driver 580.82.07, CUDA toolkit 13.0.88, gcc 13.3 [M, same run]. The VM is virtual and temporary: host facts are valid for this VM type only.
+- Model: `thinkingmachines/Inkling-2-Mini`, Hugging Face commit `fcd43a42`. 24 layers, the middle 12 run three times (48 layer applications per token), 128 experts per layer with 8 active, 26.4 B parameters. Official numeric formats: NVFP4 experts in layers 0-19, MXFP8 experts in layers 20-23, BF16 for the other weights, and the bundled DSpark/MTP draft model in `mtp.safetensors`. Dimensions and byte counts: see `docs/MODEL_FACTS.md` (from the checkpoint headers).
+- Engine: this directory. Baseline for comparison: the generic engines (vLLM nightly, SGLang PR 51926) with their official recipes on the same card.
+- May be changed: kernel source, engine, CUDA graphs, memory layout, KV pool layout, scheduler, build flags. Not changed: the weights (no more quantisation, no pruning), driver, clocks, power limit, host set-up of the VM.
+
+## Goal
+
+Owner requirement (2026-12-09; translated from the owner's words, which are in the task request outside this repository):
+
+- "Do not release this G4. When this is done, explore the extreme optimisation of the deployment of the lossless version of Inkling Mini."
+- "Open a branch and optimise to the extreme for this hardware + Inkling 2 Mini combination."
+- "Plan for at least 8 to 16 streams; the larger the total pool, the better."
+
+Agent interpretation (not confirmed by the owner):
+
+- Primary goal metric: total output tokens per second of all parallel streams (decode), at 8 and at 16 streams. Higher is better.
+- Limits to hold and report: per-stream decode rate, prefill rate, time to first token, and the total KV pool in tokens (larger is better). Also reported: 1 and 4 streams, for comparison with the other engines of this repository.
+- Target value: none; toward the measured hardware limit.
+- Budget: Colab compute units (458 at 2026-12-09 06:46 UTC; one G4 costs 12.35 per hour). The owner said not to release the G4.
+- Phases optimised: one decode round (N streams, with and without speculation), one prefill chunk, and the request-level path (admission, cache, streaming).
+
+## Workload (the production configuration)
+
+No service is live. The configuration below takes the place of "production" until the owner changes it.
+
+- Unit of work: one chat-completion request over HTTP SSE (`/v1/chat/completions`, `stream: true`).
+- Units in parallel: 8 and 16 (primary); 1 and 4 (comparison).
+- Input data: realistic text only (chat, code, agent sessions; prompt sizes about 0.5K, 4K, 16K, 64K tokens), a different text for each stream in a cold run. Random tokens are not used: the acceptance of the draft model is near zero on them.
+- Request path: network service, client on the same host (loopback).
+- System states: prefix cache empty (cold); prefix cache hit (warm repeat); KV pool near full; first request after idle (clock ramp); 1, 4, 8, 16 active streams; streams that join and leave while others decode.
+- The final served model of the owner is Unbound v3.1 + pi adapter + android LoRA. This contract starts with the official weights; the conversion of the owner's variant is a later step.
+
+## Quality rule
+
+- Owner requirement: "lossless version" (translated).
+- Agent interpretation (not confirmed): (1) the weights keep the official checkpoint precision; (2) operational rule A of the method: the output of each optimised path is bit-identical to the reference path of this engine (`REF=1` switch) for a fixed configuration (same build, same batch grouping, same schedule, same split of the prompt into chunks); (3) speculation is lossless: exact greedy match, or exact rejection sampling for sampled output, with exact state rollback (`docs/PHILOSOPHY.md` item 3).
+- The reference path of this engine against the generic engines: not bit-identical by construction (other operation order). It is checked by logit distance and token agreement and reported with the measured order noise of the model.
+- Fixed for comparison: build, stream count and row grouping of a round, chunk split of the prefill, schedule, seed.
+- Output-changing ideas (examples: KV cache at FP8 or lower, activation quantisation for native FP4 tensor-core instructions, another operation order across stream counts): explored behind default-off switches, measured at unit level, reported with a recommendation; enabled only by the owner.
+
+## Capacity floor
+
+- At least 8 to 16 parallel streams (owner). The total KV pool is as large as possible (owner); no minimum number was given. Open question 2.
+- Resource trades (device memory spent for speed lowers the pool): owner's decision. No price is set yet.
+
+## Working thresholds
+
+Starting values of the method until the noise of this target is measured: stop distance from the floor 10 %; next idea 0.5 % of the phase; node entry 1 % of the goal metric; sum check 2 % of the phase; probe agreement 3 %; A/B 3 runs per side in the order A B B A A B.
+
+## Authority
+
+- Without asking: investigation, builds, isolated tests, the branch `engine/nvidia-rtxpro6000bw-linux-cuda-inkling2-mini`, commits and pushes of that branch, installs of the named frameworks on the disposable VM, exploration of any idea behind a default-off switch.
+- Needs the owner each time: merge to `main` (also needs the complete end-to-end A/B), production deploy, any relaxation of the quality rule, enabling an output-changing idea, release of a G4 session.
+
+## Open questions for the owner
+
+1. Is KV-cache compression (FP8 or lower) inside "lossless"? Default: off; explored behind a switch.
+2. Is there a minimum context per stream (for example 16 x 64K), or is only the total pool important?
+3. Is "bit-identical to the reference path of this engine for a fixed configuration" the accepted test for "lossless"? The output of a stream can depend on how many streams run in the same round, if the operation order depends on the row count; this is measured and reported.
+4. Which activation format do the expert layers use? The quantisation file of the checkpoint (`hf_quant_config.json`) defines a format for the activations too (NVFP4: one scale per 16 values per token; MXFP8: one scale per 32 values). Both generic engines use it on this card, because the native FP4 and FP8 tensor-core instructions need both operands in the narrow format. On cards without these instructions the same engines use BF16 activations with the same weights. The two paths give different logits; the size of the difference is not measured yet. Measured peaks: 1,870 TFLOPS (FP4) and 935 (FP8) against 467.6 (BF16). The effect is in prefill (expert arithmetic 3.5 against 13.1 us per token, computed) and is small in decode (decode is bound by weight bytes). Default until the owner decides: the reference path uses BF16 activations (no loss added to the stored weights); the native path is built behind a default-off switch and the logit distance of the two is reported.
+

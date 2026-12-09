@@ -1,0 +1,144 @@
+# Node table: RTX PRO 6000 Blackwell + Inkling 2 Mini (official precision), 2026-12-09
+
+Labels: [M] measured now, [C] computed, [E] estimate, [H] hypothesis. Baseline: the generic engines on the same card (no engine of this directory exists yet). "Now" is the generic engine vLLM (version in `../baselines/RESULTS.md`), measured over HTTP on the same host, 256 output tokens per stream, greedy. The per-node times of the generic engine were not measured: the table gives the floor of each node and the measured total.
+
+## 0. Conclusions (read first)
+
+1. **Plain decode at 16 streams is already at the memory-bandwidth floor in the generic engine** [M against C]: 17.1 ms per round at 0.65K context against a computed floor of 15.9 ms; 44.0 ms at 83K context against 44.3 ms. The floor uses a routing assumption that can be too high (section 8). A faster kernel cannot give much there. The gain must come from less work per token.
+2. **Rank 1 by recoverable gap is prefill**: 15.3K tokens/s for one 83K prompt in both generic engines [M] against a compute floor of 35K (BF16 activations) to 53K (native FP4 and FP8 expert instructions) [C]: 2.3x to 3.5x.
+3. **Rank 2 is the KV pool**: 2.1M to 2.4M tokens at BF16 are possible on this card [C]; the generic engines give 0.40M to 0.47M (vLLM, planner value) and 1.25M (SGLang) [M].
+4. **Rank 3 is decode at 1 to 8 streams** (85 %, 44 % and 23 % above the floor at 1, 4 and 8 streams) and **speculative decode at 8 to 16 streams** (the generic engine is 13 to 35 % above the floor of a round that reads all experts). More accepted tokens per round is worth more than a faster round: after about 128 rows all experts are read, and more rows cost compute only (0.02 ms per row at the BF16 peak).
+5. **Largest gap behind the quality rule**: at long context the round is bound by KV-cache bytes (28 of 44 ms at 16 x 83K). An FP8 KV cache halves these bytes and doubles the pool. It changes the output: owner decision.
+
+## 1. Conditions
+
+- Hardware peaks [M] from `../../README.md`: memory read 1,536 GB/s; BF16 tensor core 467.6 TFLOPS; FP8 935.2; FP4 block-scaled 1,870; launch in a recorded graph 0.45..0.83 us; allocatable memory 94.38 GiB.
+- Model bytes and dimensions [M] from `MODEL_FACTS.md`.
+- Floor arithmetic: bandwidth floor = bytes / 1,536 GB/s. Compute floor = operations / peak. A node that needs both: the maximum of the two, if the kernel has enough warps (hardware README, overlap) [H for each real kernel].
+- Expert bytes of one round with M rows: each layer application reads the experts that at least one row selects. With uniform and independent routing the number is 128 x (1 - (1 - 1/16)^M) [H]: 8.0, 29.1, 51.6, 82.4, 111.8, 125.9 for M = 1, 4, 8, 16, 32, 64. Real routing is correlated, so the real number is lower: the floors below are upper values. One expert over all applications: 44 x 4,478,984 + 4 x 8,211,456 = 229.9 MB [C].
+
+## 2. Phase: one plain decode round (N streams, one row per stream)
+
+| # | Node | bytes / operations per round | floor ms (arithmetic) | reach under the quality rule |
+|---|---|---|---|---|
+| D1 | Expert weights (NVFP4, MXFP8), 48 applications | N=1: 1.84 GB; 4: 6.69; 8: 11.86; 16: 18.94 GB [C, H routing] | 1.20; 4.36; 7.72; 12.33 | yes (kernel); fewer bytes only by fewer distinct experts (not under the rule) |
+| D2 | Dense BF16 weights of 48 applications (attention projections, gates, controllers, routers) | 2.79 GB, same for each N | 1.81 | yes |
+| D3 | Unembedding (201,024 x 2304 BF16) | 0.93 GB, same for each N | 0.60 | yes |
+| D4 | KV reads, local windows (40 applications x up to 1,024 positions) | up to 168 MB per stream | up to 0.11 per stream | yes |
+| D5 | KV reads, global (8 applications x context) | 32,768 B x context per stream: 0.62 GB at 19K, 2.73 GB at 83K | 0.41 per stream at 19K; 1.78 per stream at 83K | yes (kernel); half the bytes with an FP8 KV cache (not under the rule) |
+| D6 | Arithmetic of all rows | 10.8 GFLOP per row [C from the model card] | 0.023 per row at the BF16 peak | yes |
+| D7 | Launches and host work between kernels | about 1,000 launches per round [E] | 0.45..0.83 [E] | yes |
+| D8 | Sampling, detokenise, SSE write | not counted | 0 [E] | yes |
+
+| Streams, context | Floor ms [C] | vLLM plain ms per round [M] | % of floor | Aggregate tokens/s now -> at floor |
+|---|---|---|---|---|
+| 1, 0.65K | 3.69 | 6.83 | 185 % | 148 -> 271 |
+| 4, 0.65K | 7.06 | 10.16 | 144 % | 399 -> 567 |
+| 8, 0.65K | 10.69 | 13.21 | 124 % | 620 -> 748 |
+| 16, 0.65K | 15.85 | 17.09 | 108 % | 953 -> 1,009 |
+| 16, 19K | 22.4 | 22.0 | 98 % | 748 -> (floor too high, see 8) |
+| 16, 83K | 44.3 | 44.0 | 99 % | 366 -> (floor too high, see 8) |
+
+A value below 100 % shows that the floor is too high: the routing assumption gives too many distinct experts (section 8, item 1).
+
+## 3. Phase: one speculative decode round (N streams x 8 rows: 7 draft tokens and 1)
+
+At 64 rows and more nearly all 128 experts are read in each application [C, H routing]: 126 experts x 229.9 MB = 29.0 GB at 64 rows, 29.4 GB at 128 rows.
+
+| # | Node | bytes / operations per round | floor ms |
+|---|---|---|---|
+| S1 | Expert weights, all experts | 29.4 GB | 19.2 |
+| S2 | Dense weights and unembedding | 3.71 GB | 2.42 |
+| S3 | Draft model (3 layers, BF16, 636 MB; one block forward per round [H]) | 0.64 GB | 0.41 |
+| S4 | KV reads | as D4 and D5; the 8 rows of one stream can share one read of its KV [H: kernel design] | as D4, D5 |
+| S5 | Arithmetic: 128 rows x 10.8 GFLOP = 1.38 TFLOP | | 2.96 at the BF16 peak; 1.5 [E] with native FP4 and FP8 expert instructions |
+| S6 | Verify, accept, rollback, launches | | 0.5..1 [E] |
+
+| Streams, context | Floor ms (S5 overlaps .. S5 adds) [C] | vLLM with the draft model, ms per round [M] | % of floor | Tokens per round [C from M] | Aggregate tokens/s now [M] |
+|---|---|---|---|---|---|
+| 1, 0.65K (8 rows: 51.6 experts) | 10.6 .. 10.8 | 12.4 | 115..117 % | 2.9 | 236 |
+| 4, 0.65K (32 rows) | 19.6 .. 20.3 | 19.9 | 98..102 % | 3.1 | 616..632 |
+| 8, 0.65K (64 rows) | 22.2 .. 23.7 | 23.4 | 99..105 % | 2.7 | 933..942 |
+| 16, 0.65K (128 rows) | 23.2 .. 26.2 | 28.1 | 107..121 % | 2.7 | 1,479..1,548 |
+| 16, 19K | 29.8 .. 32.8 (KV shared per stream) | 33.6 | 102..113 % | 3.0 | 1,418 |
+
+The round time is the time between two SSE chunks of one stream. Tokens per round = aggregate rate x round time / streams.
+
+## 4. Phase: prefill
+
+| # | Node | operations per token [C] | floor |
+|---|---|---|---|
+| P1 | Expert arithmetic: 48 applications x 8 experts x 2 x 7.96M weights | 6.11 GFLOP (5.60 NVFP4, 0.51 MXFP8) | 13.1 us at the BF16 peak; 3.5 us with native FP4 and FP8 instructions |
+| P2 | Dense projections: 26.8M weights per application x 2 x 48 | 2.58 GFLOP | 5.5 us |
+| P3 | Attention, local windows: 24 heads x 128 x 1,024 x 4 x 40 applications | 0.50 GFLOP | 1.1 us |
+| P4 | Attention, global: 24 x 128 x 4 x 8 applications x mean context | 98.3 kFLOP x context: 4.1 GFLOP at a mean context of 41.5K (prompt of 83K) | 8.7 us |
+| P5 | Weight bytes of one chunk: all weights one time | 19.5 GB per chunk: 12.7 ms; 1.5 us per token at 8,192 tokens per chunk | max with P1..P4 [H] |
+| P6 | KV writes: 32,768 B per token global, plus the window ring | 0.02 us per token | - |
+| P7 | Tokenise, admission, chunk schedule | not measured | 0 [E] |
+
+| Case | Floor [C] | Generic engines [M] | % of floor |
+|---|---|---|---|
+| One prompt of 83K tokens, cold (tokens/s = prompt tokens / time to first token) | 28.4 us per token = 35.2K tokens/s (BF16 activations); 18.9 us = 53K tokens/s (native FP4 and FP8) | 15.3K (both engines; 10.8K in the first vLLM run, which contains JIT time) | 43 % of 35.2K; 29 % of 53K. Both engines use the native FP4 path for the experts on this card, so 53K is their floor |
+| 16 prompts of 83K tokens, cold, aggregate | same per token | 13.5K..15.7K | 38..45 % of 35.2K; 25..30 % of 53K |
+| Short prompts (0.65K..6.8K) | 19.7 us = 50.8K tokens/s (BF16); 10.2 us = 98K (native) | not usable: the time to first token contains JIT compilation of the first use of each shape | - |
+
+## 5. Capacity: KV pool
+
+| Item | Value |
+|---|---|
+| Allocatable device memory | 94.38 GiB [M] |
+| Weights on the device: main file without vision tower (lazy) and without embedding table (host) | 16.73 GiB [C] |
+| Draft model | 0.59 GiB [C] |
+| Scratch for 128 rows and one prefill chunk | 1.0 GiB [E] |
+| Per stream: local window ring 160 MiB + convolution state and its backup about 8 MiB | 2.6 GiB at 16 streams [C] |
+| Left for the global KV pool | 73.5 GiB [C] |
+| Tokens at BF16, 32,768 B per token (36,864 B if the draft model keeps one global cache of its own [H]) | 2.41M (2.14M) [C] |
+| Tokens with an FP8 KV cache (changes the output) | 4.3M .. 4.8M [C] |
+| vLLM: reported pool; KV memory | 466,265 tokens (plain), 403,063 (with draft model); 66.5 and 65.0 GiB [M]. The value is a planner bound: 16 x 83K tokens ran together in the plain run [M] |
+| SGLang: reported pool | 1,251,072 tokens full-length, 125,056 window tokens; 57.3 GB [M] |
+
+## 6. Work per goal unit (candidates that reduce the work)
+
+| Parameter | Now (generic engine) | Candidate | Bound (arithmetic) | Resource cost | Quality rule | Smallest test |
+|---|---|---|---|---|---|---|
+| Accepted tokens per round | 2.7..3.1 with 7 draft tokens [C from M] | More rows per stream when streams are few (16 rows per stream at 8 streams); tree drafts (2 candidates at the first positions) | The round cost stays 22..26 ms from 64 rows to about 256 rows; each +1 accepted token per stream at 16 streams is +570..700 tokens/s [C] | Scratch per row; draft model time | Exact by construction (verified speculation) | Acceptance against draft width on recorded target logits, offline |
+| KV bytes read per round at long context | 32,768 B x context x streams | One read per stream for all its rows; FP8 KV | 83K x 16: 28.4 ms -> 14.2 ms with FP8 | none; FP8 doubles the pool | Shared read: inside the rule. FP8: changes the output | Attention kernel alone, 1 and 8 rows per stream |
+| Distinct experts per round | uniform bound 82 of 128 at 16 rows [H] | none inside the rule | - | - | - | Count the routed experts of 16 real streams |
+| Embedding table on the device | 0.86 GiB | Host memory (16 rows per round over a 56.9 GB/s link) | +28K pool tokens | 0.1 ms per round [E] | inside the rule | - |
+| Prefill chunk size | 8,192 tokens | Larger chunk until the weight bytes are hidden | 1.5 us per token at 8,192 | Scratch memory | Changes the split of the prompt: fixed per configuration | Sweep |
+| Activation format in the experts | FP4 and FP8 activations, native instructions (both generic engines on this card) | BF16 activations with decoded weights | Prefill expert arithmetic 3.5 us (native) against 13.1 us (BF16) per token | none | Owner decision 4 in the contract | Logit distance of the two paths on a fixed set |
+
+## 6a. Whole-pipeline ranking
+
+| Rank by recoverable gap | Node or candidate | Now -> reachable at most | Under the quality rule? |
+|---|---|---|---|
+| 1 | Prefill arithmetic (P1..P4) | 15.3K -> 35K tokens/s (83K prompt, BF16 activations); 53K with native instructions | yes for BF16; native: owner decision |
+| 2 | KV pool layout | 0.40M..1.25M -> 2.1M..2.4M tokens | yes |
+| 3 | Accepted tokens per round (speculation width at 8..16 streams) | 1,480..1,550 tokens/s at 16 streams -> about 2,100 at 3.0 tokens per round on a 23 ms round, more with wider drafts [C] | yes |
+| 4 | Decode round at 1..8 streams (D1..D3, D7) | 148 -> 271 (1 stream); 399 -> 567 (4); 620 -> 748 (8) tokens/s, plain | yes |
+| 5 | KV read at long context (D5, S4) | 16 x 83K: 44 ms -> about 30 ms with one read per stream in speculative rounds; -> 16 ms more with FP8 | shared read yes; FP8 no |
+| 6 | Speculative round at 16 streams (S1..S6) | 28.1 -> 23.2..26.2 ms | yes |
+| 7 | Plain decode round at 16 streams | 17.1 -> 15.9 ms or lower | yes; small |
+
+## 7. Port or rewrite (decision)
+
+Decision: **write a new compute core for this target and port the periphery of the RTX 4060 Ti engine.**
+
+Facts behind the decision (code study of `engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/`, 2026-12-09):
+
+- The 4-stream limit is in fixed-size arrays of the runner, the draft code and the kernel argument structures (about 300 places). The kernels are tuned for 1 to 32 rows and for a card where each byte from device memory is the limit at every row count. On this card a round has 16 to 256 rows and the limits are different (sections 2 to 4).
+- The fast kernels are for the re-quantised weight formats of the 16 GB card. BF16 dense weights have only a generic prefill kernel, MXFP8 experts have no kernel for a small row count, and the KV cache has no BF16 format.
+- The only native FP4 kernel pair is for prefill, quantises the activations, and was never run on hardware.
+- Reusable with small changes (about 14K lines): tokenizer, configuration, container format and loader (a pass-through profile for BF16 dense weights is needed), prefix and disk cache logic, protocol and request-log code, the CPU-only tests. All Windows calls have POSIX branches; a Linux build was never run.
+- Reusable after a port (about 25K lines): HTTP server and scheduler, CLI test modes (`--ctx-only`, `--test-dspark`, `--kld-corpus`), profiler and launch counters, the reference kernels as a correctness check.
+- New (replaces about 30K lines): model runner for N streams and M rows, draft and verify rounds for up to 16 streams, grouped expert kernels for 16 to 256 rows, BF16 dense kernels, BF16 KV attention, memory layout and pool sizing for 94 GiB.
+
+## 8. Not measured / uncertain
+
+1. Distinct experts per round with real streams. The uniform bound is too high at least at long context (rows 5 and 6 of section 2 are below 100 %). First measurement of the next step.
+2. Per-node times of the generic engines (only round totals were measured).
+3. Whether the KV reads of the generic engine at long context are the limit as computed (the totals agree with the byte count, which supports it).
+4. The acceptance of wider drafts.
+5. Prefill of short prompts without JIT time.
+6. The scratch memory of the new core (1 GiB is an estimate).
+7. Each number is from one run. Run-to-run noise was not measured.
