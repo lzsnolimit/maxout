@@ -44,7 +44,85 @@
 
 ## 2. Performance (RTX 4060 Ti 16 GB)
 
-**Current state (2026-12-08).** `main` is the deployed production server. The newest measurements are in section 2.5 (batch of 2026-12-08). The table below is the batch of 2026-12-07, [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
+**Current state (2026-12-09).** Production runs the build of `main` `4833664` (server exe `2ADF5397...15A2`, CLI `DC8B2095...9F19`, start command `796B6EB7...9D03`). Section 2.0 has the measurement of this build by the repository standard ([`docs/BENCHMARK_STANDARD.md`](../../../docs/BENCHMARK_STANDARD.md)) and by the common public conventions. Sections 2.1 to 2.5 are earlier results; they are kept as history.
+
+### 2.0 Standard Measurement of the Deployed Build (2026-12-09)
+
+**Method.** Copies of the production binaries (same SHA-256), live server stopped, one stream or one test server at a time, test port `18081`, a new SSD cache directory for each server, temperature 0, greedy. Two configurations: **production** = the environment of the start command (`INK4060_MULTI_FUSE=31 INK4060_MOE_PF_BATCH=1 INK4060_ADMIT_WARMUP=0 INK4060_ATTN_TC_DECODE=7 INK4060_GRAPH_CACHE_MIB=120`; `ATTN_TC_DECODE=7` is not bit-identical to the default path), and **defaults** = no `INK4060_*` variable (the configuration of the quality gate). Server options of the start command: `--kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152`. GPU: SM clock `2,775..2,790 MHz` under load, stock power limit. Each value is one run unless a repeat count is given. Raw data: `scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json` (keys `speed`, `production`, `public`, `pi_session`).
+
+**Common public conventions** (production configuration). Decode tok/s excludes the time to first token (TTFT): `(output tokens - 1) / (last token - first token)` (vLLM `1/TPOT`, AIPerf per-user, llama.cpp `predicted_per_second`). End-to-end tok/s includes it: `output tokens / (last token - request sent)` (Artificial Analysis v3, OpenRouter). System tok/s = output tokens of all requests / wall time of the level. Every HTTP request has a new prefix at token 0 (cold, `cached_tokens` 0); the prompt is book text with the instruction to continue it.
+
+| Convention | Value | Form |
+|---|---|---|
+| `pp512` (llama-bench form) | **`2,546 ± 10 tok/s`** | CLI, 1 stream, 512 synthetic tokens from position 0, 5 runs after 1 warm-up run |
+| `tg128` (llama-bench form, plain decode) | **`66.4 ± 0.3 tok/s`** | same runs: 128 plain greedy steps at depth 512 (depth 0 is not supported by the CLI) |
+| Decode, 1 stream, speculative decoding on (server default) | **`72.1 ± 3.6 tok/s`** (client `73.6 ± 4.1`) | HTTP, `429..564` prompt tokens, 128 output tokens, 5 runs after 1 warm-up; server `timings.predicted_per_second`; draft acceptance `35 %` on this book text |
+| Decode, 1 stream, plain (`"draft": false`) | **`65.8 ± 0.3 tok/s`** (client `67.2 ± 0.2`) | HTTP, `600..736` prompt tokens of the next part of the book, 5 runs, same form |
+| TTFT, 1 stream, cold | **`273 ± 9 ms`** server; `840 ± 36 ms` client | the speculative requests above; server = `timings.prompt_ms` (prefill to first token, no network); client = request sent to first token, with about `0.6 s` of network (see below) |
+| End-to-end output speed, 1 stream | `49.9 ± 1.6 tok/s` | client, the same requests (128 output tokens, so TTFT with the network time is a large part) |
+| Prompt rate, server side | `1,802 ± 137 tok/s` | llama.cpp-style `timings.prompt_per_second`, the same requests (about 490 prompt tokens; `2,173 ± 94 tok/s` at about 690 tokens) |
+| System throughput, 4 streams | **`99.9 tok/s`** | HTTP, 4 streams closed loop, 12 requests of about 1,050 prompt tokens and 128 output tokens, client through the tunnel; decode per stream `43.8` (client) / `40.5 tok/s` (server); TTFT p50 `2,200 ms` client, server prompt time mean `1,220 ms` (prefill waits for decode rounds of the other streams) |
+| System throughput, 2 / 1 streams | `68.2` / `44.4 tok/s` | same, 8 and 4 requests |
+
+The HTTP client ran on another machine through an ssh tunnel: each request has about `0.6 s` of network time (`/health` round trip p50 `588 ms`). This time is in each client TTFT and end-to-end value and lowers the system values of short requests; the server-side values (`timings` of the last SSE event) do not have it. A second window with a client on the server host was planned and not run (another job restarted the live server again and again, so the 600 s rule between stops was not met). The same cells with the code defaults: decode `71.6 ± 5.8` (speculative) and `65.7 ± 0.3 tok/s` (plain), server prompt time `266 ± 16 ms`, system throughput `95.8` / `65.1` / `40.3 tok/s` at 4 / 2 / 1 streams (`latest.json`, `public.default`).
+
+**Owner's primary scene: pi main session with concurrent subagents** (suite `sub`, 67 requests, cold, production configuration, test port, client on the server host, new server and SSD directory for each run, order A B B A). Measured on 2026-12-09 in the A/B before the deploy (`integ7`), not again here. A = `main` before the same-output decode kernels (exe `DA242AEF`), B = the deployed exe `2ADF5397`.
+
+| Metric | A (2 runs) | B, deployed (2 runs) | B against A |
+|---|---|---|---|
+| Wall time of the session | `347.8` / `345.9 s` | **`305.0` / `290.2 s`** | `-14.2 %` |
+| Server decode time for each 1,000 output tokens | `8.40` / `8.53 s` | **`6.65` / `6.74 s`** | `-20.9 %` |
+| 1-stream decode step | `56.07` / `56.52 ms` | **`40.15` / `40.43 ms`** | `-28.4 %` |
+| 2-stream / 3-stream round (GPU) | `63.01` / `71.77 ms` | **`44.49` / `54.93 ms`** | `-29.2 %` / `-23.2 %` |
+| 4-stream round (GPU) | `59.02` / `59.57 ms` | `58.61` / `59.04 ms` | `-0.8 %` (ranges touch) |
+| Turn wall time, median / p90 | `5.05` / `27.7 s` | `4.23` / `21.3 s` | |
+| Prefill, server sum | `52.46` / `52.34 s` | `51.89` / `50.84 s` | not changed |
+| Failed requests | `0` | `0` | |
+
+**Protocol A** (CLI `--ctx-only`, 1 stream, synthetic context, prefill from position 0 with no cache, then 128 plain greedy decode steps at that depth, 1 run):
+
+| Length | Prefill tok/s, defaults | Prefill tok/s, production | `tg128` tok/s, defaults | `tg128` tok/s, production |
+|---|---|---|---|---|
+| 512 | `1,747.2` (first prefill after load; repeats `2,544 ± 16`) | `2,350.4` (repeats `2,546 ± 10`) | `66.29` | `66.30` |
+| 2K | `3,006.0` | `2,997.1` | `63.77` | `64.19` |
+| 4K | `2,958.5` | `2,952.5` | `62.95` | `64.61` |
+| 8K | `2,899.2` | `2,893.7` | `61.71` | `64.17` |
+| 16K | `2,807.8` | `2,802.7` | `59.35` | `62.88` |
+| 32K | `2,650.1` | `2,643.8` | `55.54` | `61.15` |
+| 64K | `2,383.5` | `2,378.2` | `49.13` | `58.79` |
+
+Not run: max-context prefill; not supported: `tg` at depth 0. The harness roofline value (`5.5 GB x 66.29 / 255 GB/s` = `143 %`) is above 100 %, so the `active_weight_gb` of `engine.json` is not the real byte count of one decode step; do not read it as a utilisation.
+
+**Protocol B** (CLI `--test-dspark`, built-in prompts `code` and `math`, 256 tokens, 1 run). Speculative output is **not** equal to plain greedy output (0 of 4 cases exact; first difference at token 5..65), so these are not lossless speculative numbers.
+
+| Cell | Defaults | Production |
+|---|---|---|
+| 1 stream, plain | `68.23` / `68.69 tok/s` | `68.66` / `68.17 tok/s` |
+| 1 stream, Adapt-K (code / math) | `95.03` / `95.82 tok/s` (`1.39x`) | `87.95` / `88.91 tok/s` (`1.28x` / `1.30x`) |
+| 1 stream, Fixed-8 (code / math) | `79.75` / `73.67 tok/s` | `72.99` / `79.99 tok/s` |
+| Fused 2 / 3 / 4 streams, sum of all streams (mixed; code) | `133.8`; `142.5` / `153.6`; `156.6` / `207.3`; `232.9 tok/s` | `124.1`; `130.2` / `153.5`; `164.1` / `192.8`; `207.4 tok/s` |
+
+**Protocol C** (harness, HTTP SSE, `max_tokens` 128, short prompts of 65 tokens for each stream, cold pass then warm pass, 1 run; client through the ssh tunnel, so each TTFT holds about `0.6 s` of network time):
+
+| Level | Sum of all streams (TTFT included), defaults / production | Decode per stream | TTFT p50 cold / warm |
+|---|---|---|---|
+| C = 1 | `52.95` / `51.34 tok/s` | `77.97` / `76.34 tok/s` | `760` / `616 ms`; `826` / `689 ms` |
+| C = 4 | `110.16` / `114.22 tok/s` | `42.28` / `40.71 tok/s` | `1,317` / `760 ms`; `1,326` / `823 ms` |
+| C = 6 (2 requests wait: 4 streams) | `107.08` / `108.58 tok/s` | `40.74` / `42.18 tok/s` | `1,478` / `784 ms`; `1,236` / `863 ms` |
+| Prefix cache, 15,139-token prompt | TTFT cold `6,982` / `7,597 ms`, warm `1,307` / `1,513 ms` (15,136 tokens from the cache) | | |
+
+**Quality gate** (`eval/check_quality.py`, code defaults): **FAIL (L0, L2)**, the same verdict with the production environment.
+
+| Level | Result | Detail |
+|---|---|---|
+| L0 unit tests | FAIL | 24 of 25 pass; `e2e_mini` fails on the 2 known assertions (GATE 4a / 4b: cold logits against prefix reuse). CTest output of the same build (`nl-integ7b`), 2026-12-09. Not supported: tests with `INK4060_REFERENCE_KERNELS=1`, sanitizer builds, zero-warning build |
+| L1 NLL parity | PASS | 1,024 corpus tokens: defaults `0.25934` = reference `0.25934` (delta `0.000000`); production environment `0.25339` (delta `-0.005950`, inside the limit `0.015`; the production environment is not bit-identical to the reference) |
+| L2 speculative exact match | FAIL | 0 of 4 cases exact (defaults and production); wrap rewind of the local window exact. The engine documents this: a token is the token of the row class of its launch |
+| L3 server | PASS (partial) | health, OpenAI SSE, Anthropic SSE, tool call, warm = cold 4/4 (one stream at a time); not supported: 4 streams at the same time, leak check |
+
+**Open owner decisions (not changed in this update):** (1) the "100% lossless" wording in the header table and in section 6; (2) the header cell `KLD 0.0216 / 96.9%` (the scorecard has `KLD 0.0322 / Top-1 95.65 %` for this weights file, `docs/BASELINES.md` 11.1); (3) the L2 definition for this engine (exact greedy match, which the engine fails by design, or parity with the verify path of the same row class); (4) which configuration the top level of the scorecard shows (now: defaults, as the gate; production values in `production`).
+
+**History: state of 2026-12-08.** The table below is the batch of 2026-12-07, [section 2.4](#24-bit-identical-batch-of-2026-12-07-strict-end-to-end-ab): strict HTTP A/B, 4 streams, loopback client, production-equivalent flags (cache on):
 
 | Metric (HTTP, 4 streams) | Before the batch | `main` (production configuration) |
 |---|---|---|
