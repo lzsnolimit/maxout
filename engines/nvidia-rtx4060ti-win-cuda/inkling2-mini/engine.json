@@ -6,7 +6,8 @@
   "os": "windows",
   "backend": "cuda",
   "status": "verified",
-  "active_weight_gb": 5.5,
+  "active_weight_gb": 3.23,
+  "active_weight_derivation": "Weight bytes that one plain decode step of one row reads, computed from the tensor table of ink4060-12g-tight-dq6-pi.ik4060 (data_bytes of each tensor) and the visit rule of the model (layers 6..17 = loop core, 3 visits for each token; the other 12 layers 1 visit; 48 visits). MoE experts, 8 of 128 for each visit: NVFP4 core 6.880 GB x 3 / 16 = 1.290 GB, NF3 outer 4.969 GB / 16 = 0.311 GB. Q6 attention linears (wq, wk, wv, wr, gate, wo), all bytes for each visit: 0.523 GB x 2 = 1.047 GB. Unembed (Q6): 0.375 GB. Small BF16 / FP32 tensors (loop controllers, routers, norms, short convolutions, relative-position tables): 0.212 GB (0.032 GB of them have the L2-pinned flag and can come from the L2 cache, so the value is high by 1 % at most). Sum 3.233 GB. Not in the value: the embedding row (4.6 KB, host RAM), the KV cache bytes that attention reads (they grow with the context: 8 global visits x 832 B for each context token = 0.44 GB at 64K), the drafter. The value of before (5.5) had no derivation and gave a roofline above 100 %.",
   "build_dir": "build/nvidia-rtx4060ti-win-cuda/inkling2-mini",
   "build_generator": "Ninja",
   "build_note": "Single-config Ninja build (-G Ninja -DCMAKE_BUILD_TYPE=Release): the binaries are in the build directory itself, there is no Release/ directory. A build in another directory (scripts/build_win.ps1 uses <engine>/build; a build host can use an absolute -B path) is named in engine.local.json: build_dir, cli_bin, server_bin (absolute paths are accepted).",
@@ -37,7 +38,7 @@
     "quality.l0.zero_warning_build": "a build option that fails on a compiler warning",
     "quality.l2.monte_carlo_tvd": "a CLI or test mode that samples speculative and plain decode and reports the total variation distance",
     "quality.l3.memory_leak_check": "a leak counter or a sanitizer build of the server",
-    "quality.l3.warm_exact_concurrent": "a fixed round schedule over HTTP (the bits of a token depend on the stream count of its round, so 4 requests at the same time do not repeat; the harness checks warm against cold one stream at a time)"
+    "quality.l3.warm_exact_concurrent": "a harness cell with 4 requests at the same time (the harness checks warm against cold one stream at a time). Since 2026-12-09 the bits of a greedy decode token do not depend on the stream count of its round (INK4060_ROWCLASS16 and INK4060_ATTN_TC_DECODE=7 are the defaults); the first token of a request still follows the chunk split of its prefill, and a prefill launch of two streams can pair in another way from run to run"
   },
   "provenance": "Moved from main@5cf0180 (Windows RTX 4060 Ti CUDA production branch)"
 }
