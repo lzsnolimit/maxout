@@ -28,9 +28,7 @@ uint64_t dspark_ingest_batch_rounds();
 struct DSparkSpecCounters {
     uint64_t mode_switches = 0;
     uint64_t round_shapes = 0;
-    // INK4060_SPEC_SMALL: 1-stream steps whose draft count came from the rule, rounds of 2 and of 3 streams with
-    // the deep shape, changes of shape of the 2- and 3-stream rounds.
-    uint64_t small_solo_rounds = 0;
+    // INK4060_SPEC_SMALL: rounds of 2 and of 3 streams with the deep shape, changes of shape of these rounds.
     uint64_t small_deep2 = 0;
     uint64_t small_deep3 = 0;
     uint64_t small_switches = 0;
@@ -60,7 +58,6 @@ struct DSparkSeqState {
     PosAcceptEst pos_acc;
     int spec_ns = 0;
     PosAcceptEst lk_acc;               // INK4060_SPEC_LOOKUP: the same estimate for prompt-lookup drafts
-    int small_ns = 0;                  // INK4060_SPEC_SMALL: draft count of the last 1-stream step of the rule (0: none)
     int abs_len() const { return ctx_start + ctx_len; }  // absolute end of ingested context
 };
 
@@ -233,8 +230,8 @@ public:
                           std::string* err = nullptr,
                           int fixed_draft_steps = 0);
 
-    // INK4060_SPEC_SMALL: the draft counts of a round of n = 1..3 greedy streams from the rule, a fixed shape or the
-    // rules of today (false: ns is not changed). Updates the counters.
+    // INK4060_SPEC_SMALL: the draft counts of a round of n = 2..3 greedy streams from the rule, or a fixed shape of
+    // a measurement tool for n = 1..4 (false: ns is not changed, the rules of today). Updates the counters.
     bool small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns);
     bool trace_draft_confidence(int32_t anchor_token, int pos0, const std::vector<int32_t>& drafts, std::string* err);
     // Estimate and trace of one greedy stream after a round (all stream counts).

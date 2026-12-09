@@ -396,6 +396,11 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
         const char* tr = std::getenv("INK4060_SPEC_TRACE");
         if (tr && tr[0]) spec_trace_ = std::fopen(tr, "ab");
     }
+    {
+        int fix_ns[4] = {};
+        const int fix_n = parse_small_fix(std::getenv("INK4060_SPEC_SMALL_FIX"), fix_ns);
+        if (fix_n > 0 && small_override_ < 0) set_small_override(2, fix_ns, fix_n);
+    }
     size_t off = 0;
     auto plan_at = [](size_t& cursor, size_t bytes) -> size_t {
         const size_t cur = cursor;
@@ -836,7 +841,6 @@ void DSparkDrafter::reset_seq(DSparkSeqState& dseq, int ctx_start) {
     dseq.pos_acc = PosAcceptEst{};
     dseq.lk_acc = PosAcceptEst{};
     dseq.spec_ns = 0;
-    dseq.small_ns = 0;
     // INK4060_SPEC_SMALL: the start estimate of a new stream follows the acceptance of the streams before it.
     if (small_cfg_.mode != 0 && accept_prior_den_ > 0.0f) {
         spec_small_seed(&dseq.pos_acc, accept_prior_num_ / accept_prior_den_, accept_prior_den_);
@@ -1405,7 +1409,6 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
 }
 
 namespace {
-std::atomic<uint64_t> g_small_solo_rounds{0};
 std::atomic<uint64_t> g_small_deep2{0};
 std::atomic<uint64_t> g_small_deep3{0};
 std::atomic<uint64_t> g_small_switches{0};
@@ -1428,14 +1431,7 @@ bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* po
         for (int s = 0; s < n; ++s) ns[s] = std::clamp(small_fixed_ns_[s], 1, n == 1 ? kSpecMaxDrafts : stream_cap_);
         return true;
     }
-    if (small_cfg_.mode == 0 || n > 3) return false;
-    if (n == 1) {
-        DSparkSeqState& d = *dseqs[0];
-        ns[0] = spec_small_solo(small_cfg_, d.pos_acc, 1e-3f * static_cast<float>(pos0s[0]), d.small_ns);
-        d.small_ns = ns[0];
-        g_small_solo_rounds.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
+    if (small_cfg_.mode == 0 || n < 2 || n > 3) return false;
     const PosAcceptEst* est[4] = {};
     for (int s = 0; s < n; ++s) est[s] = &dseqs[s]->pos_acc;
     SpecModeState& st = small_state_[n];
@@ -1520,8 +1516,8 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
     int ns = (fixed_draft_steps > 0)
                  ? std::min(fixed_draft_steps, max_ns)
                  : std::clamp(dseq.adaptive_draft_steps, 3, max_ns);
-    // INK4060_SPEC_SMALL, greedy stream: the draft count comes from the acceptance estimate and the step time
-    // model (1..7 drafts = 2..8 verify rows: the row class of today's steps, so the tokens do not change).
+    // Measurement only (set_small_override, INK4060_SPEC_SMALL_FIX), greedy stream: a fixed draft count of 1..7
+    // (2..8 verify rows: the row class of today's steps, so the tokens do not change).
     const bool greedy = sp.temperature <= 0.0f;
     if (fixed_draft_steps <= 0 && greedy) {
         DSparkSeqState* dp = &dseq;
@@ -2075,7 +2071,6 @@ DSparkSpecCounters dspark_spec_counters() {
     DSparkSpecCounters c;
     c.mode_switches = g_spec_mode_switches.load(std::memory_order_relaxed);
     c.round_shapes = g_spec_round_shapes.load(std::memory_order_relaxed);
-    c.small_solo_rounds = g_small_solo_rounds.load(std::memory_order_relaxed);
     c.small_deep2 = g_small_deep2.load(std::memory_order_relaxed);
     c.small_deep3 = g_small_deep3.load(std::memory_order_relaxed);
     c.small_switches = g_small_switches.load(std::memory_order_relaxed);

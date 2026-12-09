@@ -1473,7 +1473,7 @@ int test_graph_budget() {
     return 0;
 }
 
-// INK4060_SPEC_SMALL: switch text, buffers, time model, 1-stream rule, deep shapes, rule of 2 and 3 streams, seed.
+// INK4060_SPEC_SMALL: switch text, buffers, time model, deep shapes, rule of 2 and 3 streams, seed, fixed shapes.
 int test_small_rule() {
     CHECK(parse_spec_small(nullptr) == 0 && parse_spec_small("") == 0 && parse_spec_small("0") == 0);
     CHECK(parse_spec_small("1") == 1 && parse_spec_small("16") == 16 && parse_spec_small("2") == 0);
@@ -1492,13 +1492,26 @@ int test_small_rule() {
     CHECK(near(small_round_ms(m, false, 3, 12, 0.0f), m.keep15_base + 12 * m.keep15_row + 2 * m.stream_ms, 1e-3f));
     CHECK(near(small_round_ms(m, false, 3, 15, 30.0f), m.keep15_base + 15 * m.keep15_row + 2 * m.stream_ms + 30 * m.ctx_ms_per_k, 1e-3f));
     CHECK(near(small_round_ms(m, false, 2, 16, 0.0f), m.keep16_ms + m.stream_ms, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 2, 16, 0.0f, 2), m.keep16_ms + m.stream_ms + 2 * m.deep_stream_ms, 1e-3f));
+    CHECK(near(small_round_ms(m, false, 3, 15, 0.0f, 3), small_round_ms(m, false, 3, 15, 0.0f)));   // no deep term below 16 rows
+    CHECK(near(small_round_ms(m, false, 1, 8, 0.0f, -1), small_round_ms(m, false, 1, 8, 0.0f)));
     CHECK(near(small_round_ms(m, true, 1, 4, 0.0f), m.c16_base + 4 * m.c16_row, 1e-3f));
     CHECK(near(small_round_ms(m, true, 2, 16, 0.0f), m.c16_base + 8 * m.c16_row + 8 * m.c16_row_hi + m.stream_ms, 1e-3f));
+    CHECK(near(small_round_ms(m, true, 3, 15, 0.0f, 3), m.c16_base + 8 * m.c16_row + 7 * m.c16_row_hi + 2 * m.stream_ms + 3 * m.deep_stream_ms, 1e-3f));
+    // the measured points of the window c1 (2026-12-09), within 2 ms
+    CHECK(std::fabs(small_round_ms(m, false, 1, 2, 0.0f) - 30.04f) < 2.0f && std::fabs(small_round_ms(m, false, 1, 8, 0.0f) - 61.94f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, false, 2, 8, 0.0f) - 64.61f) < 2.0f && std::fabs(small_round_ms(m, false, 3, 12, 0.0f) - 74.66f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, false, 3, 15, 0.0f) - 87.49f) < 2.0f && std::fabs(small_round_ms(m, false, 2, 16, 0.0f, 2) - 58.23f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, false, 3, 16, 0.0f, 3) - 64.23f) < 2.0f && std::fabs(small_round_ms(m, true, 1, 8, 0.0f) - 42.71f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, true, 2, 8, 0.0f) - 44.92f) < 2.0f && std::fabs(small_round_ms(m, true, 2, 16, 0.0f, 2) - 58.63f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, true, 2, 12, 0.0f, 2) - 52.26f) < 2.0f && std::fabs(small_round_ms(m, true, 3, 12, 0.0f) - 55.20f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, true, 3, 15, 0.0f, 3) - 62.68f) < 2.0f && std::fabs(small_round_ms(m, true, 3, 16, 0.0f, 3) - 64.67f) < 2.0f);
     CHECK(near(small_round_ms(m, true, 1, 40, 0.0f), small_round_ms(m, true, 1, 16, 0.0f)));   // rows cut to the budget
     CHECK(near(small_round_ms(m, false, 0, 0, 0.0f), small_round_ms(m, false, 1, 1, 0.0f)));
-    const SmallCostModel pm = parse_small_cost("1,2,3,4,5,6,7,8,9,0.5");
+    const SmallCostModel pm = parse_small_cost("1,2,3,4,5,6,7,8,9,0.5,11,12");
     CHECK(pm.keep8_base == 1.0f && pm.keep8_row == 2.0f && pm.keep15_base == 3.0f && pm.keep15_row == 4.0f && pm.keep16_ms == 5.0f);
     CHECK(pm.c16_base == 6.0f && pm.c16_row == 7.0f && pm.c16_row_hi == 8.0f && pm.stream_ms == 9.0f && pm.ctx_ms_per_k == 0.5f);
+    CHECK(pm.deep_stream_ms == 11.0f);
     const SmallCostModel pd = parse_small_cost(",x,-1,44");
     CHECK(pd.keep8_base == m.keep8_base && pd.keep8_row == m.keep8_row && pd.keep15_base == m.keep15_base && pd.keep15_row == 44.0f);
     CHECK(parse_small_cost(nullptr).keep16_ms == m.keep16_ms && parse_small_cost("7").keep8_base == 7.0f);
@@ -1508,37 +1521,9 @@ int test_small_rule() {
     CHECK(c0.mode == 1 && !c0.c16 && c0.markov_rows == 12 && c0.min_rounds == 4 && c0.dwell == 2 && near(c0.fair, 0.05f));
     const SmallRoundCfg c1 = small_round_cfg(16, true, 16, "9", "0.2,0.3,0.5,6,0,0.07");
     CHECK(c1.mode == 16 && c1.c16 && c1.cost.keep8_base == 9.0f && near(c1.fair, 0.2f) && near(c1.gain_in, 0.3f));
-    CHECK(near(c1.gain_out, 0.3f) && c1.min_rounds == 6 && c1.dwell == 1 && near(c1.solo_keep, 0.07f));   // gain_out <= gain_in, dwell >= 1
+    CHECK(near(c1.gain_out, 0.3f) && c1.min_rounds == 6 && c1.dwell == 1);   // gain_out <= gain_in, dwell >= 1
     CHECK(near(small_round_cfg(1, false, 12, nullptr, "3").fair, 1.0f));
     CHECK(near(small_round_cfg(1, false, 12, nullptr, "x,,0.02").gain_out, 0.02f));
-
-    // 1-stream rule: all drafts accepted -> 7 drafts; few accepted -> few drafts; the last count stays inside solo_keep
-    {
-        SmallRoundCfg c = c0;
-        PosAcceptEst hi, lo;
-        for (int r = 0; r < 40; ++r) {
-            hi.update(7, 7);
-            lo.update(3, 0);
-        }
-        CHECK(spec_small_solo(c, hi, 20.0f, 0) == 7);
-        CHECK(spec_small_solo(c, lo, 20.0f, 0) == 1);
-        c.solo_min = 3;
-        CHECK(spec_small_solo(c, lo, 20.0f, 0) == 3);
-        c.solo_min = 99;
-        CHECK(spec_small_solo(c, lo, 20.0f, 0) == 7);
-        c.solo_min = 1;
-        // a count that is nearly as good stays; a large keep value holds any count; without a last count: the best
-        const int best = spec_small_solo(c, PosAcceptEst{}, 20.0f, 0);
-        CHECK(best >= 3 && best <= 6);
-        c.solo_keep = 10.0f;
-        CHECK(spec_small_solo(c, hi, 20.0f, 2) == 2 && spec_small_solo(c, hi, 20.0f, 9) == 7);
-        c.solo_keep = 0.0f;
-        CHECK(spec_small_solo(c, hi, 20.0f, 2) == 7);
-        // INK4060_ROWCLASS16=1: rows are cheaper, so the start estimate already gives more drafts
-        SmallRoundCfg k = c0;
-        k.c16 = true;
-        CHECK(spec_small_solo(k, PosAcceptEst{}, 20.0f, 0) >= best);
-    }
 
     // deep shapes and the Markov head rows
     {
@@ -1639,9 +1624,17 @@ int test_small_rule() {
         spec_small_seed(&e, 1.0f, 640.0f);
         CHECK(near(e.pooled(), 0.97f));
     }
-    const std::string mt = spec_small_metrics(16, 5, 6, 7, 8);
+    // fixed shapes of a measurement run
+    {
+        int ns[4] = {9, 9, 9, 9};
+        CHECK(parse_small_fix(nullptr, ns) == 0 && parse_small_fix("", ns) == 0);
+        CHECK(parse_small_fix("7", ns) == 1 && ns[0] == 7);
+        CHECK(parse_small_fix("544", ns) == 3 && ns[0] == 5 && ns[1] == 4 && ns[2] == 4);
+        CHECK(parse_small_fix("1234", ns) == 4 && ns[3] == 4);
+        CHECK(parse_small_fix("12345", ns) == 0 && parse_small_fix("8", ns) == 0 && parse_small_fix("0", ns) == 0 && parse_small_fix("4x", ns) == 0);
+    }
+    const std::string mt = spec_small_metrics(16, 6, 7, 8);
     CHECK(mt.find("ink4060_spec_small_mode 16\n") != std::string::npos &&
-          mt.find("ink4060_spec_small_solo_rounds_total 5\n") != std::string::npos &&
           mt.find("ink4060_spec_small_deep2_rounds_total 6\n") != std::string::npos &&
           mt.find("ink4060_spec_small_deep3_rounds_total 7\n") != std::string::npos &&
           mt.find("ink4060_spec_small_switches_total 8\n") != std::string::npos);
@@ -1672,6 +1665,6 @@ int main(int argc, char** argv) {
     if (test_graph_budget() != 0) return 1;
     if (test_small_rule() != 0) return 1;
     std::printf("[PASS] draft policy: depth switch, row classes, histogram, estimator, cost model, allocator, scratch sizes, "
-                "prompt lookup, bounded depth rule, fused round glue, graph byte budget, rule of 1..3 streams\n");
+                "prompt lookup, bounded depth rule, fused round glue, graph byte budget, rule of 2 and 3 streams\n");
     return 0;
 }
