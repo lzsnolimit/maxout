@@ -144,6 +144,9 @@ target_link_libraries(ink4060_test_decfix PRIVATE ink4060_cuda)
 add_executable(ink4060_test_rowclass tests/test_rowclass.cu)
 target_link_libraries(ink4060_test_rowclass PRIVATE ink4060_cuda)
 
+add_executable(ink4060_test_kmoe tests/test_kmoe.cu)
+target_link_libraries(ink4060_test_kmoe PRIVATE ink4060_cuda)
+
 add_executable(ink4060_test_dspark tests/test_dspark_kernels.cu)
 target_link_libraries(ink4060_test_dspark PRIVATE ink4060_cuda)
 # Step 3d: Bit-identity of the small-kernel fast paths (perf/node-d10) against the reference launches
@@ -199,6 +202,7 @@ add_test(NAME kernels_sm89 COMMAND ink4060_test_kernels)
 add_test(NAME attn_global_fast COMMAND ink4060_test_attn_fast)
 add_test(NAME decfix_round COMMAND ink4060_test_decfix)
 add_test(NAME rowclass COMMAND ink4060_test_rowclass)
+add_test(NAME kmoe COMMAND ink4060_test_kmoe)
 add_test(NAME dspark_kernels COMMAND ink4060_test_dspark)
 add_test(NAME d10_chain COMMAND ink4060_test_d10)
 add_test(NAME speck_rows COMMAND ink4060_test_speck)

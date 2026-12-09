@@ -1168,6 +1168,30 @@ void launch_moe_nf3_w2_verify(
     const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales, const float* outer,
     __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream);
 
+// kmoe kernels (perf/pw-kmoe): replace the FP32 MoE kernels of decode launches with 1..15 rows inside the four
+// launch_moe_*_verify launchers above and inside the 1-row launch_moe_*_decode launchers, same output bits.
+// INK4060_KMOE=<mask>: bit 0 NVFP4 W13, bit 1 NVFP4 W2, bit 2 NF3 W13, bit 3 NF3 W2, bit 4 the 1-row decode
+// launchers (with the bit of the stage); default 31, 0 = reference kernels. set_kmoe_override: -1 = environment
+// value. INK4060_REFERENCE_KERNELS=1 switches them off. Compute capability 8.9 only.
+void set_kmoe_override(int mask);
+uint64_t kmoe_launches();   // launches of a kmoe kernel (a graph capture counts once)
+// Direct mode for the 1-row decode launchers (expert_ids = the pick list). false: not selected or the activation
+// row is not 16-byte aligned or K is not a multiple of 8 or a dimension is not positive; nothing was launched and
+// the caller uses its own kernel.
+bool launch_kmoe_nvfp4_w13_decode(
+    const __nv_bfloat16* x, const int32_t* expert_ids, const uint8_t* codes, const uint8_t* scales,
+    const float* amax, const float* outer_den, __nv_bfloat16* out, int top_k, int M, int K,
+    float gate_cap, float up_cap, cudaStream_t stream);
+bool launch_kmoe_nvfp4_w2_decode(
+    const __nv_bfloat16* act, const int32_t* expert_ids, const uint8_t* codes, const uint8_t* scales,
+    const float* amax, const float* outer_den, __nv_bfloat16* scratch_w2, int top_k, int N, int K, cudaStream_t stream);
+bool launch_kmoe_nf3_w13_decode(
+    const __nv_bfloat16* x, const int32_t* expert_ids, const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales,
+    const float* outer, __nv_bfloat16* out, int top_k, int M, int K, float gate_cap, float up_cap, cudaStream_t stream);
+bool launch_kmoe_nf3_w2_decode(
+    const __nv_bfloat16* act, const int32_t* expert_ids, const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales,
+    const float* outer, __nv_bfloat16* scratch_w2, int top_k, int N, int K, cudaStream_t stream);
+
 // Native Checkpoint MXFP8 (E4M3 codes + E8M0 group-32 scales) MoE Kernels (Decode, Verify, Prefill)
 void launch_moe_mxfp8_w13_swiglu_decode(
     const __nv_bfloat16* x, const int32_t* expert_ids,

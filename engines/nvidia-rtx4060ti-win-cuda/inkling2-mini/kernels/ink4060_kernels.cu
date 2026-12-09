@@ -755,6 +755,7 @@ void launch_moe_nvfp4_w13_swiglu_decode(
     __nv_bfloat16* out, int top_k, int M, int K,
     float gate_cap, float up_cap, cudaStream_t stream) {
     if (top_k <= 0 || M <= 0 || K <= 0) return;
+    if (launch_kmoe_nvfp4_w13_decode(x, expert_ids, codes, scales, amax, outer_den, out, top_k, M, K, gate_cap, up_cap, stream)) return;
     dim3 grid((M + 15) / 16, top_k);
     moe_nvfp4_w13_swiglu_kernel<<<grid, 128, static_cast<size_t>(K) * sizeof(float), stream>>>(
         x, expert_ids, codes, scales, amax, outer_den, out, M, K, gate_cap, up_cap);
@@ -768,8 +769,10 @@ void launch_moe_nvfp4_w2_combine_decode(
     int top_k, int N, int K, cudaStream_t stream) {
     if (top_k <= 0 || N <= 0 || K <= 0) return;
     dim3 grid((N + 15) / 16, top_k);
-    moe_nvfp4_w2_split_kernel<<<grid, 128, static_cast<size_t>(K) * sizeof(float), stream>>>(
-        act, expert_ids, codes, scales, amax, outer_den, scratch_w2, N, K);
+    if (!launch_kmoe_nvfp4_w2_decode(act, expert_ids, codes, scales, amax, outer_den, scratch_w2, top_k, N, K, stream)) {
+        moe_nvfp4_w2_split_kernel<<<grid, 128, static_cast<size_t>(K) * sizeof(float), stream>>>(
+            act, expert_ids, codes, scales, amax, outer_den, scratch_w2, N, K);
+    }
     moe_combine_topk_kernel<<<(N + 255) / 256, 256, 0, stream>>>(
         scratch_w2, expert_ids, expert_weights, out, top_k, N);
 }
@@ -780,6 +783,7 @@ void launch_moe_nf3_w13_swiglu_decode(
     __nv_bfloat16* out, int top_k, int M, int K,
     float gate_cap, float up_cap, cudaStream_t stream) {
     if (top_k <= 0 || M <= 0 || K <= 0) return;
+    if (launch_kmoe_nf3_w13_decode(x, expert_ids, lo2, hi1, scales, outer, out, top_k, M, K, gate_cap, up_cap, stream)) return;
     dim3 grid((M + 15) / 16, top_k);
     moe_nf3_w13_swiglu_kernel<<<grid, 128, static_cast<size_t>(K) * sizeof(float), stream>>>(
         x, expert_ids, lo2, hi1, scales, outer, out, M, K, gate_cap, up_cap);
@@ -792,8 +796,10 @@ void launch_moe_nf3_w2_combine_decode(
     int top_k, int N, int K, cudaStream_t stream) {
     if (top_k <= 0 || N <= 0 || K <= 0) return;
     dim3 grid((N + 31) / 32, top_k);
-    moe_nf3_w2_split_kernel<<<grid, 128, static_cast<size_t>(K) * sizeof(float), stream>>>(
-        act, expert_ids, lo2, hi1, scales, outer, scratch_w2, N, K);
+    if (!launch_kmoe_nf3_w2_decode(act, expert_ids, lo2, hi1, scales, outer, scratch_w2, top_k, N, K, stream)) {
+        moe_nf3_w2_split_kernel<<<grid, 128, static_cast<size_t>(K) * sizeof(float), stream>>>(
+            act, expert_ids, lo2, hi1, scales, outer, scratch_w2, N, K);
+    }
     moe_combine_topk_kernel<<<(N + 255) / 256, 256, 0, stream>>>(
         scratch_w2, expert_ids, expert_weights, out, top_k, N);
 }
