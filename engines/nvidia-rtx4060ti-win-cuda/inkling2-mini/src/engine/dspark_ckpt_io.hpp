@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,17 +24,26 @@ public:
     DSparkCkptStage(const DSparkCkptStage&) = delete;
     DSparkCkptStage& operator=(const DSparkCkptStage&) = delete;
 
-    // A buffer of `bytes` or more (kept and grown in steps of 4 MiB). nullptr: no pinned memory.
+    // The largest buffer. A checkpoint above it (a drafter with no KV window and a context above about 56K
+    // tokens) uses the copies of before.
+    static constexpr size_t kMaxBytes = 72ULL * 1024ULL * 1024ULL;
+
+    // A buffer of `bytes` or more. It is kept; when it must grow, the new size is `bytes` in steps of 4 MiB or
+    // two times the old size (the larger; at most kMaxBytes), so a context that grows turn by turn gives few
+    // allocations. nullptr: `bytes` is above kMaxBytes, or there is no pinned memory.
     uint8_t* ensure(MemoryBackend& be, size_t bytes) {
         if (bytes <= cap_ && buf_) return buf_;
+        if (bytes > kMaxBytes) return nullptr;
         constexpr size_t kStep = 4ULL * 1024ULL * 1024ULL;
-        const size_t want = (bytes + kStep - 1) / kStep * kStep;
+        size_t want = (bytes + kStep - 1) / kStep * kStep;
+        if (want < 2 * cap_) want = 2 * cap_;
+        if (want > kMaxBytes) want = kMaxBytes;
         auto* nb = static_cast<uint8_t*>(be.alloc_pinned_ram(want));
         if (!nb) return nullptr;
         be.free_pinned_ram(buf_);
         buf_ = nb;
         cap_ = want;
-        ++allocs_;
+        allocs_.fetch_add(1);
         return buf_;
     }
 
@@ -44,7 +54,7 @@ public:
     }
 
     size_t capacity() const { return cap_; }
-    uint64_t allocs() const { return allocs_; }
+    uint64_t allocs() const { return allocs_.load(); }   // any thread
     // After snapshot(): the ring bytes, then the blocks in the order of `ids`.
     const uint8_t* ring() const { return buf_; }
     const uint8_t* blocks(size_t ring_bytes) const { return buf_ + ring_bytes; }
@@ -92,7 +102,7 @@ public:
 private:
     uint8_t* buf_ = nullptr;
     size_t cap_ = 0;
-    uint64_t allocs_ = 0;
+    std::atomic<uint64_t> allocs_{0};
 };
 
 }  // namespace ink4060

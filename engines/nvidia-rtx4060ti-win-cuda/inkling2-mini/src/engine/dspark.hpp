@@ -188,7 +188,10 @@ public:
 
     // Lightweight RAM-backed + Tier-2 SSD-backed DSpark Prefix Checkpoint Cache
     // (keeps DSpark ON for warm cached-prefix coding turns, RAM evictions, and full server restarts!)
-    void attach_ssd_store(std::shared_ptr<SsdCacheStore> store) { ssd_store_ = std::move(store); }
+    void attach_ssd_store(std::shared_ptr<SsdCacheStore> store) {
+        ssd_writer_.drain();  // a checkpoint file in work belongs to the store of before
+        ssd_store_ = std::move(store);
+    }
     static uint64_t hash_prefix_tokens(const int32_t* tokens, size_t count);
     bool save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeqState& dseq,
                                 size_t max_cache_bytes = 512ULL * 1024 * 1024,

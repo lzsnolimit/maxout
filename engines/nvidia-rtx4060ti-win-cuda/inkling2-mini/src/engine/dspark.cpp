@@ -687,7 +687,7 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
     const int turn_fast = turn_fast_env();
     // A checkpoint file in work: complete it before a test of the SSD index, a second file write or a change
     // of the RAM entries (its job reads one of them).
-    if (ssd_ready) ssd_writer_.drain();
+    ssd_writer_.drain();
 
     // If already present in RAM, move to front (LRU) and ensure persisted on SSD if attached
     auto it = prefix_cache_map_.find(prefix_hash);

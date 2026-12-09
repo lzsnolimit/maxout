@@ -824,9 +824,9 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         restore_async_ = false;
         std::printf("[SCHED] INK4060_RESTORE_ASYNC=0: cache hits with SSD data use the synchronous acquire\n");
     }
-    if (turn_fast_env() != kTurnFastAll) {
+    if (turn_fast_env() != kTurnFastDefault) {
         std::printf("[SCHED] INK4060_TURN_FAST mask in force: %d (default %d; 0 = the turn-start host paths of before)\n",
-                    turn_fast_env(), kTurnFastAll);
+                    turn_fast_env(), kTurnFastDefault);
     }
     if (const char* e = std::getenv("INK4060_ROUND_PROFILE"); e && std::string(e) == "1" && drafter_) {
         rprof_ = std::make_unique<RoundProfiler>();
@@ -880,6 +880,9 @@ void ContinuousScheduler::stop() {
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
     admit_warmup_.stop();
+    // INK4060_TURN_FAST bit 8: the drafter checkpoint file of the last turn is complete before the caller flushes
+    // the SSD store and reports the end of the shutdown.
+    if (drafter_) drafter_->drain_ssd_writes();
 }
 
 void ContinuousScheduler::set_max_active_requests(int n) {

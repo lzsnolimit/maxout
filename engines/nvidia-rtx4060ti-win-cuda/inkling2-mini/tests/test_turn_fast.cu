@@ -39,8 +39,9 @@ void fill(std::vector<uint8_t>& buf, uint64_t seed) {
 }
 
 int test_switch() {
-    CHECK(parse_turn_fast(nullptr) == kTurnFastAll);
-    CHECK(parse_turn_fast("") == kTurnFastAll);
+    CHECK(kTurnFastDefault == 7 && (kTurnFastDefault & kTurnFastSsdAsync) == 0);
+    CHECK(parse_turn_fast(nullptr) == kTurnFastDefault);
+    CHECK(parse_turn_fast("") == kTurnFastDefault);
     CHECK(parse_turn_fast("0") == 0);
     CHECK(parse_turn_fast("1") == kTurnFastStageKeep);
     CHECK(parse_turn_fast("6") == (kTurnFastSaveStage | kTurnFastUploadStage));
@@ -48,10 +49,10 @@ int test_switch() {
     CHECK(parse_turn_fast("15") == kTurnFastAll);
     CHECK(parse_turn_fast("31") == kTurnFastAll);   // only the low 4 bits
     CHECK(parse_turn_fast("16") == 0);
-    CHECK(parse_turn_fast("on") == kTurnFastAll);   // not a number: default
-    CHECK(parse_turn_fast("3x") == kTurnFastAll);
-    CHECK(parse_turn_fast("-1") == kTurnFastAll);
-    CHECK(turn_fast_in_force(nullptr, nullptr) == kTurnFastAll);
+    CHECK(parse_turn_fast("on") == kTurnFastDefault);   // not a number: default
+    CHECK(parse_turn_fast("3x") == kTurnFastDefault);
+    CHECK(parse_turn_fast("-1") == kTurnFastDefault);
+    CHECK(turn_fast_in_force(nullptr, nullptr) == kTurnFastDefault);
     CHECK(turn_fast_in_force("5", nullptr) == 5);
     CHECK(turn_fast_in_force("5", "0") == 5);
     CHECK(turn_fast_in_force("5", "") == 5);
@@ -249,17 +250,30 @@ int test_stage() {
     CHECK(stage.upload(*be, st, d_ring, up_ring.data(), 0, d_slab, blk, dst.data(), 0, up_blocks.data()));
     CHECK(cudaStreamSynchronize(st) == cudaSuccess);
 
-    // Growth: a larger request gives a new buffer; a smaller one keeps it. release() gives the memory back.
+    // Growth: a larger request gives a new buffer of two times the size or more (few allocations for a context
+    // that grows turn by turn); a smaller one keeps it; a request above the limit gives no buffer (the caller then
+    // uses the copies of before) and keeps the buffer. release() gives the memory back.
     const size_t cap0 = stage.capacity();
+    const size_t step = 4u << 20;
     uint8_t* p0 = stage.ensure(*be, cap0);
-    CHECK(p0 && stage.allocs() == 1);
+    CHECK(p0 && stage.allocs() == 1 && cap0 == step);
     uint8_t* p1 = stage.ensure(*be, cap0 + 1);
-    CHECK(p1 && stage.allocs() == 2 && stage.capacity() == cap0 + (4u << 20));
+    CHECK(p1 && stage.allocs() == 2 && stage.capacity() == 2 * step);
     CHECK(stage.ensure(*be, 16) == p1 && stage.allocs() == 2);
+    uint8_t* p2 = stage.ensure(*be, 5 * step - 3);            // above two times the size: the request in 4 MiB steps
+    CHECK(p2 && stage.allocs() == 3 && stage.capacity() == 5 * step);
+    CHECK(stage.ensure(*be, DSparkCkptStage::kMaxBytes + 1) == nullptr && stage.allocs() == 3 && stage.capacity() == 5 * step);
+    CHECK(!stage.snapshot(*be, st, d_ring, DSparkCkptStage::kMaxBytes, d_slab, blk, dst.data(), 1));
+    CHECK(!stage.upload(*be, st, d_ring, up_ring.data(), DSparkCkptStage::kMaxBytes, d_slab, blk, dst.data(), 1, up_blocks.data()));
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+    uint8_t* p3 = stage.ensure(*be, DSparkCkptStage::kMaxBytes - step - 1);   // two times 20 MiB is below the request
+    CHECK(p3 && stage.allocs() == 4 && stage.capacity() == DSparkCkptStage::kMaxBytes - step);
+    uint8_t* p4 = stage.ensure(*be, DSparkCkptStage::kMaxBytes - 1);          // two times the size is above the limit
+    CHECK(p4 && stage.allocs() == 5 && stage.capacity() == DSparkCkptStage::kMaxBytes);
     stage.release(*be);
     CHECK(stage.capacity() == 0);
     stage.release(*be);  // empty: no effect
-    CHECK(stage.snapshot(*be, st, d_ring, ring_bytes, d_slab, blk, dst.data(), 3) && stage.allocs() == 3);
+    CHECK(stage.snapshot(*be, st, d_ring, ring_bytes, d_slab, blk, dst.data(), 3) && stage.allocs() == 6);
     stage.release(*be);
 
     // No pinned memory: each call reports it and queues no copy.

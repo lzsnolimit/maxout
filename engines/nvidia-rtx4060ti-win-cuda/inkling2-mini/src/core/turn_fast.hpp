@@ -19,19 +19,22 @@
 
 namespace ink4060 {
 
-// Bits of INK4060_TURN_FAST (default: all on; 0 = the paths of before).
+// Bits of INK4060_TURN_FAST (default 7: bits 1, 2, 4; 0 = the paths of before).
 constexpr int kTurnFastStageKeep = 1;    // prefix cache: the stage buffers of the deferred SSD write stay allocated
 constexpr int kTurnFastSaveStage = 2;    // drafter checkpoint save: device -> one pinned stage buffer, one sync
 constexpr int kTurnFastUploadStage = 4;  // drafter checkpoint restore: host -> pinned stage buffer -> device
-constexpr int kTurnFastSsdAsync = 8;     // drafter checkpoint file: written by a writer thread
+// Drafter checkpoint file written by a writer thread. Off by default: the budget eviction of the SSD store that
+// the file write can cause then runs at a time that the scheduler thread does not control (docs/PERF_SWITCHES.md).
+constexpr int kTurnFastSsdAsync = 8;
 constexpr int kTurnFastAll = 15;
+constexpr int kTurnFastDefault = kTurnFastStageKeep | kTurnFastSaveStage | kTurnFastUploadStage;
 
-// Switch text -> mask. No text, or a text that is not a number: all paths on. A number: its low 4 bits.
+// Switch text -> mask. No text, or a text that is not a number of 0 or more: the default. A number: its low 4 bits.
 inline int parse_turn_fast(const char* s) {
-    if (!s || !*s) return kTurnFastAll;
+    if (!s || !*s) return kTurnFastDefault;
     char* end = nullptr;
     const long v = std::strtol(s, &end, 10);
-    if (end == s || *end != '\0' || v < 0) return kTurnFastAll;
+    if (end == s || *end != '\0' || v < 0) return kTurnFastDefault;
     return static_cast<int>(v) & kTurnFastAll;
 }
 
