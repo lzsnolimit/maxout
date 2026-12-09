@@ -1,5 +1,7 @@
 // CLI of the reference path: loader checksum, logit dump, greedy generation, node profile, GEMM self test.
-// Usage: mx_ref --model DIR [--max-ctx N] [--chunk N] [--scalar-gemm] [--mem-limit-gib X] MODE
+// Usage: mx_ref --model DIR [--max-ctx N] [--chunk N] [--scalar-gemm] [--expert-weights hf|bf16|exact] [--mem-limit-gib X] MODE
+//   --expert-weights: definition of the NVFP4 expert weight (docs/ARCHITECTURE.md section 5). hf (default): the value
+//   that the transformers loader stores; bf16: bf16(inner x amax / denominator); exact: the outer scale in FP32.
 //   --checksum [--checksum-out FILE]
 //   --gemm-selftest
 //   --dump-logits IDS --out FILE.npz [--topk 64] [--limit N] [--dump-hidden]
@@ -30,13 +32,15 @@ struct Args {
     int chunk = 256, topk = 64, n = 32, rounds = 8;
     int64_t limit = -1;
     double mem_limit = 30.0;
+    std::string expert_weights = "hf";
     bool scalar = false, checksum = false, selftest = false, dump = false, generate = false, profile = false, hidden = false;
 };
 
 [[noreturn]] void usage(const char* msg) {
     std::fprintf(stderr, "mx_ref: %s\n", msg);
     std::fprintf(stderr,
-                 "usage: mx_ref --model DIR [--max-ctx N] [--chunk N] [--scalar-gemm] [--mem-limit-gib X]\n"
+                 "usage: mx_ref --model DIR [--max-ctx N] [--chunk N] [--scalar-gemm] [--expert-weights hf|bf16|exact]\n"
+                 "              [--mem-limit-gib X]\n"
                  "  --checksum [--checksum-out FILE] | --gemm-selftest |\n"
                  "  --dump-logits IDS --out FILE.npz [--topk 64] [--limit N] [--dump-hidden] |\n"
                  "  --generate IDS --n N [--out-ids FILE] | --profile IDS [--rounds N] [--profile-json FILE]\n");
@@ -56,6 +60,8 @@ Args parse(int argc, char** argv) {
         else if (k == "--chunk") a.chunk = std::atoi(val().c_str());
         else if (k == "--mem-limit-gib") a.mem_limit = std::atof(val().c_str());
         else if (k == "--scalar-gemm") a.scalar = true;
+        else if (k == "--expert-weights") a.expert_weights = val();
+        else if (k == "--round-expert-weights") a.expert_weights = "bf16";   // earlier name of --expert-weights bf16
         else if (k == "--checksum") a.checksum = true;
         else if (k == "--checksum-out") a.checksum_out = val();
         else if (k == "--gemm-selftest") a.selftest = true;
@@ -123,7 +129,9 @@ int run_dump(mx::RefEngine& eng, const Args& a) {
     std::vector<float> top_logit(T * static_cast<size_t>(K)), lse(T), last(static_cast<size_t>(V));
     std::vector<float> hidden;
     std::vector<int32_t> hidden_pos;
+    std::vector<float> sub;
     if (a.hidden) eng.set_hidden_dump(&hidden);
+    if (a.hidden) eng.set_sub_dump(&sub);
     eng.reset();
     const auto t0 = Clock::now();
     for (size_t p = 0; p < T; p += static_cast<size_t>(a.chunk)) {
@@ -152,12 +160,13 @@ int run_dump(mx::RefEngine& eng, const Args& a) {
         const int64_t per = mx::Model::kVisits + 2;
         w.add_f32("hidden_last", {static_cast<int64_t>(hidden_pos.size()), per, mx::Model::kHidden}, hidden.data(), hidden.size());
         w.add_i32("hidden_pos", {static_cast<int64_t>(hidden_pos.size())}, hidden_pos.data(), hidden_pos.size());
+        w.add_f32("sub_last", {static_cast<int64_t>(hidden_pos.size()), mx::Model::kVisits, 5, mx::Model::kHidden}, sub.data(), sub.size());
     }
     char meta[512];
     std::snprintf(meta, sizeof(meta),
-                  "{\"format\": \"mx-logit-dump-1\", \"producer\": \"mx_ref\", \"path\": \"reference path, BF16 activations\", "
+                  "{\"format\": \"mx-logit-dump-1\", \"producer\": \"mx_ref\", \"path\": \"reference path, BF16 activations, expert weights %s\", "
                   "\"vocab\": %d, \"topk\": %d, \"chunk\": %d, \"gemm\": \"%s\", \"logits\": \"soft-capped FP32\"}",
-                  V, K, a.chunk, a.scalar ? "scalar" : "tensor-core");
+                  a.expert_weights.c_str(), V, K, a.chunk, a.scalar ? "scalar" : "tensor-core");
     w.add_text("meta", meta);
     w.close();
     std::printf("dump_logits: tokens=%zu chunk=%d topk=%d wall_ms=%.0f tokens_per_s=%.1f out=%s mxfp8_inexact=%llu\n", T, a.chunk, K, ms,
@@ -313,6 +322,10 @@ int main(int argc, char** argv) {
         opt.max_ctx = a.max_ctx;
         opt.max_chunk = a.chunk;
         opt.scalar_gemm = a.scalar;
+        if (a.expert_weights == "hf") opt.expert_weights = mx::ExpertWeightDef::kHfLoader;
+        else if (a.expert_weights == "bf16") opt.expert_weights = mx::ExpertWeightDef::kBf16;
+        else if (a.expert_weights == "exact") opt.expert_weights = mx::ExpertWeightDef::kExact;
+        else usage("--expert-weights must be hf, bf16 or exact");
         opt.mem_limit_gib = a.mem_limit;
         const auto t0 = Clock::now();
         mx::RefEngine eng(opt);

@@ -1,0 +1,4 @@
+# Low-priority repeat jobs (round robin) for the time when no queue item can run. Same format as queue.txt.
+# The runner stops a filler as soon as a queue item can start. Copied to $MX_ROOT/queue/fillers.txt by start.sh.
+f_probes      | items/f_probes.sh      | 2700 | unpack          | exclusive
+f_noise_plain | items/f_noise_plain.sh | 3600 | vllm,dl,data    | exclusive
