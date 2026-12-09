@@ -215,6 +215,7 @@ add_test(NAME rowclass COMMAND ink4060_test_rowclass)
 add_test(NAME kmoe COMMAND ink4060_test_kmoe)
 
 add_test(NAME kdense COMMAND ink4060_test_kdense)
+add_test(NAME kdense_unembed_full COMMAND ink4060_test_kdense --unembed-full)
 add_test(NAME dspark_kernels COMMAND ink4060_test_dspark)
 add_test(NAME d10_chain COMMAND ink4060_test_d10)
 add_test(NAME speck_rows COMMAND ink4060_test_speck)

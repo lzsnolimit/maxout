@@ -11,6 +11,8 @@
 //   rows 9..16 launch_gemv_batch_q6_g32 keeps the old kernel
 //
 //   ink4060_test_kdense            all suites (CTest)
+//   ink4060_test_kdense --unembed-full   only the unembed shape of the model in one launch (N = 200,058, K = 2,304;
+//                                  CTest kdense_unembed_full; about 390 MiB of device memory)
 //   ink4060_test_kdense --bench    adds isolated timings (eager and inside a CUDA graph; weights of 6 visits in
 //                                  rotation so that the L2 cache does not hold them; about 360 MiB at the peak)
 #include "ink4060_kernels.cuh"
@@ -428,6 +430,73 @@ int test_bits(cudaStream_t stream, bool big) {
     return 0;
 }
 
+// The unembed of the model in one launch: N = 200,058 outputs (N % 4 == 2: the last thread of the 4-output layout
+// has a tail), K = 2,304. Rows 1..8, the fp32-only output of the model and both outputs, the selected layout and
+// each override. About 375 MiB of weights; the suite has its own CTest entry so that the default suite stays small.
+int test_unembed_full(cudaStream_t stream) {
+    Rng rng;
+    rng.s = 0x9e3779b97f4a7c15ULL;
+    set_reference_kernels_override(0);
+    constexpr int N = 200058, K = 2304;
+    std::vector<__nv_bfloat16> hx(static_cast<size_t>(8) * K + 64);
+    for (auto& v : hx) v = __float2bfloat16_rn(rng.next_f32(-1.0f, 1.0f));
+    for (size_t i = 0; i < hx.size(); i += 97) hx[i] = __float2bfloat16_rn(0.0f);
+    for (size_t i = 11; i < hx.size(); i += 257) hx[i] = __float2bfloat16_rn(3.0e4f);
+    __nv_bfloat16 *d_x = nullptr, *d_ob = nullptr;
+    float* d_of = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, hx.size() * 2));
+    CUDA_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc(&d_ob, (static_cast<size_t>(8) * N + kGuard) * 2));
+    CUDA_CHECK(cudaMalloc(&d_of, (static_cast<size_t>(8) * N + kGuard) * 4));
+    Q6Mat w;
+    if (w.init(rng, N, K)) return 1;
+    CHECK(kdense_select_layout(N, 1) == 4 && kdense_select_layout(N, 8) == 4);
+    size_t n_values = 0;
+    int n_cmp = 0;
+    for (int rows = 1; rows <= 8; ++rows) {
+        for (int outs = 0; outs < 2; ++outs) {   // 0: fp32 only (the model; x with an offset), 1: bf16 and fp32
+            const Q6LinearDesc d{d_x + (outs == 0 ? 64 : 0), w.lo, w.hi, w.sc, outs == 0 ? nullptr : d_ob, d_of, w.N};
+            Outs ref;
+            if (run_old(ref, &d, 1, rows, K, stream)) return 1;
+            for (int lay = -1; lay < kLayouts; ++lay) {   // -1: the layout that the launcher selects
+                CHECK(set_kdense_layout_override(lay < 0 ? 0 : kLayoutNN[lay]));
+                set_kdense_override(kKdenseSingle);
+                if (clear_outs(&d, 1, rows, 0x5A, stream)) return 1;
+                const uint64_t c0 = kdense_launches();
+                launch_public(d, rows, K, stream);
+                CHECK(kdense_launches() == c0 + 1);
+                Outs got;
+                if (grab(got, &d, 1, rows, 0x5A, stream)) return 1;
+                if (!same(ref, got, &n_values)) {
+                    std::fprintf(stderr, "FAIL unembed: N=%d K=%d rows=%d outs=%d layout=%d\n", N, K, rows, outs, lay);
+                    return 1;
+                }
+                ++n_cmp;
+            }
+        }
+    }
+    // the outputs are not one constant: the last output of the last row differs from the first output of the first row
+    {
+        const Q6LinearDesc d{d_x, w.lo, w.hi, w.sc, nullptr, d_of, w.N};
+        Outs ref;
+        if (run_old(ref, &d, 1, 8, K, stream)) return 1;
+        CHECK(ref.f[0].size() == static_cast<size_t>(8) * N);
+        size_t n_distinct = 0;
+        for (size_t i = 1; i < ref.f[0].size(); ++i) n_distinct += (ref.f[0][i] != ref.f[0][i - 1]) ? 1 : 0;
+        CHECK(n_distinct > ref.f[0].size() / 2);
+    }
+    set_kdense_layout_override(0);
+    set_kdense_override(-1);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaFree(d_x);
+    cudaFree(d_ob);
+    cudaFree(d_of);
+    w.free_all();
+    std::printf("[PASS] unembed in one launch: N=%d K=%d, %d comparisons, %zu values bit-identical to the old kernels (rows 1..8, "
+                "fp32 only and both outputs, 3 layouts + the selected one)\n", N, K, n_cmp, n_values);
+    return 0;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Isolated timings (--bench)
 // ---------------------------------------------------------------------------------------------------------
@@ -634,11 +703,19 @@ int bench(cudaStream_t stream) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool do_bench = false, unembed_full = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--bench") do_bench = true;
+        if (std::string(argv[i]) == "--unembed-full") unembed_full = true;
+    }
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreate(&stream));
+    if (unembed_full) {
+        if (test_unembed_full(stream)) return 1;
+        cudaStreamDestroy(stream);
+        std::printf("KDENSE UNEMBED TEST PASSED\n");
+        return 0;
+    }
     if (test_switch(stream)) return 1;
     if (test_bits(stream, do_bench)) return 1;
     if (do_bench && bench(stream)) return 1;
