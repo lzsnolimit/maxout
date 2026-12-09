@@ -7,7 +7,9 @@ import pathlib
 import subprocess
 import sys
 
-from eval_common import REPO_ROOT, load_engine, load_scorecard, save_scorecard
+from typing import List, Optional
+
+from eval_common import engine_path, load_engine, load_scorecard, save_scorecard
 
 
 def compute_artifact_stats(path: pathlib.Path) -> tuple[int, str]:
@@ -30,13 +32,23 @@ def compute_artifact_stats(path: pathlib.Path) -> tuple[int, str]:
     return total, h.hexdigest()
 
 
-def main() -> int:
+def find_inspect_bin(build_dir: pathlib.Path) -> Optional[pathlib.Path]:
+    """The container verifier of a build directory (single-config or multi-config generator, with or without .exe)."""
+    for sub in ("", "Release"):
+        for name in ("ink4060_test_inspect", "ink4060_test_inspect.exe"):
+            cand = build_dir / sub / name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Maxout standardized quantization & weight integrity audit")
     ap.add_argument("--engine", required=True)
     ap.add_argument("--model", required=True, help="Path to .ik4060 file or safetensors directory")
     ap.add_argument("--quant-profile", default="", help="Quantization profile tag (e.g. oQ4e-kvq8, 12g-tight-dq6)")
     ap.add_argument("--record", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     eng = load_engine(args.engine)
     card = load_scorecard(args.engine)
@@ -51,13 +63,19 @@ def main() -> int:
     print(f"  sha256 : {digest}")
 
     # Run .ik4060 strict anti-trailing-payload container verifier when available
-    inspect_bin = REPO_ROOT / eng["build_dir"] / "ink4060_test_inspect"
-    if model_path.is_file() and model_path.suffix == ".ik4060" and inspect_bin.exists():
-        r = subprocess.run([str(inspect_bin), str(model_path)], capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"[FAIL] ik4060 container audit failed:\n{r.stdout}\n{r.stderr}", file=sys.stderr)
-            return 1
-        print("[PASS] ik4060 anti-trailing-payload & slab integrity audit")
+    if model_path.is_file() and model_path.suffix == ".ik4060":
+        inspect_bin = find_inspect_bin(engine_path(eng["build_dir"]))
+        if inspect_bin is None:
+            print(f"[SKIP] ik4060 container audit: no ink4060_test_inspect in {engine_path(eng['build_dir'])} "
+                  "(build the engine tests, or set build_dir in engine.local.json)")
+            card["artifact"]["container_audit"] = "not run"
+        else:
+            r = subprocess.run([str(inspect_bin), str(model_path)], capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"[FAIL] ik4060 container audit failed:\n{r.stdout}\n{r.stderr}", file=sys.stderr)
+                return 1
+            print("[PASS] ik4060 anti-trailing-payload & slab integrity audit")
+            card["artifact"]["container_audit"] = "pass"
 
     card["artifact"]["size_bytes"] = size_bytes
     card["artifact"]["sha256"] = digest

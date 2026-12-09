@@ -21,7 +21,10 @@
     "backend": "cuda",
     "nominal_bw_gbs": 288.0,
     "measured_dram_peak_gbs": 255.0,
-    "measured_compute_peak_tflops_fp16": 88.2,
+    "measured_compute_peak_tflops_fp16": null,
+    "measured_compute_peak_tflops_bf16": 48.6,
+    "measured_compute_peak_tflops_fp32": 21.65,
+    "compute_note": "BF16 tensor-core mma peak with FP32 accumulate: 48.6 TFLOPS at an SM clock of 2.80 GHz (34 SMs, 8.03 SM cycles for each HMMA); FP32 FMA peak 21.65 TFLOPS. No measured FP16 value exists; the earlier 88.2 had no measurement behind it.",
     "vram_gib": 16.0,
     "l2_mib": 32,
     "doc": "engines/nvidia-rtx4060ti-win-cuda/README.md"

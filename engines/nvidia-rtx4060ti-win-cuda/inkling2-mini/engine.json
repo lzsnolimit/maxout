@@ -8,10 +8,36 @@
   "status": "verified",
   "active_weight_gb": 5.5,
   "build_dir": "build/nvidia-rtx4060ti-win-cuda/inkling2-mini",
-  "cli_bin": "build/nvidia-rtx4060ti-win-cuda/inkling2-mini/Release/ink4060_cli.exe",
-  "server_bin": "build/nvidia-rtx4060ti-win-cuda/inkling2-mini/Release/ink4060_server.exe",
-  "default_port": 18080,
+  "build_generator": "Ninja",
+  "build_note": "Single-config Ninja build (-G Ninja -DCMAKE_BUILD_TYPE=Release): the binaries are in the build directory itself, there is no Release/ directory. A build in another directory (scripts/build_win.ps1 uses <engine>/build; a build host can use an absolute -B path) is named in engine.local.json: build_dir, cli_bin, server_bin (absolute paths are accepted).",
+  "cli_bin": "build/nvidia-rtx4060ti-win-cuda/inkling2-mini/ink4060_cli.exe",
+  "server_bin": "build/nvidia-rtx4060ti-win-cuda/inkling2-mini/ink4060_server.exe",
+  "default_port": 18088,
+  "production_port": 18080,
   "default_model_id": "ink4060-inkling-2-mini",
-  "ref_env": {"INK4060_SINGLE_GRAPH": "0"},
+  "ref_env": {
+    "INK4060_REFERENCE_KERNELS": "1"
+  },
+  "cli_family": "ink4060",
+  "cli_modes": {
+    "ctx_plain": "--model {model} --kv-quant k4v4-g3 --chunk 1024 --ssd-cache-dir off --ram-cache-mib 0 --ctx-only {ctxs} --ctx-gen 256",
+    "test_dspark": "--model {model} --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --ssd-cache-dir off --ram-cache-mib 0 --test-dspark",
+    "nll": "--model {model} --kv-quant k4v4-g3 --chunk 1024 --ssd-cache-dir off --ram-cache-mib 0 --kld-corpus {corpus} --kld-tokens {tokens}"
+  },
+  "http": {
+    "prefix_chars": 32000
+  },
+  "unsupported": {
+    "speed.protocol_a.tg_d0": "a CLI decode bench with no context (--ctx-only measures decode after a prefill; the smallest depth of the harness is 512)",
+    "speed.protocol_b.named_workloads": "a CLI option that takes workload files (--test-dspark runs its built-in prompts 'code' and 'math' and built-in 2..4-way prompts; novel_prose, coding_refactor, agent_json_edit and code_class_edit cannot be given)",
+    "speed.protocol_c.fixed_output_length": "a request field such as ignore_eos or min_tokens (max_tokens 128 is a limit; the harness reports the real output length)",
+    "speed.protocol_c.c6_no_queue": "more than 4 active requests (the server runs 4 streams; at C = 6 two requests wait and their TTFT holds queue time)",
+    "quality.l0.ctest_reference": "unit tests that can run with INK4060_REFERENCE_KERNELS=1 (the kernel tests assert the launch counters of the fast paths and compare each fast path with its reference themselves; in the run of 2026-12-09 with the switch set, kernels_sm89, attn_global_fast, decfix_round, dspark_kernels, d10_chain and speck_rows failed on these assertions)",
+    "quality.l0.sanitizers": "a CMake option for ASan / UBSan builds",
+    "quality.l0.zero_warning_build": "a build option that fails on a compiler warning",
+    "quality.l2.monte_carlo_tvd": "a CLI or test mode that samples speculative and plain decode and reports the total variation distance",
+    "quality.l3.memory_leak_check": "a leak counter or a sanitizer build of the server",
+    "quality.l3.warm_exact_concurrent": "a fixed round schedule over HTTP (the bits of a token depend on the stream count of its round, so 4 requests at the same time do not repeat; the harness checks warm against cold one stream at a time)"
+  },
   "provenance": "Moved from main@5cf0180 (Windows RTX 4060 Ti CUDA production branch)"
 }

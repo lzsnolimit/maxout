@@ -20,6 +20,20 @@ logs/
 *.bin
 engine.local.json
 
+# Runtime files that the scripts and the server of engines/nvidia-rtx4060ti-win-cuda/inkling2-mini write into the engine
+# directory (scripts/test_*_win.ps1, run_phase5_all_win.ps1, package_release_win.ps1, ink4060_server)
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/*.log
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/*.err
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/*.part
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/*.dll
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/*.exp
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/kv_cache_*/
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/v1_e2e_tmp/
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/dist/
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/**/ink4060.config.json
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/docs/ref/
+engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/scripts/sync_win.sh
+
 # Python / OS / IDE
 __pycache__/
 *.pyc

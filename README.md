@@ -45,10 +45,10 @@ Direct same-card comparison on Windows 11 WDDM against reference runtime **`Stra
 
 | Workload / Metric | `Strata SQ-10` / `SQ-15` (Same RTX 4060 Ti 16 GB) | **`maxout` (`nvidia-rtx4060ti-win-cuda/inkling2-mini`)** | Advantage vs Generic |
 | :--- | :---: | :---: | :---: |
-| **Prefill `2K` / `16K`** | `1,563` / `1,378` (`SQ-10`) / `962` / OOM (`SQ-15`) | **`1,956` / `1,810 tok/s`** | **`1.25x - 1.31x`** vs `SQ-10` / **`2.03x`** vs `SQ-15` |
-| **Prefill `64K` / `100K` / `150K`** | `970` / `790` / OOM (`SQ-10`) / OOM (`SQ-15`) | **`1,497` / `1,316` / `1,136 tok/s`** (`962` @ `299K`) | **`1.54x - 1.67x`** vs `SQ-10` (runs `3x` longer ctx) |
-| **Max Full-VRAM KV Context (`0` Spill)** | `100K` (`SQ-10`) / `16K` OOM (`SQ-15`, spills `189` experts) | **`~295K - 312K tok`** (`12,553 MiB` weights, `0` spill) | **`3.0x`** vs `SQ-10` / **`18x`** vs `SQ-15` |
-| **4-Way Concurrent Decode (`4 x 72K`)** | Single-stream or OOM | **`135 - 139 tok/s`** bit-exact (**`203.3 tok/s`** TC-decode) | **`2.5x - 3.5x`** multi-stream throughput |
+| **Prefill `2K` / `16K`** | `1,563` / `1,378` (`SQ-10`) / `962` / OOM (`SQ-15`) | **`2,995` / `2,803 tok/s`** | **`1.92x - 2.03x`** vs `SQ-10` / **`3.11x`** vs `SQ-15` |
+| **Prefill `64K` / `100K` / `150K`** | `970` / `790` / OOM (`SQ-10`) / OOM (`SQ-15`) | **`2,379 tok/s`** at `64K`; `100K` / `150K`: to be measured with the standard (CLI of 2026-12-02: `1,316` / `1,136`, `962` @ `299K`) | **`2.45x`** vs `SQ-10` at `64K` (runs `3x` longer ctx) |
+| **Max Full-VRAM KV Context (`0` Spill)** | `100K` (`SQ-10`) / `16K` OOM (`SQ-15`, spills `189` experts) | **`~297K tok`** (production pool `297,264` on 2026-12-08, sized from the free VRAM at each start; `12,553 MiB` weights, `0` spill) | **`3.0x`** vs `SQ-10` / **`18x`** vs `SQ-15` |
+| **4-Way Concurrent Decode (`4 x 72K`)** | Single-stream or OOM | **`135.3 - 138.7 tok/s`** with `INK4060_ATTN_TC_DECODE` off (strict A/B of 2026-12-07), **`203.3 tok/s`** with `INK4060_ATTN_TC_DECODE=7` (perf gate of 2026-12-08, one run); HTTP, cold, sum of 4 streams, two client forms: section 2 of the engine README | **`2.5x - 3.5x`** multi-stream throughput |
 | **Prefix Reuse & SSD Restart (`64K - 150K`)** | Unsupported (`reused=0`) | **`99%+` reuse** (`0.63 s` VRAM / `4.9 - 9.2 s` SSD) | **`10x - 100x`** warm TTFT |
 
 ### 1.3 Why Generic Engines Leave `50% - 75%` of Performance on the Table
@@ -67,7 +67,7 @@ Every engine lives under `engines/<hardware>/<model>/`, targets **one exact `(Ha
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | [**`apple-m4pro-macos-metal/qwen4-35b-a3b`**](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `oQ4e + Q8 KV (500K)` | **`950 -> 905 tok/s`** (`797` @ `300K`) | **`59.2 -> 57.3 tok/s`** (`-3.3%` over `128x` ctx) | **`76.5 - 150.0 tok/s`** (`217.1` @ `66K`) | **`138.7 - 148.2`** HTTP / **`194 - 241`** W=4 (`154 ms` 10K warm) | **PASS** (`Top-1 95.7%`, Needle `PASS`, ASan clean) |
 | [**`apple-m4pro-macos-metal/inkling2-mini`**](engines/apple-m4pro-macos-metal/inkling2-mini/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `12g-tight-dq6 + k8v4 (484K)` | **`566 -> 412 tok/s`** (`555` @ `4K`) | **`46.7 -> 31.7 tok/s`** (`96.8%` DRAM peak) | **`53.4 - 77.3 tok/s`** (`40.1` @ `64K`) | **`91.3 - 101.1`** HTTP (`337 ms` 28.8K warm `178x`) | **PASS** (`KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%`) |
-| [**`nvidia-rtx4060ti-win-cuda/inkling2-mini`**](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `12g-tight + k4v4-g3 (312K)` | **`1,956 -> 1,497 tok/s`** (`1,136` @ `150K`) | **`50.8 -> 46.0 tok/s`** | **`53 - 68 tok/s`** (`46 - 55` @ `64K`) | **`135 - 203`** `4x72K` live (`161.3` CLI fused) | **PASS** (`KLD 0.0216`, `Top-1 96.9%`, `Top-5 100%`) |
+| [**`nvidia-rtx4060ti-win-cuda/inkling2-mini`**](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `12g-tight-dq6-pi + k4v4-g3 (297K)` | **`2,995 -> 2,379 tok/s`** | **`51.9 -> 40.8 tok/s`** | **`49.6 - 70.3 tok/s`** (`0.93x - 1.32x`, not exact) | **`110`** HTTP `C=4` / **`208 - 233`** CLI fused `W=4` | Gate **FAIL**: L0 (`19/21` unit tests), L2 (speculative tokens differ from plain decode); L1 pass (`dNLL +0.0000`), L3 pass (partial); `KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%` |
 
 ---
 
