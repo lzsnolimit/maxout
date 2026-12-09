@@ -15,6 +15,37 @@ def fmt(v, suffix=""):
     return f"{v}{suffix}"
 
 
+def http_cell(http: dict) -> str:
+    """Multi-way cell: the hand-written summary, the old total, or the levels that bench_speed.py recorded."""
+    if http.get("summary"):
+        return http["summary"]
+    if http.get("total_tps") is not None:
+        return fmt(http.get("total_tps"), " tok/s")
+    levels = sorted((int(k[1:]), v) for k, v in http.items() if k[:1] == "c" and k[1:].isdigit() and isinstance(v, dict))
+    parts = [f"`{fmt(v.get('total_tps'))}` C={c}" for c, v in levels if v.get("total_tps") is not None]
+    return (" / ".join(parts) + " HTTP") if parts else "--"
+
+
+def quality_cell(card: dict) -> str:
+    q = card["quality"]
+    gate = q.get("gate_pass")
+    if "levels" in q:
+        # Level-by-level gate (check_quality.py, gate_ink4060): a failed level and a level that did not run are shown.
+        bad = [f"{k} {v}" for k, v in sorted(q["levels"].items()) if not v.startswith("pass")]
+        q_str = "**PASS**" if gate else ("**FAIL**" if gate is False else
+                                         ("**PASS (partial)**" if q.get("gate_pass_partial") else "INCOMPLETE"))
+        if bad:
+            q_str += " (" + ", ".join(bad) + ")"
+    else:
+        q_str = "**PASS**" if gate else "PENDING"
+    if q.get("delta_nll_vs_ref") is not None:
+        q_str += f" (`dNLL {q['delta_nll_vs_ref']:+.4f}`)"
+    n = sum(1 for k in (card.get("unsupported") or {}) if k.startswith("quality."))
+    if n:
+        q_str += f"; {n} parts not supported"
+    return q_str
+
+
 def main() -> int:
     hw_map = load_hardware()
     cards = []
@@ -45,11 +76,8 @@ def main() -> int:
         spec = c["speed"].get("spec") or {}
         spec_str = spec.get("summary") or fmt(spec.get("eff_tps"), " tok/s")
         http = c["speed"].get("http") or {}
-        multi_str = http.get("summary") or fmt(http.get("total_tps"), " tok/s")
-        q = c["quality"]
-        q_str = "**PASS**" if q.get("gate_pass") else "PENDING"
-        if q.get("delta_nll_vs_ref") is not None:
-            q_str += f" (`dNLL {q['delta_nll_vs_ref']:+.4f}`)"
+        multi_str = http_cell(http)
+        q_str = quality_cell(c)
         qn = c["quant"]
         qf_parts = []
         if qn.get("kld") is not None:

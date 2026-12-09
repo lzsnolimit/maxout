@@ -1,6 +1,8 @@
 ENGINE ?= apple-m4pro-macos-metal/qwen4-35b-a3b
 BUILD_TYPE ?= Release
 BUILD_DIR := build/$(ENGINE)
+# HTTP target of the speed and quality harness. An engine with a production_port in its engine.json has no default.
+SERVER_URL ?=
 
 .PHONY: help list build test clean speed quality quant scorecards setup-hooks
 
@@ -29,10 +31,10 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 quality:
-	python3 eval/check_quality.py --engine $(ENGINE)
+	python3 eval/check_quality.py --engine $(ENGINE) $(if $(SERVER_URL),--server-url $(SERVER_URL))
 
 speed:
-	python3 eval/bench_speed.py --engine $(ENGINE)
+	python3 eval/bench_speed.py --engine $(ENGINE) $(if $(SERVER_URL),--server-url $(SERVER_URL))
 
 quant:
 	python3 eval/eval_quant.py --engine $(ENGINE)

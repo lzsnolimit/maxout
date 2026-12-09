@@ -3,9 +3,12 @@
 
 import datetime
 import json
+import os
 import pathlib
 import subprocess
-from typing import Any, Dict, Optional
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, Optional, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENGINES_DIR = REPO_ROOT / "engines"
@@ -49,14 +52,111 @@ def load_engine(engine_id: str) -> Dict[str, Any]:
     return cfg
 
 
+NOT_SUPPORTED = "not supported by this engine"
+
+
+class TargetError(Exception):
+    """The HTTP target is missing or is a production instance."""
+
+
+def engine_path(value: str) -> pathlib.Path:
+    """Path from an engine manifest: relative to the repository root, or absolute (engine.local.json)."""
+    return REPO_ROOT / value
+
+
 def git_info() -> Dict[str, Any]:
     def run(cmd):
-        r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+        try:
+            r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+        except OSError:
+            return ""
         return r.stdout.strip() if r.returncode == 0 else ""
 
-    sha = run(["git", "rev-parse", "--short", "HEAD"]) or "unknown"
-    dirty = bool(run(["git", "status", "--porcelain"]))
-    return {"git_sha": sha, "git_dirty": dirty}
+    sha = run(["git", "rev-parse", "--short", "HEAD"])
+    if sha:
+        # scorecards/ is the output of the harness: a record made after another record is not a dirty tree
+        return {"git_sha": sha, "git_dirty": bool(run(["git", "status", "--porcelain", "--", ".", ":(exclude)scorecards"]))}
+    # No git work tree (for example a tar extract on a build host): the caller names the commit.
+    return {"git_sha": os.environ.get("MAXOUT_GIT_SHA", "") or "unknown", "git_dirty": False}
+
+
+def capability(eng: Dict[str, Any], level: str) -> Tuple[bool, str]:
+    """(supported, missing engine feature) of one contract level.
+
+    An engine manifest can list levels that the engine cannot do in "unsupported":
+    {"<level>": "<engine feature that is missing>"}. A level that is not listed is supported.
+    """
+    missing = (eng.get("unsupported") or {}).get(level)
+    return (missing is None), (missing or "")
+
+
+def mark_unsupported(card: Dict[str, Any], eng: Dict[str, Any]) -> Dict[str, str]:
+    """Copy the unsupported levels of the manifest into the scorecard and return them."""
+    levels = dict(eng.get("unsupported") or {})
+    if levels:
+        card["unsupported"] = {k: f"{NOT_SUPPORTED}: {v}" for k, v in sorted(levels.items())}
+    else:
+        card.pop("unsupported", None)
+    return levels
+
+
+def _http_get_json(url: str, timeout: float = 5.0) -> Any:
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def resolve_server_url(
+    eng: Dict[str, Any],
+    server_url: str = "",
+    port: int = 0,
+    allow_production: bool = False,
+    fetch: Callable[[str], Any] = _http_get_json,
+) -> str:
+    """Base URL of the server under test.
+
+    An engine that names a "production_port" in its manifest has no default target: the caller gives
+    --server-url or --port. A target on that port, a target whose /api/status reports that port (a tunnel or
+    a proxy to the production instance), and a target whose /api/status cannot be read (so that the harness
+    cannot tell) are refused unless allow_production is set.
+    Other engines keep their "default_port".
+    """
+    prod = eng.get("production_port")
+    if server_url:
+        url = server_url.rstrip("/")
+    elif port:
+        url = f"http://127.0.0.1:{int(port)}"
+    elif prod is None:
+        return f"http://127.0.0.1:{eng.get('default_port', 18090)}"
+    else:
+        raise TargetError(
+            f"no server target: engine {eng.get('engine_id', '?')} has a production instance on port {prod}, "
+            "so there is no default. Pass --server-url or --port of a test server."
+        )
+    if prod is None or allow_production:
+        return url
+    try:
+        url_port = urllib.parse.urlsplit(url).port
+    except ValueError as e:
+        raise TargetError(f"bad server URL {url}: {e}")
+    if url_port == int(prod):
+        raise TargetError(
+            f"refused: {url} is the production port {prod} of {eng.get('engine_id', '?')}. "
+            "Use a test server on another port, or pass --allow-production."
+        )
+    try:
+        reported = int(fetch(f"{url}/api/status")["port"])
+    except Exception as e:
+        raise TargetError(
+            f"refused: {url}/api/status gives no port ({type(e).__name__}: {e}), so the harness cannot tell that "
+            f"this is not the production instance of {eng.get('engine_id', '?')} (port {prod}). Run the harness "
+            "where the status route answers (loopback of the server host or an ssh tunnel), or pass --allow-production."
+        )
+    if reported == int(prod):
+        raise TargetError(
+            f"refused: the server at {url} reports that it listens on the production port {prod}. "
+            "Use a test server, or pass --allow-production."
+        )
+    return url
 
 
 def utc_now() -> str:
