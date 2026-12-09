@@ -1717,7 +1717,10 @@ int test_conf_rule() {
     {
         ConfRuleCfg c;
         for (int i = 0; i < kConfKnots; ++i) CHECK(near(conf_accept(c, c.knot[i]), c.acc[i], 1e-5f));
-        CHECK(near(conf_accept(c, 0.40f), 0.5f * (c.acc[1] + c.acc[2]), 1e-5f) && near(conf_accept(c, 0.97f), 0.5f * (c.acc[6] + c.acc[7]), 1e-5f));
+        for (int i = 1; i < kConfKnots; ++i) {
+            CHECK(c.knot[i] > c.knot[i - 1] && c.acc[i] >= c.acc[i - 1]);
+            CHECK(near(conf_accept(c, 0.5f * (c.knot[i - 1] + c.knot[i])), 0.5f * (c.acc[i - 1] + c.acc[i]), 1e-3f));
+        }
         CHECK(near(conf_accept(c, -1.0f), c.acc[0]) && near(conf_accept(c, 2.0f), c.acc[kConfKnots - 1]));
         c.knot[3] = c.knot[2];   // a step: the value at the knot is that of the upper side of the step
         CHECK(near(conf_accept(c, c.knot[2]), c.acc[2], 1e-5f) && near(conf_accept(c, c.knot[3] + 1e-4f), c.acc[3], 1e-2f));

@@ -979,8 +979,8 @@ struct ConfRuleCfg {
     int flags = 0;   // conf_rule_in_force: bit 0 = 1-stream steps, bit 1 = rounds of 2 and 3 streams
     // Acceptance of a draft position (given that the chain came to it) by its confidence value: a line between the
     // knots.
-    float knot[kConfKnots] = {0.0f, 0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.99f, 1.0f};
-    float acc[kConfKnots] = {0.03f, 0.12f, 0.30f, 0.42f, 0.52f, 0.68f, 0.80f, 0.90f, 0.995f};
+    float knot[kConfKnots] = {0.0f, 0.30f, 0.50f, 0.70f, 0.85f, 0.95f, 0.99f, 0.999f, 1.0f};
+    float acc[kConfKnots] = {0.02f, 0.16f, 0.35f, 0.44f, 0.60f, 0.85f, 0.92f, 0.97f, 0.998f};
     // 1-stream step time in ms: base + row x verify rows + ctx x 1000 context tokens, with the 7 drafts in the
     // base. Values: w4-drule window w1 (2026-12-09, deployed build, code text, 20K): 7 drafts made and k verified:
     // 26.8 / 30.2 / 33.6 / 34.9 / 37.5 / 39.6 / 40.9 ms for k = 1..7.
