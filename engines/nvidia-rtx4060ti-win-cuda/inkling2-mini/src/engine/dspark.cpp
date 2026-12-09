@@ -83,6 +83,7 @@ void DSparkDrafter::shutdown() {
         cuda_backend_->free_pinned_ram(h_draft_ids_stage_);
         cuda_backend_->free_pinned_ram(h_meta_stage_);
         cuda_backend_->free_pinned_ram(h_block_table_stage_);
+        if (h_conf_vals_) cuda_backend_->free_pinned_ram(h_conf_vals_);
     }
     d_fuse_alpha_ = nullptr;
     d_fold_q8_codes_ = nullptr;
@@ -119,6 +120,8 @@ void DSparkDrafter::shutdown() {
     h_draft_ids_stage_ = nullptr;
     h_meta_stage_ = nullptr;
     h_block_table_stage_ = nullptr;
+    h_conf_vals_ = nullptr;
+    h_conf_cap_ = 0;
     layers_.clear();
     total_vram_bytes_ = 0;
     weights_ = nullptr;
@@ -400,7 +403,16 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
                               : conf_rule_in_force(std::getenv("INK4060_DRAFT_CONF_RULE"), std::getenv("INK4060_REFERENCE_KERNELS"),
                                                    ModelRunner::rowclass16_env());
         conf_cfg_ = conf_rule_cfg(flags, std::getenv("INK4060_DRAFT_CONF_CAL"), std::getenv("INK4060_DRAFT_CONF_COST"));
-        h_conf_vals_.assign(flags ? static_cast<size_t>(kConfMaxParts) * static_cast<size_t>((cfg_.unpadded_vocab_size + 31) / 32) : 0, 0.0f);
+        h_conf_cap_ = 0;
+        if (flags != 0 && !h_conf_vals_) {
+            const size_t cap = static_cast<size_t>(kConfMaxParts) * static_cast<size_t>((cfg_.unpadded_vocab_size + 31) / 32);
+            h_conf_vals_ = static_cast<float*>(cuda_backend_->alloc_pinned_ram(cap * sizeof(float)));
+            if (!h_conf_vals_) {
+                if (err) *err = "Failed allocating the pinned buffer of INK4060_DRAFT_CONF_RULE";
+                return false;
+            }
+        }
+        if (h_conf_vals_) h_conf_cap_ = static_cast<size_t>(kConfMaxParts) * static_cast<size_t>((cfg_.unpadded_vocab_size + 31) / 32);
     }
     if (!spec_trace_) {
         const char* tr = std::getenv("INK4060_SPEC_TRACE");
@@ -1371,16 +1383,16 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
 
         cudaMemcpyAsync(h_draft_ids_stage_ + 1, d_draft_ids_ + 1,
                         static_cast<size_t>(NS) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-        const bool want_conf = out_conf && conf_step != 0 && h_conf_vals_.size() >= static_cast<size_t>(NS) * conf_blocks;
+        const bool want_conf = out_conf && conf_step != 0 && h_conf_cap_ >= static_cast<size_t>(NS) * conf_blocks;
         if (want_conf) {
-            cudaMemcpyAsync(h_conf_vals_.data(), d_step_bias_, static_cast<size_t>(NS) * conf_blocks * sizeof(float),
+            cudaMemcpyAsync(h_conf_vals_, d_step_bias_, static_cast<size_t>(NS) * conf_blocks * sizeof(float),
                             cudaMemcpyDeviceToHost, stream_);
         }
         if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark greedy draft sync", err)) return false;
         for (int s = 0; s < NS; ++s) out_draft_tokens[s] = h_draft_ids_stage_[s + 1];
         if (out_conf) {
             for (int s = 0; s < NS; ++s) {
-                out_conf[s] = want_conf ? draft_conf_from_blocks(h_conf_vals_.data() + static_cast<size_t>(s) * conf_blocks,
+                out_conf[s] = want_conf ? draft_conf_from_blocks(h_conf_vals_ + static_cast<size_t>(s) * conf_blocks,
                                                                  static_cast<int>(conf_blocks))
                                         : 1.0f;
             }
@@ -2097,16 +2109,16 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         cudaMemcpyAsync(h_draft_ids_stage_ + s * 8 + 1, d_draft_ids_multi_[s] + 1,
                         static_cast<size_t>(eff_ns[s]) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     }
-    const bool want_conf = out_conf && conf_parts && h_conf_vals_.size() >= static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks);
+    const bool want_conf = out_conf && conf_parts && h_conf_cap_ >= static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks);
     if (want_conf) {
-        cudaMemcpyAsync(h_conf_vals_.data(), d_step_bias_, static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks) * sizeof(float),
+        cudaMemcpyAsync(h_conf_vals_, d_step_bias_, static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks) * sizeof(float),
                         cudaMemcpyDeviceToHost, stream_);
     }
     if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark greedy draft_block_multi sync", err)) return false;
     if (out_conf) {
         for (int s = 0; s < num_streams; ++s) {
             for (int i = 0; i < eff_ns[s]; ++i) {
-                out_conf[s][i] = want_conf ? draft_conf_from_blocks(h_conf_vals_.data() + static_cast<size_t>(row_offs[s] + i) * static_cast<size_t>(n_blocks),
+                out_conf[s][i] = want_conf ? draft_conf_from_blocks(h_conf_vals_ + static_cast<size_t>(row_offs[s] + i) * static_cast<size_t>(n_blocks),
                                                                     n_blocks)
                                            : 1.0f;
             }

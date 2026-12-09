@@ -1876,6 +1876,15 @@ int main(int argc, char** argv) {
             std::fclose(gf);
         };
         dump_gens("G", "w");
+        if (multi_plain) {
+            // --multi-plain is a token reference only: the plain steps do not feed the drafter, so no drafter round
+            // (profile rounds, --spec-phases) can follow them.
+            for (int s = 0; s < n_use; ++s) {
+                drafter->release_seq(dseqs[s]);
+                seqs[s].release_all(pool);
+            }
+            return 0;
+        }
         if (round_profile && !multi_mixed && n_use == 4) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
             // as in the graph rounds, so the token stream continues without change (hash line below).

@@ -961,16 +961,20 @@ inline std::string spec_small_metrics(int mode, uint64_t deep2, uint64_t deep3, 
 // Confidence of one draft position: the softmax probability of the top-1 token over the block maxima `v[0..n-1]`
 // (1 / sum of exp(v - max)). The sum has one term for each block, not for each token, so the value is an upper
 // bound of the top-1 probability of the drafter. 0 for an empty list.
+// Blocks more than kConfLogitSpan below the largest value are not in the sum (each is below 1.2e-7 of the top-1
+// term, so all blocks of the vocabulary together change the value by less than 0.1 %): the host cost is one
+// compare for each block and one exp for the few blocks near the top.
+constexpr float kConfLogitSpan = 16.0f;
 inline float draft_conf_from_blocks(const float* v, int n) {
     if (!v || n <= 0) return 0.0f;
     float mx = v[0];
     for (int i = 1; i < n; ++i) mx = std::max(mx, v[i]);
-    double sum = 0.0;
+    const float lo = mx - kConfLogitSpan;
+    float sum = 0.0f;
     for (int i = 0; i < n; ++i) {
-        const float d = v[i] - mx;
-        if (d > -24.0f) sum += std::exp(static_cast<double>(d));   // smaller terms cannot change the float result
+        if (v[i] > lo) sum += std::exp(v[i] - mx);
     }
-    return sum >= 1.0 ? static_cast<float>(1.0 / sum) : 0.0f;
+    return sum >= 1.0f ? 1.0f / sum : 0.0f;   // a list with a NaN or without a finite largest value: 0
 }
 
 constexpr int kConfKnots = 9;

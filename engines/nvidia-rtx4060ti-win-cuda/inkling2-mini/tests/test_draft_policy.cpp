@@ -1692,10 +1692,16 @@ int test_conf_rule() {
         CHECK(draft_conf_from_blocks(one, 0) == 0.0f && near(draft_conf_from_blocks(one, 1), 1.0f));
         const float two[2] = {5.0f, 5.0f};
         CHECK(near(draft_conf_from_blocks(two, 2), 0.5f));
-        const float v[4] = {-1.0f, 2.0f, 2.0f - std::log(3.0f), -40.0f};   // 1 + 1/3 + exp(-3), the last term is dropped
+        const float v[4] = {-1.0f, 2.0f, 2.0f - std::log(3.0f), -40.0f};   // 1 + 1/3 + exp(-3), the last block is outside the span
         CHECK(near(draft_conf_from_blocks(v, 4), 1.0f / (1.0f + 1.0f / 3.0f + std::exp(-3.0f)), 1e-5f));
         const float far[3] = {30.0f, -30.0f, -30.0f};
         CHECK(draft_conf_from_blocks(far, 3) == 1.0f);
+        const float edge[2] = {0.0f, -kConfLogitSpan};   // a block at the span is not in the sum
+        CHECK(draft_conf_from_blocks(edge, 2) == 1.0f);
+        const float bad[2] = {std::nanf(""), 1.0f};      // no finite sum: 0
+        CHECK(draft_conf_from_blocks(bad, 2) == 0.0f);
+        const float ninf[2] = {-INFINITY, -INFINITY};
+        CHECK(draft_conf_from_blocks(ninf, 2) == 0.0f);
     }
     // switch text, master switch, row class
     CHECK(conf_rule_in_force("1", nullptr, true) == 1 && conf_rule_in_force("2", nullptr, true) == 2 && conf_rule_in_force("3", "0", true) == 3);
@@ -1712,6 +1718,8 @@ int test_conf_rule() {
         CHECK(near(c.base_ms, 20.0f) && near(c.row_ms, 3.0f) && near(c.ctx_ms_per_k, 0.5f));
         const ConfRuleCfg e = conf_rule_cfg(0, "", "-1,2");
         CHECK(e.flags == 0 && near(e.base_ms, d.base_ms) && near(e.row_ms, 2.0f));
+        const ConfRuleCfg t = conf_rule_cfg(2, "0.5x,0.25", "30ms");   // text after a number: the item is not taken
+        CHECK(t.flags == 2 && near(t.acc[0], d.acc[0]) && near(t.acc[1], 0.25f) && near(t.base_ms, d.base_ms));
     }
     // calibration line: the knot values, a line between them, cut at the ends
     {

@@ -174,7 +174,8 @@ public:
     // configuration, 0 = the rules of today, 1 = the rule of INK4060_SPEC_SMALL (needs the mode at init), 2 = the
     // fixed draft counts ns[0..n-1] for rounds of exactly n streams (inside the buffers of the mode), 3 = as 1 with
     // the rows of rounds of 2 and 3 streams from the confidence of the drafter (needs bit 1 of
-    // INK4060_DRAFT_CONF_RULE at init). Modes 1 and 3 use the confidence rule of 1-stream steps when bit 0 is set.
+    // INK4060_DRAFT_CONF_RULE at init). With bit 0 of that switch, a 1-stream step uses the confidence rule in all
+    // modes but 0 and but a fixed count for 1 stream.
     void set_small_override(int mode, const int* ns = nullptr, int n = 0) {
         small_override_ = mode;
         small_fixed_n_ = 0;
@@ -362,7 +363,8 @@ private:
     // scratch (block maxima), and the draft copies these parts to h_conf_vals_ when the caller asks.
     int conf_rule_cfg_ = -1;                                  // set_conf_rule()
     ConfRuleCfg conf_cfg_;
-    std::vector<float> h_conf_vals_;                          // [draft positions of a round][blocks of 32 vocabulary rows]
+    float* h_conf_vals_ = nullptr;                            // pinned, [draft positions of a round][blocks of 32 vocabulary rows]
+    size_t h_conf_cap_ = 0;                                   // values that h_conf_vals_ holds
     void apply_global_window(DSparkSeqState& dseq);
     // Fused-round ingest of up to 4 streams with the rows of all streams gathered per layer (same per-row kernels,
     // same bits as ingest_context_taps per stream). *handled = false: not applicable, nothing done, use the loop.
