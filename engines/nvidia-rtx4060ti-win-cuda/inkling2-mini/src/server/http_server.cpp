@@ -753,6 +753,10 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"async_restores\":" << p.async_restores
       << ",\"restore_sync_fallbacks\":" << p.restore_sync_fallbacks
       << ",\"restore_preempts\":" << p.restore_preempts
+      << ",\"gate_holds\":" << p.gate_holds
+      << ",\"short_first_steps\":" << p.short_first_steps
+      << ",\"pf_burst_steps\":" << p.pf_burst_steps
+      << ",\"policy\":\"" << sched_policy_text(p.policy) << "\""
       << ",\"admit_ms_sum\":" << p.admit_ms
       << ",\"finish_ms_sum\":" << p.finish_ms
       << ",\"finishes\":" << p.finishes
@@ -826,11 +830,25 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         drafter_->set_round_profiler(rprof_.get());
         std::printf("[SCHED] INK4060_ROUND_PROFILE=1: per-round profile (adds one event sync per round)\n");
     }
+    trace_t0_ = std::chrono::steady_clock::now();
     if (const char* e = std::getenv("INK4060_SCHED_TRACE"); e && *e) {
         sched_trace_ = std::fopen(e, "w");
         if (sched_trace_) {
-            std::fprintf(sched_trace_, "t_ms kind ways gpu_ms post_ms prefill_ms single_ms finish_ms admit_ms iter_ms emitted active prefilling captures ctx_tokens pump_ms\n");
+            std::fprintf(sched_trace_, "t_ms kind ways gpu_ms post_ms prefill_ms single_ms finish_ms admit_ms iter_ms emitted active prefilling captures ctx_tokens pump_ms prefill_steps single_steps finishes gate_held\n");
             std::printf("[SCHED] per-iteration trace -> %s\n", e);
+        }
+    }
+    {
+        const char* ref = std::getenv("INK4060_REFERENCE_KERNELS");
+        policy_ = sched_policy_parse(std::getenv("INK4060_SCHED_DECODE_ROUNDS"), std::getenv("INK4060_SCHED_DECODE_PCT"),
+                                     std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_BURST"), ref);
+        if (const char* e = std::getenv("INK4060_SCHED_CTL"); e && *e && !(ref && std::string(ref) == "1")) {
+            sched_ctl_path_ = e;
+        }
+        sched_.policy = policy_;
+        if (policy_.any() || !sched_ctl_path_.empty()) {
+            std::printf("[SCHED] interleave policy: %s%s%s\n", sched_policy_text(policy_).c_str(),
+                        sched_ctl_path_.empty() ? "" : " | INK4060_SCHED_CTL=", sched_ctl_path_.c_str());
         }
     }
 }
@@ -868,6 +886,8 @@ void ContinuousScheduler::set_max_active_requests(int n) {
 uint64_t ContinuousScheduler::enqueue(std::shared_ptr<InferenceRequest> req) {
     if (req->id == 0) req->id = next_req_id_.fetch_add(1);
     const uint64_t id = req->id;
+    req->t_enqueue = std::chrono::steady_clock::now();
+    trace_event(id, "enq", static_cast<long long>(req->prompt_ids.size()), req->max_tokens, 0.0);
     {
         std::lock_guard<std::mutex> lk(mu_);
         pending_.push_back(std::move(req));
@@ -936,6 +956,32 @@ void ContinuousScheduler::sample_gpu_under_load() {
     gpu_load_power_w_ = t.gpu_power_w;
 }
 
+void ContinuousScheduler::trace_event(uint64_t id, const char* ev, long long a, long long b, double ms) const {
+    if (!sched_trace_) return;
+    std::fprintf(sched_trace_, "J %.3f %llu %s %lld %lld %.3f\n",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - trace_t0_).count(),
+                 static_cast<unsigned long long>(id), ev, a, b, ms);
+}
+
+// INK4060_SCHED_CTL (measurement aid): the policy line of the file, read again while no request is active.
+void ContinuousScheduler::reload_sched_ctl() {
+    if (sched_ctl_path_.empty()) return;
+    std::ifstream in(sched_ctl_path_);
+    if (!in) return;
+    std::string line;
+    std::getline(in, line);
+    if (line == sched_ctl_seen_) return;
+    sched_ctl_seen_ = line;
+    policy_ = sched_policy_from_text(line, nullptr);
+    gate_ = SchedGateState{};
+    std::printf("[SCHED] INK4060_SCHED_CTL: %s\n", sched_policy_text(policy_).c_str());
+    std::fflush(stdout);
+    trace_event(0, "ctl", policy_.decode_rounds * 1000LL + policy_.decode_pct,
+                policy_.short_first * 100LL + policy_.pf_burst, 0.0);
+    std::lock_guard<std::mutex> mlk(metrics_mu_);
+    sched_.policy = policy_;
+}
+
 size_t ContinuousScheduler::reserved_blocks_for_job(const ActiveJob& j) const {
     const size_t base_toks = std::max<size_t>(
         static_cast<size_t>(j.seq.num_tokens),
@@ -961,7 +1007,10 @@ void ContinuousScheduler::try_admit(std::vector<std::unique_ptr<ActiveJob>>& act
     // this thread. A pass with a cache restore in progress continues in the next calls. The jobs of a pass start
     // together at its end (as before); the streams that are active already keep their rounds in the meantime.
     if (!admit_pass(active, paused)) return;
-    for (auto& j : admit_batch_) active.push_back(std::move(j));
+    for (auto& j : admit_batch_) {
+        trace_event(j->req->id, "act", static_cast<long long>(active.size() + 1), j->prefill_cursor, 0.0);
+        active.push_back(std::move(j));
+    }
     admit_batch_.clear();
 }
 
@@ -1094,6 +1143,9 @@ bool ContinuousScheduler::admit_pass(std::vector<std::unique_ptr<ActiveJob>>& ac
             job->max_stop_len = std::max(job->max_stop_len, st.size());
         }
         job->prefill_t0 = std::chrono::steady_clock::now();
+        job->t_pop = job->prefill_t0;
+        trace_event(req->id, "pop", static_cast<long long>(prompt_len), static_cast<long long>(num_admitted()),
+                    std::chrono::duration<double, std::milli>(job->t_pop - req->t_enqueue).count());
 
         if (start_admit(std::move(job))) return false;
     }
@@ -1174,6 +1226,8 @@ void ContinuousScheduler::complete_admit(std::unique_ptr<ActiveJob> job, const P
             }
         }
     }
+    trace_event(job->req->id, "adm", acq.reused_tokens, fresh ? 1 : 0,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->t_pop).count());
     admit_batch_.push_back(std::move(job));
 }
 
@@ -1338,6 +1392,7 @@ ContinuousScheduler::PrefillTarget ContinuousScheduler::prefill_target(const Act
 bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::string& err) {
     ScopedMs prepare_timer(host_times_.prepare_ms);
     st = PrefillStep{};
+    st.t0 = std::chrono::steady_clock::now();
     if (job.req->cancelled.load()) {
         err = "client_disconnected";
         return false;
@@ -1399,6 +1454,7 @@ bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::
         }
         st.run = true;
         st.resume = true;
+        st.pos0 = job.prefill_cursor;
         st.tokens = toks.data() + job.prefill_cursor;
         st.chunk = chunk;
         st.target_end = target_end;
@@ -1465,6 +1521,7 @@ bool ContinuousScheduler::prefill_prepare(ActiveJob& job, PrefillStep& st, std::
         }
     }
     st.run = true;
+    st.pos0 = job.prefill_cursor;
     st.tokens = pids.data() + job.prefill_cursor;
     st.chunk = chunk;
     st.target_end = target_end;
@@ -1513,6 +1570,7 @@ bool ContinuousScheduler::prefill_commit(ActiveJob& job, PrefillStep& st, std::s
     job.prefill_cursor = target_end;
 
     if (st.do_ckpt && job.all_cache_keys.size() >= static_cast<size_t>(target_end)) {
+        const auto ck0 = std::chrono::steady_clock::now();
         std::vector<int32_t> ckpt_slice(job.all_cache_keys.begin(), job.all_cache_keys.begin() + target_end);
         {
             ScopedMs ckpt_timer(host_times_.ckpt_ms);
@@ -1531,6 +1589,8 @@ bool ContinuousScheduler::prefill_commit(ActiveJob& job, PrefillStep& st, std::s
                                                    &prot_packs, prot_ckpt);
             pcache_.reconcile_ssd_evictions();
         }
+        trace_event(job.req->id, "ck", target_end, 0,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ck0).count());
     }
 
     if (st.is_final) {
@@ -1579,7 +1639,10 @@ bool ContinuousScheduler::step_prefill(ActiveJob& job, std::string& err) {
     if (!prefill_prepare(job, st, err)) return false;
     if (!st.run) return true;
     if (!prefill_run(job, st, err)) return false;
-    return prefill_commit(job, st, err);
+    const bool ok = prefill_commit(job, st, err);
+    trace_event(job.req->id, st.is_final ? "pfF" : (st.resume ? "pfR" : "pf"), st.chunk, st.pos0,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st.t0).count());
+    return ok;
 }
 
 // Read-only look at the next chunk of a job (INK4060_MOE_PF_BATCH pairing rule, src/server/prefill_pairing.hpp).
@@ -1644,6 +1707,9 @@ void ContinuousScheduler::step_prefill_pair(ActiveJob& a, ActiveJob& b, bool& ok
     if (!ok_b) err_b = xb.err;
     if (ok_a) ok_a = prefill_commit(a, sa, err_a);
     if (ok_b) ok_b = prefill_commit(b, sb, err_b);
+    const double pair_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sa.t0).count();
+    trace_event(a.req->id, "pfP", sa.chunk, sa.pos0, pair_ms);
+    trace_event(b.req->id, "pfP", sb.chunk, sb.pos0, pair_ms);
 }
 
 bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err) {
@@ -1750,6 +1816,10 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
             last_decode_tps_ = st_tps;
             last_decode_ways_ = 1;
         }
+    }
+    if (!job.traced_first_round) {
+        job.traced_first_round = true;
+        trace_event(job.req->id, "d1", 1, job.timings.completion_tokens, job.timings.predicted_ms);
     }
     if (!emit_delta_with_stop_and_utf8(job, finished, finish_reason, err)) {
         return false;
@@ -1873,6 +1943,10 @@ bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
             job.timings.predicted_ms = std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - job.decode_t0).count();
         }
+        if (!job.traced_first_round) {
+            job.traced_first_round = true;
+            trace_event(job.req->id, "d1", n_streams, job.timings.completion_tokens, job.timings.predicted_ms);
+        }
         return emit_delta_with_stop_and_utf8(job, finished, finish_reason, err);
     };
 
@@ -1933,6 +2007,8 @@ bool ContinuousScheduler::step_decode_pair(ActiveJob& jobA, bool& finA, std::str
 }
 
 void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_reason, const std::string& err_msg) {
+    const auto fin_t0 = std::chrono::steady_clock::now();
+    trace_event(job.req->id, "fin", job.timings.completion_tokens, job.seq.num_tokens, job.timings.predicted_ms);
     if (job.decode_started && (!job.use_dspark || !drafter_ || job.req->sampling.has_penalties() ||
                                !job.dseq.has_f_rnn || job.dseq.ctx_origin > 256)) {
         std::lock_guard<std::mutex> mlk(metrics_mu_);
@@ -1981,9 +2057,12 @@ void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_r
     }
     job.seq.release_all(pool_);
 
+    const double before_event_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fin_t0).count();
     if (job.req->on_event) {
         job.req->on_event("", true, finish_reason, job.timings, err_msg);
     }
+    trace_event(job.req->id, "rel", err_msg.empty() ? 1 : 0, static_cast<long long>(before_event_ms * 1000.0),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fin_t0).count());
     std::lock_guard<std::mutex> mlk(metrics_mu_);
     if (err_msg.empty()) ++completed_requests_;
     else ++failed_requests_;
@@ -2008,7 +2087,6 @@ void ContinuousScheduler::worker_loop() {
     auto is_prefilling = [](const ActiveJob& j) { return !j.prefill_done || j.resuming_prefill; };
 
     // Loop profiler: values of the current iteration; published under metrics_mu_ at the start of the next one.
-    const Clk::time_point loop_t0 = Clk::now();
     Clk::time_point it_t0{};
     bool have_prev = false;
     char it_kind = 'I';
@@ -2017,6 +2095,9 @@ void ContinuousScheduler::worker_loop() {
     double it_single_ms = 0.0;
     double trace_pump_ms = 0.0;  // host_times_.pump_ms at the last trace line
     uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0, it_single_tokens = 0, it_fused_tokens = 0;
+    uint64_t it_short_steps = 0, it_burst_steps = 0;   // interleave policy (src/server/sched_policy.hpp)
+    double it_short_ms = 0.0;
+    bool it_gate_held = false;
     size_t it_active = 0, it_prefilling = 0, it_ctx = 0;
     int it_rr_reason = 0;  // 0 none, 1 prefill, 2 ineligible, 3 blocks, 4 width
     bool it_interleaved = false;
@@ -2044,6 +2125,11 @@ void ContinuousScheduler::worker_loop() {
     };
 
     while (running_.load()) {
+        if (active.empty()) {
+            // No request is active, and none is in admission: the policy file can change the policy.
+            if (!restoring_job_ && admit_batch_.empty() && paused.empty()) reload_sched_ctl();
+            if (sched_trace_) std::fflush(sched_trace_);
+        }
         {
             std::unique_lock<std::mutex> lk(mu_);
             // kRestore: only a cache restore runs: sleep until its I/O thread has data for this thread (the 50 ms
@@ -2062,12 +2148,14 @@ void ContinuousScheduler::worker_loop() {
         const Clk::time_point now_t0 = Clk::now();
         const double prev_iter_ms = have_prev ? std::chrono::duration<double, std::milli>(now_t0 - it_t0).count() : 0.0;
         if (have_prev && sched_trace_) {
-            std::fprintf(sched_trace_, "%.3f %c %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %llu %zu %zu %llu %zu %.3f\n",
-                         std::chrono::duration<double, std::milli>(it_t0 - loop_t0).count(), it_kind, it_ways,
+            std::fprintf(sched_trace_, "%.3f %c %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %llu %zu %zu %llu %zu %.3f %llu %llu %llu %d\n",
+                         std::chrono::duration<double, std::milli>(it_t0 - trace_t0_).count(), it_kind, it_ways,
                          it_gpu_ms, it_post_ms, it_prefill_ms, it_single_ms, it_finish_ms, it_admit_ms, prev_iter_ms,
                          static_cast<unsigned long long>(it_emitted), it_active, it_prefilling,
                          static_cast<unsigned long long>(DecodeCudaGraph::total_captures()), it_ctx,
-                         host_times_.pump_ms - trace_pump_ms);
+                         host_times_.pump_ms - trace_pump_ms, static_cast<unsigned long long>(it_prefill_steps),
+                         static_cast<unsigned long long>(it_single_steps), static_cast<unsigned long long>(it_finishes),
+                         it_gate_held ? 1 : 0);
             trace_pump_ms = host_times_.pump_ms;
             if ((sched_.iterations & 63ULL) == 0) std::fflush(sched_trace_);
         }
@@ -2092,6 +2180,11 @@ void ContinuousScheduler::worker_loop() {
             size_t tot_toks = 0;
             for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
             it_ctx = tot_toks;
+            if (have_prev) {
+                sched_gate_after_iteration(gate_, it_prefill_steps > it_short_steps, it_prefill_ms - it_short_ms,
+                                           it_kind == 'F' || it_single_steps > 0, it_gpu_ms + it_single_ms);
+                if (it_single_steps > 0) last_single_ms_ = it_single_ms / static_cast<double>(it_single_steps);
+            }
             std::lock_guard<std::mutex> mlk(metrics_mu_);
             active_requests_ = active.size() + admit_batch_.size() + (restoring_job_ ? 1 : 0);
             active_context_tokens_ = tot_toks;
@@ -2135,6 +2228,9 @@ void ContinuousScheduler::worker_loop() {
                 sp.admit_ms += it_admit_ms;
                 sp.finish_ms += it_finish_ms;
                 sp.finishes += it_finishes;
+                sp.gate_holds += it_gate_held ? 1 : 0;
+                sp.short_first_steps += it_short_steps;
+                sp.pf_burst_steps += it_burst_steps;
             }
             sched_.host = host_times_;
         }
@@ -2142,6 +2238,9 @@ void ContinuousScheduler::worker_loop() {
         it_ways = 0;
         it_gpu_ms = it_post_ms = it_prefill_ms = it_finish_ms = it_single_ms = 0.0;
         it_emitted = it_prefill_steps = it_single_steps = it_finishes = it_single_tokens = it_fused_tokens = 0;
+        it_short_steps = it_burst_steps = 0;
+        it_short_ms = 0.0;
+        it_gate_held = false;
         it_rr_reason = 0;
         it_interleaved = false;
         it_active = active.size();
@@ -2287,10 +2386,95 @@ void ContinuousScheduler::worker_loop() {
             const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
             return (tot_blks > job.seq.global_blocks.size()) ? (tot_blks - job.seq.global_blocks.size()) : 0;
         };
-        for (size_t i = 0; i < active.size() && running_.load();) {
+        // Interleave policy (src/server/sched_policy.hpp). With the default policy the gate is open, the pass runs
+        // one time and no job is passed over: the loop of before.
+        size_t decoders_now = 0, prefilling_now = 0;
+        for (const auto& j : active) (is_prefilling(*j) ? prefilling_now : decoders_now) += 1;
+        const bool gate_open = sched_prefill_gate_open(policy_, gate_, decoders_now,
+                                                       (it_kind == 'F') ? it_gpu_ms : last_single_ms_);
+        const int pf_passes = sched_prefill_passes(policy_, gate_open, decoders_now);
+        it_gate_held = !gate_open && prefilling_now > 0;
+        // Short-turn-first: a job with a short rest of its prompt runs all its chunks now. It takes no other
+        // action in this iteration (it joins the decode round of the next one).
+        std::vector<const ActiveJob*> short_done;
+        if (policy_.short_first > 0 && quantum == 1) {
+            auto remaining = [&](const ActiveJob& j) -> int {
+                if (!is_prefilling(j) || j.req->cancelled.load()) return 0;
+                if (std::find(short_done.begin(), short_done.end(), &j) != short_done.end()) return 0;
+                const int total = j.resuming_prefill
+                                      ? ((j.all_tokens.size() > 1) ? static_cast<int>(j.all_tokens.size() - 1) : 0)
+                                      : static_cast<int>(j.req->prompt_ids.size());
+                return total - j.prefill_cursor;
+            };
+            while (running_.load()) {
+                std::vector<int> rem;
+                rem.reserve(active.size());
+                for (const auto& j : active) rem.push_back(remaining(*j));
+                size_t si = sched_short_pick(policy_, rem);
+                if (si == kNoShortJob) break;
+                std::string err;
+                bool ok = true, finished = false;
+                std::string finish_reason = "stop";
+                while (ok && !finished && running_.load() && is_prefilling(*active[si])) {
+                    if (active[si]->req->cancelled.load()) {
+                        err = "client_disconnected";
+                        ok = false;
+                        break;
+                    }
+                    const size_t need_blks = prefill_need_blks(*active[si]);
+                    if (need_blks > 0 && !ensure_vram_headroom(active, paused, si, need_blks)) {
+                        err = "DynamicKvPool exhausted";
+                        ok = false;
+                        break;
+                    }
+                    ActiveJob& cur_job = *active[si];
+                    const Clk::time_point st0 = Clk::now();
+                    ok = step_prefill(cur_job, err);
+                    ++it_prefill_steps;
+                    ++it_short_steps;
+                    const double short_step_ms = ms_since(st0);
+                    it_prefill_ms += short_step_ms;
+                    it_short_ms += short_step_ms;
+                    pump_cache_writes(false);
+                    if (ok && cur_job.prefill_done && !cur_job.resuming_prefill &&
+                        (cur_job.next_token == cfg_.eos_token_id ||
+                         cur_job.timings.completion_tokens >= cur_job.req->max_tokens)) {
+                        finished = true;
+                        finish_reason = (cur_job.next_token == cfg_.eos_token_id) ? "stop" : "length";
+                    }
+                }
+                if (!ok || finished) {
+                    finish_and_readmit(si, ok ? finish_reason : "error", ok ? "" : err);
+                } else {
+                    short_done.push_back(active[si].get());
+                }
+            }
+        }
+        int pf_pass = 0;
+        for (size_t i = 0; running_.load();) {
+            if (i >= active.size()) {
+                // End of a pass. INK4060_SCHED_PF_BURST: more passes, for the jobs in prefill only.
+                bool more = false;
+                if (++pf_pass < pf_passes) {
+                    for (const auto& j : active) more = more || is_prefilling(*j);
+                }
+                if (!more) break;
+                i = 0;
+                continue;
+            }
             if (rest_only && std::find(fused_set.begin(), fused_set.end(), active[i].get()) != fused_set.end()) {
                 ++i;
                 continue;
+            }
+            if (policy_.any()) {
+                const ActiveJob* const pj = active[i].get();
+                const bool pf = is_prefilling(*pj);
+                // A cancelled job is not held by the gate: its end frees its KV blocks and its place.
+                if ((pf && !gate_open && !pj->req->cancelled.load()) || (!pf && pf_pass > 0) ||
+                    std::find(short_done.begin(), short_done.end(), pj) != short_done.end()) {
+                    ++i;
+                    continue;
+                }
             }
             // INK4060_MOE_PF_BATCH: this job and the next job of the pass run their prefill chunks as a pair
             // (rules in src/server/prefill_pairing.hpp). Each job gets its one chunk in this pass, as without the
@@ -2299,8 +2483,12 @@ void ContinuousScheduler::worker_loop() {
                 std::vector<PrefillPeek> peeks;
                 peeks.reserve(active.size());
                 for (const auto& j : active) {
-                    peeks.push_back(peek_prefill(
-                        *j, rest_only && std::find(fused_set.begin(), fused_set.end(), j.get()) != fused_set.end()));
+                    // A job that takes no action in this pass is passed over as a job of the fused round is.
+                    const bool no_action =
+                        (rest_only && std::find(fused_set.begin(), fused_set.end(), j.get()) != fused_set.end()) ||
+                        (policy_.any() && ((pf_pass > 0 && !is_prefilling(*j)) ||
+                                           std::find(short_done.begin(), short_done.end(), j.get()) != short_done.end()));
+                    peeks.push_back(peek_prefill(*j, no_action));
                 }
                 const size_t k = prefill_pair_partner(peeks, i, scfg_.prefill_chunk_tokens, true,
                                                       drafter_ ? drafter_->free_global_blocks() : 0);
@@ -2324,6 +2512,7 @@ void ContinuousScheduler::worker_loop() {
                         const Clk::time_point st0 = Clk::now();
                         step_prefill_pair(*ja, *jb, ok_a, err_a, ok_b, err_b);
                         it_prefill_steps += 2;
+                        if (pf_pass > 0) it_burst_steps += 2;
                         it_prefill_ms += ms_since(st0);
                         pump_cache_writes(false);
                         int removed = 0;
@@ -2381,6 +2570,7 @@ void ContinuousScheduler::worker_loop() {
                 if (!cur_job.prefill_done || cur_job.resuming_prefill) {
                     ok = step_prefill(cur_job, err);
                     ++it_prefill_steps;
+                    if (pf_pass > 0) ++it_burst_steps;
                     it_prefill_ms += ms_since(st0);
                     pump_cache_writes(false);
                     if (ok && cur_job.prefill_done && !cur_job.resuming_prefill &&
@@ -3079,6 +3269,9 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_async_restores_total " << m.sched.async_restores << "\n"
         << "ink4060_sched_restore_sync_fallbacks_total " << m.sched.restore_sync_fallbacks << "\n"
         << "ink4060_sched_restore_preempts_total " << m.sched.restore_preempts << "\n"
+        << "ink4060_sched_gate_holds_total " << m.sched.gate_holds << "\n"
+        << "ink4060_sched_short_first_steps_total " << m.sched.short_first_steps << "\n"
+        << "ink4060_sched_pf_burst_steps_total " << m.sched.pf_burst_steps << "\n"
         << "ink4060_sched_graph_captures_total " << m.sched.graph_captures << "\n"
         << launch_counter_lines
         << "ink4060_virtual_slots_active " << m.kv_stats.active_virtual_slots << "\n"
@@ -3638,6 +3831,8 @@ bool HttpServer::handle_chat_or_completion(intptr_t sock, const HttpRequest& hre
     // until the request is done.
     StreamEnd stream_end = StreamEnd::Completed;
     if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled, &stream_end)) slow_client_cancels_.fetch_add(1);
+    scheduler_.trace_event(req->id, "http", stream_end == StreamEnd::Completed ? 1 : 0, 0,
+                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_t0).count());
     note_stream_end(req->id, stream_end, is_stream,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - pump_t0).count());
     if (sync->final_timings.completion_tokens > 0) scheduler_.sample_gpu_under_load();
@@ -4359,6 +4554,8 @@ bool HttpServer::handle_anthropic_messages(intptr_t sock, const HttpRequest& hre
 
     StreamEnd stream_end = StreamEnd::Completed;
     if (pump_stream(sock, sync->out, sync->disconnected, req->cancelled, &stream_end)) slow_client_cancels_.fetch_add(1);
+    scheduler_.trace_event(req->id, "http", stream_end == StreamEnd::Completed ? 1 : 0, 0,
+                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_t0).count());
     note_stream_end(req->id, stream_end, is_stream,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - pump_t0).count());
     if (sync->final_timings.completion_tokens > 0) scheduler_.sample_gpu_under_load();

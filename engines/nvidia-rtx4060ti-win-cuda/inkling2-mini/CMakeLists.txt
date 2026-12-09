@@ -111,6 +111,10 @@ target_link_libraries(ink4060_test_host_path PRIVATE ink4060_core)
 add_executable(ink4060_test_prefill_pairing tests/test_prefill_pairing.cpp)
 target_include_directories(ink4060_test_prefill_pairing PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# Step 1a4b: interleave policy of prefill chunks and decode rounds (src/server/sched_policy.hpp); CPU only, header only
+add_executable(ink4060_test_sched_policy tests/test_sched_policy.cpp)
+target_include_directories(ink4060_test_sched_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
 # Step 1a5: deeper speculation policy (INK4060_SPEC_DEPTH): row allocator, acceptance estimator, histogram, scratch
 # sizes; CPU only, header only. --replay: offline replay of the allocator on recorded acceptance sequences.
 add_executable(ink4060_test_draft_policy tests/test_draft_policy.cpp)
@@ -190,6 +194,7 @@ add_test(NAME core_cache COMMAND ink4060_test_core_cache)
 add_test(NAME prefix_evict COMMAND ink4060_test_prefix_evict)
 add_test(NAME sched_stall COMMAND ink4060_test_sched_stall)
 add_test(NAME prefill_pairing COMMAND ink4060_test_prefill_pairing)
+add_test(NAME sched_policy COMMAND ink4060_test_sched_policy)
 add_test(NAME draft_policy COMMAND ink4060_test_draft_policy)
 add_test(NAME draft_policy_replay COMMAND ink4060_test_draft_policy --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/spec_solo_seq.txt)
 add_test(NAME draft_policy_replay_http COMMAND ink4060_test_draft_policy --replay-http ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/spec_http_seq.txt)
