@@ -562,6 +562,31 @@ constexpr int kQ6GroupMax = 6;
 // launches them one by one.
 bool launch_gemm_q6_g32_m16_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream);
 
+// FP32 row-tile GEMV for Q6_G32 launches of 1..kKdenseMaxRows rows (perf/pw-kdense, ink4060_kdense_kernels.cu): same
+// output bits as gemv_q6_g32_kernel (1 row) and gemv_batch_q6_g32_kernel (2..8 rows), fewer loads of x for each FMA.
+// INK4060_KDENSE=<mask> (default 3; read at the first use): bit 0 = launch_gemv_q6_g32 and launch_gemv_batch_q6_g32
+// (1..8 rows) use it; bit 1 = the grouped launch of up to kQ6GroupMax linears with the same rows and K
+// (ModelRunner::launch_linears). 0 = the old kernels. INK4060_REFERENCE_KERNELS=1 forces 0.
+constexpr int kKdenseSingle = 1;
+constexpr int kKdenseGroup = 2;
+constexpr int kKdenseMaxRows = 8;
+// Both return false (nothing launched) when their bit is off, the request is outside 1..kKdenseMaxRows rows, N > 0,
+// K > 0 (group: 1..kQ6GroupMax linears), or an x pointer is not 16 B aligned (the 1-row kernel takes such an x). The
+// weight pointers have the requirements of the old kernels (16 B aligned lo4 and hi2, K a multiple of 32). In a
+// decode scope with INK4060_ROWCLASS16=1 the caller does not use the grouped launch (the row-class kernels take it).
+bool launch_gemv_q6_rt(
+    const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
+    __nv_bfloat16* out_bf16, float* out_fp32, int rows, int N, int K, cudaStream_t stream);
+bool launch_gemv_q6_rt_group(const Q6LinearDesc* d, int n, int rows, int K, cudaStream_t stream);
+// Override of the mask: -1 = environment. Launch counter (one for each launch of the row-tile kernel).
+void set_kdense_override(int mask);
+uint64_t kdense_launches();
+// Outputs for each thread (1, 2 or 4) of a launch with out_total outputs (all linears of the launch) and `rows` rows.
+int kdense_select_layout(int out_total, int rows);
+// Tests: force 1, 2 or 4 outputs for each thread; 0 = selected by the launcher. Returns false (nothing changed) for
+// another value.
+bool set_kdense_layout_override(int nn);
+
 // Row-class switch (perf/node-rowclass). Off by default, because it changes output bits of decode launches with
 // 1..15 rows. INK4060_ROWCLASS16=1 (value exactly 1) selects it at start; INK4060_REFERENCE_KERNELS=1 forces it off.
 // It applies to decode launches only (decode step, verify blocks, fused verify rounds): it is on only while the

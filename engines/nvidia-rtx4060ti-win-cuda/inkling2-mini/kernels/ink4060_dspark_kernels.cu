@@ -3487,6 +3487,8 @@ void launch_gemv_batch_q6_g32(
     const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
     __nv_bfloat16* out_bf16, float* out_fp32, int rows, int N, int K, cudaStream_t stream) {
     if (rows <= 0 || N <= 0 || K <= 0) return;
+    // INK4060_KDENSE: 2..8 rows on the row-tile kernel (same bits)
+    if (rows >= 2 && rows <= kKdenseMaxRows && launch_gemv_q6_rt(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K, stream)) return;
     dim3 grid((N + 15) / 16);
     switch (rows) {
         case 2: gemv_batch_q6_g32_kernel<2><<<grid, 128, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, N, K); break;

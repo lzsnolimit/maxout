@@ -802,6 +802,7 @@ void launch_gemv_q6_g32(
     const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,
     __nv_bfloat16* out_bf16, float* out_fp32, int N, int K, cudaStream_t stream) {
     if (N <= 0 || K <= 0) return;
+    if (launch_gemv_q6_rt(x, lo4, hi2, scales, out_bf16, out_fp32, 1, N, K, stream)) return;   // INK4060_KDENSE, same bits
     dim3 grid((N + 15) / 16);
     gemv_q6_g32_kernel<<<grid, 128, static_cast<size_t>(K) * sizeof(float), stream>>>(
         x, lo4, hi2, scales, out_bf16, out_fp32, N, K);
