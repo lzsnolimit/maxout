@@ -3329,6 +3329,409 @@ __global__ void __launch_bounds__(128) moe_nf3_w2_verify_kernel(
     }
 }
 
+// ---- perf/pw-kmoe: FP32 MoE kernels of decode launches with 1..15 rows, second generation ----
+// Same output bits as the moe_*_verify kernels above and as the 1-row decode kernels of ink4060_kernels.cu: the same
+// FP32 operations in the same order and the same reduction trees:
+//   local_g = FMA chain over the weights of group g in index order from 0.0f; acc_lane = fma(local_g, sc_g, acc_lane)
+//   for g = lane, lane + W, ...; row value = xor-shuffle tree over the W lanes; SwiGLU on the bf16-rounded sums.
+// Items: 1..16 rows (plan tile 16); the verify launchers pass every launch here, so also the rounds of 16 rows and
+// more that INK4060_MOE16=verify sends to them.
+// What is different (the reference kernels spend 14..17 instructions on the decode of each weight): the weights come
+// from a shared-memory table (one load gives 2 decoded weights), the group scale comes from a table that holds
+// fmul(e4m3(byte), outer) of the item, the row count of an item is a template value (accumulators in registers,
+// no stack arrays), and the SwiGLU of row r runs in lane r (all rows at one time).
+
+__device__ __forceinline__ uint2 kmoe_lut8(const uint2* __restrict__ lut, uint32_t w, int i) {
+    const uint32_t off = (i == 0) ? ((w << 3) & 0x7f8u) : ((w >> (8 * i - 3)) & 0x7f8u);
+    return *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(lut) + off);
+}
+
+// NF3 pair j (0..3) of a block of 8 weights: lo bits at lsh + 4 j of lw, hi bits at hsh + 2 j of hi.
+// Table index = lo nibble | hi pair << 4.
+__device__ __forceinline__ uint2 kmoe_lut_nf3(const uint2* __restrict__ lut, uint32_t lw, uint32_t hi, int lsh, int hsh) {
+    const uint32_t a = (lsh >= 3) ? ((lw >> (lsh - 3)) & 0x78u) : ((lw << (3 - lsh)) & 0x78u);
+    const uint32_t b = (hsh >= 7) ? ((hi >> (hsh - 7)) & 0x180u) : ((hi << (7 - hsh)) & 0x180u);
+    return *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(lut) + (a | b));
+}
+
+__device__ __forceinline__ float kmoe_fma8(uint4 u, uint2 p0, uint2 p1, uint2 p2, uint2 p3, float acc) {
+    return fma8_bf16_u4(u, __uint_as_float(p0.x), __uint_as_float(p0.y), __uint_as_float(p1.x), __uint_as_float(p1.y),
+                        __uint_as_float(p2.x), __uint_as_float(p2.y), __uint_as_float(p3.x), __uint_as_float(p3.y), acc);
+}
+
+__device__ __forceinline__ void kmoe_init_nvfp4(uint2* __restrict__ lut, float* __restrict__ sclut, float outer) {
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        lut[i] = make_uint2(__float_as_uint(e2m1_v(i & 15)), __float_as_uint(e2m1_v(i >> 4)));
+        sclut[i] = __fmul_rn(e4m3_v(static_cast<uint32_t>(i)), outer);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void kmoe_init_nf3(uint2* __restrict__ lut, float* __restrict__ sclut, float outer) {
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        if (i < 64) {
+            lut[i] = make_uint2(__float_as_uint(nf3_v((i & 3) | (((i >> 4) & 1) << 2))),
+                                __float_as_uint(nf3_v(((i >> 2) & 3) | (((i >> 5) & 1) << 2))));
+        }
+        sclut[i] = __fmul_rn(e4m3_v(static_cast<uint32_t>(i)), outer);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ float kmoe_swiglu(float gsum, float usum, float gate_cap, float up_cap) {
+    const float g_bf = bf_round(gsum), u_bf = bf_round(usum);
+    return (gate_cap * tanhf(g_bf / gate_cap)) * (1.0f / (1.0f + expf(-g_bf))) * (up_cap * tanhf(u_bf / up_cap));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// NVFP4 W13 + SwiGLU, CNT rows of one item (CNT <= 8). mem == nullptr: direct mode (pair = pair0).
+template <int CNT>
+__device__ __forceinline__ void kmoe_nvfp4_w13_run(
+    const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ mem, int pair0,
+    const uint8_t* __restrict__ gc, const uint8_t* __restrict__ gs, const uint8_t* __restrict__ uc, const uint8_t* __restrict__ us,
+    const uint2* __restrict__ lut, const float* __restrict__ sclut, __nv_bfloat16* __restrict__ act_out,
+    int top_k, int M, int K, int m, int sub_lane, unsigned sub_mask, float gate_cap, float up_cap) {
+    constexpr int W = 8;
+    int pairs[CNT];
+    uint32_t xo[CNT];   // element offset of the activation row: 32 bits are enough below 2^32 / K rows (W2: pairs)
+    float ag[CNT], au[CNT];
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        pairs[r] = mem ? __ldg(mem + r) : pair0;
+        xo[r] = static_cast<uint32_t>(pairs[r] / top_k) * static_cast<uint32_t>(K);
+        ag[r] = 0.0f;
+        au[r] = 0.0f;
+    }
+    const int num_g16 = K >> 4;
+    for (int g = sub_lane; g < num_g16; g += W) {
+        const uint32_t koff = static_cast<uint32_t>(g) << 4;
+        const float gsc = sclut[__ldg(gs + g)];
+        const float usc = sclut[__ldg(us + g)];
+        const uint2 gv = __ldg(reinterpret_cast<const uint2*>(gc + static_cast<size_t>(g) * 8));
+        const uint2 uv = __ldg(reinterpret_cast<const uint2*>(uc + static_cast<size_t>(g) * 8));
+        float lg[CNT], lu[CNT];
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) { lg[r] = 0.0f; lu[r] = 0.0f; }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t gw = h ? gv.y : gv.x, uw = h ? uv.y : uv.x;
+            const uint2 g0 = kmoe_lut8(lut, gw, 0), g1 = kmoe_lut8(lut, gw, 1), g2 = kmoe_lut8(lut, gw, 2), g3 = kmoe_lut8(lut, gw, 3);
+            const uint2 u0 = kmoe_lut8(lut, uw, 0), u1 = kmoe_lut8(lut, uw, 1), u2 = kmoe_lut8(lut, uw, 2), u3 = kmoe_lut8(lut, uw, 3);
+#pragma unroll
+            for (int r = 0; r < CNT; ++r) {
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + xo[r] + koff + 8 * h));
+                lg[r] = kmoe_fma8(xv, g0, g1, g2, g3, lg[r]);
+                lu[r] = kmoe_fma8(xv, u0, u1, u2, u3, lu[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) {
+            ag[r] = __fmaf_rn(lg[r], gsc, ag[r]);
+            au[r] = __fmaf_rn(lu[r], usc, au[r]);
+        }
+    }
+    float sel_g = 0.0f, sel_u = 0.0f;
+    int sel_pair = 0;
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        const float gsum = subwarp_sum_v<W>(ag[r], sub_mask);
+        const float usum = subwarp_sum_v<W>(au[r], sub_mask);
+        if (sub_lane == r) { sel_g = gsum; sel_u = usum; sel_pair = pairs[r]; }
+    }
+    if (sub_lane < CNT) {
+        const float v = kmoe_swiglu(sel_g, sel_u, gate_cap, up_cap);
+        act_out[static_cast<size_t>(sel_pair) * M + m] = to_bf(v);
+    }
+}
+
+template <int CNT>
+__device__ __forceinline__ void kmoe_nvfp4_w2_run(
+    const __nv_bfloat16* __restrict__ act, const int32_t* __restrict__ mem, int pair0,
+    const uint8_t* __restrict__ rc, const uint8_t* __restrict__ rs,
+    const uint2* __restrict__ lut, const float* __restrict__ sclut, __nv_bfloat16* __restrict__ scratch_w2,
+    int N, int K, int row, int sub_lane, unsigned sub_mask) {
+    constexpr int W = 8;
+    int pairs[CNT];
+    uint32_t xo[CNT];
+    float acc[CNT];
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        pairs[r] = mem ? __ldg(mem + r) : pair0;
+        xo[r] = static_cast<uint32_t>(pairs[r]) * static_cast<uint32_t>(K);
+        acc[r] = 0.0f;
+    }
+    const int num_g16 = K >> 4;
+    for (int g = sub_lane; g < num_g16; g += W) {
+        const uint32_t koff = static_cast<uint32_t>(g) << 4;
+        const float sc = sclut[__ldg(rs + g)];
+        const uint2 cv = __ldg(reinterpret_cast<const uint2*>(rc + static_cast<size_t>(g) * 8));
+        float d[CNT];
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) d[r] = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t w = h ? cv.y : cv.x;
+            const uint2 p0 = kmoe_lut8(lut, w, 0), p1 = kmoe_lut8(lut, w, 1), p2 = kmoe_lut8(lut, w, 2), p3 = kmoe_lut8(lut, w, 3);
+#pragma unroll
+            for (int r = 0; r < CNT; ++r) {
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(act + xo[r] + koff + 8 * h));
+                d[r] = kmoe_fma8(xv, p0, p1, p2, p3, d[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) acc[r] = __fmaf_rn(d[r], sc, acc[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        const float v = subwarp_sum_v<W>(acc[r], sub_mask);
+        if (sub_lane == 0) scratch_w2[static_cast<size_t>(pairs[r]) * N + row] = to_bf(v);
+    }
+}
+
+// NF3: 32 weights for each group; quarter q (8 weights): lo word lo.x (q < 2) or lo.y, lo shift 16 (q & 1), hi shift 8 q.
+template <int CNT>
+__device__ __forceinline__ void kmoe_nf3_w13_run(
+    const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ mem, int pair0,
+    const uint32_t* __restrict__ glo, const uint32_t* __restrict__ ghi, const uint8_t* __restrict__ gsc_p,
+    const uint32_t* __restrict__ ulo, const uint32_t* __restrict__ uhi, const uint8_t* __restrict__ usc_p,
+    const uint2* __restrict__ lut, const float* __restrict__ sclut, __nv_bfloat16* __restrict__ act_out,
+    int top_k, int M, int K, int m, int sub_lane, unsigned sub_mask, float gate_cap, float up_cap) {
+    constexpr int W = 8;
+    int pairs[CNT];
+    uint32_t xo[CNT];
+    float ag[CNT], au[CNT];
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        pairs[r] = mem ? __ldg(mem + r) : pair0;
+        xo[r] = static_cast<uint32_t>(pairs[r] / top_k) * static_cast<uint32_t>(K);
+        ag[r] = 0.0f;
+        au[r] = 0.0f;
+    }
+    const int num_g = K >> 5;
+    for (int g = sub_lane; g < num_g; g += W) {
+        const uint32_t koff = static_cast<uint32_t>(g) << 5;
+        const float sc_g = sclut[__ldg(gsc_p + g)];
+        const uint2 gl2 = __ldg(reinterpret_cast<const uint2*>(glo + static_cast<size_t>(g) * 2));
+        const uint32_t gh = __ldg(ghi + g);
+        const float sc_u = sclut[__ldg(usc_p + g)];
+        const uint2 ul2 = __ldg(reinterpret_cast<const uint2*>(ulo + static_cast<size_t>(g) * 2));
+        const uint32_t uh = __ldg(uhi + g);
+        float lg[CNT], lu[CNT];
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) { lg[r] = 0.0f; lu[r] = 0.0f; }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t glw = (q < 2) ? gl2.x : gl2.y, ulw = (q < 2) ? ul2.x : ul2.y;
+            const int lsh = 16 * (q & 1), hsh = 8 * q;
+            const uint2 g0 = kmoe_lut_nf3(lut, glw, gh, lsh + 0, hsh + 0), g1 = kmoe_lut_nf3(lut, glw, gh, lsh + 4, hsh + 2),
+                        g2 = kmoe_lut_nf3(lut, glw, gh, lsh + 8, hsh + 4), g3 = kmoe_lut_nf3(lut, glw, gh, lsh + 12, hsh + 6);
+            const uint2 u0 = kmoe_lut_nf3(lut, ulw, uh, lsh + 0, hsh + 0), u1 = kmoe_lut_nf3(lut, ulw, uh, lsh + 4, hsh + 2),
+                        u2 = kmoe_lut_nf3(lut, ulw, uh, lsh + 8, hsh + 4), u3 = kmoe_lut_nf3(lut, ulw, uh, lsh + 12, hsh + 6);
+#pragma unroll
+            for (int r = 0; r < CNT; ++r) {
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + xo[r] + koff + 8 * q));
+                lg[r] = kmoe_fma8(xv, g0, g1, g2, g3, lg[r]);
+                lu[r] = kmoe_fma8(xv, u0, u1, u2, u3, lu[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) {
+            ag[r] = __fmaf_rn(lg[r], sc_g, ag[r]);
+            au[r] = __fmaf_rn(lu[r], sc_u, au[r]);
+        }
+    }
+    float sel_g = 0.0f, sel_u = 0.0f;
+    int sel_pair = 0;
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        const float gsum = subwarp_sum_v<W>(ag[r], sub_mask);
+        const float usum = subwarp_sum_v<W>(au[r], sub_mask);
+        if (sub_lane == r) { sel_g = gsum; sel_u = usum; sel_pair = pairs[r]; }
+    }
+    if (sub_lane < CNT) {
+        const float v = kmoe_swiglu(sel_g, sel_u, gate_cap, up_cap);
+        act_out[static_cast<size_t>(sel_pair) * M + m] = to_bf(v);
+    }
+}
+
+template <int CNT>
+__device__ __forceinline__ void kmoe_nf3_w2_run(
+    const __nv_bfloat16* __restrict__ act, const int32_t* __restrict__ mem, int pair0,
+    const uint32_t* __restrict__ rlo, const uint32_t* __restrict__ rhi, const uint8_t* __restrict__ rsc,
+    const uint2* __restrict__ lut, const float* __restrict__ sclut, __nv_bfloat16* __restrict__ scratch_w2,
+    int N, int K, int row, int sub_lane, unsigned sub_mask) {
+    constexpr int W = 4;
+    int pairs[CNT];
+    uint32_t xo[CNT];
+    float acc[CNT];
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        pairs[r] = mem ? __ldg(mem + r) : pair0;
+        xo[r] = static_cast<uint32_t>(pairs[r]) * static_cast<uint32_t>(K);
+        acc[r] = 0.0f;
+    }
+    const int num_g = K >> 5;
+    for (int g = sub_lane; g < num_g; g += W) {
+        const uint32_t koff = static_cast<uint32_t>(g) << 5;
+        const float sc = sclut[__ldg(rsc + g)];
+        const uint2 l2 = __ldg(reinterpret_cast<const uint2*>(rlo + static_cast<size_t>(g) * 2));
+        const uint32_t hh = __ldg(rhi + g);
+        float d[CNT];
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) d[r] = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t lw = (q < 2) ? l2.x : l2.y;
+            const int lsh = 16 * (q & 1), hsh = 8 * q;
+            const uint2 p0 = kmoe_lut_nf3(lut, lw, hh, lsh + 0, hsh + 0), p1 = kmoe_lut_nf3(lut, lw, hh, lsh + 4, hsh + 2),
+                        p2 = kmoe_lut_nf3(lut, lw, hh, lsh + 8, hsh + 4), p3 = kmoe_lut_nf3(lut, lw, hh, lsh + 12, hsh + 6);
+#pragma unroll
+            for (int r = 0; r < CNT; ++r) {
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(act + xo[r] + koff + 8 * q));
+                d[r] = kmoe_fma8(xv, p0, p1, p2, p3, d[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < CNT; ++r) acc[r] = __fmaf_rn(d[r], sc, acc[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < CNT; ++r) {
+        const float v = subwarp_sum_v<W>(acc[r], sub_mask);
+        if (sub_lane == 0) scratch_w2[static_cast<size_t>(pairs[r]) * N + row] = to_bf(v);
+    }
+}
+
+// Row counts above 8 (items of 9..16 rows): a second pass over the weights of the item (the result of a row does
+// not depend on the other rows).
+#define KMOE_DISPATCH(FN, ...)                                                    \
+    for (int off = 0; off < cnt; off += 8) {                                      \
+        const int32_t* mp = mem0 ? mem0 + off : nullptr;                          \
+        const int n = cnt - off;                                                  \
+        if (n >= 8) { FN<8>(__VA_ARGS__); continue; }                             \
+        switch (n) {                                                              \
+            case 1: FN<1>(__VA_ARGS__); break;                                    \
+            case 2: FN<2>(__VA_ARGS__); break;                                    \
+            case 3: FN<3>(__VA_ARGS__); break;                                    \
+            case 4: FN<4>(__VA_ARGS__); break;                                    \
+            case 5: FN<5>(__VA_ARGS__); break;                                    \
+            case 6: FN<6>(__VA_ARGS__); break;                                    \
+            default: FN<7>(__VA_ARGS__); break;                                   \
+        }                                                                         \
+    }
+
+// The item of a block. item_count == nullptr: direct mode of the 1-row decode step (items = the pick list, item it
+// = slot it, one row, pair = it).
+#define KMOE_ITEM                                                                 \
+    const int it = static_cast<int>(blockIdx.y);                                  \
+    int e, first = 0, cnt = 1;                                                    \
+    if (item_count) {                                                             \
+        if (it >= __ldg(item_count)) return;                                      \
+        e = __ldg(items + 3 * it + 0);                                            \
+        first = __ldg(items + 3 * it + 1);                                        \
+        cnt = __ldg(items + 3 * it + 2);                                          \
+    } else {                                                                      \
+        e = __ldg(items + it);                                                    \
+    }                                                                             \
+    const int32_t* mem0 = item_count ? members + first : nullptr;
+
+// Grid ((rows + 15) / 16, max_items) as the verify kernels ((rows + 31) / 32 for NF3 W2); one block = one item x 16 rows.
+__global__ void __launch_bounds__(128) kmoe_nvfp4_w13_kernel(
+    const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ items, const int32_t* __restrict__ item_count,
+    const int32_t* __restrict__ members, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const float* __restrict__ amax, const float* __restrict__ outer_den, __nv_bfloat16* __restrict__ act_out,
+    int top_k, int M, int K, float gate_cap, float up_cap) {
+    __shared__ uint2 lut[256];
+    __shared__ float sclut[256];
+    KMOE_ITEM
+    kmoe_init_nvfp4(lut, sclut, __fdiv_rn(bf_round(__ldg(amax + e)), bf_round(__ldg(outer_den))));
+    const int sub_in_blk = threadIdx.x >> 3;
+    const int sub_in_warp = (threadIdx.x & 31) >> 3;
+    const int sub_lane = threadIdx.x & 7;
+    const unsigned sub_mask = 0xffu << (sub_in_warp * 8);
+    const int m = static_cast<int>(blockIdx.x) * 16 + sub_in_blk;
+    if (m >= M) return;
+    const int num_g16 = K >> 4;
+    const size_t base_row = static_cast<size_t>(e) * (2 * M) + static_cast<size_t>(2 * m);
+    const uint8_t* gc = codes + base_row * (K >> 1);
+    const uint8_t* gs = scales + base_row * num_g16;
+    const uint8_t* uc = codes + (base_row + 1) * (K >> 1);
+    const uint8_t* us = scales + (base_row + 1) * num_g16;
+    KMOE_DISPATCH(kmoe_nvfp4_w13_run, x, mp, it, gc, gs, uc, us, lut, sclut, act_out, top_k, M, K, m, sub_lane, sub_mask, gate_cap, up_cap)
+}
+
+__global__ void __launch_bounds__(128) kmoe_nvfp4_w2_kernel(
+    const __nv_bfloat16* __restrict__ act, const int32_t* __restrict__ items, const int32_t* __restrict__ item_count,
+    const int32_t* __restrict__ members, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const float* __restrict__ amax, const float* __restrict__ outer_den, __nv_bfloat16* __restrict__ scratch_w2,
+    int N, int K) {
+    __shared__ uint2 lut[256];
+    __shared__ float sclut[256];
+    KMOE_ITEM
+    kmoe_init_nvfp4(lut, sclut, __fdiv_rn(bf_round(__ldg(amax + e)), bf_round(__ldg(outer_den))));
+    const int sub_in_blk = threadIdx.x >> 3;
+    const int sub_in_warp = (threadIdx.x & 31) >> 3;
+    const int sub_lane = threadIdx.x & 7;
+    const unsigned sub_mask = 0xffu << (sub_in_warp * 8);
+    const int row = static_cast<int>(blockIdx.x) * 16 + sub_in_blk;
+    if (row >= N) return;
+    const int num_g16 = K >> 4;
+    const size_t er = static_cast<size_t>(e) * N + row;
+    const uint8_t* rc = codes + er * (K >> 1);
+    const uint8_t* rs = scales + er * num_g16;
+    KMOE_DISPATCH(kmoe_nvfp4_w2_run, act, mp, it, rc, rs, lut, sclut, scratch_w2, N, K, row, sub_lane, sub_mask)
+}
+
+__global__ void __launch_bounds__(128) kmoe_nf3_w13_kernel(
+    const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ items, const int32_t* __restrict__ item_count,
+    const int32_t* __restrict__ members, const uint32_t* __restrict__ lo2, const uint32_t* __restrict__ hi1,
+    const uint8_t* __restrict__ scales, const float* __restrict__ outer, __nv_bfloat16* __restrict__ act_out,
+    int top_k, int M, int K, float gate_cap, float up_cap) {
+    __shared__ uint2 lut[64];
+    __shared__ float sclut[256];
+    KMOE_ITEM
+    kmoe_init_nf3(lut, sclut, __ldg(outer + e));
+    const int sub_in_blk = threadIdx.x >> 3;
+    const int sub_in_warp = (threadIdx.x & 31) >> 3;
+    const int sub_lane = threadIdx.x & 7;
+    const unsigned sub_mask = 0xffu << (sub_in_warp * 8);
+    const int m = static_cast<int>(blockIdx.x) * 16 + sub_in_blk;
+    if (m >= M) return;
+    const int num_g = K >> 5;
+    const size_t base_row = static_cast<size_t>(e) * (2 * M) + static_cast<size_t>(2 * m);
+    const uint32_t* glo = lo2 + base_row * (K >> 4);
+    const uint32_t* ghi = hi1 + base_row * num_g;
+    const uint8_t* gsc = scales + base_row * num_g;
+    const uint32_t* ulo = lo2 + (base_row + 1) * (K >> 4);
+    const uint32_t* uhi = hi1 + (base_row + 1) * num_g;
+    const uint8_t* usc = scales + (base_row + 1) * num_g;
+    KMOE_DISPATCH(kmoe_nf3_w13_run, x, mp, it, glo, ghi, gsc, ulo, uhi, usc, lut, sclut, act_out, top_k, M, K, m, sub_lane, sub_mask, gate_cap, up_cap)
+}
+
+__global__ void __launch_bounds__(128) kmoe_nf3_w2_kernel(
+    const __nv_bfloat16* __restrict__ act, const int32_t* __restrict__ items, const int32_t* __restrict__ item_count,
+    const int32_t* __restrict__ members, const uint32_t* __restrict__ lo2, const uint32_t* __restrict__ hi1,
+    const uint8_t* __restrict__ scales, const float* __restrict__ outer, __nv_bfloat16* __restrict__ scratch_w2,
+    int N, int K) {
+    __shared__ uint2 lut[64];
+    __shared__ float sclut[256];
+    KMOE_ITEM
+    kmoe_init_nf3(lut, sclut, __ldg(outer + e));
+    const int sub_in_blk = threadIdx.x >> 2;
+    const int sub_in_warp = (threadIdx.x & 31) >> 2;
+    const int sub_lane = threadIdx.x & 3;
+    const unsigned sub_mask = 0xfu << (sub_in_warp * 4);
+    const int row = static_cast<int>(blockIdx.x) * 32 + sub_in_blk;
+    if (row >= N) return;
+    const int num_g = K >> 5;
+    const size_t er = static_cast<size_t>(e) * N + row;
+    const uint32_t* rlo = lo2 + er * (K >> 4);
+    const uint32_t* rhi = hi1 + er * num_g;
+    const uint8_t* rsc = scales + er * num_g;
+    KMOE_DISPATCH(kmoe_nf3_w2_run, act, mp, it, rlo, rhi, rsc, lut, sclut, scratch_w2, N, K, row, sub_lane, sub_mask)
+}
+#undef KMOE_DISPATCH
+#undef KMOE_ITEM
+
 }  // namespace
 
 // INK4060_DSPARK_MARKOV_FAST=0 keeps the reference Markov top-1 kernels (32-float smem group stride, I2F).
@@ -3531,6 +3934,70 @@ void launch_gemv_batch_q8_g32(
     }
 }
 
+// ---- perf/pw-kmoe: selection and counter of the kmoe kernels ----
+// INK4060_KMOE=<mask>: bit 0 NVFP4 W13, bit 1 NVFP4 W2, bit 2 NF3 W13, bit 3 NF3 W2 (the verify launchers: 1..15
+// rows in production; items of up to 16 rows and any row count when INK4060_MOE16=verify sends larger rounds to
+// them), bit 4 the 1-row decode launchers of ink4060_kernels.cu (with the bit of the stage). Default 31 (also for
+// an empty value); 0 = the reference kernels. set_kmoe_override: -1 = the environment value. INK4060_REFERENCE_KERNELS=1 forces 0. Selected
+// on compute capability 8.9 only (bits verified there). kmoe_launches() counts the launches of a kmoe kernel.
+constexpr int kKmoeDefaultMask = 31;
+static std::atomic<int> g_kmoe_override{-1};
+static std::atomic<uint64_t> g_kmoe_launches{0};
+void set_kmoe_override(int mask) { g_kmoe_override.store(mask); }
+uint64_t kmoe_launches() { return g_kmoe_launches.load(); }
+static int kmoe_mask() {
+    static const int env_mask = [] { const char* e = std::getenv("INK4060_KMOE"); return (e && e[0]) ? std::atoi(e) : kKmoeDefaultMask; }();
+    if (reference_kernels_forced() || !dspark_cc89()) return 0;
+    const int ov = g_kmoe_override.load(std::memory_order_relaxed);
+    return ov < 0 ? env_mask : ov;
+}
+// Direct mode of the 1-row decode step: the kmoe kernels load the activation row with 16-byte loads.
+static bool kmoe_decode_ok(int stage_bit, const void* act, int top_k, int N, int K) {
+    return top_k > 0 && N > 0 && K > 0 && (kmoe_mask() & (16 | stage_bit)) == (16 | stage_bit) && (K & 7) == 0 &&
+           (reinterpret_cast<uintptr_t>(act) & 15) == 0;
+}
+
+bool launch_kmoe_nvfp4_w13_decode(
+    const __nv_bfloat16* x, const int32_t* expert_ids, const uint8_t* codes, const uint8_t* scales,
+    const float* amax, const float* outer_den, __nv_bfloat16* out, int top_k, int M, int K,
+    float gate_cap, float up_cap, cudaStream_t stream) {
+    if (!kmoe_decode_ok(1, x, top_k, M, K)) return false;
+    kmoe_nvfp4_w13_kernel<<<dim3((M + 15) / 16, top_k), 128, 0, stream>>>(
+        x, expert_ids, nullptr, nullptr, codes, scales, amax, outer_den, out, top_k, M, K, gate_cap, up_cap);
+    g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool launch_kmoe_nvfp4_w2_decode(
+    const __nv_bfloat16* act, const int32_t* expert_ids, const uint8_t* codes, const uint8_t* scales,
+    const float* amax, const float* outer_den, __nv_bfloat16* scratch_w2, int top_k, int N, int K, cudaStream_t stream) {
+    if (!kmoe_decode_ok(2, act, top_k, N, K)) return false;
+    kmoe_nvfp4_w2_kernel<<<dim3((N + 15) / 16, top_k), 128, 0, stream>>>(
+        act, expert_ids, nullptr, nullptr, codes, scales, amax, outer_den, scratch_w2, N, K);
+    g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool launch_kmoe_nf3_w13_decode(
+    const __nv_bfloat16* x, const int32_t* expert_ids, const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales,
+    const float* outer, __nv_bfloat16* out, int top_k, int M, int K, float gate_cap, float up_cap, cudaStream_t stream) {
+    if (!kmoe_decode_ok(4, x, top_k, M, K)) return false;
+    kmoe_nf3_w13_kernel<<<dim3((M + 15) / 16, top_k), 128, 0, stream>>>(
+        x, expert_ids, nullptr, nullptr, lo2, hi1, scales, outer, out, top_k, M, K, gate_cap, up_cap);
+    g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool launch_kmoe_nf3_w2_decode(
+    const __nv_bfloat16* act, const int32_t* expert_ids, const uint32_t* lo2, const uint32_t* hi1, const uint8_t* scales,
+    const float* outer, __nv_bfloat16* scratch_w2, int top_k, int N, int K, cudaStream_t stream) {
+    if (!kmoe_decode_ok(8, act, top_k, N, K)) return false;
+    kmoe_nf3_w2_kernel<<<dim3((N + 31) / 32, top_k), 128, 0, stream>>>(
+        act, expert_ids, nullptr, nullptr, lo2, hi1, scales, outer, scratch_w2, N, K);
+    g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void launch_moe_nvfp4_w13_swiglu_verify(
     const __nv_bfloat16* x, const int32_t* items, const int32_t* item_count, const int32_t* members,
     const uint8_t* codes, const uint8_t* scales, const float* amax, const float* outer_den,
@@ -3538,6 +4005,12 @@ void launch_moe_nvfp4_w13_swiglu_verify(
     float gate_cap, float up_cap, cudaStream_t stream) {
     if (max_items <= 0 || M <= 0 || K <= 0) return;
     dim3 grid((M + 15) / 16, max_items);
+    if (kmoe_mask() & 1) {
+        kmoe_nvfp4_w13_kernel<<<grid, 128, 0, stream>>>(
+            x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
+        g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     moe_nvfp4_w13_swiglu_verify_kernel<<<grid, 128, 0, stream>>>(
         x, items, item_count, members, codes, scales, amax, outer_den, act_out, top_k, M, K, gate_cap, up_cap);
 }
@@ -3548,6 +4021,12 @@ void launch_moe_nvfp4_w2_verify(
     __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream) {
     if (max_items <= 0 || N <= 0 || K <= 0) return;
     dim3 grid((N + 15) / 16, max_items);
+    if (kmoe_mask() & 2) {
+        kmoe_nvfp4_w2_kernel<<<grid, 128, 0, stream>>>(
+            act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
+        g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     moe_nvfp4_w2_verify_kernel<<<grid, 128, 0, stream>>>(
         act, items, item_count, members, codes, scales, amax, outer_den, scratch_w2, N, K);
 }
@@ -3559,6 +4038,12 @@ void launch_moe_nf3_w13_swiglu_verify(
     float gate_cap, float up_cap, cudaStream_t stream) {
     if (max_items <= 0 || M <= 0 || K <= 0) return;
     dim3 grid((M + 15) / 16, max_items);
+    if (kmoe_mask() & 4) {
+        kmoe_nf3_w13_kernel<<<grid, 128, 0, stream>>>(
+            x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
+        g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     moe_nf3_w13_swiglu_verify_kernel<<<grid, 128, 0, stream>>>(
         x, items, item_count, members, lo2, hi1, scales, outer, act_out, top_k, M, K, gate_cap, up_cap);
 }
@@ -3569,6 +4054,12 @@ void launch_moe_nf3_w2_verify(
     __nv_bfloat16* scratch_w2, int max_items, int N, int K, cudaStream_t stream) {
     if (max_items <= 0 || N <= 0 || K <= 0) return;
     dim3 grid((N + 31) / 32, max_items);
+    if (kmoe_mask() & 8) {
+        kmoe_nf3_w2_kernel<<<grid, 128, 0, stream>>>(
+            act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
+        g_kmoe_launches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     moe_nf3_w2_verify_kernel<<<grid, 128, 0, stream>>>(
         act, items, item_count, members, lo2, hi1, scales, outer, scratch_w2, N, K);
 }
