@@ -365,8 +365,6 @@ public:
     // INK4060_ROWCLASS16), and the draft counts that size the runner buffers and the Markov head of the drafter.
     static int spec_small_env();
     static bool rowclass16_env();
-    static int spec_runner_drafts_env() { return std::max(spec_depth_env(), spec_small_runner_drafts(spec_small_env())); }
-    static int spec_markov_drafts_env() { return std::max(spec_depth_env(), spec_small_markov_drafts(spec_small_env())); }
     // Byte limit of the decode CUDA graphs, fused rounds and single-stream steps (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
     // 120 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool
     // only with INK4060_GRAPH_CACHE_CHARGE=1.

@@ -157,7 +157,7 @@ public:
     }
     int multi_drafts() const { return multi_drafts_; }
     // INK4060_SPEC_SMALL mode (0, 1, 16). Call before init(). -1 (default) = ModelRunner::spec_small_env().
-    void set_spec_small(int mode) { spec_small_cfg_ = mode; }
+    void set_spec_small(int mode) { spec_small_cfg_ = mode < 0 ? -1 : spec_small_norm(mode); }
     int spec_small() const { return small_cfg_.mode; }
     // Measurement tools only (ink4060_cli --spec-phases): rule of the rounds of 1..3 streams. mode -1 = the
     // configuration, 0 = the rules of today, 1 = the rule of INK4060_SPEC_SMALL (needs the mode at init), 2 = the
@@ -232,7 +232,8 @@ public:
 
     // INK4060_SPEC_SMALL: the draft counts of a round of n = 2..3 greedy streams from the rule, or a fixed shape of
     // a measurement tool for n = 1..4 (false: ns is not changed, the rules of today). Updates the counters.
-    bool small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns);
+    // runner_cap = largest draft count of a stream that the runner of the round holds.
+    bool small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap);
     bool trace_draft_confidence(int32_t anchor_token, int pos0, const std::vector<int32_t>& drafts, std::string* err);
     // Estimate and trace of one greedy stream after a round (all stream counts).
     void small_round_note(DSparkSeqState& d, int n, int s, int pos0, int ns, int acc_drafts, bool score, double round_ms);
@@ -407,9 +408,9 @@ private:
     __nv_bfloat16* d_blk_mlp_out_ = nullptr;        // [8, C]
     float* d_part_o_ = nullptr;                     // [8 * H * kAttnMaxSplits * 128]
     float2* d_part_ml_ = nullptr;                   // [8 * H * kAttnMaxSplits]
-    float* d_base_logits_ = nullptr;                // [dspark_markov_rows(multi_drafts_), VOCAB] (12 by default)
-    __nv_bfloat16* d_markov_ctx_in_ = nullptr;      // [dspark_markov_rows(multi_drafts_), 2*C]
-    float* d_markov_ctx_ = nullptr;                 // [dspark_markov_rows(multi_drafts_), 3*r]
+    float* d_base_logits_ = nullptr;                // [dspark_markov_rows(markov_drafts_), VOCAB] (12 by default)
+    __nv_bfloat16* d_markov_ctx_in_ = nullptr;      // [dspark_markov_rows(markov_drafts_), 2*C]
+    float* d_markov_ctx_ = nullptr;                 // [dspark_markov_rows(markov_drafts_), 3*r]
     __nv_bfloat16* d_markov_in_ = nullptr;          // alias for d_markov_in_multi_[0]
     __nv_bfloat16* d_markov_in_multi_[4] = {};      // [4][2*r] ([state, w1])
     float* d_markov_raw_ = nullptr;                 // alias for d_markov_raw_multi_[0]

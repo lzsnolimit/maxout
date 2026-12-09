@@ -1624,6 +1624,42 @@ int test_small_rule() {
         spec_small_seed(&e, 1.0f, 640.0f);
         CHECK(near(e.pooled(), 0.97f));
     }
+    // values of a configuration field, and the fit of planned or fixed counts to the buffers
+    CHECK(spec_small_norm(0) == 0 && spec_small_norm(1) == 1 && spec_small_norm(16) == 16 && spec_small_norm(5) == 0 && spec_small_norm(-1) == 0);
+    CHECK(small_round_cfg(5, false, 12, nullptr, nullptr).mode == 0);
+    {
+        const int a[3] = {4, 4, 4}, b[2] = {7, 7}, c[3] = {5, 4, 4}, one[1] = {7}, zero[2] = {0, 3}, big[1] = {8};
+        CHECK(spec_small_fits(a, 3, 4, 12) && !spec_small_fits(a, 3, 3, 12) && !spec_small_fits(a, 3, 4, 11));
+        CHECK(spec_small_fits(b, 2, 7, 16) && !spec_small_fits(b, 2, 7, 12) && !spec_small_fits(b, 2, 6, 16));
+        CHECK(spec_small_fits(c, 3, 7, 16) && !spec_small_fits(c, 3, 4, 16));
+        CHECK(spec_small_fits(one, 1, 3, 0) && !spec_small_fits(big, 1, 7, 99) && !spec_small_fits(zero, 2, 7, 16) && !spec_small_fits(a, 0, 4, 12));
+    }
+    // class kept needs 12 and 15 rows in one row class: not with INK4060_MOE_M16_MIN_ROWS = 13..15
+    {
+        int d[4] = {};
+        for (int cut : {13, 14, 15}) CHECK(!spec_small_deep_shape(small_round_cfg(1, false, 12, nullptr, nullptr, cut), 3, d));
+        for (int cut : {2, 9, 12, 16, 33}) CHECK(spec_small_deep_shape(small_round_cfg(1, false, 12, nullptr, nullptr, cut), 3, d));
+        CHECK(spec_small_deep_shape(small_round_cfg(16, false, 16, nullptr, nullptr, 14), 3, d) && d[0] == 5);   // budget 16: no class rule
+    }
+    // stay rule: deep rounds go on with a gain between gain_out and gain_in, and end below gain_out
+    {
+        SmallRoundCfg c = small_round_cfg(1, false, 12, "18.84,5.525,20.5,1.0", "0.5,0.10,0.02,0,1");
+        PosAcceptEst e[3];
+        for (PosAcceptEst& x : e) {
+            for (int r = 0; r < 40; ++r) x.update(4, 4);
+        }
+        const PosAcceptEst* est[3] = {&e[0], &e[1], &e[2]};
+        const int pos0[3] = {1000, 1000, 1000};
+        SpecModeState st;
+        int ns[3] = {};
+        CHECK(spec_small_plan(c, 3, est, pos0, &st, ns) && st.deep);          // high acceptance: gain above gain_in
+        c.cost = parse_small_cost("18.84,5.525,20.5,3.6");                      // rows cost more: gain about +7 %
+        SpecModeState fresh;
+        CHECK(!spec_small_plan(c, 3, est, pos0, &fresh, ns));                    // below gain_in: no start
+        CHECK(spec_small_plan(c, 3, est, pos0, &st, ns) && st.switches == 1);    // above gain_out: deep rounds go on
+        c.cost = parse_small_cost("18.84,5.525,0,10");                          // gain below gain_out
+        CHECK(!spec_small_plan(c, 3, est, pos0, &st, ns) && st.switches == 2);
+    }
     // fixed shapes of a measurement run
     {
         int ns[4] = {9, 9, 9, 9};

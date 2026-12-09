@@ -722,6 +722,18 @@ inline int spec_small_in_force(const char* small_text, const char* reference_tex
 // Buffers that the mode needs. Runner: SWA backups of 5 or 8 rows for each stream (the depth of the runner).
 // Drafter: Markov head rows for all streams of a round together (12 at the default depth 3; 16 at depth 4 hold
 // the 14 drafts of 2 x 7 and the 13 drafts of 5 + 4 + 4).
+// Mode value of a configuration field: 1 and 16 are modes, all other values are 0 (off).
+inline int spec_small_norm(int mode) { return (mode == 1 || mode == 16) ? mode : 0; }
+// Fixed or planned draft counts of a round fit the buffers when each count is in 1..stream_cap (a 1-stream step:
+// 1..7) and, for 2 streams or more, the counts together are inside the Markov head rows.
+inline bool spec_small_fits(const int* ns, int n, int stream_cap, int markov_rows) {
+    int sum = 0;
+    for (int s = 0; s < n; ++s) {
+        if (ns[s] < 1 || ns[s] > (n == 1 ? kSpecMaxDrafts : stream_cap)) return false;
+        sum += ns[s];
+    }
+    return n >= 1 && (n == 1 || sum <= markov_rows);
+}
 inline int spec_small_runner_drafts(int mode) { return mode == 16 ? kSpecMaxDrafts : (mode == 1 ? 4 : kSpecDefaultDrafts); }
 inline int spec_small_markov_drafts(int mode) { return mode == 16 ? 4 : kSpecDefaultDrafts; }
 
@@ -780,6 +792,7 @@ struct SmallRoundCfg {
     int mode = 0;            // spec_small_in_force
     bool c16 = false;        // INK4060_ROWCLASS16=1 in force
     int markov_rows = 12;    // Markov head rows of the drafter for one round
+    int moe_tc_min_rows = 16;   // ModelRunner::moe_tc_min_rows_in_force(): 12 and 15 rows must be on one side of it
     SmallCostModel cost;
     float fair = 0.05f;      // largest loss of rate of one stream against the round of today
     float gain_in = 0.04f;   // gain of the rate of all streams that starts deep rounds
@@ -788,11 +801,13 @@ struct SmallRoundCfg {
     int min_rounds = 4;      // rounds of evidence of each stream before its first deep round
     int dwell = 2;           // consecutive rounds that meet the rule before the first deep round
 };
-inline SmallRoundCfg small_round_cfg(int mode, bool c16, int markov_rows, const char* cost_text, const char* fair_text) {
+inline SmallRoundCfg small_round_cfg(int mode, bool c16, int markov_rows, const char* cost_text, const char* fair_text,
+                                     int moe_tc_min_rows = 16) {
     SmallRoundCfg c;
-    c.mode = mode;
+    c.mode = spec_small_norm(mode);
     c.c16 = c16;
     c.markov_rows = markov_rows;
+    c.moe_tc_min_rows = moe_tc_min_rows;
     c.cost = parse_small_cost(cost_text);
     float v[5] = {c.fair, c.gain_in, c.gain_out, static_cast<float>(c.min_rounds), static_cast<float>(c.dwell)};
     const char* s = fair_text;
@@ -813,7 +828,8 @@ inline SmallRoundCfg small_round_cfg(int mode, bool c16, int markov_rows, const 
 }
 
 // Deep shape of a round of n = 2 or 3 streams (draft count of each stream in round order); false: the mode has
-// none for this stream count (the round of today stays). Class kept: 3 streams 4 + 4 + 4 drafts (15 rows). Budget
+// none for this stream count (the round of today stays). Class kept: 3 streams 4 + 4 + 4 drafts (15 rows), only
+// when the 12-row and the 15-row round have the same expert kernels. Budget
 // of 16 rows: 2 streams 7 + 7, 3 streams 5 + 4 + 4 (the first stream of the round has the sixth row). The shape
 // must fit the Markov head rows of the drafter.
 inline bool spec_small_deep_shape(const SmallRoundCfg& c, int n, int* d) {
@@ -824,6 +840,10 @@ inline bool spec_small_deep_shape(const SmallRoundCfg& c, int n, int* d) {
         else { d[0] = 5; d[1] = d[2] = 4; }
     } else {
         if (n == 2) return false;
+        // class kept: 12 and 15 rows must be one row class (not with INK4060_MOE_M16_MIN_ROWS = 13..15)
+        int lo = 0, hi = 0;
+        spec_row_class(3 * (kSpecDefaultDrafts + 1), 9, c.moe_tc_min_rows, kSpecMaxRows, &lo, &hi);
+        if (hi < 15) return false;
         d[0] = d[1] = d[2] = 4;
     }
     for (int s = 0; s < n; ++s) sum += d[s];

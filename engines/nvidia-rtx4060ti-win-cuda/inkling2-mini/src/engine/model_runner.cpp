@@ -438,10 +438,13 @@ int ModelRunner::spec_depth_env() {
 }
 
 bool ModelRunner::rowclass16_env() {
-    // rowclass16_on() is false outside a decode scope: ask inside one (no launch, no counter).
+    // rowclass16_on() is false outside a decode scope: ask inside one (no launch, no counter). True only when the
+    // switch gives one class for 1..16 rows: the experts must be on the m16 family (INK4060_MOE16 default), which the
+    // switch then selects for each row count. The value of the first call stays (the environment does not change;
+    // a test override of the switch after it is not seen).
     static const bool v = [] {
         const bool prev = set_rowclass16_decode_scope(true);
-        const bool on = rowclass16_on();
+        const bool on = rowclass16_on() && moe16_mode() == Moe16Mode::M16;
         set_rowclass16_decode_scope(prev);
         return on;
     }();
@@ -888,7 +891,7 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
     stream_ = cuda_backend_->stream();
     rule_drafts_ = spec_depth_for_chunk(rcfg.multi_drafts_per_stream > 0 ? rcfg.multi_drafts_per_stream : spec_depth_env(),
                                         rcfg.max_prefill_chunk);
-    spec_small_ = rcfg.spec_small >= 0 ? rcfg.spec_small : spec_small_env();
+    spec_small_ = spec_small_norm(rcfg.spec_small >= 0 ? rcfg.spec_small : spec_small_env());
     if (rcfg.max_prefill_chunk < kSpecMinChunk) spec_small_ = 0;
     multi_drafts_ = std::max(rule_drafts_, spec_small_runner_drafts(spec_small_));
     DecodeCudaGraph::set_budget_limit(rcfg.graph_cache_bytes >= 0
