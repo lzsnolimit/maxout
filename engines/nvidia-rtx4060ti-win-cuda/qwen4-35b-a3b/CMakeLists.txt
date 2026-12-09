@@ -1,0 +1,58 @@
+cmake_minimum_required(VERSION 3.24)
+set(CMAKE_CUDA_ARCHITECTURES "89" CACHE STRING "Target CUDA architecture (Ada RTX 4060 Ti sm_89)")
+project(qwen4_4060ti LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+find_package(CUDAToolkit REQUIRED)
+
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../common" "${CMAKE_BINARY_DIR}/maxout_common")
+
+add_library(qwen4_cuda_core STATIC
+    src/core/qwen4_config.cpp
+    src/tokenizer/qwen4_tokenizer.cpp
+    src/format/ple_nvme_reader.cpp
+    src/format/exl3_loader.cpp
+)
+target_link_libraries(qwen4_cuda_core PUBLIC maxout_common CUDA::cudart)
+target_include_directories(qwen4_cuda_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(qwen4_cuda_core PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/O2 /W4 /wd4819>
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -Wall -Wextra>
+)
+
+add_library(qwen4_cuda_runtime STATIC
+    src/cache/qwen4_kv_pool.cpp
+    src/engine/cuda_graph.cpp
+    src/engine/qwen4_cuda_runner.cpp
+    kernels/exl3_gemv_gemm.cu
+    kernels/qwen4_ops.cu
+)
+target_include_directories(qwen4_cuda_runtime PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels
+)
+target_link_libraries(qwen4_cuda_runtime PUBLIC
+    qwen4_cuda_core
+    CUDA::cudart
+    CUDA::cublas
+)
+if (WIN32)
+    target_link_libraries(qwen4_cuda_runtime PUBLIC psapi)
+endif()
+target_compile_options(qwen4_cuda_runtime PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/O2 /W4 /wd4819>
+)
+
+add_executable(test_exl3_dq_parity tests/test_exl3_dq_parity.cu)
+target_link_libraries(test_exl3_dq_parity PRIVATE qwen4_cuda_runtime)
+
+add_executable(qwen4_cuda_bench tools/qwen4_cuda_bench.cpp)
+target_link_libraries(qwen4_cuda_bench PRIVATE qwen4_cuda_runtime)

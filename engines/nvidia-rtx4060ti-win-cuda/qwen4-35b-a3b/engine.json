@@ -1,0 +1,19 @@
+{
+  "engine_id": "nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b",
+  "display_name": "Qwen4-35B-A3B (RTX 4060 Ti 16GB / Windows CUDA)",
+  "model": "Qwen4-35B-A3B EXL3 2.65bpw_h4_ng8 + 1207 MTP + Direct-NVMe PLE",
+  "hardware_id": "nvidia-rtx4060ti-16g",
+  "os": "windows",
+  "backend": "cuda",
+  "status": "wip",
+  "active_weight_gb": 2.496,
+  "build_dir": "build/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b",
+  "build_generator": "Ninja",
+  "cli_bin": "build/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b/qwen4_cuda_bench.exe",
+  "default_port": 18092,
+  "default_model_id": "qwen4-35b-a3b-exl3-4060ti",
+  "ref_env": {
+    "QWEN4_CUDA_REF": "1"
+  },
+  "provenance": "Native sm_89 CUDA HLO engine targeting >=300K full-VRAM k4v4 KV pool with 0 MiB host RAM weight offload"
+}

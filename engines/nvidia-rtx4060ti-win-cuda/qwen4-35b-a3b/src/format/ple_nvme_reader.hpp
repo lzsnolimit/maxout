@@ -1,0 +1,115 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace qwen4 {
+
+// =============================================================================
+// PleNvmeReader: Direct Unbuffered Async NVMe Reader for EXL3 NG8 PLE Table
+// =============================================================================
+// Reads 130-byte packed NG8 trellis rows directly from `ngram_embedding.safetensors`
+// (19.37 GiB, 160,003,584 rows across 128 shards) using Windows:
+//   CreateFileW(..., FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED) + IOCP
+// Guarantees:
+//   - 0 MiB VRAM footprint for the 20.48B N-gram table
+//   - 0 MiB OS RAM page-cache bloat (completely bypasses Windows Standby List)
+//   - Parallel QD=16..64 reads (~0.26 ms p50 for decode 1-way, hidden behind Layer 0+1)
+class PleNvmeReader {
+public:
+    static constexpr int kNumHeads = 16;
+    static constexpr int kRowDim = 128;
+    static constexpr int kPackedWordsPerRow = 65;   // 1 fp16 scale + 64 uint16 trellis words (K=8)
+    static constexpr int kPackedRowBytes = 130;     // 65 * 2 bytes
+    static constexpr size_t kSectorBytes = 4096;
+
+    PleNvmeReader() = default;
+    ~PleNvmeReader();
+
+    PleNvmeReader(const PleNvmeReader&) = delete;
+    PleNvmeReader& operator=(const PleNvmeReader&) = delete;
+
+    // Parse safetensors header, load small metadata (head_bias/offsets/sizes/multipliers),
+    // immediately close buffered handle, and open unbuffered overlapped NVMe handle.
+    bool open(const std::string& ngram_safetensors_path, int64_t eos_token_id, std::string* err = nullptr);
+    void close();
+
+    bool is_open() const { return opened_; }
+
+    // Metadata for GPU NG8 dequantization kernel (head_bias: [16, 128] FP16).
+    const std::vector<uint16_t>& head_bias_f16() const { return head_bias_f16_; }
+    const std::vector<int64_t>& head_offsets() const { return head_offsets_; }
+    const std::vector<int64_t>& head_vocab_sizes() const { return head_vocab_sizes_; }
+    const std::vector<int64_t>& layer_multipliers() const { return layer_multipliers_; }
+    int64_t total_rows() const { return total_rows_; }
+    int64_t shard_rows() const { return shard_rows_; }
+
+    // Compute exact Qwen4 N-gram global row IDs for `out_len` tokens given
+    // `token_history` of length `2 + out_len` (prefix of 2 carried tokens, eos-padded).
+    // Output `out_row_ids` has `out_len * 16` row indices; `out_head_ids` has `out_len * 16` head IDs.
+    void compute_ngram_ids(
+        const int32_t* token_history,
+        int history_len,
+        int out_len,
+        std::vector<int64_t>& out_row_ids,
+        std::vector<uint8_t>& out_head_ids
+    ) const;
+
+    // Deduplicate `row_ids` and perform parallel unbuffered NVMe gather of unique rows.
+    // `out_packed_rows` receives `num_unique * 65` uint16_t words (ready for H2D + GPU NG8 decode).
+    // `out_unique_heads` receives `num_unique` head IDs (0..15).
+    // `out_inverse` maps each of the `row_ids.size()` slots into `[0, num_unique)`.
+    bool gather_unique_rows(
+        const std::vector<int64_t>& row_ids,
+        const std::vector<uint8_t>& head_ids,
+        std::vector<uint16_t>& out_packed_rows,
+        std::vector<uint8_t>& out_unique_heads,
+        std::vector<int32_t>& out_inverse,
+        int max_queue_depth = 64,
+        std::string* err = nullptr
+    );
+
+    // Statistics for HLO node profiling.
+    struct Stats {
+        uint64_t total_batches = 0;
+        uint64_t total_unique_rows = 0;
+        uint64_t total_nvme_reads = 0;
+        double total_io_ms = 0.0;
+    };
+    Stats stats() const { return stats_; }
+    void reset_stats() { stats_ = Stats{}; }
+
+private:
+    struct ShardSpan {
+        uint64_t file_offset = 0;
+        int64_t rows = 0;
+    };
+
+    uint64_t row_file_offset(int64_t global_row_id) const;
+
+    bool opened_ = false;
+    int64_t eos_token_id_ = 248044;
+    int64_t total_rows_ = 0;
+    int64_t shard_rows_ = 0;
+
+    std::vector<uint16_t> head_bias_f16_;      // [16 * 128]
+    std::vector<int64_t> head_offsets_;        // [16]
+    std::vector<int64_t> head_vocab_sizes_;    // [16]
+    std::vector<int64_t> layer_multipliers_;   // [3]
+    std::vector<ShardSpan> shards_;            // [128]
+
+    // Platform handles (opaque pointers to avoid pulling <windows.h> into headers)
+    void* win_file_handle_ = nullptr;
+    void* win_iocp_handle_ = nullptr;
+    int posix_fd_ = -1;
+
+    // Reusable 4KB-aligned bounce buffer (64 slots x 8192 bytes = 512 KiB max)
+    void* aligned_buf_ = nullptr;
+    size_t aligned_buf_bytes_ = 0;
+
+    Stats stats_;
+};
+
+}  // namespace qwen4

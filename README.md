@@ -51,7 +51,19 @@ Direct same-card comparison on Windows 11 WDDM against reference runtime **`Stra
 | **4-Way Concurrent Decode (`4 x 72K`)** | Single-stream or OOM | **`135.3 - 138.7 tok/s`** with `INK4060_ATTN_TC_DECODE` off (strict A/B of 2026-12-07), **`203.3 tok/s`** with `INK4060_ATTN_TC_DECODE=7` (perf gate of 2026-12-08, one run); HTTP, cold, sum of 4 streams, two client forms: section 2 of the engine README | **`2.5x - 3.5x`** multi-stream throughput |
 | **Prefix Reuse & SSD Restart (`64K - 150K`)** | Unsupported (`reused=0`) | **`99%+` reuse** (`0.63 s` VRAM / `4.9 - 9.2 s` SSD) | **`10x - 100x`** warm TTFT |
 
-### 1.3 Why Generic Engines Leave `50% - 75%` of Performance on the Table
+### 1.3 NVIDIA RTX 4060 Ti 16 GB (`Qwen4-35B-A3B EXL3 2.65bpw`) -- Same-Card Comparison vs ExLlamaV3
+
+Direct same-card, same-weights, strict interleaved `A B B A A B` comparison on Windows WDDM against generic **`ExLlamaV3 v1.7.1`** (`EXL3_NGRAM_STREAM=1`, details: [`engines/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b/BENCHMARKS.md`](engines/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b/BENCHMARKS.md)):
+
+| Workload / Metric (`tg128`, 3-prompt suite) | `ExLlamaV3 v1.7.1` (`64K` max safe KV) | **`maxout` (`nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b`)** | Advantage vs Generic |
+| :--- | :---: | :---: | :---: |
+| **Max Full-VRAM KV Context (`0 MiB` offload)** | `65,536` tokens (`14,805 MiB`; `300K` OOM/spill) | **`300,032` + `4,096` MTP (`15,450 MiB`, `0` spill)** | **`4.58x` full-VRAM context** |
+| **Plain 1-Way Decode (ABBAAB mean / median)** | `78.27` / `78.25 tok/s` | **`81.47` / `81.49 tok/s`** | **`+4.1%` faster** (zero overlap) |
+| **`1207` MTP `K=4` Decode (ABBAAB mean / median)** | `128.98` / `129.17 tok/s` | **`137.76` / `138.00 tok/s`** (`170.5` peak `json_tool`) | **`+6.8%` faster** (up to `+10.2%`) |
+| **PLE `19.37 GiB` N-gram Table** | Disk stream | **Win32 Direct-NVMe IOCP (`0 MiB` VRAM, `0 MiB` OS RAM cache)** | **Async overlapped behind Layer 0** |
+| **Parity & Reference Fallback** | Reference (`CacheLayer_quant k4v4`) | **Unit `[PASS]` (`<= 1.2e-4`), `top1 MATCH`, `ref[:10]==ours[:10]`** | **Verified + `QWEN4_CUDA_REF=1` clean** |
+
+### 1.4 Why Generic Engines Leave `50% - 75%` of Performance on the Table
 
 - **Hardware-exact kernel math**: On Apple M4 Pro, `maxout` uses native Metal 4.0 `mpp::tensor_ops::matmul2d` (`7.68 TF`), enforces Apple9's `<= 16 KiB` threadgroup SRAM cliff, aligns `T=1024` prefill chunks to the `24 MiB` SLC, and repacks Q8 weights to the exact Apple9 `8x8` lane map (`94% - 96%` of silicon peak).
 - **Zero-copy OS/memory budgeting**: On RTX 4060 Ti 16 GB Windows WDDM, `maxout` packs all `26.4B` weights + drafter into `12.26 GiB` (`0` PCIe spill), captures fused multi-stream WDDM CUDA Graphs, pins hot tensors in the `32 MiB` L2, and runs a 3-tier `VRAM <-> RAM <-> SSD` prefix cache.
@@ -68,6 +80,7 @@ Every engine lives under `engines/<hardware>/<model>/`, targets **one exact `(Ha
 | [**`apple-m4pro-macos-metal/qwen4-35b-a3b`**](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `oQ4e-1207 + Q8 KV (500K)` | **`950 -> 905 tok/s`** (`797` @ `300K`) | **`59.2 -> 57.3 tok/s`** (`-3.3%` over `128x` ctx) | **`76.7 - 157.3 tok/s`** (`222.4` @ `66K`) | **`138.7 - 148.2`** HTTP / **`197 - 241`** W=4 (`154 ms` 10K warm) | **PASS** (`Top-1 95.7%`, Needle `PASS`, ASan clean) |
 | [**`apple-m4pro-macos-metal/inkling2-mini`**](engines/apple-m4pro-macos-metal/inkling2-mini/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `12g-tight-dq6 + k8v4 (484K)` | **`566 -> 412 tok/s`** (`555` @ `4K`) | **`46.7 -> 31.7 tok/s`** (`96.8%` DRAM peak) | **`53.4 - 77.3 tok/s`** (`40.1` @ `64K`) | **`91.3 - 101.1`** HTTP (`337 ms` 28.8K warm `178x`) | **PASS** (`KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%`) |
 | [**`nvidia-rtx4060ti-win-cuda/inkling2-mini`**](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `12g-tight-dq6-pi + k4v4-g3 (296K)` | **`3,006 -> 2,384 tok/s`** | **`66.3 -> 49.1 tok/s`** | **`73.7 - 95.8 tok/s`** (`1.07x - 1.39x`, not exact) | **`110`** HTTP `C=4` / **`207 - 233`** CLI fused `W=4` | Gate **FAIL**: L0 (`24/25` unit tests), L2 (speculative tokens differ from plain decode); L1 pass (`dNLL +0.0000`), L3 pass (partial); `KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%` |
+| [**`nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b`**](engines/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `EXL3 2.65bpw + H32-k4v4 (300K + 4K MTP, 0 offload)` | `150.6 tok/s` (`pp2048` step=8; unoptimized) | **`81.49 tok/s`** (`+4.1%` vs ExLlamaV3 `78.25`) | **`138.00 tok/s`** (`170.5` JSON, `1207` MTP `K=4`, `+6.8%` vs ExL3 `129.2`) | `4.58x` VRAM KV vs ExL3 (`300K` vs `64K`, `15.45 GiB`) | **PASS** (unit EXL3 `<= 1.2e-4`, 40-layer `top1 MATCH`, `ref[:10]==ours[:10]`, `REF=1` clean) |
 
 ---
 
@@ -84,7 +97,8 @@ maxout/
 |   |   \-- inkling2-mini/                      # Autonomous Metal 3.2 engine (zero CUDA/Win32 coupling)
 |   \-- nvidia-rtx4060ti-win-cuda/
 |       |-- README.md                           # RTX 4060 Ti 16GB WDDM silicon limits, L2 & CUDA Graph playbook
-|       \-- inkling2-mini/                      # Autonomous Windows CUDA sm_89 engine (zero Metal/macOS coupling)
+|       |-- inkling2-mini/                      # Autonomous Windows CUDA sm_89 engine (zero Metal/macOS coupling)
+|       \-- qwen4-35b-a3b/                      # Autonomous Windows CUDA sm_89 EXL3 + Direct-NVMe PLE + 300K KV engine
 |-- common/                                     # Pure C++20 STL only (<2.5K LoC, zero GPU/OS headers)
 |-- quant/                                      # Offline CPU quantizers & container specs (quant/ik4060/)
 |-- eval/                                       # Unified Speed + Quality + Quantization harnesses & hardware.json

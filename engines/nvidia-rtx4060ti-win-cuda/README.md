@@ -6,9 +6,12 @@ Hardware optimization handbook and verified model engines for **NVIDIA GeForce R
 
 ## Models on This Hardware
 
-| Model Engine | Quant / KV Pool | Prefill (`2K -> 64K -> 150K`) | Plain 1-Way | DSpark 1-Way | 4-Way Fused Decode |
+| Model Engine | Quant / KV Pool | Prefill (`2K -> 64K -> 150K`) | Plain 1-Way | Speculative 1-Way | Multi-Way / Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | [**`inkling2-mini`**](inkling2-mini/README.md) | `12g-tight-dq6-pi + k4v4-g3 (297K)` | **`2,995 -> 2,379 tok/s`** (`150K`: to be measured with the standard) | `51.9 -> 40.8 tok/s` | **`49.6 - 70.3 tok/s`** (`70.3` code; not exact) | **`110`** HTTP `C=4` / **`208 - 233`** CLI |
+| [**`qwen4-35b-a3b`**](qwen4-35b-a3b/README.md) | `EXL3 2.65bpw + H32-k4v4 (300K + 4K MTP)` | `150.6 tok/s` (`pp2048` step=8; unoptimized) | **`81.47 tok/s`** (`+4.1%` vs ExLlamaV3 `78.27`) | **`137.76 tok/s`** avg / **`170.46`** peak (`1207` MTP `K=4`, `+6.8%` vs ExLlamaV3 `128.98`) | **`4.58x` KV vs ExLlamaV3 (`300K` vs `64K`), `0 MiB` host offload** |
+
+Basis of `qwen4-35b-a3b` row: [`qwen4-35b-a3b/BENCHMARKS.md`](qwen4-35b-a3b/BENCHMARKS.md), strict interleaved `A B B A A B` on 2026-12-09 vs ExLlamaV3 `v1.7.1` (`64K` max safe KV) across `code_edit`, `json_tool`, `prose_tech` (`tg128`), `15,450 MiB` VRAM (`0 MiB` offload, `Host RSS 258 MiB`), unit EXL3 parity `[PASS]` (`max_abs <= 1.22e-4`), 40-layer `top1 MATCH` & `ref[:10] == ours[:10]`.
 
 Basis of this row: [`scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json`](../../scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json), measured on 2026-12-09 with `eval/bench_speed.py` on copies of the production binaries (built from `014f040`), code defaults (no `INK4060_*` variable), one run each.
 - Prefill and plain decode: CLI `--ctx-only`, 1 stream, prefill from position 0 (no cache), `2K -> 64K`; 128 plain decode steps at depth `512 -> 64K`.
@@ -55,4 +58,6 @@ Basis of this row: [`scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.j
 
 - **Spilling MoE experts over PCIe**: Immediately drops throughput below `40 tok/s`; always tighten outer-layer quantization (`NF3_G32`) before spilling a single expert.
 - **Uncaptured eager kernel dispatch on Windows WDDM**: Wastes `~8-15 ms/step` in driver submission overhead; keep `INK4060_SINGLE_GRAPH=0` strictly as a diagnostic switch.
-- **Holding Vision tower permanently in VRAM**: Costs `~600 MiB` (~40K KV tokens) for zero gain on text/code turns.
+- **Holding Vision tower permanently in VRAM**: Costs `~534-600 MiB` (~40K-90K KV tokens) for zero gain on text/code turns.
+- **Exceeding the `~15,639 MiB` WDDM eviction cliff or hidden cuBLAS workspace**: Crossing `~15.64 GiB` triggers immediate `~6.5 GB` WDDM host paging (`20x` slowdown). Always bind `cublasSetWorkspace` to a small dedicated buffer (`2 MiB`) and keep steady-state VRAM `<= 15,450 MiB`.
+- **Large static shared-memory `s_x` caches (`20-32 KiB`) or runtime-indexed local accumulator arrays in `sm_89` GEMV/MoE**: `32 KiB` static smem caps Ada to 1 block/SM (`8.3%` occupancy), and runtime-indexed `acc[c]` triggers `64 B` local-memory stack-frame spills. Use L1 `__ldg` half2 loads, compile-time unrolled scalar accumulators, and `4x4` coalesced `uint4 __ldcs` bursts (`320B/512B/768B`).
