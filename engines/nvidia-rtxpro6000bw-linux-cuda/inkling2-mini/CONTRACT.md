@@ -17,11 +17,20 @@ Owner requirement (2026-12-09; translated from the owner's words, which are in t
 - "Open a branch and optimise to the extreme for this hardware + Inkling 2 Mini combination."
 - "Plan for at least 8 to 16 streams; the larger the total pool, the better."
 
+- Added 2026-12-09 (translated): "The G4 engine optimisation must be extreme; make sure that in a test with one unified protocol you exceed every inference engine." This is the target of the goal metric.
+
+Interpretation of the added requirement by the coordinating agent (not the owner's words):
+
+- "Every engine": each engine that can serve the official checkpoint on this card: vLLM and SGLang, and also TokenSpeed, llama.cpp (official precision or the highest-fidelity GGUF, with the precision difference stated beside the number), Hugging Face transformers and Unsloth, and NVIDIA NIM and Dynamo if they run without a container runtime on the VM. An engine that cannot run here is listed as "not runnable on this card" with the evidence. Each rival runs in its best published configuration for this card, with its speculative mode and its native FP4/FP8 path.
+- "Unified protocol": the file `docs/PROTOCOL.md` of this directory, run by the same client script against every engine in the same session batch.
+- "Exceed": the range of this engine is above the range of the best rival, without overlap, on every goal cell of the protocol: aggregate decode rate at 8 and 16 streams at each context, prefill rate, and total KV pool. Every cell is reported, also the lost ones. Where a rival wins with a setting that changes the output (FP8 KV cache, FP4/FP8 activations) and this engine is held to the lossless rule, both comparisons are shown (like for like, and lossless), with the measured cost of each switch.
+- The stop rules of the method hold: a cell that cannot be won under the quality rule is reported with the floor arithmetic.
+
 Agent interpretation (not confirmed by the owner):
 
 - Primary goal metric: total output tokens per second of all parallel streams (decode), at 8 and at 16 streams. Higher is better.
 - Limits to hold and report: per-stream decode rate, prefill rate, time to first token, and the total KV pool in tokens (larger is better). Also reported: 1 and 4 streams, for comparison with the other engines of this repository.
-- Target value: none; toward the measured hardware limit.
+- Target value: above every rival engine on every goal cell of `docs/PROTOCOL.md` (owner requirement added 2026-12-09), and beyond that toward the measured hardware limit.
 - Budget: Colab compute units (458 at 2026-12-09 06:46 UTC; one G4 costs 12.35 per hour). The owner said not to release the G4.
 - Phases optimised: one decode round (N streams, with and without speculation), one prefill chunk, and the request-level path (admission, cache, streaming).
 

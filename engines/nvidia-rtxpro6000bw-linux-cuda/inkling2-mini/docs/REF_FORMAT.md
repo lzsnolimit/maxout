@@ -13,6 +13,7 @@ One file holds the next-token prediction of each position of one token sequence 
 | `last_logits` | float32 `[V]`, optional | All raw logits of the last position (V = 200,058). |
 | `meta` | uint8 `[n]` | UTF-8 JSON text. Keys below. |
 | `hidden_last`, `hidden_pos` | float32 `[C, 50, 2304]`, int32 `[C]`, optional | Debug data of `mx_ref --dump-hidden`: for the last row of each prefill chunk (position `hidden_pos`), the embedding, the running block after each of the 48 layer applications, and the final normalised hidden state. |
+| `sub_last` | float32 `[C, 48, 5, 2304]`, optional | Debug data of `mx_ref --dump-hidden`, for the same rows as `hidden_last`: 5 points inside each of the 48 layer applications. Order of the 5 points: the q input of the attention, the attention output after the output projection, the same after the short convolution, the input of the experts, the summed output of the experts. |
 
 The vocabulary is the unpadded one (200,058 ids). The 966 padding rows of the unembedding matrix are not part of the logits.
 

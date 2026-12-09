@@ -17,9 +17,9 @@ State: one stream, text only (the vision tower is not loaded), prefill in chunks
 | `kernels/ref_kernels.cuh` | All reference kernels. |
 | `src/engine/expert_plan.hpp` | Host plan of the expert GEMMs: rows sorted by expert, row tiles. |
 | `src/engine/ref_engine.*` | Loader, buffers, the forward path, the profiler, the card self tests. |
-| `tools/mx_ref.cpp` | CLI: `--checksum`, `--gemm-selftest`, `--dump-logits`, `--generate`, `--profile`. |
+| `tools/mx_ref.cpp` | CLI: `--checksum`, `--gemm-selftest`, `--dump-logits`, `--generate`, `--profile`; `--expert-weights hf\|bf16\|exact` selects the expert weight definition (section 5). |
 | `tools/compare_logits.py` | Comparison of two logit dumps (`docs/REF_FORMAT.md`). |
-| `tools/ref_vllm_dump.py`, `tools/make_token_ids.py` | Measurement tools: reference dump from the installed vLLM, token id files from the tokenizer of the checkpoint. |
+| `tools/ref_vllm_dump.py`, `tools/ref_hf_dump.py`, `tools/make_token_ids.py` | Measurement tools: reference dumps from the installed vLLM and from the Hugging Face transformers implementation, token id files from the tokenizer of the checkpoint. |
 | `tools/card_test.sh` | Tests that need the card and the checkpoint. |
 | `tests/cpp/*`, `tests/test_compare_logits.py` | Host tests (ctest) and the tests of the comparison tool (pytest). |
 
@@ -52,7 +52,15 @@ Numeric check of these rules on the official file [M, CPU script, 2026-12-09, la
 
 The 966 padding rows of `unembed.weight` and `embed.weight` (ids 200,058..201,023) are not zero [M, same script]. The engine computes logits for the first 200,058 rows only, as the two reference engines do (transformers `core_model_loading.py:856-878`; vLLM `configs.py:70-72`, `model.py:583-587`).
 
-How the reference path uses the experts: for each layer application, the experts that have rows are dequantised into a BF16 scratch. The NVFP4 inner value (E2M1 x E4M3) has at most 6 significant bits and is exact in BF16; the MXFP8 value is exact in BF16 (the kernel counts values that are not; the count is printed, expected 0). The NVFP4 outer scale is one FP32 multiplication of the FP32 accumulator before the rounding to BF16. So the weights in the product are exact; the activations are BF16 (contract, open question 4).
+How the reference path uses the experts: for each layer application, the experts that have rows are dequantised into a BF16 scratch. The MXFP8 value is exact in BF16 (the kernel counts values that are not; the count is printed, expected 0; the transformers loader stores the same bits [M, section 9]). The NVFP4 inner value (E2M1 x E4M3) has at most 6 significant bits and is exact in BF16; the product with the outer scale is not (about 7 % of the products are exact in BF16 [M]). The NVFP4 weight has three definitions (`EngineOptions::expert_weights`, `mx_ref --expert-weights`):
+
+| Name | NVFP4 weight in the product | Who computes this value |
+|---|---|---|
+| `hf` (default) | `bf16(inner x (bf16(amax) / bf16(denominator)))`: FP32 product, one rounding (kernel `k_dequant_nvfp4_scaled`) | The Hugging Face transformers loader. It casts `amax` and the denominator to BF16 before it computes the factor (`core_model_loading.py:786-815`; the stored denominator 2,688 is exact in BF16). The loaded parameters have these bits [M, section 9]. |
+| `bf16` | `bf16(inner x (amax / denominator))` | No reference engine. Check mode: the same rounding with the FP32 factor of the checkpoint. |
+| `exact` | `inner` in BF16; `amax / denominator` is one FP32 multiplication of the FP32 accumulator before the rounding of the output | The definition of stage 1 until 2026-12-09 (commit 715dc28). vLLM gives the FP32 factor to its expert kernels as a separate value [F]. The fast expert kernel of the product path computes this definition. |
+
+The activations are BF16 in the three definitions (contract, open question 4).
 
 ## 4. Numeric rules of the reference path
 
@@ -67,7 +75,7 @@ How the reference path uses the experts: for each layer application, the experts
 
 The reference path follows the structure above with the least number of roundings. The reference engines differ from it and from each other in these points (all are rounding or order differences, not structure):
 
-1. transformers rounds the dequantised expert weights (inner value x outer scale) to BF16 at load (`core_model_loading.py:815`). This path keeps the exact value (section 3). vLLM gives the outer scale to its expert kernels as a separate factor (`ops/moe_sm90.py:197-199`).
+1. Expert weight value. transformers rounds the dequantised expert weights (inner value x outer scale) to BF16 at load, and its outer scale comes from `amax` rounded to BF16 (`core_model_loading.py:786-815`; relative change of the scale of one expert up to 2^-9 [C]). The default of this path (`hf`, section 3) uses the same weight bits, so this point is not a deviation from transformers. It is a deviation from vLLM, which gives the FP32 outer scale to its expert kernels as a separate factor (`ops/moe_sm90.py:197-199`); `--expert-weights exact` is that definition. Decision of 2026-12-09: the reference of this engine is the Hugging Face implementation, so the default is `hf`. The product path must compute the same weight bits to stay bit-identical to the reference path; its fast expert kernel computes `exact` and does not run with another definition (`RefEngine::Impl::fast_expert`).
 2. vLLM on this card (sm_120) quantises the activations of the experts to NVFP4 or MXFP8 (`moe.py:277-291`, `ops/nvfp4.py`, `ops/activation.py`). This path uses BF16 activations (contract). vLLM uses BF16 activations on cards without the native instructions (`ops/moe_sm90.py`), and transformers uses BF16 activations.
 3. transformers rounds the attention logits and probabilities to BF16 and rounds the unembedding output to BF16 (`modeling_inkling2_loop.py:128-141,1861`). This path and vLLM keep FP32 there (`hf_quant_config.json`: the unembedding has `fwd_output_dtype float32`).
 4. The routing weight: this path and vLLM multiply inside the activation, before the down projection (`moe.py:273`, `ops/activation.py:79`); transformers multiplies the BF16 output of the down projection (`modeling_inkling2_loop.py:850`).
@@ -76,7 +84,11 @@ The reference path follows the structure above with the least number of rounding
 7. Sum orders: the GEMM order (section 4), the order of the 8 expert rows of a token (slot order of the top-8 selection, descending selection value), reductions in norms. The reference engines use their own orders, which also change with the batch size.
 8. The key of the L2 clip of k uses `sqrtf`; q and r use `x * rsqrtf(x)` as vLLM `ops/norm.py:73-83` does.
 
-Measured size of these deviations [M, 2026-12-09, section 9]: after layer application 0 the running block of this path and of the vLLM BF16-activation path differ in about 60 % of the values by one BF16 step (relative L2 difference 3.4e-3), while two vLLM evaluations with different step sizes differ in 4 % of the values (1.1e-4). From application 2 on, the two differences have the same order (4.5e-3 and 3.4e-3; 5.2e-3 and 4.5e-3 after application 6), and the logits are at the edge of the noise of the vLLM path (section 9). The sublayer of application 0 that makes this difference is not yet found. Hypothesis [H]: the expert weights of the vLLM BF16 path are rounded in its expert kernel library, as in deviation 1; a relative weight error of one half BF16 step gives a difference of this size. The test of this hypothesis is a check mode with weight = bf16(inner value x outer scale) and a dump of the sublayer states of application 0; these are not in this tree (the code was written but not compiled for the device, so it was taken out again).
+Measured size of these deviations [M, 2026-12-09, section 9]:
+
+- Against the vLLM BF16-activation path, layer application 0 (two sequences, 10 and 32 positions, vLLM 0.35.0rc1.dev663): the q input of the attention is bit-equal; the attention output after the output projection differs in 32 % of the values by about one BF16 step (relative L2 difference 1.8e-3), while two vLLM evaluations with different step sizes are bit-equal there. So the first difference is in the attention sublayer of application 0 (deviations 6 to 8 and the order of the linear layers), before the experts. After application 0 the running block differs in about 60 % of the values (3.1e-3..3.4e-3; two vLLM evaluations: 1.1e-4..1.3e-4); from application 2 on, the difference to vLLM and the difference of two vLLM evaluations have the same order (4.5e-3 and 3.4e-3).
+- The expert weight definition does not explain this difference: with the weights rounded to BF16 (`bf16`) the expert output of application 0 is not nearer to vLLM than with `exact` (4.3e-3 against 3.7e-3..4.0e-3). The input of the experts is already different there, so the test does not show which value the vLLM expert kernels use.
+- The three weight definitions against each other and against transformers at the logits: section 9. They cannot be told apart at the logits: each pair differs by the size of the order noise of the model.
 
 ## 6. KV cache and convolution state
 
@@ -101,6 +113,7 @@ These times describe the reference path only. They are not a statement about the
 | `config` | ctest, host | The 48 applications, layer classes, block stack size, the log scale `tau`. |
 | `expert_plan` | ctest, host | Sort of the (token, slot) rows by expert, inverse map, tiles of 16 rows, weight slots. |
 | `tests/test_compare_logits.py` | pytest, host | The comparison tool (100 % line coverage). |
+| `tests/test_tools_ref_hf_dump.py` | pytest, host | The transformers dump tool with test doubles for torch and transformers: order of the top-k lists with equal values, log-sum-exp, chunked calls with the cache, the expert hooks, the dump format. |
 | `tools/card_test.sh` | card | Loader checksum of all tensors; tensor-core GEMM against the scalar GEMM and H1; chunk sizes 256, 64, 1; generation against the teacher-forced top-1. |
 
 Only testable on the card (no host test): all kernels of `kernels/ref_kernels.cuh`, the forward path of `src/engine/ref_engine.cu`, the CLI modes of `tools/mx_ref.cpp`, and the two measurement tools. Their check is `tools/card_test.sh` and the comparison with the reference engine.
@@ -135,7 +148,7 @@ All values [M] on 2026-12-09, one run each, on the card that another measurement
 
   This is 768 prefill tokens/s and 18 decode tokens/s for the reference path. A dump with all logits runs at 310..420 tokens/s.
 
-- Comparison with the installed vLLM (0.35.0rc1.dev599), on the 24 fixed sequences of the measurement job (512..2,048 tokens and three of 16,384 tokens; 76,032 positions), top-64 log-probabilities, `tools/compare_logits.py`. The target is the vLLM BF16-activation path (`tools/ref_vllm_dump.py --bf16-experts`); four evaluations of it with 64, 128, 256 and 512 tokens per engine step give the order noise of the reference (6 pairs):
+- Comparison with the installed vLLM (0.35.0rc1.dev599), with the weight definition `exact` (the build of commit 715dc28), on the 24 fixed sequences of the measurement job (512..2,048 tokens and three of 16,384 tokens; 76,032 positions), top-64 log-probabilities, `tools/compare_logits.py`. The target is the vLLM BF16-activation path (`tools/ref_vllm_dump.py --bf16-experts`); four evaluations of it with 64, 128, 256 and 512 tokens per engine step give the order noise of the reference (6 pairs):
 
 | Pair | top-1 agreement | KL mean |
 |---|---|---|
@@ -144,4 +157,16 @@ All values [M] on 2026-12-09, one run each, on the card that another measurement
 | vLLM native path (FP4 and FP8 activations) against one BF16 evaluation | 0.9766 | 7.63e-3 |
 
   With the model `KL(X, Y) = s_X + s_Y`, the term of this path is 1.80e-3 and the terms of the four vLLM evaluations are 1.65e-3..1.76e-3 (ratio to their mean 1.05, bootstrap interval 1.00..1.10); the term of the native path is 5.99e-3. So the top-1 agreement is inside the noise of the reference, and the KL distance is about 5 % above it. Position ranges of the three long sequences (0..1,023, 1,024..8,191, 8,192..16,383) show the same relation, so the window of 1,024, the ring cache and the `tau` scale agree with the reference.
-- Not measured: the comparison with the transformers implementation; the sublayer that makes the difference after application 0 (section 5); the full path with `--scalar-gemm`.
+- Comparison with the Hugging Face transformers implementation (5.27.0, `Inkling2LoopForConditionalGeneration`, `dtype=bfloat16`, PyTorch code only: `use_kernels=False`), the return condition of the reference path. All values [M] on 2026-12-09, same 24 sequences (76,032 positions), top-64 raw logits and the log-sum-exp, `tools/ref_hf_dump.py` and `tools/compare_logits.py`. The order noise of transformers itself: four evaluations of the same sequences in calls of 2,048, 1,024, 512 and 256 tokens with the cache (6 pairs). This path: build of commit 715dc28 plus the weight definition switch, chunk 256.
+
+| Pair | top-1 agreement (different tokens) | KL mean | KL 99th percentile | largest logit difference |
+|---|---|---|---|---|
+| transformers, two evaluations (6 pairs) | 0.9842..0.9860 (1,062..1,205) | 3.73e-3..4.00e-3 | 5.60e-2..5.81e-2 | 11.2..14.9 |
+| this path `hf` (default) against each of the 4 evaluations | 0.9838..0.9847 (1,165..1,234) | 3.86e-3..4.02e-3 | 5.67e-2..5.86e-2 | 11.9..15.4 |
+| this path `bf16` against each of the 4 evaluations | 0.9834..0.9840 (1,214..1,259) | 3.83e-3..4.02e-3 | 5.77e-2..6.06e-2 | 12.3..14.8 |
+| this path `exact` against each of the 4 evaluations | 0.9837..0.9845 (1,181..1,243) | 3.93e-3..4.08e-3 | 5.80e-2..5.91e-2 | 14.2..15.4 |
+| this path, two definitions (3 pairs) | 0.9849..0.9856 (1,094..1,149) | 3.46e-3..3.74e-3 | 5.22e-2..5.68e-2 | 13.8..15.1 |
+
+  With the model `KL(X, Y) = s_X + s_Y` (largest residual 3.0e-4), the terms of the four transformers evaluations are 1.89e-3..2.02e-3 and the terms of this path are 1.89e-3 (`hf`), 1.84e-3 (`bf16`) and 1.93e-3 (`exact`): ratio to the mean transformers term 0.95 (bootstrap interval 0.90..1.02), 0.93 (0.88..0.98) and 0.97 (0.91..1.04). So this path is as near to a transformers evaluation as a second transformers evaluation is. It is not bit-exact with transformers, and it cannot be: transformers is not bit-exact with itself (two valid evaluations differ in 1.4 to 1.6 % of the greedy tokens and by up to 14.9 in one logit), and a difference of one BF16 step grows through 48 layer applications (cause of the first step [H]: the sum order of its library GEMMs changes with the row count of a call). With the strictest rule (largest value of the 4 pairs against the largest value of the 6 noise pairs) the `hf` path is above the noise by 29 tokens (1,234 against 1,205) and by 0.6 % in the KL mean (4.02e-3 against 4.00e-3).
+- Expert weight bits of transformers [M]: for layers 0, 7, 19 (NVFP4) and 20, 23 (MXFP8), experts 0, 5 and 127, gate/up and down projection (30 tensors, 119.4e6 values), the loaded parameters are bit-equal to `bf16(inner x (bf16(amax) / 2688))` and to the MXFP8 value (0 different values). With the FP32 factor `amax / 2688` (`bf16` definition), 13 of the 18 NVFP4 tensors differ, in 7 to 54 % of their values. transformers calls `Inkling2LoopExperts` with BF16 weights and BF16 inputs (hook in `tools/ref_hf_dump.py`; 27,648 calls in the run).
+- Not measured: which step of the attention sublayer of application 0 makes the first difference to vLLM (section 5); the full path with `--scalar-gemm`; transformers with its default `use_kernels=True` (a compiled kernel from the Hub for the short convolution; needs network access).

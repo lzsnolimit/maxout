@@ -159,3 +159,23 @@ Measured with a hook in the generic engine vLLM (plain decode, 100 to 255 rounds
 - Not measured yet: the same count for speculative rounds (rows = streams x 8). Section 3 still uses the uniform value, which is an upper value. The hook has an internal check against the routing kernel output that did not agree; the meaning of that check is not resolved, so these counts have this limit.
 - Run-to-run noise of the generic engine [M, 5 repeats, tool `tools/meas/a_noise_chain.sh`]: round time p50 0.1 to 2.7 % (plain) and 0.8 to 4.6 % (draft model); aggregate rate with the draft model 4 to 23 % at 4 to 16 streams, because the accepted tokens change with the text. Working thresholds for this target: a decode change counts only above 3 % of the round time (about twice the larger plain range is 5 %; use 5 % for one run per side, 3 % with 3 runs per side); judge speculative changes on round time and accepted tokens per round, not on the aggregate rate of one run.
 - Cold prefill of short prompts in the generic engine, without JIT time [M]: 21K to 23K tokens/s for prompts of 6.8K to 19K tokens (15.3K for 83K prompts).
+
+## 10. Correction of 2026-12-09, about 21:00 UTC: speculative rounds, draft step, prefill bytes
+
+Sources: the same hook as section 9, run with the draft model (one run per cell, 256 new tokens per stream, 89 to 172 rounds per cell); host computation for the product path. The route check of the hook was valid in all measured decode rounds (81,600 layer applications, 0 mismatches) [M]; this closes the limit named in section 9.
+
+Mean distinct experts per layer application in speculative rounds, of 128 [M]:
+
+| Streams | Rows | chat 0.65K | code 6.8K | agent 19K | uniform routing |
+|---|---|---|---|---|---|
+| 1 | 8 | 30.1 | 28.9 | 28.8 | 51.6 |
+| 4 | 32 | 65.7 | 65.1 | 56.2 | 111.8 |
+| 8 | 64 | 82.8 | 79.7 | 71.5 | 125.9 |
+| 16 | 128 | 97.7 | 94.7 | 81.0 | 128.0 |
+
+- The real count is 0.49 to 0.76 of the uniform value. Expert bytes per speculative round at 16 streams: 18.6 to 22.5 GB, not 29.4 GB [C from M]. Expert floor at 1,536 GB/s: 12.1 to 14.7 ms at 16 streams, 10.7 to 12.4 ms at 8 streams [C]. This replaces the uniform value in section 3.
+- At 83K context no round with all 8 or 16 streams was measured (the generic engine held at most 6 streams at memory fraction 0.60).
+- Node S3 (draft step) was too low. One draft step reads the block weights (0.64 GB), the unembedding for the base logits (0.92 GB) and the folded head 7 times (0.72 GB): 2.17 GB, floor 1.41 ms at 1,536 GB/s, not 0.41 ms [C].
+- Node P5 (prefill experts) was wrong in words. The expert weight bytes of one prefill chunk are 29.4 GB, because the looped layers are read 3 times; it is not "all weights one time" [C]. At a chunk of 256 rows the expert node is bound by these bytes (floor 19.2 ms per chunk); it becomes compute-bound at about 1,370 rows per chunk [C].
+- Scratch memory of the product path: 355,928 B per chunk row [C from the plan in `src/engine/fast_plan.hpp`]. This replaces the 1 GiB estimate of section 8, item 6, for chunks up to about 3,000 rows; a chunk of 8,192 rows needs 2.7 GiB.
+- Pool size with these numbers [C]: 2,382,848 tokens at 16 streams with a chunk of 4,096 rows; 2,118,144 tokens if the draft model keeps its own global cache (36,864 B per token).

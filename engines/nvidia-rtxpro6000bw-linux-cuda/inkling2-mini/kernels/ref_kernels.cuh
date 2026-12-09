@@ -576,6 +576,25 @@ __global__ void k_dequant_nvfp4(const uint8_t* w, const uint8_t* sc, const int32
     o[1] = f32_to_bf16(mx::nvfp4_inner(byte, 1, s));
 }
 
+// NVFP4 expert rows to BF16 with the outer scale in the weight: value = bf16(E2M1 * E4M3 block scale * slot_scale[slot])
+// (one FP32 product of the exact inner value and the scale, one rounding). Same layout and grid as k_dequant_nvfp4.
+__global__ void k_dequant_nvfp4_scaled(const uint8_t* w, const uint8_t* sc, const int32_t* slot_expert, const float* slot_scale,
+                                       uint16_t* out, int N, int K) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int half = K / 2;
+    const int64_t per = static_cast<int64_t>(N) * half;
+    if (idx >= per) return;
+    const int64_t e = slot_expert[blockIdx.y];
+    const int64_t n = idx / half;
+    const int b = static_cast<int>(idx % half);
+    const uint8_t byte = w[e * per + idx];
+    const uint8_t s = sc[(e * N + n) * (K / 16) + b / 8];
+    const float os = slot_scale[blockIdx.y];
+    uint16_t* o = out + (static_cast<int64_t>(blockIdx.y) * per + idx) * 2;
+    o[0] = f32_to_bf16(mx::nvfp4_inner(byte, 0, s) * os);
+    o[1] = f32_to_bf16(mx::nvfp4_inner(byte, 1, s) * os);
+}
+
 // MXFP8 expert rows to BF16: value = E4M3 * 2^(scale - 127). w: [E, N, K]; sc: [E, N, K / 32].
 // inexact counts the values that are not exact in BF16 (expected 0). Grid: (ceil(N * K / threads), slots).
 __global__ void k_dequant_mxfp8(const uint8_t* w, const uint8_t* sc, const int32_t* slot_expert, uint16_t* out, int N, int K,

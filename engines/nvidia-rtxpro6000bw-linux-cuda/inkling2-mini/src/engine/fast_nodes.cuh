@@ -1,0 +1,200 @@
+// Launch code of the fast node kernels (node P2): switches, conditions, counters, compare mode.
+// Include this file in a CUDA translation unit after kernels/ref_kernels.cuh.
+// Each function returns the number of kernel launches that it made. 0: the fast kernel did not run and the
+// caller must run the reference kernel (the reason is counted).
+// MX_FAST_CHECK=1: each fast kernel is compared with its reference kernel on the same input, on the device;
+// the number of different output values is in the counter line (MX_FAST_STATS=1) and in check_diffs().
+#pragma once
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+
+#include "core/config.hpp"
+#include "engine/fast_nodes.hpp"
+#include "kernels/fast_nodes_attn.cuh"
+#include "kernels/fast_nodes_elem.cuh"
+#include "kernels/ref_kernels.cuh"
+
+namespace mx {
+
+class FastNodes {
+public:
+    NodeSwitches sw;
+    NodeCounters cnt;
+
+    FastNodes() : sw(read_node_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) {}
+    explicit FastNodes(const NodeSwitches& s) : sw(s) {}
+    FastNodes(const FastNodes&) = delete;
+    FastNodes& operator=(const FastNodes&) = delete;
+    ~FastNodes() {
+        if (sw.stats) {
+            uint64_t d[kNkCount] = {};
+            const bool ok = check_diffs(d);
+            std::fprintf(stderr, "%s\n", node_counters_json(sw, cnt, ok ? d : nullptr).c_str());
+        }
+        if (d_diff_) cudaFree(d_diff_);
+        if (d_rowmax_) cudaFree(d_rowmax_);
+        if (chk_) cudaFree(chk_);
+        if (chk_state_) cudaFree(chk_state_);
+    }
+
+    // Buffers for chunks of up to max_rows rows. The compare buffers exist only with MX_FAST_CHECK=1.
+    void init(int64_t max_rows) {
+        max_rows_ = max_rows;
+        d_diff_ = static_cast<unsigned int*>(dev_alloc(sizeof(unsigned int) * kNkCount));
+        if (cudaMemset(d_diff_, 0, sizeof(unsigned int) * kNkCount) != cudaSuccess) throw std::runtime_error("FastNodes: cudaMemset failed");
+        d_rowmax_ = static_cast<float*>(dev_alloc(static_cast<size_t>(max_rows) * Model::kHeads * sizeof(float)));
+        if (sw.check) {
+            chk_elems_ = max_rows * kChkElemsPerRow;
+            chk_ = static_cast<uint16_t*>(dev_alloc(static_cast<size_t>(chk_elems_) * 2));
+            chk_state_ = static_cast<uint16_t*>(dev_alloc(3 * static_cast<size_t>(Model::kHidden) * 2));
+        }
+    }
+
+    // MX_LOGIT_ROWS: rows of the logit buffer, and the device memory that it saves against the reference size.
+    size_t logit_rows(int64_t max_chunk) const { return static_cast<size_t>(logit_rows_of(sw.logit_rows, max_chunk)); }
+    double logit_saved_gib(int64_t max_chunk) const { return mx::logit_saved_gib(sw.logit_rows, max_chunk, Model::kVocabPadded); }
+
+    // Values that were different in the compare runs, per kernel. False when there is no device counter.
+    bool check_diffs(uint64_t* out) const {
+        if (!d_diff_) return false;
+        unsigned int h[kNkCount] = {};
+        if (cudaMemcpy(h, d_diff_, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        for (int k = 0; k < kNkCount; ++k) out[k] = h[k];
+        return true;
+    }
+
+    // Attention of one chunk (replaces k_attn). a: the arguments of the reference call; T: rows of the chunk.
+    // Two launches (logits, values).
+    int attn(const mxk::AttnArgs& a, int T) {
+        const int k = kNkAttn;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        // A chunk below kAttnMinRows rows (a decode round) stays on the reference kernel: the logit kernel has
+        // one lane per row.
+        if (a.H != mxn::kAttnGroupHeads * a.KH || a.H != Model::kHeads || !key_runs_ok(a.pos0, T, a.window, a.cap) || a.maxkeys < 1 ||
+            !d_rowmax_ || T > max_rows_ || T < kAttnMinRows)
+            return fallback(k, kNfShape);
+        if (!aligned16(a.q) || !aligned16(a.kc) || !aligned8(a.vc) || !aligned16(a.kcache) || !aligned8(a.vcache)) return fallback(k, kNfAlign);
+        const mxn::FastAttnArgs p{a, d_rowmax_, T};
+        mxn::k_fast_attn_logits<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>((T + mxn::kAttnThreads - 1) / mxn::kAttnThreads)),
+                                  static_cast<unsigned>(mxn::kAttnThreads * sw.attn_warps)>>>(p);
+        mxn::k_fast_attn_values<<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(T)), mxn::kAttnThreads>>>(p);
+        if (check_on(static_cast<int64_t>(T) * a.H * 128)) {
+            mxk::AttnArgs b = a;
+            b.out = chk_;
+            mxk::k_attn<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(b);
+            compare(k, a.out, static_cast<int64_t>(T) * a.H * 128);
+        }
+        return ran(k, 2);
+    }
+
+    // q clip, r clip and relative logits of one chunk (replaces 2 x k_l2_clip and k_rel_logits). Arguments of
+    // the three reference calls. 3 launches.
+    int qr(const uint16_t* q, const uint16_t* q_scale, const uint16_t* r, const uint16_t* r_scale, const float* tau, uint16_t* qc, uint16_t* rc,
+           const uint16_t* proj, uint16_t* rel, int T, int H, int HD, int DR, int E, float q_clip, float r_clip, float eps) {
+        const int k = kNkQr;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        if (T < 1 || H < 1 || HD % 8 != 0 || DR != mxn::kRelDims || E < 1) return fallback(k, kNfShape);
+        if (!aligned16(q) || !aligned16(q_scale) || !aligned16(r) || !aligned16(r_scale) || !aligned16(qc) || !aligned16(rc)) return fallback(k, kNfAlign);
+        const int64_t rows = static_cast<int64_t>(T) * H;
+        const unsigned clip_blocks = static_cast<unsigned>((rows + 127) / 128);
+        mxn::k_fast_l2_clip<<<clip_blocks, 128>>>(q, q_scale, tau, qc, T, H, HD, q_clip, eps);
+        if (check_on(rows * HD)) {
+            mxk::k_l2_clip<<<clip_blocks, 128>>>(q, q_scale, tau, chk_, T, H, HD, q_clip, eps);
+            compare(k, qc, rows * HD);
+        }
+        mxn::k_fast_l2_clip<<<clip_blocks, 128>>>(r, r_scale, tau, rc, T, H, DR, r_clip, eps);
+        if (check_on(rows * DR)) {
+            mxk::k_l2_clip<<<clip_blocks, 128>>>(r, r_scale, tau, chk_, T, H, DR, r_clip, eps);
+            compare(k, rc, rows * DR);
+        }
+        const dim3 grid(static_cast<unsigned>((E + 255) / 256), static_cast<unsigned>((rows + mxn::kRelRows - 1) / mxn::kRelRows));
+        mxn::k_fast_rel_logits<<<grid, 256>>>(rc, proj, rel, rows, E);
+        if (check_on(rows * E)) {
+            mxk::k_rel_logits<<<static_cast<unsigned>((rows * E + 255) / 256), 256>>>(rc, proj, chk_, rows, DR, E);
+            compare(k, rel, rows * E);
+        }
+        return ran(k, 3);
+    }
+
+    // Short convolution with the state update (replaces k_sconv and k_state_update: 2 launches -> 1).
+    int conv(const mxk::ConvArgs& a, uint16_t* state) {
+        const int k = kNkConv;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        if (a.T < 1 || a.C < 1 || a.C > Model::kHidden || (a.dyn && (a.head_width < 1 || a.C % a.head_width != 0))) return fallback(k, kNfShape);
+        const int64_t n = static_cast<int64_t>(a.T) * a.C;
+        const bool chk = check_on(n);
+        if (chk) {
+            // The reference kernels first: the fast kernel changes the state, and `out` can be `residual`.
+            mxk::ConvArgs b = a;
+            b.out = chk_;
+            mxk::k_sconv<<<static_cast<unsigned>((n + 255) / 256), 256>>>(b);
+            if (cudaMemcpyAsync(chk_state_, state, 3 * static_cast<size_t>(a.C) * 2, cudaMemcpyDeviceToDevice) != cudaSuccess)
+                throw std::runtime_error("FastNodes: state copy failed");
+            mxk::k_state_update<<<(a.C + 255) / 256, 256>>>(a.x, chk_state_, a.T, a.C);
+        }
+        const dim3 grid(static_cast<unsigned>((a.C + 255) / 256), static_cast<unsigned>((a.T + mxn::kConvRows - 1) / mxn::kConvRows));
+        mxn::k_fast_sconv<<<grid, 256>>>(a, state);
+        if (chk) {
+            compare(k, a.out, n);
+            compare(k, state, 3 * static_cast<int64_t>(a.C), chk_state_);
+        }
+        return ran(k, 1);
+    }
+
+    // SwiGLU (replaces k_swiglu). Arguments of the reference call.
+    int swiglu(const uint16_t* gu, const float* gamma, const int32_t* rowflat, uint16_t* act, int64_t R, int J, float gate_cap, float up_cap) {
+        const int k = kNkAct;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        if (R < 1 || J < 1) return fallback(k, kNfShape);
+        if ((reinterpret_cast<uintptr_t>(gu) & 3u) != 0) return fallback(k, kNfAlign);
+        const dim3 grid(static_cast<unsigned>((J + 127) / 128), static_cast<unsigned>((R + mxn::kActRows - 1) / mxn::kActRows));
+        mxn::k_fast_swiglu<<<grid, 128>>>(gu, gamma, rowflat, act, R, J, gate_cap, up_cap);
+        if (check_on(R * J)) {
+            mxk::k_swiglu<<<static_cast<unsigned>((R * J + 255) / 256), 256>>>(gu, gamma, rowflat, chk_, R, J, gate_cap, up_cap);
+            compare(k, act, R * J);
+        }
+        return ran(k, 1);
+    }
+
+private:
+    // Largest output of one compared kernel, in BF16 values per chunk row: the relative logits (heads x extent).
+    static constexpr int64_t kChkElemsPerRow = static_cast<int64_t>(Model::kHeads) * Model::kRelExtent;
+    static_assert(kChkElemsPerRow >= Model::kQDim && kChkElemsPerRow >= Model::kHidden && kChkElemsPerRow >= 8 * Model::kInter, "compare buffer size");
+
+    static bool aligned8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0; }
+    static bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+    static void* dev_alloc(size_t bytes) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes > 0 ? bytes : 1) != cudaSuccess) throw std::runtime_error("FastNodes: cudaMalloc failed");
+        return p;
+    }
+    int fallback(int kernel, int reason) {
+        cnt.fallback[kernel][reason]++;
+        return 0;
+    }
+    int ran(int kernel, int launches) {
+        cnt.calls[kernel]++;
+        cnt.launches[kernel] += static_cast<uint64_t>(launches);
+        return launches;
+    }
+    bool check_on(int64_t elems) const { return sw.check && chk_ && elems <= chk_elems_; }
+    // Adds the number of values of `out` that differ from the compare buffer to the device counter of `kernel`.
+    void compare(int kernel, const uint16_t* out, int64_t elems, const uint16_t* ref = nullptr) {
+        const unsigned blocks = static_cast<unsigned>(elems / 4096 + 1 < 1024 ? elems / 4096 + 1 : 1024);
+        mxn::k_cmp16<<<blocks, 256>>>(out, ref ? ref : chk_, elems, d_diff_ + kernel);
+        cnt.check_runs[kernel]++;
+    }
+
+    int64_t max_rows_ = 0, chk_elems_ = 0;
+    unsigned int* d_diff_ = nullptr;
+    float* d_rowmax_ = nullptr;   // [max_rows * heads]: maximum logit per (row, head) of the fast attention
+    uint16_t* chk_ = nullptr;
+    uint16_t* chk_state_ = nullptr;
+};
+
+}  // namespace mx

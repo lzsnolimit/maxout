@@ -1,0 +1,142 @@
+// Scheduler for N resident streams (N from the configuration, 1..kMaxStreams). One thread runs step() in a loop;
+// HTTP threads only call submit() and set the cancel flag of their request. The rules (docs/SERVER.md, section 2):
+//
+//   1. Intake: new requests join the tail of the queue (FIFO). A request whose reservation is larger than the
+//      whole pool, or that finds the queue full, is refused at submit().
+//   2. Cancel: a request with its cancel flag set leaves at the start of the next step (queued or active); its
+//      slot and its KV reservation are freed in the same step.
+//   3. Admission: while a slot is free, the head of the queue asks the pool for prompt + max_tokens tokens. If
+//      the pool cannot promise them, the head waits (and the queue behind it waits too: no overtaking). The
+//      lowest free slot is used.
+//   4. Prefill: at most `chunks_per_step` chunks of at most `chunk_tokens` tokens. Each chunk goes to the
+//      prefilling stream that was admitted first. When no stream decodes, the loop runs steps back to back, so
+//      chunks run without pause.
+//   5. Decode round: every stream that has its first token (and has not ended) gives one row; rows in slot
+//      order. A stream whose prefill ended in this step joins this round. A stream that ends leaves at once.
+//   6. Timers: each step adds its time to one of intake, cancel, admit, prefill, decode, emit; the rest of the
+//      step is `other`; time waiting for work is `idle`. So the counters sum to the wall time of the loop.
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/sampling.hpp"
+#include "sched/engine.hpp"
+
+namespace mx {
+
+constexpr int kMaxStreams = 64;  // upper bound of the configuration value; the target uses 1..16
+
+struct SchedConfig {
+    int max_streams = 16;       // N: resident streams (slots)
+    int chunk_tokens = 2048;    // C: largest prefill chunk
+    int chunks_per_step = 1;    // P: prefill chunks between two decode rounds while streams decode
+    int max_queue = 1024;       // queued requests (not admitted yet)
+    int max_new_per_row = 1;    // tokens one row may give in a round (> 1 with speculative decode)
+    void validate() const;
+};
+
+enum class FinishReason { Length, Stop, Cancelled, Error };
+const char* finish_reason_name(FinishReason r);
+
+struct StreamTimes {        // steady clock, nanoseconds since the scheduler start; 0 = not reached
+    int64_t submit = 0, admit = 0, first_token = 0, finish = 0;
+};
+
+struct FinishInfo {
+    FinishReason reason = FinishReason::Length;
+    int64_t prompt_tokens = 0;
+    int64_t completion_tokens = 0;
+    StreamTimes times;
+    std::string error;
+};
+
+// One request. The callbacks run in the scheduler thread and must not block (they push bytes into an outbox).
+struct StreamRequest {
+    std::vector<int32_t> prompt;
+    int max_tokens = 16;
+    SamplingParams sp;
+    std::function<bool(int32_t)> on_token;           // false: end the stream now (stop string, eos)
+    std::function<void(const FinishInfo&)> on_finish;
+    std::atomic<bool> cancel{false};
+};
+
+struct SchedCounters {
+    int64_t steps = 0, rounds = 0, rows = 0, decode_tokens = 0, prefill_chunks = 0, prefill_tokens = 0;
+    int64_t submitted = 0, admitted = 0, refused = 0, finished_length = 0, finished_stop = 0, cancelled = 0,
+            errors = 0;
+    int64_t admit_waits = 0;      // steps in which the queue head waited for KV
+    int64_t queue_peak = 0, active_peak = 0;
+    int64_t rows_hist[kMaxStreams + 1] = {};  // decode rounds by row count
+    // Phase timers, nanoseconds.
+    int64_t ns_intake = 0, ns_cancel = 0, ns_admit = 0, ns_prefill = 0, ns_decode = 0, ns_emit = 0, ns_other = 0,
+            ns_idle = 0;
+    // Gauges at the end of the last step.
+    int64_t queued = 0, prefilling = 0, decoding = 0, kv_free = 0, kv_total = 0;
+};
+
+class Scheduler {
+public:
+    Scheduler(SchedConfig cfg, Engine& engine, KvPool& pool);
+    ~Scheduler();
+
+    enum class Submit { Ok, QueueFull, TooLarge, BadRequest, Stopped };
+    // Thread-safe. On refusal nothing is called back.
+    Submit submit(std::shared_ptr<StreamRequest> r);
+
+    // One step of the rules above. Returns false when there was nothing to do. Only one thread calls it.
+    bool step();
+
+    void start();  // runs step() in a thread; waits on a condition variable when idle
+    void stop();   // ends the thread; active and queued requests finish as Cancelled
+
+    SchedCounters counters() const;
+    const SchedConfig& config() const { return cfg_; }
+    int64_t now_ns() const;
+
+private:
+    struct Active {
+        std::shared_ptr<StreamRequest> req;
+        int slot = -1;
+        int64_t prefilled = 0;   // prompt tokens written
+        int64_t generated = 0;
+        int32_t last = -1;
+        bool decoding = false;
+        uint64_t admit_seq = 0;
+        StreamTimes times;
+    };
+
+    void finish(Active& a, FinishReason why, const std::string& err = {});
+    bool deliver(Active& a, int32_t tok);  // false: the stream ended
+    void publish();                        // copies the gauges into the shared counters
+
+    SchedConfig cfg_;
+    Engine& engine_;
+    KvPool& pool_;
+    std::chrono::steady_clock::time_point t0_;
+
+    // Shared with submit()/counters().
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::pair<std::shared_ptr<StreamRequest>, int64_t>> inbox_;
+    bool stopping_ = false;
+    SchedCounters shared_;
+
+    // Owned by the scheduler thread.
+    std::deque<std::pair<std::shared_ptr<StreamRequest>, int64_t>> queue_;
+    std::vector<Active> slots_;      // index = slot; req == nullptr when free
+    uint64_t seq_ = 0;
+    SchedCounters c_;
+    std::thread th_;
+};
+
+}  // namespace mx

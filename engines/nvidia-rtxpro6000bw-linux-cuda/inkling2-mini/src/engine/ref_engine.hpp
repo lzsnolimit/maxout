@@ -41,11 +41,20 @@ struct Profile {
     uint64_t total_launches() const;
 };
 
+// The NVFP4 expert weight that the expert GEMM uses. inner = E2M1 value x E4M3 block scale (exact in BF16).
+//   kHfLoader  bf16(inner x (bf16(amax) / bf16(denominator))): the value that the loader of the transformers
+//              library stores (it casts amax and the denominator to BF16 first). Default: the Hugging Face reference.
+//   kBf16      bf16(inner x (amax / denominator)): the outer scale in FP32, the product rounded to BF16.
+//   kExact     inner in BF16, the outer scale amax / denominator as one FP32 multiplication of the FP32 sum.
+enum class ExpertWeightDef { kHfLoader, kBf16, kExact };
+
 struct EngineOptions {
     std::string model_dir;        // directory with model-00001-of-00001.safetensors
     int64_t max_ctx = 8192;       // capacity of the global KV caches in positions
     int max_chunk = 256;          // largest number of rows of one forward call
     bool scalar_gemm = false;     // use the scalar check GEMM in place of the tensor-core GEMM (slow)
+    // Definition of the NVFP4 expert weight (docs/ARCHITECTURE.md section 5). The MXFP8 weight is exact in BF16.
+    ExpertWeightDef expert_weights = ExpertWeightDef::kHfLoader;
     double mem_limit_gib = 30.0;  // the constructor stops when the plan needs more device memory
 };
 
@@ -84,6 +93,10 @@ public:
     // When set, each forward call appends (kVisits + 2) * kHidden floats for the last row of the chunk:
     // the embedding, the running block after each layer application, the final normalised hidden state.
     void set_hidden_dump(std::vector<float>* sink);
+    // Debug: when set, each forward call appends kVisits * 5 * kHidden floats for the last row of the chunk. Per layer
+    // application: the q input of the attention, the attention output after the output projection, the same after
+    // the short convolution, the input of the experts, the summed output of the experts.
+    void set_sub_dump(std::vector<float>* sink);
 
     Profile& profile();
     ChecksumReport checksum_all(int threads);

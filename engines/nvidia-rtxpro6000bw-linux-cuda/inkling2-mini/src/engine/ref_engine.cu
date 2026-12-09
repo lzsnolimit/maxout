@@ -16,6 +16,8 @@
 #include "engine/expert_plan.hpp"
 #include "format/safetensors.hpp"
 #include "kernels/ref_kernels.cuh"
+#include "engine/fast_path.cuh"   // product path, stage 1: fast GEMM kernels behind switches (docs/PRODUCT_PATH.md)
+#include "engine/fast_nodes.cuh"  // P2 hook: fast node kernels behind MX_FAST_* switches (docs/idea-log-P2.md)
 
 namespace mx {
 
@@ -71,6 +73,7 @@ struct LayerW {
     const float* router_b = nullptr;
     const uint8_t *w13 = nullptr, *w13_scale = nullptr, *w2 = nullptr, *w2_scale = nullptr;
     std::vector<float> s13, s2;                              // NVFP4 outer scale of each expert: amax / denominator
+    std::vector<float> s13h, s2h;                            // the same from amax and denominator rounded to BF16 (kHfLoader)
     const uint16_t *c_down[4] = {}, *c_gain[4] = {}, *c_forget[4] = {};   // loop controllers: attn, k, v, mlp
     const float* attn_query = nullptr;                       // [Q, D], scaled by D^-0.5 (layers 1..23)
     const float* mlp_query = nullptr;                        // [1, D], scaled
@@ -117,6 +120,8 @@ struct RefEngine::Impl {
     int wslots = 0;
     std::vector<GemmTile> h_tiles;
     std::vector<int32_t> h_slot_expert;
+    std::vector<float> h_slot_scale;
+    float* d_slot_scale = nullptr;
     ExpertRows h_rows;
     uint16_t *b_gu = nullptr, *b_act = nullptr, *b_down = nullptr, *wscratch = nullptr;
     unsigned int* d_inexact = nullptr;
@@ -127,8 +132,11 @@ struct RefEngine::Impl {
     std::vector<float> h_tau, host_logits;
     std::vector<uint16_t> h_row;
     std::vector<float>* hidden_sink = nullptr;
+    std::vector<float>* sub_sink = nullptr;
 
     Profile prof;
+    FastPath fast;   // switches MX_REF and MX_FAST_*; counters of the fast and the reference launches
+    FastNodes nodes;   // P2 hook: switches and counters of the fast node kernels (attention, convolutions, ...)
     int cur_visit = Model::kVisits;
     int cur_node = -1;
     int64_t pos = 0;
@@ -207,8 +215,11 @@ struct RefEngine::Impl {
     void dequant(const LayerW& lw, int slots, bool w13);
     void gemm_group(const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int tiles, int N, int K, void* C, int64_t c_stride,
                     bool use_scale);
+    bool fast_expert(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K, uint16_t* C,
+                     int64_t c_stride);
     void moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* out);
     void dump_row(const uint16_t* buf, int T);
+    void dump_sub(const uint16_t* buf, int T);
     const float* forward(const int32_t* tokens, int T, LogitsMode mode);
 };
 
@@ -220,7 +231,7 @@ void RefEngine::Impl::load() {
     // KV caches and work buffers (estimate; alloc_buffers gives the exact value).
     const double kv_gib = (8.0 * opt.max_ctx * 4096.0 + 40.0 * 1024 * 4096.0) / 1073741824.0;
     const double work_gib = (static_cast<double>(opt.max_chunk) * (Model::kVocabPadded * 4.0 + 24.0 * std::max<int64_t>(1024, opt.max_ctx) * 4.0 + 400000.0)) / 1073741824.0;
-    const double plan = need / 1073741824.0 + kv_gib + work_gib + 0.1;
+    const double plan = need / 1073741824.0 + kv_gib + work_gib + 0.1 - nodes.logit_saved_gib(opt.max_chunk);   // P2 hook: MX_LOGIT_ROWS (default: 0 saved)
     if (plan > opt.mem_limit_gib)
         throw std::runtime_error("device memory plan " + std::to_string(plan) + " GiB is above the limit " + std::to_string(opt.mem_limit_gib) + " GiB");
     size_t free_b = 0, total_b = 0;
@@ -310,9 +321,14 @@ void RefEngine::Impl::load() {
             const float d2 = *host_f32(ep + "w2_weight_outer_scale_denominator", {1});
             w.s13.resize(Model::kExperts);
             w.s2.resize(Model::kExperts);
+            w.s13h.resize(Model::kExperts);
+            w.s2h.resize(Model::kExperts);
+            const auto r = [](float x) { return bf16_to_f32(f32_to_bf16(x)); };
             for (int e = 0; e < Model::kExperts; ++e) {
                 w.s13[e] = a13[e] / d13;
                 w.s2[e] = a2[e] / d2;
+                w.s13h[e] = r(a13[e]) / r(d13);
+                w.s2h[e] = r(a2[e]) / r(d2);
             }
         }
         if (w.loop) {
@@ -390,13 +406,15 @@ void RefEngine::Impl::alloc_buffers() {
     wslots = static_cast<int>(std::min<size_t>(Model::kExperts, Tm * 8));
     wscratch = alloc<uint16_t>(static_cast<size_t>(wslots) * 2 * Model::kInter * D);
     d_slot_expert = alloc<int32_t>(Model::kExperts);
+    d_slot_scale = alloc<float>(Model::kExperts);
+    h_slot_scale.resize(Model::kExperts);
     d_tiles = alloc<GemmTile>(Tm * 8);
     h_tiles.reserve(Tm * 8);
     d_inexact = alloc_zero<unsigned int>(1);
     d_sum = alloc_zero<unsigned long long>(1);
     maxkeys = std::max<int64_t>(Model::kWindow, opt.max_ctx);
     attn_scratch = alloc<float>(Tm * Model::kHeads * static_cast<size_t>(maxkeys));
-    d_logits = alloc<float>(Tm * Model::kVocabPadded);
+    d_logits = alloc<float>(nodes.logit_rows(opt.max_chunk) * Model::kVocabPadded);   // P2 hook: MX_LOGIT_ROWS (default: Tm rows)
     for (int v = 0; v < Model::kVisits; ++v) {
         VisitState& s = V[v];
         s.cap = layer_is_global(kVisits[v].layer) ? opt.max_ctx : Model::kWindow;
@@ -407,6 +425,8 @@ void RefEngine::Impl::alloc_buffers() {
         s.st_attn = alloc_zero<uint16_t>(3 * static_cast<size_t>(D));
         s.st_mlp = alloc_zero<uint16_t>(3 * static_cast<size_t>(D));
     }
+    fast.init(static_cast<int64_t>(Tm) * 8, Model::kExperts);
+    nodes.init(static_cast<int64_t>(Tm));   // P2 hook
     h_ids.resize(Tm * 8);
     h_tau.resize(Tm);
     h_row.resize(D);
@@ -416,6 +436,10 @@ void RefEngine::Impl::gemm(const uint16_t* A, int64_t a_stride, const int32_t* r
                            int64_t c_stride, bool out_bf16, bool use_scale, float scale) {
     if (K % 16 != 0) throw std::runtime_error("gemm: K must be a multiple of 16");
     mxk::GemmArgs p{A, a_stride, rowidx, W, M, N, K, C, c_stride, out_bf16 ? 1 : 0, use_scale ? 1 : 0, scale};
+    if (!opt.scalar_gemm && fast.dense(p) > 0) {   // fast dense kernel; 0: not used, the reference kernel runs
+        count();
+        return;
+    }
     if (opt.scalar_gemm) {
         const int64_t total = static_cast<int64_t>(M) * N;
         mxk::k_gemm_scalar<<<static_cast<unsigned>((total + 255) / 256), 256>>>(p);
@@ -459,6 +483,10 @@ void RefEngine::Impl::blend(const LayerW& lw, int stream, const float* dest, con
 void RefEngine::Impl::sconv(const uint16_t* x, uint16_t* state, const uint16_t* taps, const uint16_t* dyn, const uint16_t* addend,
                             const uint16_t* residual, uint16_t* out, int T, int C) {
     mxk::ConvArgs a{x, state, taps, dyn, Model::kHeadDim, addend, residual, out, T, C};
+    if (nodes.conv(a, state) > 0) {   // P2 hook: fast short convolution with the state update (1 launch); 0 = reference
+        count();
+        return;
+    }
     const int64_t total = static_cast<int64_t>(T) * C;
     mxk::k_sconv<<<static_cast<unsigned>((total + 255) / 256), 256>>>(a);
     count();
@@ -483,12 +511,17 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
         }
         const float* tau = lw.global ? d_tau : nullptr;
         const int64_t rows = static_cast<int64_t>(T) * H;
+        if (const int nl = nodes.qr(b_q, lw.q_scale, b_r, lw.r_scale, tau, b_qc, b_rc, lw.rel_proj, b_rel, T, H, HD, DR, E, Model::kQkClip,
+                                    Model::kRelClip, Model::kRmsEps); nl > 0) {   // P2 hook: fast q and r clip and relative logits
+            for (int i = 0; i < nl; ++i) count();
+        } else {
         mxk::k_l2_clip<<<static_cast<unsigned>((rows + 127) / 128), 128>>>(b_q, lw.q_scale, tau, b_qc, T, H, HD, Model::kQkClip, Model::kRmsEps);
         count();
         mxk::k_l2_clip<<<static_cast<unsigned>((rows + 127) / 128), 128>>>(b_r, lw.r_scale, tau, b_rc, T, H, DR, Model::kRelClip, Model::kRmsEps);
         count();
         mxk::k_rel_logits<<<static_cast<unsigned>((rows * E + 255) / 256), 256>>>(b_rc, lw.rel_proj, b_rel, rows, DR, E);
         count();
+        }   // P2 hook end
     }
     {
         Scope s(this, kNodeKvWrite);
@@ -519,8 +552,12 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
         a.H = H;
         a.KH = KH;
         a.scaling = 1.0f / std::sqrt(static_cast<float>(HD));
+        if (const int nl = nodes.attn(a, T); nl > 0) {   // P2 hook: fast attention kernels; 0 = the reference kernel runs
+            for (int i = 0; i < nl; ++i) count();
+        } else {
         mxk::k_attn<<<dim3(H, T), 128>>>(a);
         count();
+        }   // P2 hook end
     }
     {
         Scope s(this, kNodeKvWrite);
@@ -542,6 +579,12 @@ int RefEngine::Impl::plan_tiles(const LayerW& lw, bool w13) {
     const int slots = make_tiles(h_rows.offs, scale, h_tiles, h_slot_expert);
     if (slots > wslots) throw std::runtime_error("plan_tiles: more experts than weight slots");
     cu(cudaMemcpy(d_slot_expert, h_slot_expert.data(), static_cast<size_t>(slots) * 4, cudaMemcpyHostToDevice), "copy slots");
+    if (scale && opt.expert_weights != ExpertWeightDef::kExact) {
+        // The outer scale goes into the stored weight (dequant), which is then rounded to BF16.
+        const float* in_weight = opt.expert_weights == ExpertWeightDef::kBf16 ? scale : (w13 ? lw.s13h.data() : lw.s2h.data());
+        for (int s = 0; s < slots; ++s) h_slot_scale[s] = in_weight[h_slot_expert[s]];
+        cu(cudaMemcpy(d_slot_scale, h_slot_scale.data(), static_cast<size_t>(slots) * 4, cudaMemcpyHostToDevice), "copy slot scales");
+    }
     cu(cudaMemcpy(d_tiles, h_tiles.data(), h_tiles.size() * sizeof(GemmTile), cudaMemcpyHostToDevice), "copy tiles");
     return slots;
 }
@@ -557,7 +600,9 @@ void RefEngine::Impl::dequant(const LayerW& lw, int slots, bool w13) {
         mxk::k_dequant_mxfp8<<<dim3(static_cast<unsigned>((per + 255) / 256), slots), 256>>>(w, sc, d_slot_expert, wscratch, N, K, d_inexact);
     } else {
         const int64_t per = static_cast<int64_t>(N) * (K / 2);
-        mxk::k_dequant_nvfp4<<<dim3(static_cast<unsigned>((per + 255) / 256), slots), 256>>>(w, sc, d_slot_expert, wscratch, N, K);
+        const dim3 grid(static_cast<unsigned>((per + 255) / 256), slots);
+        if (opt.expert_weights == ExpertWeightDef::kExact) mxk::k_dequant_nvfp4<<<grid, 256>>>(w, sc, d_slot_expert, wscratch, N, K);
+        else mxk::k_dequant_nvfp4_scaled<<<grid, 256>>>(w, sc, d_slot_expert, d_slot_scale, wscratch, N, K);
     }
     count();
 }
@@ -581,6 +626,21 @@ void RefEngine::Impl::gemm_group(const uint16_t* A, int64_t a_stride, const int3
     count();
 }
 
+// Product path: the grouped expert GEMM with the fast kernel, which decodes the stored weights (no weight
+// scratch). Uses the sorted rows in h_rows. Returns false when the fast kernel did not run (switch off or a
+// condition not met); then the caller runs the reference kernels.
+bool RefEngine::Impl::fast_expert(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K,
+                                  uint16_t* C, int64_t c_stride) {
+    if (opt.scalar_gemm) return false;
+    // The fast kernel computes the kExact weight definition; another definition runs the reference kernels.
+    if (!lw.mxfp8 && opt.expert_weights != ExpertWeightDef::kExact) return false;
+    const float* scale = lw.mxfp8 ? nullptr : (w13 ? lw.s13.data() : lw.s2.data());
+    const int launches = fast.expert(lw.mxfp8, A, a_stride, rowidx, w13 ? lw.w13 : lw.w2, w13 ? lw.w13_scale : lw.w2_scale, h_rows.offs, scale,
+                                     N, K, C, c_stride);
+    for (int i = 0; i < launches; ++i) count();
+    return launches > 0;
+}
+
 void RefEngine::Impl::moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* out) {
     const int E = Model::kExperts, J = Model::kInter;
     const int R = T * 8;
@@ -598,19 +658,27 @@ void RefEngine::Impl::moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* 
     }
     {
         Scope s(this, kNodeExpGateUp);
-        const int slots = plan_tiles(lw, true);
-        dequant(lw, slots, true);
-        // Row r of the sorted order reads the token row rowtok[r].
-        gemm_group(x, D, d_rowtok, static_cast<int>(h_tiles.size()), 2 * J, D, b_gu, 2 * J, !lw.mxfp8);
+        if (!fast_expert(lw, true, x, D, d_rowtok, 2 * J, D, b_gu, 2 * J)) {
+            const int slots = plan_tiles(lw, true);
+            dequant(lw, slots, true);
+            // Row r of the sorted order reads the token row rowtok[r].
+            gemm_group(x, D, d_rowtok, static_cast<int>(h_tiles.size()), 2 * J, D, b_gu, 2 * J, !lw.mxfp8 && opt.expert_weights == ExpertWeightDef::kExact);
+        }
         const int64_t total = static_cast<int64_t>(R) * J;
+        if (nodes.swiglu(b_gu, d_gamma, d_rowflat, b_act, R, J, Model::kGateCap, Model::kUpCap) > 0) {   // P2 hook: fast SwiGLU
+            count();
+        } else {
         mxk::k_swiglu<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_gu, d_gamma, d_rowflat, b_act, R, J, Model::kGateCap, Model::kUpCap);
         count();
+        }   // P2 hook end
     }
     {
         Scope s(this, kNodeExpDown);
-        const int slots = plan_tiles(lw, false);
-        dequant(lw, slots, false);
-        gemm_group(b_act, J, nullptr, static_cast<int>(h_tiles.size()), D, J, b_down, D, !lw.mxfp8);
+        if (!fast_expert(lw, false, b_act, J, nullptr, D, J, b_down, D)) {
+            const int slots = plan_tiles(lw, false);
+            dequant(lw, slots, false);
+            gemm_group(b_act, J, nullptr, static_cast<int>(h_tiles.size()), D, J, b_down, D, !lw.mxfp8 && opt.expert_weights == ExpertWeightDef::kExact);
+        }
         const int64_t total = static_cast<int64_t>(T) * D;
         mxk::k_combine<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_down, d_src2dst, out, T, D);
         count();
@@ -621,6 +689,12 @@ void RefEngine::Impl::dump_row(const uint16_t* buf, int T) {
     if (!hidden_sink) return;
     cu(cudaMemcpy(h_row.data(), buf + static_cast<int64_t>(T - 1) * D, static_cast<size_t>(D) * 2, cudaMemcpyDeviceToHost), "copy hidden");
     for (int d = 0; d < D; ++d) hidden_sink->push_back(bf16_to_f32(h_row[d]));
+}
+
+void RefEngine::Impl::dump_sub(const uint16_t* buf, int T) {
+    if (!sub_sink) return;
+    cu(cudaMemcpy(h_row.data(), buf + static_cast<int64_t>(T - 1) * D, static_cast<size_t>(D) * 2, cudaMemcpyDeviceToHost), "copy sublayer state");
+    for (int d = 0; d < D; ++d) sub_sink->push_back(bf16_to_f32(h_row[d]));
 }
 
 const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode mode) {
@@ -699,12 +773,15 @@ const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode m
             xv = lw.global ? xin[2] : xin[0];
         }
 
+        dump_sub(xq, T);
         attention(v, lw, xq, xk, xv, T, attn_partial);
+        dump_sub(attn_partial, T);
         const VisitState& vs = V[v];
         {
             Scope s(this, kNodeSconv);
             sconv(attn_partial, vs.st_attn, lw.attn_sconv, nullptr, nullptr, nullptr, attn_out, T, D);
         }
+        dump_sub(attn_out, T);
 
         // Input of the experts: mix of the blocks with (running block +) attention output.
         const bool first = layer_is_block_start(i);
@@ -732,7 +809,9 @@ const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode m
         if (first) num_blocks += 1;
         if (num_blocks >= kMaxStack) throw std::runtime_error("forward: block stack overflow");
 
+        dump_sub(mlp_in, T);
         moe(lw, mlp_in, T, moe_out);
+        dump_sub(moe_out, T);
         {
             // The short convolution after the experts also adds the attention output and the running block.
             Scope s(this, kNodeSconv);
@@ -775,6 +854,7 @@ const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode m
     const float* result = nullptr;
     if (mode != kNoLogits) {
         const int rows = mode == kAllRows ? T : 1;
+        if (static_cast<size_t>(rows) > nodes.logit_rows(opt.max_chunk)) throw std::runtime_error("forward: more logit rows than MX_LOGIT_ROWS");   // P2 hook
         {
             Scope s(this, kNodeUnembed);
             const uint16_t* A = final_hidden + (mode == kAllRows ? 0 : static_cast<int64_t>(T - 1) * D);
@@ -827,6 +907,7 @@ void RefEngine::reset() {
 int64_t RefEngine::position() const { return impl_->pos; }
 const float* RefEngine::forward(const int32_t* tokens, int rows, LogitsMode mode) { return impl_->forward(tokens, rows, mode); }
 void RefEngine::set_hidden_dump(std::vector<float>* sink) { impl_->hidden_sink = sink; }
+void RefEngine::set_sub_dump(std::vector<float>* sink) { impl_->sub_sink = sink; }
 Profile& RefEngine::profile() { return impl_->prof; }
 uint64_t RefEngine::weight_bytes() const { return impl_->weight_bytes; }
 int RefEngine::padded_vocab_nonzero_rows() const { return impl_->padded_nonzero_rows; }

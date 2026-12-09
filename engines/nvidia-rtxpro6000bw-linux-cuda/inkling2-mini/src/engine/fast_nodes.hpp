@@ -1,0 +1,156 @@
+// Host side of the fast node kernels of the product path (node P2: the prefill chunk outside the GEMM
+// kernels): switches, counters, and the index rules that host tests and device code share. No device code.
+// Design and measured numbers: docs/idea-log-P2.md. Rules: docs/PRODUCT_PATH.md section 1 (each fast kernel is
+// bit-identical to the reference kernel that it replaces, has a switch and a counter, and MX_REF=1 turns it off).
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+
+#include "cache/kv_ring.hpp"
+#include "core/hd.hpp"
+
+namespace mx {
+
+// Fast node kernels. Each one has the switch MX_FAST_<name> (default 1).
+enum NodeKernel {
+    kNkAttn = 0,   // attention kernel (replaces k_attn)
+    kNkConv,       // short convolutions with their state update (replaces k_sconv + k_state_update)
+    kNkAct,        // SwiGLU (replaces k_swiglu)
+    kNkQr,         // q and r clip and relative logits (replaces 2 x k_l2_clip, k_rel_logits)
+    kNkCount
+};
+inline const char* node_kernel_name(int k) {
+    static const char* names[kNkCount] = {"ATTN", "CONV", "ACT", "QR"};
+    return (k >= 0 && k < kNkCount) ? names[k] : "?";
+}
+
+enum NodeFallback { kNfSwitch = 0, kNfShape, kNfAlign, kNfCount };
+
+struct NodeSwitches {
+    bool ref = false;     // MX_REF=1: all fast node kernels off
+    bool on[kNkCount] = {true, true, true, true};
+    bool stats = false;   // MX_FAST_STATS=1: one JSON line with the counters when the engine is destroyed
+    bool check = false;   // MX_FAST_CHECK=1: each fast node kernel is followed by its reference kernel on the
+                          // same input and a device compare of the two outputs (slow; counts different values)
+    int64_t attn_warps = 16;      // MX_FAST_ATTN_WARPS: warps of one CTA of the attention logit kernel, 1..32 (same output)
+    int64_t logit_rows = 0;   // MX_LOGIT_ROWS=N: the logit buffer holds N rows (0: one row per chunk row, the
+                              // reference size). A prefill needs the logits of the last row only.
+};
+
+// Rows of the logit buffer for chunks of up to max_chunk rows.
+MX_HD constexpr int64_t logit_rows_of(int64_t setting, int64_t max_chunk) { return setting > 0 && setting < max_chunk ? setting : max_chunk; }
+// Device memory that the smaller logit buffer saves, in GiB (0 with the reference size).
+MX_HD constexpr double logit_saved_gib(int64_t setting, int64_t max_chunk, int64_t vocab_padded) {
+    return static_cast<double>(max_chunk - logit_rows_of(setting, max_chunk)) * static_cast<double>(vocab_padded) * 4.0 / 1073741824.0;
+}
+
+// Reads the switches. `get(name)` returns the value of an environment variable or nullptr.
+// A value other than 0 or 1 is an error (as for the switches of fast_plan.hpp).
+template <class Get>
+NodeSwitches read_node_switches(Get get) {
+    auto flag = [&](const std::string& name, bool dflt) {
+        const char* v = get(name.c_str());
+        if (!v || !*v) return dflt;
+        if (v[0] == '0' && v[1] == 0) return false;
+        if (v[0] == '1' && v[1] == 0) return true;
+        throw std::runtime_error(name + " must be 0 or 1");
+    };
+    NodeSwitches s;
+    s.ref = flag("MX_REF", false);
+    s.stats = flag("MX_FAST_STATS", false);
+    s.check = flag("MX_FAST_CHECK", false);
+    // A decimal integer of an environment variable; -1 when the variable is not set.
+    auto number = [&](const char* name) -> int64_t {
+        const char* v = get(name);
+        if (!v || !*v) return -1;
+        int64_t n = 0;
+        for (const char* c = v; *c; ++c) {
+            if (*c < '0' || *c > '9' || n > 100000000) throw std::runtime_error(std::string(name) + " must be a decimal integer");
+            n = n * 10 + (*c - '0');
+        }
+        return n;
+    };
+    if (const int64_t n = number("MX_LOGIT_ROWS"); n >= 0) {
+        if (n < 1) throw std::runtime_error("MX_LOGIT_ROWS must be a positive integer");
+        s.logit_rows = n;
+    }
+    if (const int64_t n = number("MX_FAST_ATTN_WARPS"); n >= 0) {
+        if (n < 1 || n > 32) throw std::runtime_error("MX_FAST_ATTN_WARPS must be 1..32");
+        s.attn_warps = n;
+    }
+    for (int k = 0; k < kNkCount; ++k) s.on[k] = flag(std::string("MX_FAST_") + node_kernel_name(k), true) && !s.ref;
+    return s;
+}
+
+struct NodeCounters {
+    uint64_t calls[kNkCount] = {};                 // calls that ran on the fast kernel
+    uint64_t launches[kNkCount] = {};              // kernel launches of the fast path
+    uint64_t fallback[kNkCount][kNfCount] = {};    // calls that went to the reference kernel, by reason
+    uint64_t check_runs[kNkCount] = {};            // compare runs of MX_FAST_CHECK
+};
+
+// One JSON line. check_diffs: values that were different in the compare runs (from the device), per kernel.
+inline std::string node_counters_json(const NodeSwitches& sw, const NodeCounters& c, const uint64_t* check_diffs) {
+    std::string s = "{\"mx_fast_node_stats\": 1, \"MX_REF\": " + std::to_string(sw.ref ? 1 : 0) + ", \"check\": " +
+                    std::to_string(sw.check ? 1 : 0);
+    for (int k = 0; k < kNkCount; ++k) {
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      ", \"%s\": {\"on\": %d, \"calls\": %llu, \"launches\": %llu, \"fallback_switch\": %llu, \"fallback_shape\": %llu, "
+                      "\"fallback_align\": %llu, \"check_runs\": %llu, \"check_diffs\": %llu}",
+                      node_kernel_name(k), sw.on[k] ? 1 : 0, static_cast<unsigned long long>(c.calls[k]),
+                      static_cast<unsigned long long>(c.launches[k]), static_cast<unsigned long long>(c.fallback[k][kNfSwitch]),
+                      static_cast<unsigned long long>(c.fallback[k][kNfShape]), static_cast<unsigned long long>(c.fallback[k][kNfAlign]),
+                      static_cast<unsigned long long>(c.check_runs[k]), static_cast<unsigned long long>(check_diffs ? check_diffs[k] : 0));
+        s += buf;
+    }
+    s += "}";
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Attention: the keys of one query as contiguous runs.
+// The query at `pos` reads the key positions lo .. pos in ascending order (mx::key_range). Key index jj is the
+// key position lo + jj. The keys before the chunk (position < pos0) are in the cache at slot = position mod cap:
+// at most two contiguous slot runs. The other keys are rows of the chunk buffer.
+//   jj in [0, n1):       cache slot s0 + jj
+//   jj in [n1, ncache):  cache slot jj - n1
+//   jj in [ncache, n):   chunk row c0 + jj - ncache
+struct KeyRuns {
+    int64_t n;        // number of keys
+    int64_t n1;       // keys of the first cache run
+    int64_t ncache;   // keys that come from the cache
+    int64_t s0;       // first cache slot
+    int64_t c0;       // chunk row of the first key that comes from the chunk
+};
+// Runs of the key positions lo .. pos (lo >= 0, pos0 - lo <= cap).
+MX_HD constexpr KeyRuns key_runs_from(int64_t lo, int64_t pos, int64_t pos0, int64_t cap) {
+    const int64_t ncache = lo < pos0 ? pos0 - lo : 0;
+    const int64_t s0 = ncache > 0 ? cache_slot(lo, cap) : 0;
+    const int64_t n1 = ncache < cap - s0 ? ncache : cap - s0;
+    const int64_t c0 = (lo > pos0 ? lo : pos0) - pos0;
+    return {pos - lo + 1, n1, ncache, s0, c0};
+}
+MX_HD constexpr KeyRuns key_runs(int64_t pos, int64_t pos0, int window, int64_t cap) {
+    return key_runs_from(key_range(pos, window).lo, pos, pos0, cap);
+}
+// Row of key index jj: a cache slot (from_chunk = false) or a chunk row (from_chunk = true).
+MX_HD constexpr int64_t key_row(const KeyRuns& r, int64_t jj, bool& from_chunk) {
+    from_chunk = jj >= r.ncache;
+    if (jj < r.n1) return r.s0 + jj;
+    if (jj < r.ncache) return jj - r.n1;
+    return r.c0 + jj - r.ncache;
+}
+// True when the runs above are the keys that the reference kernel reads for each query of a chunk of `rows`
+// rows at pos0: no cache slot is used two times by one query.
+MX_HD constexpr bool key_runs_ok(int64_t pos0, int64_t rows, int window, int64_t cap) {
+    if (rows < 1 || cap < 1 || pos0 < 0) return false;
+    if (window > 0) return ring_holds_window(cap, window);
+    return pos0 <= cap;
+}
+
+// Fewest rows of a chunk for the fast attention kernels.
+inline constexpr int kAttnMinRows = 32;
+}  // namespace mx
