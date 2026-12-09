@@ -779,7 +779,7 @@ struct ServerConfig {
     int decode_steps_per_chunk = 4;
     int prefix_cache_entries = 64;
     int prefix_ckpt_stride = 8192;
-    int mtp_draft = 2;            // 0 = off, 1..4 = adaptive 1-way MTP speculative draft length
+    int mtp_draft = 3;            // 0 = off, 1..4 = adaptive 1-way MTP speculative draft length (3 optimal for 1207 MTP)
     int max_thinking_tokens = 0;  // 0 = unlimited, >0 = default soft thinking budget
     std::string default_reasoning_effort = "off";
     PleMode ple_mode = PleMode::kMmap;
@@ -2256,7 +2256,7 @@ void print_usage(const char* prog) {
         "  --decode-steps-per-chunk <N>     Decode steps run between interleaved prefill chunks (default: 4)\n"
         "  --prefix-cache-entries <N>       Max recurrent checkpoints in Hybrid Prefix Trie (default: 64)\n"
         "  --prefix-ckpt-stride <N>         Periodic checkpoint stride for long prompts, 0=off (default: 8192)\n"
-        "  --mtp-draft <0..4>               Adaptive 1-way MTP speculative draft tokens, 0=off (default: 2)\n"
+        "  --mtp-draft <0..4>               Adaptive 1-way MTP speculative draft tokens, 0=off (default: 3)\n"
         "  --max-thinking-tokens <N>        Default soft thinking token budget before </think>, 0=off (default: 0)\n"
         "  --default-reasoning-effort <L>   Default reasoning effort: off|low|high|xhigh (default: off)\n"
         "  --ple-mode <mmap|resident>       PLE embedding table mode (default: mmap)\n"

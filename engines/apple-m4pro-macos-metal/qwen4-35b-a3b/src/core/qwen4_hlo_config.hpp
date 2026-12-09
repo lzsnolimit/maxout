@@ -50,7 +50,7 @@ struct HloConfig {
     bool use_spec_smallm_mma = false;        // QWEN4_SPEC_SMALLM_MMA (opt-in 16x32 SRAM MMA; 16x64 stays on use_smallm_mma)
     bool use_spec_gemv_2r = true;            // QWEN4_SPEC_GEMV_2R (2 rows/sg uint4 bit-exact Q8/Q6 GEMV for M=2..6)
     bool use_spec_mtp_prefill = true;        // QWEN4_SPEC_MTP_PREFILL (warm MTP QSA KV cache from prompt + preserve on suffix)
-    bool use_spec_tree_mtp = true;           // QWEN4_SPEC_TREE_MTP (zero-loss Top-2 Tree MTP speculative decoding)
+    bool use_spec_tree_mtp = false;          // QWEN4_SPEC_TREE_MTP (opt-in Top-2 Tree MTP; linear K=3 beats tree on 1207 MTP)
     int spec_tree_mode = 1;                  // QWEN4_SPEC_TREE_MODE (1=4-node d2, 2=6-node d3, 3=5-node d2)
     bool use_spec_multi_suffix_k = true;     // QWEN4_SPEC_MULTI_SUFFIX_K (W=2..4 multi-token suffix lookup verify)
     int spec_multi_suffix_max_k = 3;         // QWEN4_SPEC_MULTI_SUFFIX_MAX_K (1..7, capped by 16/W - 1)
@@ -101,7 +101,7 @@ struct HloConfig {
             c.use_spec_smallm_mma = env_flag_raw(c.ref_mode, "QWEN4_SPEC_SMALLM_MMA", false);
             c.use_spec_gemv_2r = env_flag_raw(c.ref_mode, "QWEN4_SPEC_GEMV_2R", true);
             c.use_spec_mtp_prefill = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MTP_PREFILL", true);
-            c.use_spec_tree_mtp = env_flag_raw(c.ref_mode, "QWEN4_SPEC_TREE_MTP", true);
+            c.use_spec_tree_mtp = env_flag_raw(c.ref_mode, "QWEN4_SPEC_TREE_MTP", false);
             c.use_spec_multi_suffix_k = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MULTI_SUFFIX_K", true);
             if (!c.ref_mode) {
                 if (const char* v = std::getenv("QWEN4_HLO_P5_IDX_MPP_TILE"); v && v[0] != '\0') {
