@@ -1643,7 +1643,7 @@ static int test_app_settings_max_active_requests_roundtrip() {
     CHECK(loaded.max_active_requests == 1);
     std::remove(p1.c_str());
 
-    // Omitting max_active_requests defaults to 0 (dynamic pool)
+    // Omitting max_active_requests keeps the AppSettings default (4 streams; a stored 0 still means "no cap")
     const std::string p2 = "test_settings_legacy.json";
     {
         FILE* fp = std::fopen(p2.c_str(), "wb");
@@ -1655,10 +1655,25 @@ static int test_app_settings_max_active_requests_roundtrip() {
     AppSettings legacy{};
     CHECK(load_app_settings_file(p2, legacy, &err));
     CHECK(legacy.port == 18088);
-    CHECK(legacy.max_active_requests == 0);
+    CHECK(legacy.max_active_requests == AppSettings{}.max_active_requests);
+    CHECK(legacy.max_active_requests == 4);
     std::remove(p2.c_str());
 
-    std::printf("[PASS] test_app_settings_max_active_requests_roundtrip (cap=1 and legacy default=0 OK)\n");
+    // A stored 0 is loaded as 0, also into settings that hold another value
+    const std::string p3 = "test_settings_nocap.json";
+    {
+        FILE* fp = std::fopen(p3.c_str(), "wb");
+        CHECK(fp != nullptr);
+        const char* body = "{\"port\": 18088, \"max_active_requests\": 0}\n";
+        std::fwrite(body, 1, std::strlen(body), fp);
+        std::fclose(fp);
+    }
+    AppSettings nocap{};
+    CHECK(load_app_settings_file(p3, nocap, &err));
+    CHECK(nocap.max_active_requests == 0);
+    std::remove(p3.c_str());
+
+    std::printf("[PASS] test_app_settings_max_active_requests_roundtrip (cap=1, default 4 when the key is absent, stored 0 OK)\n");
     return 0;
 }
 
