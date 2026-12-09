@@ -1,0 +1,164 @@
+// Protocol: JSON parser and writer, chat request parsing (the fields that bench_http.py sends and the others),
+// tool-call argument canonicalisation, refusals, response and chunk JSON, HTTP head parsing.
+#include <string>
+
+#include "mini_test.hpp"
+#include "server/http.hpp"
+#include "server/json.hpp"
+#include "server/protocol.hpp"
+
+using namespace mx;
+
+static bool parse(const std::string& body, ChatRequest& r, std::string& err) {
+    ProtocolLimits lim;
+    lim.default_max_tokens = 77;
+    return parse_chat_request(body, lim, r, err);
+}
+
+int main() {
+    // JSON.
+    {
+        const Json j = Json::parse(" {\"b\":1,\"a\":[true,false,null,-0,1.5e3,\"x\\u00e9\\ud83d\\ude00\\n\"],\"b\":2} ");
+        CHECK(j.is_object() && j.members().size() == 2);
+        CHECK(j.members()[0].first == "b" && j.get("b")->as_int() == 2);  // duplicate key: last value, first place
+        CHECK(j.dump() == "{\"b\":2,\"a\":[true,false,null,0,1500.0,\"x\xC3\xA9\xF0\x9F\x98\x80\\n\"]}");
+        CHECK(j.dump(true) == "{\"a\":[true,false,null,0,1500.0,\"x\xC3\xA9\xF0\x9F\x98\x80\\n\"],\"b\":2}");
+        CHECK(Json::parse("12345678901234567890123").dump() == "12345678901234567890123");
+        CHECK(Json::parse("\"\\ud800x\"").str() == "\xEF\xBF\xBDx");
+        CHECK(Json::parse("\"\\u0001\"").dump() == "\"\\u0001\"");
+        CHECK(!Json::parse("[]").truthy() && Json::parse("[0]").truthy() && !Json::parse("0.0").truthy());
+        CHECK_THROWS(Json::parse("{\"a\":}"));
+        CHECK_THROWS(Json::parse("[1,]"));
+        CHECK_THROWS(Json::parse("01"));
+        CHECK_THROWS(Json::parse("\"a\nb\""));
+        CHECK_THROWS(Json::parse("1 2"));
+        CHECK_THROWS(Json::parse(std::string(300, '[')));
+        CHECK_THROWS(Json::parse("\"\\x\""));
+    }
+
+    // The request of baselines/bench_http.py.
+    {
+        ChatRequest r;
+        std::string err;
+        const std::string body =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"[hdr]\\nHi\"}],\"stream\":true,"
+            "\"max_tokens\":128,\"temperature\":0.0,\"seed\":1234,\"stream_options\":{\"include_usage\":true},"
+            "\"ignore_eos\":true}";
+        CHECK(parse(body, r, err));
+        CHECK(r.model == "m" && r.stream && r.include_usage && r.ignore_eos);
+        CHECK(r.max_tokens == 128 && r.sp.temperature == 0.0f && r.sp.seed == 1234u);
+        CHECK(r.tmpl.messages.size() == 1);
+    }
+    // Defaults and the other fields.
+    {
+        ChatRequest r;
+        std::string err;
+        CHECK(parse("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}", r, err));
+        CHECK(!r.stream && !r.include_usage && !r.ignore_eos && r.max_tokens == 77);
+        CHECK(r.sp.temperature == 0.0f && r.sp.top_p == 1.0f && r.stop.empty());
+        CHECK(parse("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_completion_tokens\":9,\"top_p\":0.5,"
+                    "\"top_k\":40,\"min_p\":0.1,\"temperature\":0.7,\"stop\":[\"a\",\"bc\"],\"presence_penalty\":0.5,"
+                    "\"frequency_penalty\":-0.5,\"repetition_penalty\":1.1,\"reasoning_effort\":\"low\",\"n\":1,"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}",
+                    r, err));
+        CHECK(r.max_tokens == 9 && r.sp.top_p == 0.5f && r.sp.top_k == 40 && r.sp.temperature == 0.7f);
+        CHECK(r.stop.size() == 2 && r.stop[1] == "bc");
+        CHECK(r.tmpl.reasoning_effort.str() == "low" && r.tmpl.tools.size() == 1);
+        CHECK(parse("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":\"END\",\"top_k\":-1,"
+                    "\"chat_template_kwargs\":{\"reasoning_effort\":0.2}}",
+                    r, err));
+        CHECK(r.stop.size() == 1 && r.stop[0] == "END" && r.sp.top_k == 0);
+        CHECK(r.tmpl.reasoning_effort.as_double() == 0.2);
+    }
+    // Tool-call arguments as an OpenAI string become an object; the order of the keys is kept.
+    {
+        ChatRequest r;
+        std::string err;
+        CHECK(parse("{\"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":"
+                    "\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"z\\\":1,\\\"a\\\":2}\"}},"
+                    "{\"id\":\"d\",\"function\":{\"name\":\"g\",\"arguments\":\"\"}}]}]}",
+                    r, err));
+        const Json& args = *r.tmpl.messages.items()[0].get("tool_calls")->items()[0].get("function")->get("arguments");
+        CHECK(args.is_object() && args.dump() == "{\"z\":1,\"a\":2}");
+        const Json& a2 = *r.tmpl.messages.items()[0].get("tool_calls")->items()[1].get("function")->get("arguments");
+        CHECK(a2.is_object() && a2.size() == 0);
+    }
+    // Refusals.
+    {
+        ChatRequest r;
+        std::string err;
+        const char* bad[] = {
+            "not json",
+            "[]",
+            "{}",
+            "{\"messages\":[]}",
+            "{\"messages\":[1]}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":0}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":1.5}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":3}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"top_p\":0}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":2}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":\"yes\"}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"seed\":\"s\"}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[1]}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":5}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":{}}",
+            "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}",
+            "{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":\"{bad\"}}]}]}",
+        };
+        for (const char* b : bad) {
+            err.clear();
+            const bool ok = parse(b, r, err);
+            CHECK(!ok);
+            CHECK(!err.empty());
+            if (ok) std::fprintf(stderr, "accepted: %s\n", b);
+        }
+        ProtocolLimits lim;
+        lim.max_stop_strings = 1;
+        CHECK(!parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[\"a\",\"b\"]}", lim, r, err));
+    }
+    // Response JSON.
+    {
+        ResponseIds ids{"chatcmpl-1", 1700000000, "m"};
+        CHECK(sse_frame("{}") == "data: {}\n\n");
+        CHECK(std::string(sse_done()) == "data: [DONE]\n\n");
+        const Json role = Json::parse(chunk_role(ids));
+        CHECK(role.get("object")->str() == "chat.completion.chunk");
+        CHECK(role.get("choices")->items()[0].get("delta")->get("role")->str() == "assistant");
+        OutputDelta d;
+        d.content = "a\"b";
+        d.reasoning = "r";
+        d.tool_calls.push_back({"call_0", "f", "{\"x\":1}"});
+        const Json c = Json::parse(chunk_delta(ids, d, 2));
+        const Json& delta = *c.get("choices")->items()[0].get("delta");
+        CHECK(delta.get("content")->str() == "a\"b" && delta.get("reasoning_content")->str() == "r");
+        CHECK(delta.get("tool_calls")->items()[0].get("index")->as_int() == 2);
+        CHECK(c.get("choices")->items()[0].get("finish_reason")->is_null());
+        const Json f = Json::parse(chunk_finish(ids, "length"));
+        CHECK(f.get("choices")->items()[0].get("finish_reason")->str() == "length");
+        const Json u = Json::parse(chunk_usage(ids, 10, 5));
+        CHECK(u.get("choices")->size() == 0 && u.get("usage")->get("total_tokens")->as_int() == 15);
+        const Json full = Json::parse(completion_json(ids, d, "stop", 3, 4));
+        CHECK(full.get("object")->str() == "chat.completion");
+        CHECK(full.get("choices")->items()[0].get("message")->get("content")->str() == "a\"b");
+        CHECK(full.get("usage")->get("completion_tokens")->as_int() == 4);
+        OutputDelta only_tool;
+        only_tool.tool_calls.push_back({"call_0", "f", "{}"});
+        const Json ft = Json::parse(completion_json(ids, only_tool, "tool_calls", 1, 1));
+        CHECK(ft.get("choices")->items()[0].get("message")->get("content")->is_null());
+        const Json e = Json::parse(error_json("bad", "invalid_request_error", 400));
+        CHECK(e.get("error")->get("code")->as_int() == 400);
+    }
+    // HTTP head.
+    {
+        HttpRequest r;
+        CHECK(parse_http_head("POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length:  12 \r\nX-Y: z", r));
+        CHECK(r.method == "POST" && r.target == "/v1/chat/completions" && r.query == "x=1");
+        CHECK(r.headers["content-length"] == "12" && r.headers["x-y"] == "z");
+        CHECK(!parse_http_head("GARBAGE", r));
+        CHECK(!parse_http_head("GET nopath HTTP/1.1", r));
+        CHECK(!parse_http_head("GET / HTTP/1.1\r\nno colon", r));
+        CHECK(std::string(http_reason(404)) == "Not Found");
+    }
+    return test_result("srv_protocol");
+}
