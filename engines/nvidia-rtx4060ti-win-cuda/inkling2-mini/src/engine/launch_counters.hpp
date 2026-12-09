@@ -58,6 +58,7 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"attn_tc_ntile", "launches", attn_tc_ntile_launches()},
         {"attn_tc_ntile_fallback", "launches", attn_tc_ntile_selfcheck_fallbacks()},
         {"prefill_tail_attn", "launches", prefill_tail_attn_launches()},
+        {"kdense", "launches", kdense_launches()},
     };
 }
 

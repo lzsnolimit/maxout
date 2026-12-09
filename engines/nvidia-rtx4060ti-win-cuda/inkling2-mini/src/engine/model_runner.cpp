@@ -1073,6 +1073,8 @@ void ModelRunner::launch_linears(const LinearJob* jobs, int n, int rows, int K, 
         }
         if (all_q6 && launch_gemm_q6_g32_m16_group(d, n, rows, K, stream)) return;
         if (all_q6 && launch_gemm_q6_g32_prefill_group(d, n, rows, K, stream)) return;
+        // INK4060_KDENSE: 1..8 rows of the FP32 class in one launch (same bits as the separate launches below)
+        if (all_q6 && !rowclass16_on() && launch_gemv_q6_rt_group(d, n, rows, K, stream)) return;
     }
     for (int i = 0; i < n; ++i) launch_linear(jobs[i].x, jobs[i].w, jobs[i].out_bf16, jobs[i].out_fp32, rows, jobs[i].N, K, stream);
 }

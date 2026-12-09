@@ -2083,6 +2083,105 @@ int main() {
         std::printf("[GATE 3d] single-stream local attention launcher off against on: %zu token values and %zu tap bytes "
                     "identical; %llu launches counted\n",
                     lf_toks[0].size(), lf_taps[0].size(), static_cast<unsigned long long>(lf_count[1]));
+
+        // perf/pw-kdense, INK4060_KDENSE (FP32 row-tile GEMV of the Q6 linears): mask 0 against 1 (single launches),
+        // 2 (grouped launch of a visit) and 3. Single-stream verify blocks of 2..8 rows with rejected drafts, fused
+        // rounds of 2 and 3 streams with 5..8 rows (ModelRunner::launch_linears of the fused body), decode steps.
+        std::vector<int32_t> kd_toks[4];
+        std::vector<uint8_t> kd_taps[4];
+        uint64_t kd_count[4] = {};
+        const int kd_fn[4] = {2, 2, 3, 2};
+        const int kd_fs[4][3] = {{0, 1, 0}, {2, 3, 0}, {0, 1, 2}, {1, 3, 0}};
+        const int kd_fc[4][3] = {{4, 4, 0}, {3, 4, 0}, {2, 2, 2}, {1, 4, 0}};
+        for (int mode = 0; mode < 4; ++mode) {
+            set_kdense_override(mode);
+            regraph();
+            const uint64_t c0 = kdense_launches();
+            SequenceKvState vs[4]{};
+            int32_t cur[4] = {};
+            CHECK(prefill_streams(vs, cur));
+            std::vector<uint8_t> host_taps(8 * tap_row);
+            auto keep = [&](int rows) -> bool {
+                if (cudaMemcpy(host_taps.data(), cr.d_tap_buf(), static_cast<size_t>(rows) * tap_row, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    return false;
+                kd_taps[mode].insert(kd_taps[mode].end(), host_taps.begin(), host_taps.begin() + static_cast<size_t>(rows) * tap_row);
+                return true;
+            };
+            for (int round = 0; round < 6; ++round) {
+                for (int s = 0; s < kS; ++s) {
+                    const int k = lf_counts[(round + s) % 6];
+                    int32_t toks[8];
+                    toks[0] = cur[s];
+                    for (int j = 1; j < k; ++j) toks[j] = (cur[s] * 7 + 13 * j + 31 * s + round) % 500;
+                    int accepted = 0;
+                    std::vector<int32_t> emitted;
+                    CHECK(cr.verify_block(vs[s], toks, k, greedy, nullptr, &accepted, &emitted, &err));
+                    CHECK(!emitted.empty());
+                    CHECK(keep(k));
+                    kd_toks[mode].push_back(accepted);
+                    kd_toks[mode].insert(kd_toks[mode].end(), emitted.begin(), emitted.end());
+                    cur[s] = emitted.back();
+                }
+            }
+            for (int f = 0; f < 4; ++f) {
+                int32_t toks[3][8] = {};
+                int accepted[3] = {};
+                std::vector<int32_t> emitted[3];
+                ModelRunner::VerifyStreamSlice sl[3];
+                int rows = 0;
+                for (int i = 0; i < kd_fn[f]; ++i) {
+                    const int st = kd_fs[f][i];
+                    toks[i][0] = cur[st];
+                    for (int j = 1; j < kd_fc[f][i]; ++j) toks[i][j] = (cur[st] * 5 + 17 * j + 29 * st + f) % 500;
+                    sl[i].seq = &vs[st];
+                    sl[i].tokens = toks[i];
+                    sl[i].count = kd_fc[f][i];
+                    sl[i].out_accepted_kv_count = &accepted[i];
+                    sl[i].out_emitted_tokens = &emitted[i];
+                    rows += kd_fc[f][i];
+                }
+                if (!cr.verify_block_multi(sl, kd_fn[f], &err)) {
+                    std::fprintf(stderr, "FAIL kdense gate: verify_block_multi round %d: %s\n", f, err.c_str());
+                    return 1;
+                }
+                CHECK(keep(rows));
+                for (int i = 0; i < kd_fn[f]; ++i) {
+                    CHECK(!emitted[i].empty());
+                    kd_toks[mode].push_back(accepted[i]);
+                    kd_toks[mode].insert(kd_toks[mode].end(), emitted[i].begin(), emitted[i].end());
+                    cur[kd_fs[f][i]] = emitted[i].back();
+                }
+            }
+            for (int s = 0; s < kS; ++s) {
+                for (int j = 0; j < 2; ++j) {
+                    int32_t nxt = -1;
+                    CHECK(cr.decode_step(vs[s], cur[s], greedy, &nxt, nullptr, &err));
+                    kd_toks[mode].push_back(nxt);
+                    cur[s] = nxt;
+                }
+            }
+            for (int s = 0; s < kS; ++s) vs[s].release_all(pool);
+            kd_count[mode] = kdense_launches() - c0;
+        }
+        set_kdense_override(-1);
+        regraph();
+        CHECK(kd_count[0] == 0);
+        CHECK(kd_count[1] > 0 && kd_count[2] > 0);   // each bit alone launches the kernel
+        // mask 3: one grouped launch takes the place of the single launches of a visit
+        CHECK(kd_count[3] > kd_count[2] && kd_count[3] < kd_count[1]);
+        for (int mode = 1; mode < 4; ++mode) {
+            CHECK(kd_toks[0] == kd_toks[mode]);
+            CHECK(kd_taps[0] == kd_taps[mode]);
+        }
+        int kd_listed = 0;
+        for (const LaunchCounter& c : launch_counters())
+            if (std::string(c.name) == "kdense") kd_listed += (c.value == kdense_launches()) ? 1 : 0;
+        CHECK(kd_listed == 1);
+        std::printf("[GATE 3d] FP32 row-tile GEMV (INK4060_KDENSE) mask 0 against 1, 2, 3: %zu token values and %zu tap bytes "
+                    "identical (single-stream verify blocks, fused rounds of 5..8 rows, decode steps); launches counted "
+                    "%llu / %llu / %llu\n",
+                    kd_toks[0].size(), kd_taps[0].size(), static_cast<unsigned long long>(kd_count[1]),
+                    static_cast<unsigned long long>(kd_count[2]), static_cast<unsigned long long>(kd_count[3]));
     }
 
     // GATE 3c (perf/node-mb, INK4060_MOE_PF_BATCH): prefill chunks of two streams in lockstep with batched MoE
