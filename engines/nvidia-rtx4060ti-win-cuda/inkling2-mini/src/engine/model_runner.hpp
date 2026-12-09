@@ -392,6 +392,14 @@ public:
     // and loop gate in two halves, 0 = one launch without the scope (other kernels, other bits; diagnostic),
     // -1 = the default (INK4060_SPEC_ROWS32).
     static void set_spec_split_override(int mode);
+    // Single-stream verify blocks of 2..8 rows on the body of the fused round with one stream (same output bits;
+    // fewer launches for each step). On by default; INK4060_SOLO_FUSED=0 (text that starts with the character 0) or
+    // INK4060_REFERENCE_KERNELS=1 keeps the single-stream body. set_solo_fused_override: -1 = environment, 0 = off,
+    // 1 = on (the master switch still wins). solo_fused_route(count) returns the selection for a block of `count`
+    // rows and counts the call when it is true (a graph capture counts once); solo_fused_launches() is that count.
+    static void set_solo_fused_override(int mode);
+    static bool solo_fused_route(int count);
+    static uint64_t solo_fused_launches();
 
     const __nv_bfloat16* d_tap_buf() const { return d_tap_buf_; }
 

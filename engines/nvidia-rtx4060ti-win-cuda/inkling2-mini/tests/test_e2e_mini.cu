@@ -2055,6 +2055,7 @@ int main() {
         std::vector<uint8_t> lf_taps[2];
         uint64_t lf_count[2] = {};
         const int lf_counts[6] = {4, 8, 2, 5, 3, 7};
+        ModelRunner::set_solo_fused_override(0);   // this comparison is for the single-stream body
         for (int mode = 0; mode < 2; ++mode) {
             set_solo_local_fast_override(mode);
             regraph();
@@ -2085,6 +2086,7 @@ int main() {
             lf_count[mode] = solo_local_fast_launches() - c0;
         }
         set_solo_local_fast_override(-1);
+        ModelRunner::set_solo_fused_override(-1);
         regraph();
         CHECK(lf_count[0] == 0);
         CHECK(lf_count[1] > 0);
@@ -2100,6 +2102,103 @@ int main() {
         std::printf("[GATE 3d] single-stream local attention launcher off against on: %zu token values and %zu tap bytes "
                     "identical; %llu launches counted\n",
                     lf_toks[0].size(), lf_taps[0].size(), static_cast<unsigned long long>(lf_count[1]));
+
+        // perf/w4-small, INK4060_SOLO_FUSED: single-stream verify blocks of 2..8 rows (rejected drafts, rewinds) and
+        // of 1 row on the single-stream body (off) against the body of the fused round with one stream (on). With
+        // graphs and eager, with the row class on (default) and off, and with the node-d10 fused launches off.
+        // Same emitted tokens, same accepted counts, same tap bytes. A block of 1 row keeps the single-stream body.
+        {
+            const int sf_counts[8] = {4, 8, 2, 5, 1, 3, 7, 6};
+            size_t sf_tok_n = 0, sf_tap_n = 0;
+            uint64_t sf_on_total = 0;
+            for (int cfgi = 0; cfgi < 4; ++cfgi) {
+                // 0: defaults, graphs; 1: row class off, graphs; 2: node-d10 fused launches off, graphs; 3: defaults, eager
+                if (cfgi == 1) set_rowclass16_override(0);
+                if (cfgi == 2) set_d10_override(((1 << kD10NumBits) - 1) & ~kD10Fuse);
+                std::vector<int32_t> sf_toks[2];
+                std::vector<uint8_t> sf_taps[2];
+                uint64_t sf_count[2] = {};
+                for (int mode = 0; mode < 2; ++mode) {
+                    ModelRunner::set_solo_fused_override(mode);
+                    regraph();
+                    if (cfgi == 3) cr.set_cuda_graph(false);
+                    const uint64_t c0 = ModelRunner::solo_fused_launches();
+                    SequenceKvState vs[4]{};
+                    int32_t cur[4] = {};
+                    CHECK(prefill_streams(vs, cur));
+                    std::vector<uint8_t> host_taps(8 * tap_row);
+                    for (int round = 0; round < 8; ++round) {
+                        for (int s = 0; s < kS; ++s) {
+                            const int k = sf_counts[(round + s) % 8];
+                            int32_t toks[8];
+                            toks[0] = cur[s];
+                            for (int j = 1; j < k; ++j) toks[j] = (cur[s] * 7 + 13 * j + 31 * s + round) % 500;
+                            int accepted = 0;
+                            std::vector<int32_t> emitted;
+                            CHECK(cr.verify_block(vs[s], toks, k, greedy, nullptr, &accepted, &emitted, &err));
+                            CHECK(!emitted.empty());
+                            CHECK(cudaMemcpy(host_taps.data(), cr.d_tap_buf(), static_cast<size_t>(k) * tap_row,
+                                             cudaMemcpyDeviceToHost) == cudaSuccess);
+                            sf_taps[mode].insert(sf_taps[mode].end(), host_taps.begin(),
+                                                 host_taps.begin() + static_cast<size_t>(k) * tap_row);
+                            sf_toks[mode].push_back(accepted);
+                            sf_toks[mode].insert(sf_toks[mode].end(), emitted.begin(), emitted.end());
+                            // second block of the same stream right away: its first rows read the rewound state
+                            if (k >= 3 && round % 3 == 1) {
+                                int32_t t2[8];
+                                t2[0] = emitted.back();
+                                t2[1] = (t2[0] * 5 + 3) % 500;
+                                std::vector<int32_t> e2;
+                                int a2 = 0;
+                                CHECK(cr.verify_block(vs[s], t2, 2, greedy, nullptr, &a2, &e2, &err));
+                                sf_toks[mode].push_back(a2);
+                                sf_toks[mode].insert(sf_toks[mode].end(), e2.begin(), e2.end());
+                                cur[s] = e2.back();
+                            } else {
+                                cur[s] = emitted.back();
+                            }
+                        }
+                    }
+                    for (int s = 0; s < kS; ++s) vs[s].release_all(pool);
+                    sf_count[mode] = ModelRunner::solo_fused_launches() - c0;
+                }
+                CHECK(sf_count[0] == 0);
+                CHECK(sf_count[1] > 0);
+                CHECK(sf_toks[0] == sf_toks[1]);
+                CHECK(sf_taps[0] == sf_taps[1]);
+                sf_tok_n += sf_toks[0].size();
+                sf_tap_n += sf_taps[0].size();
+                sf_on_total += sf_count[1];
+                set_rowclass16_override(-1);
+                set_d10_override(-1);
+            }
+            // the route: 1 row and 9 rows keep the single-stream body; the master switch turns the route off
+            ModelRunner::set_solo_fused_override(1);
+            const uint64_t r0 = ModelRunner::solo_fused_launches();
+            CHECK(!ModelRunner::solo_fused_route(1));
+            CHECK(!ModelRunner::solo_fused_route(9));
+            CHECK(ModelRunner::solo_fused_launches() == r0);
+            CHECK(ModelRunner::solo_fused_route(2));
+            CHECK(ModelRunner::solo_fused_route(8));
+            CHECK(ModelRunner::solo_fused_launches() == r0 + 2);
+            set_reference_kernels_override(1);
+            CHECK(!ModelRunner::solo_fused_route(4));
+            set_reference_kernels_override(-1);
+            ModelRunner::set_solo_fused_override(-1);
+            {
+                const char* e = std::getenv("INK4060_SOLO_FUSED");
+                CHECK(ModelRunner::solo_fused_route(4) == !(e && e[0] == '0'));   // on by default
+            }
+            int sf_listed = 0;
+            for (const LaunchCounter& c : launch_counters())
+                if (std::string(c.name) == "solo_fused") sf_listed += (c.value == ModelRunner::solo_fused_launches()) ? 1 : 0;
+            CHECK(sf_listed == 1);
+            regraph();
+            std::printf("[GATE 3d] single-stream verify blocks on the body of the fused round, off against on (graphs with "
+                        "defaults, row class off, node-d10 fused launches off; eager): %zu token values and %zu tap bytes "
+                        "identical; %llu routed launches\n",
+                        sf_tok_n, sf_tap_n, static_cast<unsigned long long>(sf_on_total));
+        }
 
         // perf/pw-kdense, INK4060_KDENSE (FP32 row-tile GEMV of the Q6 linears): mask 0 against 1 (single launches),
         // 2 (grouped launch of a visit) and 3. Single-stream verify blocks of 2..8 rows with rejected drafts, fused

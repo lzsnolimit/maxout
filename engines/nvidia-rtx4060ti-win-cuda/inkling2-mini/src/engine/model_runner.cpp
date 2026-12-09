@@ -86,6 +86,9 @@ static bool spec_rows32_env() {
 static std::atomic<int> g_spec_split_override{-1};
 static std::atomic<uint64_t> g_spec_deep_rounds{0};
 static std::atomic<uint64_t> g_spec_split_launches{0};
+// INK4060_SOLO_FUSED: single-stream verify blocks of 2..8 rows on the body of the fused round (one stream).
+static std::atomic<int> g_solo_fused_override{-1};
+static std::atomic<uint64_t> g_solo_fused_launches{0};
 
 namespace ink4060 {
 
@@ -471,6 +474,20 @@ int ModelRunner::moe_tc_min_rows_in_force() { return moe_tc_min_rows(); }
 uint64_t ModelRunner::spec_deep_rounds() { return g_spec_deep_rounds.load(); }
 uint64_t ModelRunner::spec_split_launches() { return g_spec_split_launches.load(); }
 void ModelRunner::set_spec_split_override(int mode) { g_spec_split_override.store(mode); }
+
+void ModelRunner::set_solo_fused_override(int mode) { g_solo_fused_override.store(mode); }
+uint64_t ModelRunner::solo_fused_launches() { return g_solo_fused_launches.load(); }
+bool ModelRunner::solo_fused_route(int count) {
+    static const bool env_on = [] {
+        const char* e = std::getenv("INK4060_SOLO_FUSED");
+        return !(e && e[0] == '0');
+    }();
+    if (count < 2 || count > kMaxMultiRowsPerStream || reference_kernels_forced()) return false;
+    const int ov = g_solo_fused_override.load(std::memory_order_relaxed);
+    if (!(ov < 0 ? env_on : ov != 0)) return false;
+    g_solo_fused_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
 int ModelRunner::prefill_pair2_env() {
     if (!moe_prefill_batch_env()) return 0;
@@ -2365,7 +2382,16 @@ bool ModelRunner::verify_block(SequenceKvState& seq,
                                 d_swa_backup_, pos0, count,
                                 cfg_.num_local_visits, cfg_.sliding_window_size, cfg_.num_key_value_heads,
                                 stream_, kv_is_k4v4, use_meta ? d_step_meta_ : nullptr);
-        enqueue_48_visits(count, pos0, false, true, true, true, slot, stream_, use_meta, false);
+        // The body of the fused round with one stream (INK4060_SOLO_FUSED, default on): the merged small-kernel
+        // launches of that body (node-d10 chains, ShortConv with the rewind save in the launch) give the same bits
+        // as the separate launches of enqueue_48_visits. The step meta, the block table and the rewind save of
+        // stream 0 of the fused round are the buffers of the single stream.
+        if (solo_fused_route(count)) {
+            ActiveLocalSlot* const one_slot[1] = {slot};
+            enqueue_48_visits_multi(1, &count, &pos0, one_slot, stream_, use_meta);
+        } else {
+            enqueue_48_visits(count, pos0, false, true, true, true, slot, stream_, use_meta, false);
+        }
     };
 
     if (rcfg_.use_cuda_graph && single_graph_enabled() && !d_moe_trace_ && count >= 2 && count <= 8 && slot->slot_id >= 0 &&
