@@ -44,6 +44,8 @@
 
 ## 2. 性能表现（RTX 4060 Ti 16 GB）
 
+> Note (2026-12-09): the English README ([README.md](README.md)) has the state and the measurement of the build that production runs since 2026-12-09 (row class and tensor-core decode attention on by default; speculative output = plain greedy output; quality gate PASS (partial)). This Chinese file still has the text of the build of before, with the words "lossless" and the header cell `KLD 0.0216 / 96.9%`; the English file replaced them by measured statements. The Chinese update is prepared and is not committed yet.
+
 **当前状态（2026-12-09）。** 线上运行 `main` `4833664` 的构建（服务 exe `2ADF5397...15A2`，CLI `DC8B2095...9F19`，启动命令 `796B6EB7...9D03`）。2.0 节是按仓库标准（[`docs/BENCHMARK_STANDARD.md`](../../../docs/BENCHMARK_STANDARD.md)）和网上常见口径对这个构建的测量。2.1 至 2.5 节是更早的结果，作为历史保留。
 
 ### 2.0 线上构建的标准测量（2026-12-09）

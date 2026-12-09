@@ -168,7 +168,11 @@ long72 gate limits of commit `fe713ae` (decode `92 tok/s`, round `107 ms`).
 ## Other defaults of this build (no start setting)
 
 - `INK4060_ADMIT_WARMUP` (code default on): GPU clock warm-up at admission. Production sets `INK4060_ADMIT_WARMUP=0`.
-- `INK4060_ATTN_TC_DECODE` (code default off): production sets `7` since 2026-12-08 01:21 UTC.
+- `INK4060_ATTN_TC_DECODE` (code default `7` since 2026-12-09; off before): production sets `7` since 2026-12-08 01:21 UTC.
+- `INK4060_ROWCLASS16` (code default on since 2026-12-09; off before): production sets `1` since the deploy of 2026-12-09
+  (start command sha256 `1EE3E7FEA3491F1565366F67E8EC5202B06B05AC0AFF1127C0B763444CD3ADF4`). With both switches a decode
+  row has the same bits in each launch shape, so speculative decode gives the tokens of plain greedy decode
+  (`docs/PERF_SWITCHES.md`, "Paths that change output bits against the reference kernels").
 - TCP keepalive on client connections and the `[CONN]` log line: always on.
 
 See `docs/PERF_SWITCHES.md` for all switches and counters.

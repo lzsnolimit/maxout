@@ -1,7 +1,8 @@
 # Fast-path switches and launch counters
 
 All fast paths of the first two tables give the same output bits as the path that they replace. The paths
-that change output bits have their own tables ("Paths that change output bits") and are off by default. Each path has
+that change output bits against the reference kernels have their own tables ("Paths that change output bits against the
+reference kernels"); two of them (`INK4060_ATTN_TC_DECODE`, `INK4060_ROWCLASS16`) are on by default since 2026-12-09, the others are off by default. Each path has
 an environment switch (read one time, at the first use) and a launch counter. The master switch `INK4060_REFERENCE_KERNELS=1` (a value that is not
 0) forces the reference path of every kernel fast path and wins over each switch and each run-time override.
 
