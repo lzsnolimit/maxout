@@ -1203,13 +1203,17 @@ int run_tc_suite(bool full, int ntile_mask = -1, bool with_accuracy = true) {
     Ref ref;
     Res res;
 
-    // ---- 1. Routing: default off, master switch, fast switch off, every row count and the decode step ----
+    // ---- 1. Routing: default (on, 7), master switch, fast switch off, every row count and the decode step ----
     c.fill_kv(1, 9001);
     c.fill_inputs(9001);
     {
         const int P = 5000;
         const char* e = std::getenv("INK4060_ATTN_TC_DECODE");
-        const int env = e ? std::atoi(e) : 0;
+        // On by default with the value 7; a number in the variable replaces it (0 or text that is not a number = off).
+        if (kAttnTcDecodeDefault != 7 || attn_tc_decode_from_text(nullptr) != 7 || attn_tc_decode_from_text("0") != 0 ||
+            attn_tc_decode_from_text("1") != 1 || attn_tc_decode_from_text("off") != 0)
+            fail("value of the INK4060_ATTN_TC_DECODE text", attn_tc_decode_from_text(nullptr));
+        const int env = attn_tc_decode_from_text(e);
         set_attn_tc_decode_override(-1);
         if (attn_tc_decode_mode() != ((env > 0 && (env & 1)) ? (env & 7) : 0)) fail("environment default of the selection", attn_tc_decode_mode());
         set_attn_tc_decode_override(-3);   // a negative value other than -1 is "environment" too

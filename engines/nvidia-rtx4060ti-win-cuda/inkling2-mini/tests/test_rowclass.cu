@@ -146,18 +146,19 @@ size_t count_diff(const std::vector<T>& a, const std::vector<T>& b, size_t n) {
     return d;
 }
 
-bool env_is(const char* name, const char* value) {
-    const char* e = std::getenv(name);
-    return e && std::strcmp(e, value) == 0;
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // Switch, master switch and counters
 // ---------------------------------------------------------------------------------------------------------
 int test_switch() {
     set_reference_kernels_override(0);
     set_rowclass16_override(-1);
-    CHECK(rowclass16_on() == env_is("INK4060_ROWCLASS16", "1"));   // off unless the value is exactly 1
+    // On by default: off only when the text of INK4060_ROWCLASS16 starts with '0'.
+    CHECK(rowclass16_from_text(nullptr));
+    CHECK(rowclass16_from_text("1"));
+    CHECK(rowclass16_from_text(""));
+    CHECK(!rowclass16_from_text("0"));
+    CHECK(!rowclass16_from_text("00"));
+    CHECK(rowclass16_on() == rowclass16_from_text(std::getenv("INK4060_ROWCLASS16")));
     set_rowclass16_override(0);
     uint64_t c0 = rowclass16_launches();
     CHECK(!rowclass16_on());
@@ -203,7 +204,7 @@ int test_switch() {
     set_reference_kernels_override(-1);
     set_solo_local_fast_override(-1);
     set_rowclass16_override(-1);
-    std::printf("[PASS] switches: INK4060_ROWCLASS16 off by default, override, master switch, counters | "
+    std::printf("[PASS] switches: INK4060_ROWCLASS16 on by default, override, master switch, counters | "
                 "INK4060_SOLO_LOCAL_FAST on by default, override, master switch, counter\n");
     return 0;
 }

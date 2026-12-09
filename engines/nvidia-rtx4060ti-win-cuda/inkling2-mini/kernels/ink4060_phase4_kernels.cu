@@ -5283,7 +5283,7 @@ __global__ void __launch_bounds__(NT, NB) attn_k3v3_global_verify_rows_fast_kern
 // =============================================================================
 // 10c. Tensor-core global k3v3 verify attention for decode rounds (1..8 rows per stream). NOT bit-identical.
 // =============================================================================
-// Off by default (INK4060_ATTN_TC_DECODE, see attn_tc_decode_mode). The output bits differ from the reference
+// On by default since 2026-12-09 (INK4060_ATTN_TC_DECODE, see attn_tc_decode_mode). The output bits differ from the reference
 // kernels: Q K^T and P V run on BF16 tensor cores with fp32 accumulation (the arithmetic class of the prefill
 // kernel attn_g3_prefill_tc_kernel), the softmax maximum moves once per 16 keys, and the keys are split into
 // chains with another shape. tests/test_attn_global_fast.cu compares it with a double-precision CPU reference
@@ -9411,9 +9411,10 @@ static bool attn_fast_ok(int heads, int kv_heads, int kv_code, const uint8_t* sl
            host_slab == nullptr && (reinterpret_cast<uintptr_t>(slab) & 15u) == 0 && attn_fast_arch_ok();
 }
 
-// Tensor-core verify attention for decode rounds (attn_k3v3_global_verify_tc_kernel): off by default, because its
-// output bits differ from the reference kernels. INK4060_ATTN_TC_DECODE=<v> selects it at start: bit 0 = on,
-// bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation); an even value is off.
+// Tensor-core verify attention for decode rounds (attn_k3v3_global_verify_tc_kernel): on by default with the value
+// kAttnTcDecodeDefault (7). Its output bits differ from the reference kernels. INK4060_ATTN_TC_DECODE=<v> selects it
+// at start: bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation); an
+// even value is off (0 = the FP32 kernels, the default before 2026-12-09).
 // When it is on, it runs every global verify launch of 1..kAttnTcMaxRows rows and the single-token decode step
 // (launch_paged_attn_k8v4_decode_meta, a 1-row launch): the result of a position has the same bits on each of
 // these paths, for each row count. Launches of 1..kAttnTcTileRows rows per stream use the kernel with one mma row
@@ -9429,7 +9430,7 @@ static std::atomic<uint64_t> g_attn_tc_launches{0};
 void set_attn_tc_decode_override(int mode) { g_attn_tc_override.store(mode); }
 uint64_t attn_tc_decode_launches() { return g_attn_tc_launches.load(); }
 int attn_tc_decode_mode() {
-    static const int env = [] { const char* e = std::getenv("INK4060_ATTN_TC_DECODE"); return e ? std::atoi(e) : 0; }();
+    static const int env = attn_tc_decode_from_text(std::getenv("INK4060_ATTN_TC_DECODE"));
     if (reference_kernels_forced()) return 0;
     const int ov = g_attn_tc_override.load(std::memory_order_relaxed);
     const int v = ov < 0 ? env : ov;
@@ -9816,7 +9817,7 @@ void launch_attn_k8v4_global_verify_split(
     }
     const int G = heads / kv_heads;
     dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(num_splits));
-    // Tensor-core path (off by default, other output bits): see attn_tc_decode_mode.
+    // Tensor-core path (on by default, other output bits than the FP32 kernels): see attn_tc_decode_mode.
     if (const int tc_mode = attn_tc_decode_mode();
         tc_mode != 0 && rows <= kAttnTcMaxRows && attn_fast_ok(heads, kv_heads, kv_is_k4v4, global_kv_slab, host_kv_slab)) {
         AttnTcVerifyArgs ta{};
@@ -11319,7 +11320,8 @@ static bool dense_m16_enabled() {
     return v;
 }
 
-// Row-class switch (perf/node-rowclass, see ink4060_kernels.cuh): off by default, it changes output bits.
+// Row-class switch (perf/node-rowclass, see ink4060_kernels.cuh): on by default since 2026-12-09; INK4060_ROWCLASS16=0
+// gives the row rules of before (other output bits for decode launches of 1..15 rows).
 static std::atomic<int> g_rowclass16_override{-1};
 static std::atomic<uint64_t> g_rowclass16_launches{0};
 static thread_local bool t_rowclass16_decode_scope = false;
@@ -11331,7 +11333,7 @@ bool set_rowclass16_decode_scope(bool decode) {
 }
 uint64_t rowclass16_launches() { return g_rowclass16_launches.load(); }
 bool rowclass16_on() {
-    static const bool env_on = [] { const char* e = std::getenv("INK4060_ROWCLASS16"); return e && std::strcmp(e, "1") == 0; }();
+    static const bool env_on = rowclass16_from_text(std::getenv("INK4060_ROWCLASS16"));
     if (!t_rowclass16_decode_scope || reference_kernels_forced()) return false;
     const int ov = g_rowclass16_override.load(std::memory_order_relaxed);
     return ov < 0 ? env_on : ov != 0;

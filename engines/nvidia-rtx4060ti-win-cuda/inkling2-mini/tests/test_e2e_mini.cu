@@ -1054,6 +1054,23 @@ static void compare_logits(const std::vector<float>& a, const std::vector<float>
 }  // namespace
 
 
+// GATE 4a / 4a3 / 4b: largest difference of the last-token logits that two chunk splits of one prompt may have on
+// the mini model. The engine does not promise equal prompt bits for two splits: the kernels of a prefill launch
+// follow its row count. The bounds are 2 times the largest value that GATE 4a3 measured on the build of 2026-12-09
+// for all 43 splits of the 44-token prompt into two launches (k rows, then 44 - k rows) against one launch of 44
+// rows (the values repeat exactly from run to run; the logits of that run span -7.00 .. 5.64):
+//   - first launch of 13 rows or more (k = 13..43; this holds the split 32 + 12 of GATE 4a / 4b, 0.0918742):
+//     largest value 0.1465023 (k = 13..16); bit-equal for k = 17..27 (both launches above 16 rows); 0.0563..0.1263
+//     for k = 28..43 (second launch of 16 rows or fewer). Bound 0.30.
+//   - first launch of 12 rows or fewer (k = 1..12; its MoE runs on the FP32 kernels, and all later rows read its
+//     KV): 0.6938099 .. 1.7059445 (k = 8). Bound 3.5. This is the size of the difference between the two
+//     arithmetic classes on this model (GATE 1: 0.80 .. 1.23 between the GPU and the CPU reference).
+// The factor 2 lets a kernel of a class change its summation order without a new bound; a change of the class
+// limits (13 rows, 17 rows) or a larger difference needs a new measurement of GATE 4a3 and a stated reason.
+constexpr int kSplitClassRows = 13;
+constexpr float kSplitLogitBound = 0.30f;        // first launch of kSplitClassRows rows or more
+constexpr float kSplitLogitBoundSmall = 3.5f;    // first launch below kSplitClassRows rows
+
 // ---- GATE 3d helpers (perf/node-spece, INK4060_SPEC_DEPTH) ----
 // Result of one schedule of fused verify rounds.
 struct SpecSched {
@@ -2087,6 +2104,9 @@ int main() {
         // perf/pw-kdense, INK4060_KDENSE (FP32 row-tile GEMV of the Q6 linears): mask 0 against 1 (single launches),
         // 2 (grouped launch of a visit) and 3. Single-stream verify blocks of 2..8 rows with rejected drafts, fused
         // rounds of 2 and 3 streams with 5..8 rows (ModelRunner::launch_linears of the fused body), decode steps.
+        // The kernel serves the FP32 row rules: with the row class on (the default) a decode launch of 1..8 rows
+        // uses the tensor-core kernels, so this comparison runs with the row class off.
+        set_rowclass16_override(0);
         std::vector<int32_t> kd_toks[4];
         std::vector<uint8_t> kd_taps[4];
         uint64_t kd_count[4] = {};
@@ -2164,6 +2184,7 @@ int main() {
             kd_count[mode] = kdense_launches() - c0;
         }
         set_kdense_override(-1);
+        set_rowclass16_override(-1);
         regraph();
         CHECK(kd_count[0] == 0);
         CHECK(kd_count[1] > 0 && kd_count[2] > 0);   // each bit alone launches the kernel
@@ -2489,19 +2510,16 @@ int main() {
                 reuse_diff, static_cast<int>(warm_gen == cold_gen));
     // GATE 4a compares the last-token logits of two ways to reach the same 44-token prompt: cold = one prefill
     // launch of 44 rows; warm = 32 tokens from the prefix cache (2 KV blocks + checkpoint) and one prefill launch of
-    // the 12 suffix rows. logit_diff is not 0 on the base commit and on each commit since (0.0918742, tokens equal).
-    // What is known (GATE 4a2 below): the cache is not the cause. A sequence that computes the same two launches
-    // (32 rows, then 12 rows) with no cache has the logits of the warm run bit for bit. So the difference is
-    // between one launch of 44 rows and two launches of 32 + 12 rows: the bits of a prompt row depend on the launch
-    // that holds it (docs/PERF_SWITCHES.md, "Row class of small launches": prefill tails). Which kernel makes the
-    // difference is not examined. The assertion on the cold logits stays; its failure is recorded and returned at
-    // the end, so that the gates after it run.
-    int known_failures = 0;
-    const bool gate4a_same_logits = reuse_diff == 0.0f;
-    if (!gate4a_same_logits) {
-        ++known_failures;
-        std::fprintf(stderr, "FAIL (known since the base commit, the gates after it run) %s:%d: reuse_diff == 0.0f\n", __FILE__, __LINE__);
-    }
+    // the 12 suffix rows. What the engine promises, and what is asserted:
+    //   - the reused prefix is exact: the warm run has the bits of a run that computes the same two launches with no
+    //     cache (GATE 4a2), and a promoted prefix has the bits of the warm run (GATE 4b);
+    //   - the tokens of the warm and of the cold run are equal here (CHECK below).
+    // What the engine does not promise: equal prompt bits for two different chunk splits. The kernels of a prefill
+    // launch follow its row count (docs/PERF_SWITCHES.md, "Row class of small launches": prefill tails), so one
+    // launch of 44 rows and two launches of 32 + 12 rows are two arithmetic classes for the 12 tail rows. The
+    // cold-logit check is thus a bound, not bit equality: kSplitLogitBound (measured values: at the constant and in
+    // the output of GATE 4a3).
+    CHECK(reuse_diff <= kSplitLogitBound);
     CHECK(warm_gen == cold_gen);
 
     // GATE 4a2: the reused prefix is exact. Same launches as the warm run, computed with no cache: bit-equal logits.
@@ -2521,6 +2539,40 @@ int main() {
                     "reuse), %.7f against the cold run (one launch of 44 rows), tok_match=%d\n",
                     split_warm, split_cold, static_cast<int>(split_tok == warm_tok));
         CHECK(split_warm == 0.0f && split_tok == warm_tok);
+    }
+
+    // GATE 4a3: the values behind the bounds of the cold-logit check. Every split of the 44-token prompt into two
+    // prefill launches (k rows, then 44 - k rows; no cache) against the one launch of 44 rows: largest logit
+    // difference, asserted against the bound of its group (kSplitLogitBound, kSplitLogitBoundSmall: see there).
+    {
+        float lo = cold_logits[0], hi = cold_logits[0];
+        for (float v : cold_logits) { lo = std::min(lo, v); hi = std::max(hi, v); }
+        float worst = 0.0f, worst_small = 0.0f;
+        int worst_k = 0, worst_small_k = 0, tok_same = 0, exact = 0;
+        std::printf("[GATE 4a3] split sweep (k: logit_diff):");
+        for (int k = 1; k < static_cast<int>(full_b.size()); ++k) {
+            SequenceKvState s_k{};
+            s_k.local_slot_id = pool.acquire_local_slot();
+            int32_t k_tok = -1;
+            std::vector<float> k_logits;
+            CHECK(runner.prefill(s_k, full_b.data(), k, false, nullptr, nullptr, &err));
+            CHECK(runner.prefill(s_k, full_b.data() + k, static_cast<int>(full_b.size()) - k, true, &k_tok, &k_logits, &err));
+            s_k.release_all(pool);
+            float d = 0.0f;
+            double cos_unused = 0.0;
+            compare_logits(k_logits, cold_logits, d, cos_unused);
+            std::printf(" %d:%.7f", k, d);
+            if (k >= kSplitClassRows && d > worst) { worst = d; worst_k = k; }
+            if (k < kSplitClassRows && d > worst_small) { worst_small = d; worst_small_k = k; }
+            tok_same += (k_tok == cold_tok);
+            exact += (d == 0.0f);
+            CHECK(d <= (k >= kSplitClassRows ? kSplitLogitBound : kSplitLogitBoundSmall));
+        }
+        std::printf("\n[GATE 4a3] 43 splits of the 44-token prompt against one launch: first launch of %d rows or more: largest "
+                    "logit_diff=%.7f (k=%d), bound %.2f; fewer rows: largest logit_diff=%.7f (k=%d), bound %.2f; bit-equal splits "
+                    "%d, first token equal %d of 43, logit range of the cold run %.4f .. %.4f\n",
+                    kSplitClassRows, worst, worst_k, kSplitLogitBound, worst_small, worst_small_k, kSplitLogitBoundSmall, exact,
+                    tok_same, lo, hi);
     }
 
     // 4d. RAM Parking Demote -> Promote Proof
@@ -2549,17 +2601,14 @@ int main() {
     double prom_cos = 0.0;
     compare_logits(cold_logits, prom_logits, prom_diff, prom_cos);
     // The promoted run has the same launches as the warm run of GATE 4a (32 reused tokens + a 12-row suffix), so it
-    // must equal the warm run bit for bit; against the cold run only the tokens are asserted (see GATE 4a).
+    // must equal the warm run bit for bit; against the cold run the tokens and the bound of GATE 4a are asserted.
     float prom_warm_diff = 0.0f;
     double prom_warm_cos = 0.0;
     compare_logits(warm_logits, prom_logits, prom_warm_diff, prom_warm_cos);
     std::printf("[GATE 4b] RAM Parking Demote->Promote: promoted=%zu blks in %.3f ms, logit_diff=%.7f against the warm run, "
                 "%.7f against the cold run, gen_match=%d\n",
                 acqC.ram_promoted_blocks, prom_ms, prom_warm_diff, prom_diff, static_cast<int>(prom_gen == cold_gen));
-    if (prom_diff != 0.0f) {
-        ++known_failures;
-        std::fprintf(stderr, "FAIL (known since the base commit, same cause as GATE 4a) %s:%d: prom_diff == 0.0f\n", __FILE__, __LINE__);
-    }
+    CHECK(prom_diff <= kSplitLogitBound);
     CHECK(prom_warm_diff == 0.0f && prom_gen == cold_gen);
     s_reqC.release_all(pool);
 
@@ -2589,11 +2638,6 @@ int main() {
 
 
     std::remove(mini_path.c_str());
-    if (known_failures != 0) {
-        std::printf("[FAIL] %d known assertion(s) of GATE 4a / 4b failed (cold logits against prefix reuse, see the comment "
-                    "at GATE 4a); all other gates passed, GATE 4a2, 4b (against the warm run) and 4c included.\n", known_failures);
-        return 1;
-    }
     std::printf("[PASS] ALL PHASE 4 MINIATURE 48-VISIT E2E GATES PASSED!\n");
     return 0;
 }

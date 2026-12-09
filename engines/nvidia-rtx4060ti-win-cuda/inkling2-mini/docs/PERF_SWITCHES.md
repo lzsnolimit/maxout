@@ -95,13 +95,21 @@ Other fields of `sched.host` (no switch): `prepare_ms_sum`, `run_ms_sum`, `tap_m
 `pair_sync_ms_sum`, `single_enqueue_ms_sum`, `single_sync_ms_sum` (runner calls: host time to the last launch, then the
 wait for the GPU).
 
-## Paths that change output bits (off by default)
+## Paths that change output bits against the reference kernels
+
+Since 2026-12-09 the two paths of this section are **on by default** (`INK4060_ATTN_TC_DECODE=7` and
+`INK4060_ROWCLASS16=1` in force when the variables are not set). Reason: together they make the bits of a decode row
+independent of the launch that holds it (row count, row index, stream count), so speculative decode gives the
+tokens of plain greedy decode (level L2 of the quality gate: 4 of 4 cases exact; each switch alone: 0 of 4). The
+output is not bit-identical to the reference kernels (`INK4060_REFERENCE_KERNELS=1`); the measured difference is in
+the scorecard and in the README (teacher-forced NLL of the corpus). `INK4060_ATTN_TC_DECODE=0` and
+`INK4060_ROWCLASS16=0` give the paths of before; the master switch turns both off.
 
 | Path | Phase | Switch (default) | Values | Counter | Off under master switch |
 |---|---|---|---|---|---|
-| Tensor-core global verify attention (`attn_k3v3_global_verify_tc_kernel`): Q K^T and P V on BF16 tensor cores | decode: all global verify launches (1..8 rows: fused rounds, single-stream verify blocks) and the single-token decode step; prefill launches of 1..8 rows that end at position 256 or later (`pos0 + rows >= 256`) | `INK4060_ATTN_TC_DECODE` (**off**) | bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair: `1` fastest, `7` smallest deviation; an even value, `0` or a negative value = off | `attn_tc_decode` | yes |
+| Tensor-core global verify attention (`attn_k3v3_global_verify_tc_kernel`): Q K^T and P V on BF16 tensor cores | decode: all global verify launches (1..8 rows: fused rounds, single-stream verify blocks) and the single-token decode step; prefill launches of 1..8 rows that end at position 256 or later (`pos0 + rows >= 256`) | `INK4060_ATTN_TC_DECODE` (**on, `7`**; off before 2026-12-09) | bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair: `1` fastest, `7` smallest deviation; an even value, `0`, a negative value or text that is not a number = off | `attn_tc_decode` | yes |
 
-With the switch off (default) the output bits are those of the tables above. With the switch on, the result of a
+With the switch off (`0`) the output bits are those of the tables above. With the switch on, the result of a
 position has the same bits for each row count of the launch (1..8), each row index, each stream count and for the
 single-token decode step (a 1-row launch): launches of 1..5 rows use the kernel with one mma row tile, launches of
 6..8 rows the kernel with two (a fused launch of several streams takes the kernel for its largest row count), and
@@ -120,7 +128,7 @@ the single-stream verify blocks of 2 rows or more use the tensor-core kernel at 
 block of 1 row runs eagerly also in production and uses the FP32 prefill kernel below position 256.
 
 **Production setting (since 2026-12-08 01:21 UTC): `INK4060_ATTN_TC_DECODE=7`.** Owner decision: the capability A/B
-against the default path is paused and has no verdict, so there is no quality claim. The code default stays off.
+against the FP32 path is paused and has no verdict. The code default was off until 2026-12-09 and is `7` since then.
 Level `7` against level `1`, from the repository: largest deviation against the double-precision reference in the
 tensor-core suite on sm_89 (`tests/test_attn_global_fast.cu`, comment above `kTcTolY`) `1.4e-5` against `6.7e-3`
 (attention output) and `1.6e-5` against `1.0e-2` (max logit and log-sum); the FP32 reference kernel gives `4.6e-6`.
@@ -134,19 +142,19 @@ counted in `attn_global_fast`, so `attn_global_fast` can stay 0 while `attn_tc_d
 alternatives of one path: `scripts/perf_gate.py` checks their sum ("counters_any_gt0" in
 `scripts/perf_gate_baseline.json`) and prints which counter moved.
 
-### Row class of small launches (`INK4060_ROWCLASS16`, off by default)
+### Row class of small launches (`INK4060_ROWCLASS16`, on by default since 2026-12-09)
 
 | Path | Phase | Switch (default) | Values | Counter | Off under master switch |
 |---|---|---|---|---|---|
-| One arithmetic class for decode launches of 1..16 rows: Q6 dense linears and the unembed on the tensor-core GEMM kernels for 1..8 rows (not the FP32 GEMV kernels), NVFP4 / NF3 experts on the m16 kernels for 1..15 rows (not the FP32 decode / verify kernels), the loop gate on the batch kernels for 1 row, and the single-token decode step as a 1-row verify launch | decode only: fused rounds of 2..15 rows, single-stream verify blocks, the decode step. Prefill chunks are not changed | `INK4060_ROWCLASS16` (**off**) | `1` (exactly): on; other values: off | `rowclass16` (one count for each launch or MoE visit that the switch moves to another kernel) | yes |
+| One arithmetic class for decode launches of 1..16 rows: Q6 dense linears and the unembed on the tensor-core GEMM kernels for 1..8 rows (not the FP32 GEMV kernels), NVFP4 / NF3 experts on the m16 kernels for 1..15 rows (not the FP32 decode / verify kernels), the loop gate on the batch kernels for 1 row, and the single-token decode step as a 1-row verify launch | decode only: fused rounds of 2..15 rows, single-stream verify blocks, the decode step. Prefill chunks are not changed | `INK4060_ROWCLASS16` (**on**; off before 2026-12-09) | not set, or text that does not start with `0`: on; `0`: off | `rowclass16` (one count for each launch or MoE visit that the switch moves to another kernel) | yes |
 
-With the switch off (default) the kernels of a decode launch depend on its row count: 1 row uses the FP32 decode kernels,
+With the switch off (`0`) the kernels of a decode launch depend on its row count: 1 row uses the FP32 decode kernels,
 2..8 rows the FP32 GEMV / verify kernels, 9..15 rows the tensor-core dense kernels with the FP32 MoE verify kernels,
 16 rows the tensor-core dense and m16 MoE kernels. So the bits of a token depend on how many streams share its
 round. With the switch on, each of these launches uses the kernels of the 16-row round, and a row has the same bits
 for each row count (1..16) and each row index of its launch (`tests/test_rowclass.cu` compares the bits for each
 kernel; GATE 3d of `tests/test_e2e_mini.cu` compares decode steps, single-stream verify blocks and fused rounds).
-The switch changes the output bits of every launch of 1..15 rows against the default path (FP32 arithmetic with
+The switch changes the output bits of every launch of 1..15 rows against the path of `0` (FP32 arithmetic with
 exact dequantized weights against BF16 tensor-core arithmetic, the class of the 16-row round and of prefill).
 
 Not changed by the switch: every prefill chunk (so the prompt logits and the prefix KV in the caches have the same

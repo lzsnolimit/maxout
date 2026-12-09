@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace ink4060 {
 
@@ -410,10 +411,12 @@ bool reference_kernels_forced();
 // Number of launches that used a fast kernel (tests check that a comparison is not reference against reference).
 uint64_t attn_global_fast_launches();
 
-// Tensor-core global k3v3 verify attention for decode rounds (1..kAttnTcMaxRows rows per stream). Off by default:
-// its output bits differ from the reference kernels (BF16 tensor-core arithmetic, the class of the prefill
-// attention kernel). INK4060_ATTN_TC_DECODE=<v> selects it at start: bit 0 = on, bit 1 = Q as a BF16 pair,
-// bit 2 = P as a BF16 pair (1 = fastest, 7 = smallest deviation; an even or negative value is off). The master switch
+// Tensor-core global k3v3 verify attention for decode rounds (1..kAttnTcMaxRows rows per stream). On by default
+// (kAttnTcDecodeDefault) since 2026-12-09: with the row-class switch below it makes the bits of a decode row
+// independent of its launch, so that speculative decode gives the tokens of plain greedy decode. Its output bits
+// differ from the reference kernels (BF16 tensor-core arithmetic, the class of the prefill attention kernel).
+// INK4060_ATTN_TC_DECODE=<v> selects it at start: bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair
+// (1 = fastest, 7 = smallest deviation; an even or negative value is off, 0 = the FP32 kernels). The master switch
 // INK4060_REFERENCE_KERNELS=1 and INK4060_ATTN_FAST=0 force it off. set_attn_tc_decode_override: -1 = environment,
 // else the value as above. attn_tc_decode_mode() returns the selection in effect (0 = off).
 // When the selection is not 0, launch_attn_k8v4_global_verify_split uses it for rows <= kAttnTcMaxRows and
@@ -422,6 +425,10 @@ uint64_t attn_global_fast_launches();
 constexpr int kAttnTcSplits = 4;     // split entries per (row, head) that the kernel writes to part_o / part_ml
 constexpr int kAttnTcTileRows = 5;   // 3 q heads per KV head: 15 of the 16 rows of one mma row tile
 constexpr int kAttnTcMaxRows = 8;    // above kAttnTcTileRows: the kernel with two mma row tiles
+constexpr int kAttnTcDecodeDefault = 7;   // value in force when INK4060_ATTN_TC_DECODE is not set
+// Value of the INK4060_ATTN_TC_DECODE text: no variable = kAttnTcDecodeDefault, else its number (atoi rules: text that
+// is not a number is 0 = off). attn_tc_decode_mode() applies the bit rule to it.
+inline int attn_tc_decode_from_text(const char* text) { return text ? std::atoi(text) : kAttnTcDecodeDefault; }
 void set_attn_tc_decode_override(int mode);
 int attn_tc_decode_mode();
 uint64_t attn_tc_decode_launches();
@@ -587,8 +594,9 @@ int kdense_select_layout(int out_total, int rows);
 // another value.
 bool set_kdense_layout_override(int nn);
 
-// Row-class switch (perf/node-rowclass). Off by default, because it changes output bits of decode launches with
-// 1..15 rows. INK4060_ROWCLASS16=1 (value exactly 1) selects it at start; INK4060_REFERENCE_KERNELS=1 forces it off.
+// Row-class switch (perf/node-rowclass). On by default since 2026-12-09 (it was off before: it changes the output
+// bits of decode launches with 1..15 rows). INK4060_ROWCLASS16=0 (text that starts with the character 0) turns it off
+// at start and gives the row rules of before; INK4060_REFERENCE_KERNELS=1 forces it off.
 // It applies to decode launches only (decode step, verify blocks, fused verify rounds): it is on only while the
 // calling thread is in a decode scope (set_rowclass16_decode_scope, opened by ModelRunner around the launches of
 // a decode step or a verify round). Prefill chunks, the drafter and all other callers are outside the scope, so
@@ -606,6 +614,8 @@ bool set_kdense_layout_override(int nn);
 // keeps the selection of its capture. rowclass16_route() returns rowclass16_on() and counts the call when it is
 // true: call it only where the switch changes the kernel choice. rowclass16_launches() returns that count.
 void set_rowclass16_override(int mode);
+// Value of the INK4060_ROWCLASS16 text: on when the variable is not set; off only when the text starts with '0'.
+inline bool rowclass16_from_text(const char* text) { return !(text && text[0] == '0'); }
 // Decode scope of the calling thread (thread-local, false at start): rowclass16_on() is false outside it.
 // Returns the previous value.
 bool set_rowclass16_decode_scope(bool decode);
