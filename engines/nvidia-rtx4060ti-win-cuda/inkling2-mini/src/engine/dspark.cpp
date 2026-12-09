@@ -40,6 +40,9 @@ bool env_switch_on(const char* name) {
     return switch_text_on(std::getenv(name));
 }
 
+// INK4060_DRAFT_CONF_RULE bits in force in the drafter that was initialised last (/metrics).
+std::atomic<int> g_conf_flags{0};
+
 // --round-profile helper (no-op when the profiler pointer is null)
 inline void prof_draft_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, cudaStream_t stream) {
     if (!p) return;
@@ -403,6 +406,7 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
                               : conf_rule_in_force(std::getenv("INK4060_DRAFT_CONF_RULE"), std::getenv("INK4060_REFERENCE_KERNELS"),
                                                    ModelRunner::rowclass16_env());
         conf_cfg_ = conf_rule_cfg(flags, std::getenv("INK4060_DRAFT_CONF_CAL"), std::getenv("INK4060_DRAFT_CONF_COST"));
+        g_conf_flags.store(conf_cfg_.flags, std::memory_order_relaxed);
         h_conf_cap_ = 0;
         if (flags != 0 && !h_conf_vals_) {
             const size_t cap = static_cast<size_t>(kConfMaxParts) * static_cast<size_t>((cfg_.unpadded_vocab_size + 31) / 32);
@@ -2177,6 +2181,7 @@ DSparkSpecCounters dspark_spec_counters() {
     c.small_deep2 = g_small_deep2.load(std::memory_order_relaxed);
     c.small_deep3 = g_small_deep3.load(std::memory_order_relaxed);
     c.small_switches = g_small_switches.load(std::memory_order_relaxed);
+    c.conf_flags = g_conf_flags.load(std::memory_order_relaxed);
     c.conf_steps = g_conf_steps.load(std::memory_order_relaxed);
     c.conf_cut = g_conf_cut.load(std::memory_order_relaxed);
     c.conf_fused_streams = g_conf_fused_streams.load(std::memory_order_relaxed);

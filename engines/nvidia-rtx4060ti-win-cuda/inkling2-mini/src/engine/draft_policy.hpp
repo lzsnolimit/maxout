@@ -1065,7 +1065,7 @@ inline int conf_draft_count(const ConfRuleCfg& c, const float* conf, int n, floa
 // then gets the next odd count (not above its drafts). Sets keep[s] in 1..ns[s]; returns the kept drafts of all
 // streams.
 inline int conf_trim_round(const ConfRuleCfg& c, const SmallCostModel& m, int n, const int* ns,
-                           const float (*conf)[kSpecMaxDrafts], float ctx_k_sum, int* keep) {
+                           float (*conf)[kSpecMaxDrafts], float ctx_k_sum, int* keep) {
     const int nn = std::clamp(n, 1, kSpecMaxStreams);
     float chain[kSpecMaxStreams][kSpecMaxDrafts + 1];
     int cap[kSpecMaxStreams];

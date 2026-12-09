@@ -34,6 +34,7 @@ struct DSparkSpecCounters {
     uint64_t small_switches = 0;
     // INK4060_DRAFT_CONF_RULE: 1-stream steps that took their draft count from the confidence of the drafter, and
     // the drafts of these steps that the verify launch did not get.
+    int conf_flags = 0;   // bits of the switch in force in the drafter that was initialised last
     uint64_t conf_steps = 0;
     uint64_t conf_cut = 0;
     // The same for the streams of rounds of 2 and 3 streams (bit 1 of the switch).
