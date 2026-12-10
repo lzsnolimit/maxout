@@ -75,6 +75,25 @@ public:
     // Async device-to-device copy of all layers for CoW page split.
     bool copy_page_async(int32_t dst_page, int32_t src_page, cudaStream_t stream, std::string* err = nullptr);
 
+    // Wave S3: Export/import trunk QSA k4v4 + BF16 PK pages between VRAM and host buffers for SSD persistence.
+    bool export_pages_to_host(
+        const std::vector<int32_t>& pages,
+        std::vector<uint8_t>& out_k,
+        std::vector<uint8_t>& out_v,
+        std::vector<uint8_t>& out_pk,
+        cudaStream_t stream,
+        std::string* err = nullptr
+    ) const;
+    bool import_pages_from_host(
+        const std::vector<uint8_t>& in_k,
+        const std::vector<uint8_t>& in_v,
+        const std::vector<uint8_t>& in_pk,
+        int num_pages,
+        std::vector<int32_t>& out_pages,
+        cudaStream_t stream,
+        std::string* err = nullptr
+    );
+
     // Device pointers for layer `l` in [0, num_layers_).
     uint8_t* k_layer_ptr(int l) const { return k_layers_[static_cast<size_t>(l)]; }
     uint8_t* v_layer_ptr(int l) const { return v_layers_[static_cast<size_t>(l)]; }

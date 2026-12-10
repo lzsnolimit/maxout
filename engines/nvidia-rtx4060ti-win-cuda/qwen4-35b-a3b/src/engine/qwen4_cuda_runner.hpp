@@ -116,6 +116,51 @@ public:
     bool restore_slot_checkpoint(int slot_id, const SlotCheckpoint& ckpt, std::string* err = nullptr);
     void release_checkpoint(SlotCheckpoint& ckpt);
 
+    // Wave S3: Persistent Tier-3 SSD Hybrid Prefix Checkpoints (atomic file write + IEEE CRC32 + model fingerprint).
+    struct SsdCheckpointPayload {
+        std::vector<int32_t> tokens;
+        SlotCheckpoint ckpt;  // pages cleared (no VRAM pin while queued for async disk write)
+        std::vector<uint8_t> qsa_k;
+        std::vector<uint8_t> qsa_v;
+        std::vector<uint8_t> qsa_pk;
+        uint64_t model_fingerprint = 0;
+        uint32_t num_pages = 0;
+        uint32_t num_trunk_qsa = 0;
+        uint32_t kv_page_bytes = 0;
+        uint32_t pk_page_bytes = 0;
+        uint32_t mtp_ring_stride = 0;
+    };
+
+    uint64_t model_fingerprint() const { return model_fingerprint_; }
+    static uint64_t hash_tokens_fnv1a(const int32_t* tokens, size_t count);
+    bool snapshot_checkpoint_for_ssd(
+        const SlotCheckpoint& ckpt,
+        const std::vector<int32_t>& tokens,
+        SsdCheckpointPayload& out,
+        std::string* err = nullptr
+    );
+    static uint64_t estimate_ssd_checkpoint_bytes(const SsdCheckpointPayload& snap);
+    static bool write_ssd_checkpoint_file(
+        const SsdCheckpointPayload& snap,
+        const std::string& path,
+        size_t* out_file_bytes = nullptr,
+        std::string* err = nullptr
+    );
+    static bool peek_ssd_checkpoint_file(
+        const std::string& path,
+        uint64_t expected_fingerprint,
+        std::vector<int32_t>& out_tokens,
+        uint64_t& out_file_bytes,
+        std::string* err = nullptr
+    );
+    bool load_ssd_checkpoint_to_slot(
+        int slot_id,
+        const std::string& path,
+        SlotCheckpoint* out_promote_ckpt = nullptr,
+        std::string* err = nullptr,
+        bool* out_file_invalid = nullptr
+    );
+
     // Wave S1: Fused W-way Plain 1-token-per-stream decode (W in 1..4, M=W, CUDA-Graphed, exact parity vs 1W!)
     bool forward_batch_plain_w(
         const int* slot_ids,
@@ -216,6 +261,8 @@ private:
         int T,
         std::future<PleBatch>* cur_ple_fut,
         const std::function<void()>& on_ple_done,
+        PleBatch* ple_hold,
+        cudaEvent_t ple_h2d_ev,
         bool compute_logits,
         int32_t& out_next_token,
         std::vector<uint16_t>* out_last_logits_f16,
@@ -306,6 +353,7 @@ private:
     int max_slots_ = 1;
     int active_slot_ = 0;
     int mtp_ring_stride_ = 4096;
+    uint64_t model_fingerprint_ = 0;
     struct SlotRuntime {
         int seq_pos = 0;
         int mtp_seq_pos = 0;

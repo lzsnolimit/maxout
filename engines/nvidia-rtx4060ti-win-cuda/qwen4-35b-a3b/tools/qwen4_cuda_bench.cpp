@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -548,8 +549,89 @@ int main(int argc, char** argv) {
                 else break;
             }
             const double ckpt_mib = ckpt.host_bytes() / (1024.0 * 1024.0);
-            runner.release_checkpoint(ckpt);
-            for (int s = 0; s < runner.max_slots(); ++s) runner.reset_slot(s);
+
+            // Wave S3: Persistent SSD Checkpoint round-trip + CRC32 tamper rejection test!
+            {
+                const std::string ssd_path = (std::filesystem::temp_directory_path() / "qwen4_s3_ckpt_test.bin").string();
+                qwen4::Qwen4CudaRunner::SsdCheckpointPayload snap;
+                auto ts0 = std::chrono::steady_clock::now();
+                size_t file_bytes = 0;
+                if (!runner.snapshot_checkpoint_for_ssd(ckpt, pref_ids, snap, &err) ||
+                    !qwen4::Qwen4CudaRunner::write_ssd_checkpoint_file(snap, ssd_path, &file_bytes, &err)) {
+                    std::cerr << "[FAIL] SSD checkpoint write: " << err << "\n";
+                    return 1;
+                }
+                auto ts1 = std::chrono::steady_clock::now();
+
+                // Wipe ALL RAM + VRAM state before reloading strictly from SSD!
+                runner.release_checkpoint(ckpt);
+                for (int s = 0; s < runner.max_slots(); ++s) runner.reset_slot(s);
+
+                std::vector<int32_t> peek_toks;
+                uint64_t peek_bytes = 0;
+                if (!qwen4::Qwen4CudaRunner::peek_ssd_checkpoint_file(
+                        ssd_path, runner.model_fingerprint(), peek_toks, peek_bytes, &err) ||
+                    peek_toks != pref_ids) {
+                    std::cerr << "[FAIL] SSD checkpoint peek mismatch: " << err << "\n";
+                    return 1;
+                }
+
+                auto tl0 = std::chrono::steady_clock::now();
+                if (!runner.load_ssd_checkpoint_to_slot(2, ssd_path, nullptr, &err)) {
+                    std::cerr << "[FAIL] SSD checkpoint load: " << err << "\n";
+                    return 1;
+                }
+                auto tl1 = std::chrono::steady_clock::now();
+                const int ssd_mtp_pos = runner.slot_mtp_seq_pos(2);
+                runner.seed_slot_suffix(2, pref_ids.data(), static_cast<int>(pref_ids.size()));
+                runner.bind_slot(2);
+                int32_t ssd_t = 0;
+                runner.forward_tokens(suf_ids.data(), static_cast<int>(suf_ids.size()), ssd_t, nullptr, false, &err, true);
+                std::vector<int32_t> ssd_seq = {ssd_t};
+                while (static_cast<int>(ssd_seq.size()) < static_cast<int>(cold_seq.size())) {
+                    std::vector<int32_t> em;
+                    int acc = 0;
+                    if (!runner.decode_mtp_adapt_tree_round(ssd_seq.back(), em, acc, &err)) {
+                        std::cerr << "[FAIL] SSD adapt decode: " << err << "\n";
+                        return 1;
+                    }
+                    for (int32_t t : em) ssd_seq.push_back(t);
+                }
+                int seq_eq = 0;
+                for (size_t i = 0; i < cold_seq.size(); ++i) {
+                    if (ssd_seq[i] == cold_seq[i]) ++seq_eq;
+                    else break;
+                }
+
+                // Flip 1 byte in payload -> CRC32 MUST reject!
+                {
+                    std::fstream fs(ssd_path, std::ios::in | std::ios::out | std::ios::binary);
+                    fs.seekg(200);
+                    char b = 0;
+                    fs.read(&b, 1);
+                    b ^= 0x55;
+                    fs.seekp(200);
+                    fs.write(&b, 1);
+                    fs.flush();
+                }
+                std::string crc_err;
+                const bool rejected = !runner.load_ssd_checkpoint_to_slot(3, ssd_path, nullptr, &crc_err);
+                std::error_code rm_ec;
+                std::filesystem::remove(ssd_path, rm_ec);
+                for (int s = 0; s < runner.max_slots(); ++s) runner.reset_slot(s);
+                std::printf("[SSD-CKPT] file=%.2f MiB | write=%.2f ms | load=%.2f ms | mtp_pos=%d | exact=%d/%zu | crc_reject=%s | free_pages=%d/%d\n",
+                            file_bytes / (1024.0 * 1024.0),
+                            std::chrono::duration<double, std::milli>(ts1 - ts0).count(),
+                            std::chrono::duration<double, std::milli>(tl1 - tl0).count(),
+                            ssd_mtp_pos, seq_eq, cold_seq.size(),
+                            rejected ? "PASS" : "FAIL",
+                            runner.kv_pool().free_page_count(), runner.kv_pool().num_pages());
+                if (seq_eq != static_cast<int>(cold_seq.size()) || !rejected) {
+                    std::cerr << "[FAIL] SSD checkpoint parity or CRC32 check failed!\n";
+                    return 1;
+                }
+            }
+
             size_t vf_end = 0, vt_end = 0;
             cudaMemGetInfo(&vf_end, &vt_end);
             std::printf("[PREFIX-CKPT WARM-MTP] prefix=%zu tok | mtp_pos=%d | ckpt=%.2f MiB | export=%.2f ms | restore=%.2f ms | exact=%d/%zu | free_pages=%d/%d | VRAM=%.1f MiB | RSS=%.1f MiB\n",

@@ -39,10 +39,10 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
    - Unique-expert deduplicated `4x4` coalesced burst MoE (`M <= 16`) + unified `m16` TC HC/Router inside static 2-Graph WDDM CUDA Graphs -> Verify hits `~99%` of RTX 4060 Ti's sustained `250 GB/s` GDDR6 bandwidth with `exact = 129/129 [M]` across all prompts.
    - Full `QWEN4_CUDA_REF=1` fallback switch, zero register spills (`0/0`), and live kernel launch counters (`gemv_fast`, `moe_fused`, `ref_fallbacks`).
 
-4. **4-Way Fused Concurrent Serving (`max_slots=4`) + Win32 OpenAI HTTP SSE Server + Warm-MTP CoW Prefix Cache (Wave S1 + S2)**:
+4. **4-Way Fused Concurrent Serving (`max_slots=4`) + Win32 OpenAI HTTP SSE Server + 3-Tier `VRAM <-> RAM <-> Shared 200 GiB SSD` Prefix Cache (Wave S1 + S2 + S3)**:
    - Auto-sizes trunk KV pool to `267,776` tokens (`+4,096` MTP partitioned into `4 x 1,024` isolated rings, `0 MiB` extra MTP VRAM) so 4 full GDN/PLE recurrent slots stay at `15,492.4 MiB [M]` (`0 MiB` offload, `0 MiB` WDDM spill; single-slot still keeps `300,032` tokens).
-   - 9 fused multi-slot CUDA kernels (`0/0` register spills) drive `W`-way Plain (`246.58 agg tok/s [M]`, `exact=516/516`) and dynamic `W x (K+1) <= 16` (`W=1->K4, W=2->K5, W=3->K4, W=4->K3`) + per-stream `SuffixDraftIndex` CUDA-Graphed lossless `1207` MTP (`296.82` `W=2`, `340.45` `W=3`, `357.56 agg tok/s [M]` `W=4`, `exact=516/516`), while `C=1` keeps full `ADAPT-TREE` speed.
-   - Native Win32 Winsock2 OpenAI HTTP SSE server (`qwen4_cuda_server.exe`: `/health`, `/api/status`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, Qwen4 `<think>` + XML `<tool_call>` parsing) with dedicated async `StreamOutbox` thread and Warm-MTP CoW Hybrid Prefix Cache (`--prefix-ram-mib 1536`, `61.62 MiB/ckpt` incl. warm `k4v4` MTP ring, `13.36 ms [M]` restore, `33.1 ms [M]` warm `C=1` TTFT, `168.54 tok/s [M]` `C=1` SSE decode, `309.36 tok/s [M]` live `C=4` SSE decode, `exact=49/49` & `stream0_exact_vs_c1=True`, `Host RSS = 1,565 MiB`).
+   - 9 fused multi-slot CUDA kernels (`0/0` register spills) drive `W`-way Plain (`246.58 agg tok/s [M]`, `exact=516/516`) and dynamic `W x (K+1) <= 16` (`W=1->K4, W=2->K5, W=3->K4, W=4->K3`) + per-stream `SuffixDraftIndex` CUDA-Graphed lossless `1207` MTP (`296.82` `W=2`, `340.45` `W=3`, `357.56 agg tok/s [M]` `W=4`, `exact=516/516`, `>2K` sparse QSA `plain_w2=25/25` & `mtp_w2=25/25`), while `C=1` keeps full `ADAPT-TREE` speed.
+   - Native Win32 Winsock2 OpenAI HTTP SSE server (`qwen4_cuda_server.exe`: `/health`, `/api/status`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, Qwen4 `<think>` + XML `<tool_call>` parsing) with dedicated async `StreamOutbox` & async SSD writer threads and a **3-Tier CoW Hybrid Prefix Cache (`VRAM <-> RAM <-> Shared 200 GiB SSD`)** designed for Claude Code multi-turn sessions (`--ssd-cache-dir <dir> --ssd-cache-gb 200`, namespace `q4_<fp>/*.bin` 100% compatible with `inkling2-mini`'s shared `kv_cache` global LRU pool, atomic `MoveFileExW` replace, IEEE CRC32 + model fingerprint verification, `exact=49/49` CLI & `exact_vs_ram=True` across full server kill/restart, `3,608/3,613` `99.86%` restart hit in `483 ms` vs `1,629 ms` cold).
 
 ## Build & Run (Windows, CUDA 13.x + VS2022 + Ninja)
 
@@ -62,8 +62,8 @@ build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw -
 :: 4. 40-layer ExLlamaV3 parity check
 build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --parity C:\qwen4\exl3_ref_code_edit.bin --gen 0
 
-:: 5. OpenAI-compatible 4-way HTTP SSE server (with bounded 1,536 MiB RAM CoW prefix cache)
-build\qwen4_cuda_server.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --host 127.0.0.1 --port 18089 --max-slots 4 --prefix-ram-mib 1536
+:: 5. OpenAI-compatible 4-way HTTP SSE server (with shared 200 GiB SSD cache compatible with inkling2-mini)
+build\qwen4_cuda_server.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --host 127.0.0.1 --port 18089 --max-slots 4 --prefix-ram-mib 1536 --ssd-cache-dir D:\ink4060\build-release\kv_cache --ssd-cache-gb 200
 ```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the full wave-by-wave HLO progression, per-node GPU profiles, parity verification, and raw `A B B A A B` trial logs.

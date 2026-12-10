@@ -162,3 +162,21 @@ Measured on the exact same fixed hardware (`RTX 4060 Ti 16 GB`, `15.9 GB` RAM, `
 - **`C=1` Streaming SSE (`ADAPT-TREE` + Warm-MTP Prefix Hit `125/130`)**: **`TTFT = 33.1 ms [M]`**, **`decode = 168.54 tok/s [M]`** (`+15.5%` vs Wave S1 `145.95`), **`e2e = 161.50 tok/s [M]`**, `finish = length`.
 - **`C=4` Concurrent Streaming SSE (`Fused 4x4 MTP + Async StreamOutbox + Warm-MTP Prefix Hits [125, 125, 131, 121]`)**: **`agg_decode = 309.36 tok/s [M]`** (`+9.4%` vs Wave S1 `282.82`), **`agg_e2e = 274.99 tok/s [M]`** (`512` tok in `1.862 s`, `+8.5%` vs `253.53`), **`avg_ttft = 129.6 ms [M]`**, **`stream0_exact_vs_c1 = True`**.
 - **`C=4` Concurrent Sampled SSE (`temperature = 0.7`, `32` tok x 4)**: **`agg_e2e = 164.44 tok/s [M]`** (`128` tok in `0.778 s`, `14/14` completed, `0` failed).
+
+---
+
+## 7. Wave S3: 3-Tier `VRAM <-> RAM <-> Shared 200 GiB NVMe SSD` Prefix Cache & Claude Code Multi-Turn Persistence (`[M]`)
+
+Designed for multi-turn agentic workloads (Claude Code / pi) and **100% compatible with `inkling2-mini`'s shared `200 GiB` `kv_cache` pool** (`--ssd-cache-dir <root> --ssd-cache-gb 200`):
+- **Namespace & Interop**: Qwen4 writes atomic `.bin` checkpoints under `<root>/q4_<hex16(model_fp)>/q4_<hex16(tok_hash)>_<len>.bin` (preserving all 10 trunk QSA `k4v4` + BF16 `PK` pages at `6.25 KiB/tok`, exact FP32/FP16 GDN/PLE recurrent states at `61.6 MiB`, and warm MTP KV ring), while scanning sibling `<other_ns>/*.bin` files as `FOREIGN` entries in the shared global LRU budget (with a `>= 4 GiB` drive free-space reserve).
+- **Zero-Stall Async Writer + Integrity**: Dedicated background `ssd_writer_thread` (bounded queue `<= 2`, pre-write budget check & LRU eviction, atomic `MoveFileExW` replace, full IEEE 802.3 CRC32 + model/quant/KV-layout fingerprint validation); queue mutex is released during SSD restore.
+- **Multi-Chunk Prefill Stability Fix**: Double-buffered `PleBatch` (`ple_hold[2]` + `cudaEvent_t`) eliminates async H2D host-buffer lifetime races on multi-chunk `> 1024`-token prefills (`> 2K` sparse QSA parity jumped to **`plain_w2 = 25/25`**, **`mtp_w2 = 25/25 [M]`**).
+
+### Real RTX 4060 Ti 16 GB Verification (`[M]`)
+
+| Verification Test (`[M]`) | Result | Key Metrics |
+|---|---|---|
+| **CLI `[SSD-CKPT]` Round-Trip (`59` tok -> wipe RAM/VRAM -> reload -> `ADAPT-TREE`)** | **`PASS`** | `file = 62.01 MiB`, `write = 184-213 ms`, `load = 193-248 ms`, `mtp_pos = 58`, **`exact = 49/49` (`100%`)**, **`crc_reject = PASS`**, `free_pages = 16,736/16,736` (`0` leak) |
+| **CLI `>2K` Sparse QSA Multi-Way Parity (`pos = 2,858`)** | **`PASS`** | **`plain_w2 exact = 25/25`**, **`mtp_w2 exact = 25/25`**, `free_pages = 16,736/16,736` |
+| **Live Server Full Kill & Restart (`1,279`-tok Claude Code Multi-Turn, `180 MiB` Shared Pool)** | **`PASS`** | Discovered & globally LRU-evicted older `60 MiB` sibling `inkling2` `.bin` (`foreign_files: 1 -> 0`); after full server kill & restart: **`ssd_cache.hits = 1`**, `cached = 1,252/1,279` (`97.9%`), **`exact_vs_ram = True`**, `VRAM = 15,522.4 MiB`, `RSS = 1,385.2 MiB` |
+| **Live Server Full Kill & Restart (`3,613`-tok Claude Code Multi-Turn, `180 MiB` Shared Pool)** | **`PASS`** | Cold `TTFT = 1,629.2 ms` -> RAM-hit `41.5 ms` -> **full restart SSD-hit `483.3 ms`** (`cached = 3,608/3,613 = 99.86%`, `VRAM = 15,492.4 MiB`, `RSS = 928.2 MiB`) |

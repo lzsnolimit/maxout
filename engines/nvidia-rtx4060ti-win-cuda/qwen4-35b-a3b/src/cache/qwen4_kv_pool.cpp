@@ -211,4 +211,142 @@ bool Qwen4CudaKvPool::copy_page_async(int32_t dst_page, int32_t src_page, cudaSt
     return true;
 }
 
+bool Qwen4CudaKvPool::export_pages_to_host(
+    const std::vector<int32_t>& pages,
+    std::vector<uint8_t>& out_k,
+    std::vector<uint8_t>& out_v,
+    std::vector<uint8_t>& out_pk,
+    cudaStream_t stream,
+    std::string* err
+) const {
+    const size_t np = pages.size();
+    const size_t nq = static_cast<size_t>(num_trunk_qsa_layers_);
+    const size_t kv_pb = kv_page_bytes();
+    const size_t pk_pb = pk_page_bytes();
+    for (int32_t p : pages) {
+        if (p < 0 || p >= num_pages_) {
+            if (err) *err = "export_pages_to_host: page index out of range";
+            return false;
+        }
+    }
+    out_k.resize(nq * np * kv_pb);
+    out_v.resize(nq * np * kv_pb);
+    out_pk.resize(nq * np * pk_pb);
+    if (np == 0) return true;
+
+    for (size_t l = 0; l < nq; ++l) {
+        const uint8_t* k_src = k_layers_[l];
+        const uint8_t* v_src = v_layers_[l];
+        const uint8_t* pk_src = reinterpret_cast<const uint8_t*>(pk_layers_[l]);
+        uint8_t* k_dst = out_k.data() + l * np * kv_pb;
+        uint8_t* v_dst = out_v.data() + l * np * kv_pb;
+        uint8_t* pk_dst = out_pk.data() + l * np * pk_pb;
+
+        size_t i = 0;
+        while (i < np) {
+            size_t run = 1;
+            while (i + run < np && pages[i + run] == pages[i] + static_cast<int32_t>(run)) {
+                ++run;
+            }
+            const size_t src_pg = static_cast<size_t>(pages[i]);
+            cudaError_t ce = cudaMemcpyAsync(
+                k_dst + i * kv_pb, k_src + src_pg * kv_pb, run * kv_pb, cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) { if (err) *err = cudaGetErrorString(ce); return false; }
+            ce = cudaMemcpyAsync(
+                v_dst + i * kv_pb, v_src + src_pg * kv_pb, run * kv_pb, cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) { if (err) *err = cudaGetErrorString(ce); return false; }
+            ce = cudaMemcpyAsync(
+                pk_dst + i * pk_pb, pk_src + src_pg * pk_pb, run * pk_pb, cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) { if (err) *err = cudaGetErrorString(ce); return false; }
+            i += run;
+        }
+    }
+    cudaError_t se = cudaStreamSynchronize(stream);
+    if (se != cudaSuccess) {
+        if (err) *err = cudaGetErrorString(se);
+        return false;
+    }
+    return true;
+}
+
+bool Qwen4CudaKvPool::import_pages_from_host(
+    const std::vector<uint8_t>& in_k,
+    const std::vector<uint8_t>& in_v,
+    const std::vector<uint8_t>& in_pk,
+    int num_pages_in,
+    std::vector<int32_t>& out_pages,
+    cudaStream_t stream,
+    std::string* err
+) {
+    out_pages.clear();
+    if (num_pages_in < 0) {
+        if (err) *err = "import_pages_from_host: negative num_pages";
+        return false;
+    }
+    const size_t np = static_cast<size_t>(num_pages_in);
+    const size_t nq = static_cast<size_t>(num_trunk_qsa_layers_);
+    const size_t kv_pb = kv_page_bytes();
+    const size_t pk_pb = pk_page_bytes();
+    if (in_k.size() != nq * np * kv_pb || in_v.size() != nq * np * kv_pb || in_pk.size() != nq * np * pk_pb) {
+        if (err) *err = "import_pages_from_host: host buffer size mismatch";
+        return false;
+    }
+    if (np == 0) return true;
+    if (!alloc_pages(num_pages_in, out_pages)) {
+        if (err) *err = "import_pages_from_host: insufficient free KV pages";
+        return false;
+    }
+
+    for (size_t l = 0; l < nq; ++l) {
+        uint8_t* k_dst = k_layers_[l];
+        uint8_t* v_dst = v_layers_[l];
+        uint8_t* pk_dst = reinterpret_cast<uint8_t*>(pk_layers_[l]);
+        const uint8_t* k_src = in_k.data() + l * np * kv_pb;
+        const uint8_t* v_src = in_v.data() + l * np * kv_pb;
+        const uint8_t* pk_src = in_pk.data() + l * np * pk_pb;
+
+        size_t i = 0;
+        while (i < np) {
+            size_t run = 1;
+            while (i + run < np && out_pages[i + run] == out_pages[i] + static_cast<int32_t>(run)) {
+                ++run;
+            }
+            const size_t dst_pg = static_cast<size_t>(out_pages[i]);
+            cudaError_t ce = cudaMemcpyAsync(
+                k_dst + dst_pg * kv_pb, k_src + i * kv_pb, run * kv_pb, cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                release_pages(out_pages);
+                out_pages.clear();
+                if (err) *err = cudaGetErrorString(ce);
+                return false;
+            }
+            ce = cudaMemcpyAsync(
+                v_dst + dst_pg * kv_pb, v_src + i * kv_pb, run * kv_pb, cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                release_pages(out_pages);
+                out_pages.clear();
+                if (err) *err = cudaGetErrorString(ce);
+                return false;
+            }
+            ce = cudaMemcpyAsync(
+                pk_dst + dst_pg * pk_pb, pk_src + i * pk_pb, run * pk_pb, cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                release_pages(out_pages);
+                out_pages.clear();
+                if (err) *err = cudaGetErrorString(ce);
+                return false;
+            }
+            i += run;
+        }
+    }
+    cudaError_t se = cudaStreamSynchronize(stream);
+    if (se != cudaSuccess) {
+        release_pages(out_pages);
+        out_pages.clear();
+        if (err) *err = cudaGetErrorString(se);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace qwen4

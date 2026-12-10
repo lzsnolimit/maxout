@@ -4,11 +4,23 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <sstream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace qwen4 {
 
@@ -16,6 +28,86 @@ namespace {
 
 inline size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
+}
+
+constexpr uint64_t kFnv1aOffset = 14695981039346656037ULL;
+constexpr uint64_t kFnv1aPrime  = 1099511628211ULL;
+
+inline uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= kFnv1aPrime;
+    }
+    return h;
+}
+
+template <typename T>
+inline uint64_t fnv1a_pod(uint64_t h, const T& v) {
+    return fnv1a_update(h, &v, sizeof(T));
+}
+
+inline uint32_t crc32_update(uint32_t crc, const void* data, size_t len) {
+    static const uint32_t* tbl = []() -> const uint32_t* {
+        static uint32_t t[256];
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint32_t c = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        c = tbl[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+struct SsdCheckpointHeader {
+    char magic[8];               // "Q4PFX002"
+    uint32_t version;            // 2
+    uint32_t header_bytes;       // 96
+    uint64_t model_fingerprint;
+    uint64_t token_hash;
+    uint64_t payload_bytes;
+    int32_t seq_pos;
+    int32_t mtp_seq_pos;
+    int32_t has_mtp_prev_streams;
+    int32_t ple_token_hist[2];
+    uint32_t num_tokens;
+    uint32_t num_pages;
+    uint32_t num_trunk_qsa;
+    uint32_t kv_page_bytes;
+    uint32_t pk_page_bytes;
+    uint32_t mtp_kv_bytes;
+    uint32_t mtp_ring_stride;
+    uint32_t payload_crc32;
+    uint32_t flags;
+};
+static_assert(sizeof(SsdCheckpointHeader) == 96, "SsdCheckpointHeader must be 96 bytes");
+
+bool atomic_replace_file(const std::filesystem::path& tmp_path, const std::filesystem::path& dst_path, std::string* err) {
+#ifdef _WIN32
+    const std::wstring wtmp = tmp_path.wstring();
+    const std::wstring wdst = dst_path.wstring();
+    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (err) *err = "MoveFileExW failed (winerr=" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    return true;
+#else
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, dst_path, ec);
+    if (ec) {
+        if (err) *err = "rename failed: " + ec.message();
+        return false;
+    }
+    return true;
+#endif
 }
 
 struct ScopedGpuTimer {
@@ -200,6 +292,47 @@ bool Qwen4CudaRunner::init(
         reset_slot(s);
     }
     bind_slot(0);
+
+    // Deterministic model + quantization + KV-layout fingerprint for SSD checkpoint validation.
+    uint64_t fp = kFnv1aOffset;
+    fp = fnv1a_pod(fp, cfg_.num_hidden_layers);
+    fp = fnv1a_pod(fp, cfg_.hidden_size);
+    fp = fnv1a_pod(fp, cfg_.vocab_size);
+    fp = fnv1a_pod(fp, cfg_.num_attention_heads);
+    fp = fnv1a_pod(fp, cfg_.num_key_value_heads);
+    fp = fnv1a_pod(fp, cfg_.head_dim);
+    fp = fnv1a_pod(fp, cfg_.indexer_head_dim);
+    fp = fnv1a_pod(fp, cfg_.rope_theta);
+    fp = fnv1a_pod(fp, cfg_.mtp_rope_theta);
+    const uint64_t w_bytes = weights_.slab_bytes();
+    const uint64_t ple_rows = ple_reader_.total_rows();
+    const uint32_t n_trunk = static_cast<uint32_t>(kv_pool_.num_trunk_qsa_layers());
+    const uint32_t kv_pb = static_cast<uint32_t>(kv_pool_.kv_page_bytes());
+    const uint32_t pk_pb = static_cast<uint32_t>(kv_pool_.pk_page_bytes());
+    const uint8_t mtp_on = weights_.mtp().loaded ? 1u : 0u;
+    fp = fnv1a_pod(fp, w_bytes);
+    fp = fnv1a_pod(fp, ple_rows);
+    fp = fnv1a_pod(fp, n_trunk);
+    fp = fnv1a_pod(fp, kv_pb);
+    fp = fnv1a_pod(fp, pk_pb);
+    fp = fnv1a_pod(fp, mtp_on);
+    {
+        std::vector<std::pair<std::string, uint64_t>> sf_entries;
+        std::error_code ec;
+        for (const auto& de : std::filesystem::directory_iterator(std::filesystem::path(model_dir), ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            const auto ext = de.path().extension().string();
+            if (ext == ".safetensors" || de.path().filename().string() == "config.json") {
+                sf_entries.emplace_back(de.path().filename().string(), static_cast<uint64_t>(de.file_size(ec)));
+            }
+        }
+        std::sort(sf_entries.begin(), sf_entries.end());
+        for (const auto& [name, sz] : sf_entries) {
+            fp = fnv1a_update(fp, name.data(), name.size());
+            fp = fnv1a_pod(fp, sz);
+        }
+    }
+    model_fingerprint_ = fp;
     return true;
 }
 
@@ -958,9 +1091,27 @@ bool Qwen4CudaRunner::forward_tokens(
         int32_t h1 = ple_token_hist_[1];
         std::future<PleBatch> cur_ple_fut = launch_ple_async(tokens, first_step, h0, h1);
 
+        // Keep double-buffered host PleBatch alive until its async H2D DMA completes (prevents stack UAF on multi-chunk prefill!)
+        PleBatch ple_hold[2];
+        cudaEvent_t ple_ev[2] = {nullptr, nullptr};
+        bool ple_ev_armed[2] = {false, false};
+        cudaEventCreateWithFlags(&ple_ev[0], cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&ple_ev[1], cudaEventDisableTiming);
+        auto cleanup_ple_events = [&]() {
+            cudaStreamSynchronize(stream_);
+            if (ple_ev[0]) cudaEventDestroy(ple_ev[0]);
+            if (ple_ev[1]) cudaEventDestroy(ple_ev[1]);
+        };
+
+        int chunk_idx = 0;
         while (offset < T) {
             const int step = next_step_for(offset);
             const bool is_last = (offset + step == T);
+            const int pslot = chunk_idx & 1;
+            if (ple_ev_armed[pslot]) {
+                cudaEventSynchronize(ple_ev[pslot]);
+                ple_ev_armed[pslot] = false;
+            }
 
             // Compute next chunk's PLE history BEFORE running chunk so on_ple_done can prefetch cleanly!
             const int32_t next_h0 = (step >= 2) ? tokens[offset + step - 2] : ((step == 1) ? h1 : h0);
@@ -979,18 +1130,23 @@ bool Qwen4CudaRunner::forward_tokens(
                 }
             };
 
-            if (!forward_prefill_chunk(tokens + offset, step, &cur_ple_fut, on_ple_done, is_last,
+            if (!forward_prefill_chunk(tokens + offset, step, &cur_ple_fut, on_ple_done,
+                                       &ple_hold[pslot], ple_ev[pslot], is_last,
                                        out_next_token, is_last ? out_last_logits_f16 : nullptr,
                                        profile_nodes, err, fill_mtp_kv)) {
                 if (started_next && next_ple_fut.valid()) next_ple_fut.wait();
                 if (cur_ple_fut.valid()) cur_ple_fut.wait();
+                cleanup_ple_events();
                 return false;
             }
+            ple_ev_armed[pslot] = true;
             if (started_next) cur_ple_fut = std::move(next_ple_fut);
             h0 = next_h0;
             h1 = next_h1;
             offset += step;
+            ++chunk_idx;
         }
+        cleanup_ple_events();
         return true;
     }
 
@@ -1012,6 +1168,8 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
     int T,
     std::future<PleBatch>* cur_ple_fut,
     const std::function<void()>& on_ple_done,
+    PleBatch* ple_hold,
+    cudaEvent_t ple_h2d_ev,
     bool compute_logits,
     int32_t& out_next_token,
     std::vector<uint16_t>* out_last_logits_f16,
@@ -1087,7 +1245,8 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
         launch_hc_expand_f32(pf_emb, d_pf_streams_, T, cfg_.hidden_size, stream_);
     }
 
-    PleBatch local_ple;
+    PleBatch fallback_ple;
+    PleBatch& local_ple = ple_hold ? *ple_hold : fallback_ple;
     bool pending_mlp_apply = false;
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
         const auto& lw = weights_.layers()[static_cast<size_t>(l)];
@@ -1112,6 +1271,7 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
             cudaMemcpyAsync(pf_ple_pk, local_ple.packed.data(), local_ple.packed.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
             cudaMemcpyAsync(pf_ple_uh, local_ple.uheads.data(), local_ple.uheads.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_);
             cudaMemcpyAsync(pf_ple_inv, local_ple.inv.data(), local_ple.inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            if (ple_h2d_ev) cudaEventRecord(ple_h2d_ev, stream_);
             launch_ng8_ple_dequant_f16(pf_ple_pk, pf_ple_uh, ple_head_bias_,
                                        pf_ple_ur, static_cast<int>(local_ple.uheads.size()), stream_);
             launch_ple_scatter_f16(pf_ple_ur, pf_ple_inv, pf_ple_emb, T, stream_);
@@ -3711,6 +3871,392 @@ void Qwen4CudaRunner::release_checkpoint(SlotCheckpoint& ckpt) {
     ckpt.mtp_kv_v.clear();
     ckpt.seq_pos = 0;
     ckpt.mtp_seq_pos = 0;
+}
+
+// =============================================================================
+// Wave S3: Persistent Tier-3 SSD Hybrid Prefix Checkpoints (Atomic + IEEE CRC32)
+// =============================================================================
+uint64_t Qwen4CudaRunner::hash_tokens_fnv1a(const int32_t* tokens, size_t count) {
+    return fnv1a_update(kFnv1aOffset, tokens, count * sizeof(int32_t));
+}
+
+bool Qwen4CudaRunner::snapshot_checkpoint_for_ssd(
+    const SlotCheckpoint& ckpt,
+    const std::vector<int32_t>& tokens,
+    SsdCheckpointPayload& out,
+    std::string* err
+) {
+    if (tokens.empty() || ckpt.seq_pos != static_cast<int>(tokens.size())) {
+        if (err) *err = "snapshot_checkpoint_for_ssd: token count / seq_pos mismatch";
+        return false;
+    }
+    const uint32_t expected_pages = static_cast<uint32_t>(
+        (tokens.size() + Qwen4CudaKvPool::kPageTokens - 1) / Qwen4CudaKvPool::kPageTokens);
+    if (ckpt.pages.size() < expected_pages) {
+        if (err) *err = "snapshot_checkpoint_for_ssd: checkpoint pages fewer than seq_pos";
+        return false;
+    }
+    std::vector<int32_t> active_pages(ckpt.pages.begin(), ckpt.pages.begin() + expected_pages);
+
+    out = SsdCheckpointPayload{};
+    out.tokens = tokens;
+    out.ckpt.seq_pos = ckpt.seq_pos;
+    out.ckpt.mtp_seq_pos = ckpt.mtp_seq_pos;
+    out.ckpt.has_mtp_prev_streams = ckpt.has_mtp_prev_streams;
+    out.ckpt.ple_token_hist[0] = ckpt.ple_token_hist[0];
+    out.ckpt.ple_token_hist[1] = ckpt.ple_token_hist[1];
+    out.ckpt.gdn_ssm = ckpt.gdn_ssm;
+    out.ckpt.gdn_conv = ckpt.gdn_conv;
+    out.ckpt.ple_conv = ckpt.ple_conv;
+    out.ckpt.qsa_tail = ckpt.qsa_tail;
+    out.ckpt.mtp_prev_streams = ckpt.mtp_prev_streams;
+    out.ckpt.mtp_kv_k = ckpt.mtp_kv_k;
+    out.ckpt.mtp_kv_v = ckpt.mtp_kv_v;
+    out.model_fingerprint = model_fingerprint_;
+    out.num_pages = expected_pages;
+    out.num_trunk_qsa = static_cast<uint32_t>(kv_pool_.num_trunk_qsa_layers());
+    out.kv_page_bytes = static_cast<uint32_t>(kv_pool_.kv_page_bytes());
+    out.pk_page_bytes = static_cast<uint32_t>(kv_pool_.pk_page_bytes());
+    out.mtp_ring_stride = static_cast<uint32_t>(mtp_ring_stride_);
+
+    if (!kv_pool_.export_pages_to_host(active_pages, out.qsa_k, out.qsa_v, out.qsa_pk, stream_, err)) {
+        out = SsdCheckpointPayload{};
+        return false;
+    }
+    return true;
+}
+
+uint64_t Qwen4CudaRunner::estimate_ssd_checkpoint_bytes(const SsdCheckpointPayload& snap) {
+    const uint64_t tok_bytes = static_cast<uint64_t>(snap.tokens.size()) * sizeof(int32_t);
+    const uint64_t ssm_bytes = static_cast<uint64_t>(snap.ckpt.gdn_ssm.size()) * sizeof(float);
+    const uint64_t conv_bytes = static_cast<uint64_t>(snap.ckpt.gdn_conv.size()) * sizeof(uint16_t);
+    const uint64_t ple_bytes = static_cast<uint64_t>(snap.ckpt.ple_conv.size()) * sizeof(uint16_t);
+    const uint64_t qtail_bytes = static_cast<uint64_t>(snap.ckpt.qsa_tail.size()) * sizeof(uint16_t);
+    const uint64_t mprev_bytes = static_cast<uint64_t>(snap.ckpt.mtp_prev_streams.size()) * sizeof(float);
+    const uint64_t mkv_bytes = static_cast<uint64_t>(snap.ckpt.mtp_kv_k.size());
+    const uint64_t qk_bytes = static_cast<uint64_t>(snap.qsa_k.size());
+    const uint64_t qv_bytes = static_cast<uint64_t>(snap.qsa_v.size());
+    const uint64_t qpk_bytes = static_cast<uint64_t>(snap.qsa_pk.size());
+    return sizeof(SsdCheckpointHeader) + tok_bytes + ssm_bytes + conv_bytes + ple_bytes +
+           qtail_bytes + mprev_bytes + 2ULL * mkv_bytes + qk_bytes + qv_bytes + qpk_bytes;
+}
+
+bool Qwen4CudaRunner::write_ssd_checkpoint_file(
+    const SsdCheckpointPayload& snap,
+    const std::string& path,
+    size_t* out_file_bytes,
+    std::string* err
+) {
+    if (snap.tokens.empty() || snap.ckpt.mtp_kv_k.size() != snap.ckpt.mtp_kv_v.size()) {
+        if (err) *err = "write_ssd_checkpoint_file: invalid snapshot payload";
+        return false;
+    }
+    const uint64_t tok_bytes = static_cast<uint64_t>(snap.tokens.size()) * sizeof(int32_t);
+    const uint64_t ssm_bytes = static_cast<uint64_t>(snap.ckpt.gdn_ssm.size()) * sizeof(float);
+    const uint64_t conv_bytes = static_cast<uint64_t>(snap.ckpt.gdn_conv.size()) * sizeof(uint16_t);
+    const uint64_t ple_bytes = static_cast<uint64_t>(snap.ckpt.ple_conv.size()) * sizeof(uint16_t);
+    const uint64_t qtail_bytes = static_cast<uint64_t>(snap.ckpt.qsa_tail.size()) * sizeof(uint16_t);
+    const uint64_t mprev_bytes = static_cast<uint64_t>(snap.ckpt.mtp_prev_streams.size()) * sizeof(float);
+    const uint64_t mkv_bytes = static_cast<uint64_t>(snap.ckpt.mtp_kv_k.size());
+    const uint64_t qk_bytes = static_cast<uint64_t>(snap.qsa_k.size());
+    const uint64_t qv_bytes = static_cast<uint64_t>(snap.qsa_v.size());
+    const uint64_t qpk_bytes = static_cast<uint64_t>(snap.qsa_pk.size());
+
+    const uint64_t payload_bytes =
+        tok_bytes + ssm_bytes + conv_bytes + ple_bytes + qtail_bytes + mprev_bytes +
+        2ULL * mkv_bytes + qk_bytes + qv_bytes + qpk_bytes;
+
+    uint32_t crc = 0;
+    crc = crc32_update(crc, snap.tokens.data(), static_cast<size_t>(tok_bytes));
+    crc = crc32_update(crc, snap.ckpt.gdn_ssm.data(), static_cast<size_t>(ssm_bytes));
+    crc = crc32_update(crc, snap.ckpt.gdn_conv.data(), static_cast<size_t>(conv_bytes));
+    crc = crc32_update(crc, snap.ckpt.ple_conv.data(), static_cast<size_t>(ple_bytes));
+    crc = crc32_update(crc, snap.ckpt.qsa_tail.data(), static_cast<size_t>(qtail_bytes));
+    crc = crc32_update(crc, snap.ckpt.mtp_prev_streams.data(), static_cast<size_t>(mprev_bytes));
+    if (mkv_bytes > 0) {
+        crc = crc32_update(crc, snap.ckpt.mtp_kv_k.data(), static_cast<size_t>(mkv_bytes));
+        crc = crc32_update(crc, snap.ckpt.mtp_kv_v.data(), static_cast<size_t>(mkv_bytes));
+    }
+    crc = crc32_update(crc, snap.qsa_k.data(), static_cast<size_t>(qk_bytes));
+    crc = crc32_update(crc, snap.qsa_v.data(), static_cast<size_t>(qv_bytes));
+    crc = crc32_update(crc, snap.qsa_pk.data(), static_cast<size_t>(qpk_bytes));
+
+    SsdCheckpointHeader hdr{};
+    std::memcpy(hdr.magic, "Q4PFX002", 8);
+    hdr.version = 2;
+    hdr.header_bytes = sizeof(SsdCheckpointHeader);
+    hdr.model_fingerprint = snap.model_fingerprint;
+    hdr.token_hash = hash_tokens_fnv1a(snap.tokens.data(), snap.tokens.size());
+    hdr.payload_bytes = payload_bytes;
+    hdr.seq_pos = snap.ckpt.seq_pos;
+    hdr.mtp_seq_pos = snap.ckpt.mtp_seq_pos;
+    hdr.has_mtp_prev_streams = snap.ckpt.has_mtp_prev_streams ? 1 : 0;
+    hdr.ple_token_hist[0] = snap.ckpt.ple_token_hist[0];
+    hdr.ple_token_hist[1] = snap.ckpt.ple_token_hist[1];
+    hdr.num_tokens = static_cast<uint32_t>(snap.tokens.size());
+    hdr.num_pages = snap.num_pages;
+    hdr.num_trunk_qsa = snap.num_trunk_qsa;
+    hdr.kv_page_bytes = snap.kv_page_bytes;
+    hdr.pk_page_bytes = snap.pk_page_bytes;
+    hdr.mtp_kv_bytes = static_cast<uint32_t>(mkv_bytes);
+    hdr.mtp_ring_stride = snap.mtp_ring_stride;
+    hdr.payload_crc32 = crc;
+    hdr.flags = 0;
+
+    const std::filesystem::path dst_path(path);
+    const std::filesystem::path tmp_path(path + ".tmp");
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (err) *err = "failed to open temp checkpoint file for write: " + tmp_path.string();
+            return false;
+        }
+        auto write_chunk = [&](const void* p, uint64_t n) -> bool {
+            if (n == 0) return true;
+            ofs.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(n));
+            return static_cast<bool>(ofs);
+        };
+        bool ok = write_chunk(&hdr, sizeof(hdr)) &&
+                  write_chunk(snap.tokens.data(), tok_bytes) &&
+                  write_chunk(snap.ckpt.gdn_ssm.data(), ssm_bytes) &&
+                  write_chunk(snap.ckpt.gdn_conv.data(), conv_bytes) &&
+                  write_chunk(snap.ckpt.ple_conv.data(), ple_bytes) &&
+                  write_chunk(snap.ckpt.qsa_tail.data(), qtail_bytes) &&
+                  write_chunk(snap.ckpt.mtp_prev_streams.data(), mprev_bytes) &&
+                  write_chunk(snap.ckpt.mtp_kv_k.data(), mkv_bytes) &&
+                  write_chunk(snap.ckpt.mtp_kv_v.data(), mkv_bytes) &&
+                  write_chunk(snap.qsa_k.data(), qk_bytes) &&
+                  write_chunk(snap.qsa_v.data(), qv_bytes) &&
+                  write_chunk(snap.qsa_pk.data(), qpk_bytes);
+        ofs.flush();
+        if (!ok || !ofs.good()) {
+            ofs.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            if (err) *err = "failed while writing SSD checkpoint payload";
+            return false;
+        }
+    }
+    if (!atomic_replace_file(tmp_path, dst_path, err)) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    if (out_file_bytes) *out_file_bytes = static_cast<size_t>(sizeof(hdr) + payload_bytes);
+    return true;
+}
+
+bool Qwen4CudaRunner::peek_ssd_checkpoint_file(
+    const std::string& path,
+    uint64_t expected_fingerprint,
+    std::vector<int32_t>& out_tokens,
+    uint64_t& out_file_bytes,
+    std::string* err
+) {
+    out_tokens.clear();
+    out_file_bytes = 0;
+    std::error_code ec;
+    const std::filesystem::path fpath(path);
+    const uint64_t fsz = std::filesystem::file_size(fpath, ec);
+    if (ec || fsz < sizeof(SsdCheckpointHeader)) {
+        if (err) *err = "SSD checkpoint missing or truncated";
+        return false;
+    }
+    std::ifstream ifs(fpath, std::ios::binary);
+    if (!ifs) {
+        if (err) *err = "failed to open SSD checkpoint for peek";
+        return false;
+    }
+    SsdCheckpointHeader hdr{};
+    if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) {
+        if (err) *err = "failed to read SSD checkpoint header";
+        return false;
+    }
+    if (std::memcmp(hdr.magic, "Q4PFX002", 8) != 0 || hdr.version != 2 || hdr.header_bytes != sizeof(SsdCheckpointHeader)) {
+        if (err) *err = "invalid SSD checkpoint magic/version";
+        return false;
+    }
+    if (expected_fingerprint != 0 && hdr.model_fingerprint != expected_fingerprint) {
+        if (err) *err = "SSD checkpoint model fingerprint mismatch";
+        return false;
+    }
+    if (hdr.num_tokens == 0 || hdr.num_tokens > 524288u || hdr.seq_pos != static_cast<int32_t>(hdr.num_tokens)) {
+        if (err) *err = "invalid SSD checkpoint token count";
+        return false;
+    }
+    if (fsz != sizeof(SsdCheckpointHeader) + hdr.payload_bytes) {
+        if (err) *err = "SSD checkpoint file size mismatch";
+        return false;
+    }
+    const uint64_t tok_bytes = static_cast<uint64_t>(hdr.num_tokens) * sizeof(int32_t);
+    if (tok_bytes > hdr.payload_bytes) {
+        if (err) *err = "SSD checkpoint token section truncated";
+        return false;
+    }
+    out_tokens.resize(hdr.num_tokens);
+    if (!ifs.read(reinterpret_cast<char*>(out_tokens.data()), static_cast<std::streamsize>(tok_bytes))) {
+        out_tokens.clear();
+        if (err) *err = "failed to read SSD checkpoint tokens";
+        return false;
+    }
+    if (hash_tokens_fnv1a(out_tokens.data(), out_tokens.size()) != hdr.token_hash) {
+        out_tokens.clear();
+        if (err) *err = "SSD checkpoint token hash mismatch";
+        return false;
+    }
+    out_file_bytes = fsz;
+    return true;
+}
+
+bool Qwen4CudaRunner::load_ssd_checkpoint_to_slot(
+    int slot_id,
+    const std::string& path,
+    SlotCheckpoint* out_promote_ckpt,
+    std::string* err,
+    bool* out_file_invalid
+) {
+    if (out_file_invalid) *out_file_invalid = false;
+    if (slot_id < 0 || slot_id >= max_slots_) {
+        if (err) *err = "load_ssd_checkpoint_to_slot: invalid slot_id";
+        return false;
+    }
+    auto mark_invalid = [&](const char* msg) -> bool {
+        if (out_file_invalid) *out_file_invalid = true;
+        if (err) *err = msg;
+        return false;
+    };
+    std::error_code ec;
+    const std::filesystem::path fpath(path);
+    const uint64_t fsz = std::filesystem::file_size(fpath, ec);
+    if (ec || fsz < sizeof(SsdCheckpointHeader)) {
+        return mark_invalid("SSD checkpoint file missing or truncated");
+    }
+    std::ifstream ifs(fpath, std::ios::binary);
+    if (!ifs) {
+        if (err) *err = "failed to open SSD checkpoint for read";
+        return false;
+    }
+    SsdCheckpointHeader hdr{};
+    if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) {
+        return mark_invalid("failed to read SSD checkpoint header");
+    }
+    if (std::memcmp(hdr.magic, "Q4PFX002", 8) != 0 || hdr.version != 2 || hdr.header_bytes != sizeof(SsdCheckpointHeader)) {
+        return mark_invalid("invalid SSD checkpoint magic/version");
+    }
+    if (hdr.model_fingerprint != model_fingerprint_) {
+        return mark_invalid("SSD checkpoint model fingerprint mismatch");
+    }
+    if (hdr.num_tokens == 0 || hdr.num_tokens > 524288u || hdr.seq_pos != static_cast<int32_t>(hdr.num_tokens)) {
+        return mark_invalid("invalid SSD checkpoint seq_pos / num_tokens");
+    }
+    const uint32_t expected_pages = (hdr.num_tokens + Qwen4CudaKvPool::kPageTokens - 1u) / Qwen4CudaKvPool::kPageTokens;
+    if (hdr.num_pages != expected_pages ||
+        hdr.num_trunk_qsa != static_cast<uint32_t>(kv_pool_.num_trunk_qsa_layers()) ||
+        hdr.kv_page_bytes != static_cast<uint32_t>(kv_pool_.kv_page_bytes()) ||
+        hdr.pk_page_bytes != static_cast<uint32_t>(kv_pool_.pk_page_bytes())) {
+        return mark_invalid("SSD checkpoint KV layout mismatch");
+    }
+
+    const size_t n_gdn = static_cast<size_t>(cfg_.num_linear_layers());
+    const size_t n_qsa = static_cast<size_t>(kv_pool_.num_layers());
+    const size_t ssm_n = n_gdn * 32ULL * 128ULL * 128ULL;
+    const size_t conv_n = n_gdn * 8192ULL * 3ULL;
+    const size_t ple_n = 9ULL * 8192ULL;
+    const size_t qtail_n = n_qsa * 4ULL * 128ULL;
+    const size_t mprev_n = 8192ULL;
+
+    const uint64_t tok_bytes = static_cast<uint64_t>(hdr.num_tokens) * sizeof(int32_t);
+    const uint64_t ssm_bytes = static_cast<uint64_t>(ssm_n) * sizeof(float);
+    const uint64_t conv_bytes = static_cast<uint64_t>(conv_n) * sizeof(uint16_t);
+    const uint64_t ple_bytes = static_cast<uint64_t>(ple_n) * sizeof(uint16_t);
+    const uint64_t qtail_bytes = static_cast<uint64_t>(qtail_n) * sizeof(uint16_t);
+    const uint64_t mprev_bytes = static_cast<uint64_t>(mprev_n) * sizeof(float);
+    const uint64_t mkv_bytes = static_cast<uint64_t>(hdr.mtp_kv_bytes);
+    const uint64_t qk_bytes = static_cast<uint64_t>(hdr.num_trunk_qsa) * hdr.num_pages * hdr.kv_page_bytes;
+    const uint64_t qv_bytes = qk_bytes;
+    const uint64_t qpk_bytes = static_cast<uint64_t>(hdr.num_trunk_qsa) * hdr.num_pages * hdr.pk_page_bytes;
+    const uint64_t expected_payload =
+        tok_bytes + ssm_bytes + conv_bytes + ple_bytes + qtail_bytes + mprev_bytes +
+        2ULL * mkv_bytes + qk_bytes + qv_bytes + qpk_bytes;
+    if (hdr.payload_bytes != expected_payload || fsz != sizeof(SsdCheckpointHeader) + expected_payload) {
+        return mark_invalid("SSD checkpoint payload size mismatch");
+    }
+
+    std::vector<int32_t> tokens(hdr.num_tokens);
+    SlotCheckpoint tmp;
+    tmp.seq_pos = hdr.seq_pos;
+    tmp.mtp_seq_pos = (hdr.mtp_ring_stride == static_cast<uint32_t>(mtp_ring_stride_)) ? hdr.mtp_seq_pos : 0;
+    tmp.has_mtp_prev_streams = (hdr.has_mtp_prev_streams != 0);
+    tmp.ple_token_hist[0] = hdr.ple_token_hist[0];
+    tmp.ple_token_hist[1] = hdr.ple_token_hist[1];
+    tmp.gdn_ssm.resize(ssm_n);
+    tmp.gdn_conv.resize(conv_n);
+    tmp.ple_conv.resize(ple_n);
+    tmp.qsa_tail.resize(qtail_n);
+    tmp.mtp_prev_streams.resize(mprev_n);
+    std::vector<uint8_t> mtp_k_buf(static_cast<size_t>(mkv_bytes));
+    std::vector<uint8_t> mtp_v_buf(static_cast<size_t>(mkv_bytes));
+    std::vector<uint8_t> qsa_k(static_cast<size_t>(qk_bytes));
+    std::vector<uint8_t> qsa_v(static_cast<size_t>(qv_bytes));
+    std::vector<uint8_t> qsa_pk(static_cast<size_t>(qpk_bytes));
+
+    auto read_chunk = [&](void* p, uint64_t n) -> bool {
+        if (n == 0) return true;
+        return static_cast<bool>(ifs.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n)));
+    };
+    if (!read_chunk(tokens.data(), tok_bytes) ||
+        !read_chunk(tmp.gdn_ssm.data(), ssm_bytes) ||
+        !read_chunk(tmp.gdn_conv.data(), conv_bytes) ||
+        !read_chunk(tmp.ple_conv.data(), ple_bytes) ||
+        !read_chunk(tmp.qsa_tail.data(), qtail_bytes) ||
+        !read_chunk(tmp.mtp_prev_streams.data(), mprev_bytes) ||
+        !read_chunk(mtp_k_buf.data(), mkv_bytes) ||
+        !read_chunk(mtp_v_buf.data(), mkv_bytes) ||
+        !read_chunk(qsa_k.data(), qk_bytes) ||
+        !read_chunk(qsa_v.data(), qv_bytes) ||
+        !read_chunk(qsa_pk.data(), qpk_bytes)) {
+        return mark_invalid("failed to read SSD checkpoint payload");
+    }
+
+    uint32_t crc = 0;
+    crc = crc32_update(crc, tokens.data(), static_cast<size_t>(tok_bytes));
+    crc = crc32_update(crc, tmp.gdn_ssm.data(), static_cast<size_t>(ssm_bytes));
+    crc = crc32_update(crc, tmp.gdn_conv.data(), static_cast<size_t>(conv_bytes));
+    crc = crc32_update(crc, tmp.ple_conv.data(), static_cast<size_t>(ple_bytes));
+    crc = crc32_update(crc, tmp.qsa_tail.data(), static_cast<size_t>(qtail_bytes));
+    crc = crc32_update(crc, tmp.mtp_prev_streams.data(), static_cast<size_t>(mprev_bytes));
+    if (mkv_bytes > 0) {
+        crc = crc32_update(crc, mtp_k_buf.data(), static_cast<size_t>(mkv_bytes));
+        crc = crc32_update(crc, mtp_v_buf.data(), static_cast<size_t>(mkv_bytes));
+    }
+    crc = crc32_update(crc, qsa_k.data(), static_cast<size_t>(qk_bytes));
+    crc = crc32_update(crc, qsa_v.data(), static_cast<size_t>(qv_bytes));
+    crc = crc32_update(crc, qsa_pk.data(), static_cast<size_t>(qpk_bytes));
+    if (crc != hdr.payload_crc32) {
+        return mark_invalid("SSD checkpoint CRC32 corruption detected");
+    }
+    if (hash_tokens_fnv1a(tokens.data(), tokens.size()) != hdr.token_hash) {
+        return mark_invalid("SSD checkpoint token hash mismatch");
+    }
+    if (tmp.mtp_seq_pos > 0 && mkv_bytes > 0) {
+        tmp.mtp_kv_k = std::move(mtp_k_buf);
+        tmp.mtp_kv_v = std::move(mtp_v_buf);
+    }
+
+    if (!kv_pool_.import_pages_from_host(qsa_k, qsa_v, qsa_pk, static_cast<int>(hdr.num_pages), tmp.pages, stream_, err)) {
+        return false;
+    }
+    if (!restore_slot_checkpoint(slot_id, tmp, err)) {
+        release_checkpoint(tmp);
+        return false;
+    }
+    if (out_promote_ckpt != nullptr) {
+        release_checkpoint(*out_promote_ckpt);
+        *out_promote_ckpt = std::move(tmp);
+    } else {
+        release_checkpoint(tmp);
+    }
+    return true;
 }
 
 // =============================================================================

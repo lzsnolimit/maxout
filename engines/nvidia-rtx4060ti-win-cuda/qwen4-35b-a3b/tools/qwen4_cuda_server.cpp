@@ -7,8 +7,9 @@
 //       * C=1 greedy (<= 2048 ctx): 100% lossless ADAPT-TREE (~192.6 tok/s)
 //       * C=2..4 greedy:            100% lossless fused dynamic W*(K+1)<=16 1207 MTP + Suffix CUDA Graphs
 //       * Non-greedy (temp > 0):    fused W-way Plain CUDA Graphs + host sampling
-//   - Bounded-RAM CoW Hybrid Prefix Cache (retains CoW QSA k4v4 VRAM pages + host recurrent + warm MTP KV ring)
-//   - Dedicated async StreamOutbox thread (decouples Winsock2 send() from GPU scheduler loop)
+//   - Bounded 3-Tier CoW Hybrid Prefix Cache (VRAM CoW QSA + Host RAM + Shared 200 GiB NVMe SSD,
+//     namespace-isolated `q4_<fp>/*.bin` compatible with Inkling-2-Mini's shared `kv_cache` pool)
+//   - Dedicated async StreamOutbox & SSD Writer threads (zero socket or disk stalls on GPU loop)
 
 #include "engine/qwen4_cuda_runner.hpp"
 #include "maxout/json_lite.hpp"
@@ -53,6 +54,7 @@ static constexpr SocketFd kInvalidSocket = -1;
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -789,7 +791,10 @@ ParsedAssistantOutput parse_assistant_output(
 }
 
 // -----------------------------------------------------------------------------
-// Bounded-RAM CoW Hybrid Prefix Cache (VRAM CoW QSA Pages + Host Recurrent State)
+// 3-Tier CoW Hybrid Prefix Cache (VRAM CoW <-> Host RAM <-> Shared NVMe SSD)
+// Compatible with Inkling-2-Mini's shared 200 GiB `kv_cache/<ns>/*.bin` pool:
+//   - Qwen4 stores files in `<ssd_dir>/q4_<hex16(model_fp)>/q4_<hex16(tok_hash)>_<len>.bin`
+//   - Accounts sibling `<other_ns>/*.bin` as foreign bytes in the shared LRU budget!
 // -----------------------------------------------------------------------------
 struct HybridPrefixEntry {
     std::vector<int32_t> tokens;
@@ -797,52 +802,336 @@ struct HybridPrefixEntry {
     uint64_t lru_tick = 0;
 };
 
+struct SsdPrefixEntry {
+    std::vector<int32_t> tokens;
+    uint64_t token_hash = 0;
+    std::string path;
+    uint64_t file_bytes = 0;
+    uint64_t lru_tick = 0;
+};
+
+struct ForeignSsdEntry {
+    std::string path;
+    uint64_t file_bytes = 0;
+    uint64_t lru_tick = 0;
+};
+
+struct SsdWriteJob {
+    std::string key;
+    std::string path;
+    Qwen4CudaRunner::SsdCheckpointPayload payload;
+};
+
+struct SsdCacheTelemetry {
+    bool enabled = false;
+    std::string dir;
+    std::string ns_name;
+    size_t entries = 0;
+    size_t foreign_files = 0;
+    double own_disk_mib = 0.0;
+    double foreign_disk_mib = 0.0;
+    double total_disk_mib = 0.0;
+    double budget_mib = 0.0;
+    uint64_t hits = 0;
+    uint64_t writes = 0;
+    uint64_t evictions = 0;
+    uint64_t reused_tokens = 0;
+    size_t pending_writes = 0;
+};
+
+static uint64_t file_mtime_u64(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto ft = std::filesystem::last_write_time(p, ec);
+    if (ec) return 0;
+    return static_cast<uint64_t>(ft.time_since_epoch().count());
+}
+
+static std::string hex16_u64(uint64_t v) {
+    char buf[20];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
+
+static bool str_ends_with(const std::string& s, const char* suf) {
+    const size_t slen = std::strlen(suf);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suf) == 0;
+}
+
 class HybridPrefixCache {
 public:
+    static constexpr size_t kMaxPendingSsdWrites = 2;
+    static constexpr uint64_t kDriveFreeReserveBytes = 4ULL << 30;  // Keep >= 4 GiB free on drive
+
     explicit HybridPrefixCache(size_t ram_budget_bytes) : ram_budget_bytes_(ram_budget_bytes) {}
 
+    ~HybridPrefixCache() {
+        stop_ssd_writer();
+    }
+
+    bool init_ssd(const std::string& root_dir, uint64_t budget_bytes, uint64_t model_fp) {
+        stop_ssd_writer();
+        if (root_dir.empty() || root_dir == "off" || root_dir == "none" || budget_bytes == 0 || model_fp == 0) {
+            return false;
+        }
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path root_p(root_dir);
+        const std::string ns_name = "q4_" + hex16_u64(model_fp);
+        const fs::path ns_p = root_p / ns_name;
+        fs::create_directories(ns_p, ec);
+        if (ec) {
+            std::fprintf(stderr, "[SSD-CACHE] Failed to create '%s': %s\n", ns_p.string().c_str(), ec.message().c_str());
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lk(ssd_index_mu_);
+        ssd_root_dir_ = root_p.string();
+        ssd_ns_name_ = ns_name;
+        ssd_ns_dir_ = ns_p.string();
+        ssd_model_fp_ = model_fp;
+        ssd_entries_.clear();
+        foreign_entries_.clear();
+        ssd_own_bytes_ = 0;
+        ssd_foreign_bytes_ = 0;
+        ssd_tick_ = 0;
+
+        // Scan shared root: index our namespace `q4_<fp>/*.bin` + account sibling `<other>/*.bin` as foreign!
+        // Use separate error_code instances per iterator and per-file op so a transient file error never aborts scanning.
+        struct ScannedOwn { uint64_t mt; SsdPrefixEntry e; };
+        struct ScannedFor { uint64_t mt; ForeignSsdEntry e; };
+        std::vector<ScannedOwn> own_list;
+        std::vector<ScannedFor> for_list;
+
+        std::error_code outer_ec;
+        for (fs::directory_iterator dit(root_p, outer_ec), dend; !outer_ec && dit != dend; dit.increment(outer_ec)) {
+            const auto& de = *dit;
+            std::error_code de_ec;
+            const std::string dname = de.path().filename().string();
+            if (de.is_regular_file(de_ec) && !de_ec) {
+                if (str_ends_with(dname, ".tmp")) {
+                    std::error_code rm_ec;
+                    fs::remove(de.path(), rm_ec);
+                }
+                continue;
+            }
+            de_ec.clear();
+            if (!de.is_directory(de_ec) || de_ec) continue;
+            const bool is_ours = (dname == ns_name);
+            std::error_code inner_ec;
+            for (fs::directory_iterator fit(de.path(), inner_ec), fend; !inner_ec && fit != fend; fit.increment(inner_ec)) {
+                const auto& fe = *fit;
+                std::error_code fe_ec;
+                if (!fe.is_regular_file(fe_ec) || fe_ec) continue;
+                const std::string fname = fe.path().filename().string();
+                const std::string fpath = fe.path().string();
+                if (is_ours && str_ends_with(fname, ".tmp")) {
+                    std::error_code rm_ec;
+                    fs::remove(fe.path(), rm_ec);
+                    continue;
+                }
+                if (!str_ends_with(fname, ".bin")) continue;
+                fe_ec.clear();
+                const uint64_t fsz = fe.file_size(fe_ec);
+                if (fe_ec) continue;
+                const uint64_t mt = file_mtime_u64(fe.path());
+                if (!is_ours) {
+                    for_list.push_back(ScannedFor{mt, ForeignSsdEntry{fpath, fsz, 0}});
+                    continue;
+                }
+                std::vector<int32_t> toks;
+                uint64_t checked_sz = 0;
+                if (!Qwen4CudaRunner::peek_ssd_checkpoint_file(fpath, model_fp, toks, checked_sz, nullptr)) {
+                    std::error_code rm_ec;
+                    fs::remove(fe.path(), rm_ec);
+                    continue;
+                }
+                const uint64_t th = Qwen4CudaRunner::hash_tokens_fnv1a(toks.data(), toks.size());
+                own_list.push_back(ScannedOwn{mt, SsdPrefixEntry{std::move(toks), th, fpath, checked_sz, 0}});
+            }
+        }
+
+        // Order by mtime ascending so oldest entries get lowest LRU ticks!
+        std::sort(own_list.begin(), own_list.end(), [](const ScannedOwn& a, const ScannedOwn& b) { return a.mt < b.mt; });
+        std::sort(for_list.begin(), for_list.end(), [](const ScannedFor& a, const ScannedFor& b) { return a.mt < b.mt; });
+        size_t oi = 0, fi = 0;
+        while (oi < own_list.size() || fi < for_list.size()) {
+            bool pick_own = (fi >= for_list.size()) || (oi < own_list.size() && own_list[oi].mt <= for_list[fi].mt);
+            if (pick_own) {
+                auto& item = own_list[oi++];
+                item.e.lru_tick = ++ssd_tick_;
+                ssd_own_bytes_ += item.e.file_bytes;
+                ssd_entries_.push_back(std::move(item.e));
+            } else {
+                auto& item = for_list[fi++];
+                item.e.lru_tick = ++ssd_tick_;
+                ssd_foreign_bytes_ += item.e.file_bytes;
+                foreign_entries_.push_back(std::move(item.e));
+            }
+        }
+
+        // Compute effective budget respecting drive free-space reserve (existing cache bytes already occupy disk!)
+        const uint64_t existing_total = ssd_own_bytes_ + ssd_foreign_bytes_;
+        uint64_t eff_budget = budget_bytes;
+        fs::space_info sp = fs::space(root_p, ec);
+        if (!ec) {
+            const uint64_t max_safe = (sp.available + existing_total > kDriveFreeReserveBytes)
+                                          ? (sp.available + existing_total - kDriveFreeReserveBytes)
+                                          : 0ULL;
+            if (max_safe < eff_budget) eff_budget = max_safe;
+        }
+        ssd_budget_bytes_ = eff_budget;
+        evict_ssd_lru_locked(0);
+
+        ssd_enabled_ = (ssd_budget_bytes_ > 0);
+        if (ssd_enabled_) {
+            ssd_stop_ = false;
+            ssd_writer_thread_ = std::thread(&HybridPrefixCache::ssd_writer_loop, this);
+        }
+        std::printf("[SSD-CACHE] Ready dir=%s ns=%s | own=%zu (%.1f MiB) foreign=%zu (%.1f MiB) budget=%.1f GiB\n",
+                    ssd_root_dir_.c_str(), ssd_ns_name_.c_str(),
+                    ssd_entries_.size(), ssd_own_bytes_ / (1024.0 * 1024.0),
+                    foreign_entries_.size(), ssd_foreign_bytes_ / (1024.0 * 1024.0),
+                    ssd_budget_bytes_ / (1024.0 * 1024.0 * 1024.0));
+        return ssd_enabled_;
+    }
+
     void shutdown(Qwen4CudaRunner& runner) {
+        stop_ssd_writer();
         for (auto& e : entries_) runner.release_checkpoint(e.ckpt);
         entries_.clear();
         ram_used_bytes_ = 0;
     }
 
-    // Find longest exact prefix strictly shorter than prompt (leaves >= 1 token to produce logits).
-    const HybridPrefixEntry* find_longest_match(const std::vector<int32_t>& prompt_ids) {
-        const HybridPrefixEntry* best = nullptr;
-        size_t best_len = 0;
-        for (auto& e : entries_) {
-            const size_t n = e.tokens.size();
-            if (n == 0 || n >= prompt_ids.size() || n <= best_len) continue;
-            if (std::memcmp(e.tokens.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) {
-                best = &e;
-                best_len = n;
+    // Restore longest exact prefix strictly shorter than prompt across Tier-1/2 RAM and Tier-3 SSD!
+    // Returns cached token count (>0 on hit, 0 on miss).
+    int restore_longest_match(Qwen4CudaRunner& runner, int slot_id, const std::vector<int32_t>& prompt_ids) {
+        auto find_best_ram = [&]() -> HybridPrefixEntry* {
+            HybridPrefixEntry* best = nullptr;
+            size_t best_len = 0;
+            for (auto& e : entries_) {
+                const size_t n = e.tokens.size();
+                if (n == 0 || n >= prompt_ids.size() || n <= best_len) continue;
+                if (std::memcmp(e.tokens.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) {
+                    best = &e;
+                    best_len = n;
+                }
+            }
+            return best;
+        };
+
+        // 1. Measure best RAM length (do NOT hold raw pointer across ensure_free_kv_pages!)
+        HybridPrefixEntry* init_ram = find_best_ram();
+        const size_t best_ram_len = init_ram ? init_ram->tokens.size() : 0;
+
+        // 2. Check SSD tier (only if SSD could strictly beat RAM!)
+        std::string best_ssd_path;
+        std::vector<int32_t> best_ssd_tokens;
+        size_t best_ssd_len = 0;
+        if (ssd_enabled_) {
+            std::lock_guard<std::mutex> lk(ssd_index_mu_);
+            SsdPrefixEntry* best_ssd = nullptr;
+            for (auto& se : ssd_entries_) {
+                const size_t n = se.tokens.size();
+                if (n == 0 || n >= prompt_ids.size() || n <= best_ram_len || n <= best_ssd_len) continue;
+                if (std::memcmp(se.tokens.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) {
+                    best_ssd = &se;
+                    best_ssd_len = n;
+                }
+            }
+            if (best_ssd) {
+                best_ssd->lru_tick = ++ssd_tick_;
+                best_ssd_path = best_ssd->path;
+                best_ssd_tokens = best_ssd->tokens;
+                active_read_path_ = best_ssd_path;
             }
         }
-        if (best) {
-            const_cast<HybridPrefixEntry*>(best)->lru_tick = ++tick_;
-            ++hits_;
-            reused_tokens_ += best_len;
-        } else {
-            ++misses_;
+
+        // 3. Try strictly longer SSD match first (promotes hit back into RAM+VRAM CoW tier!)
+        if (!best_ssd_path.empty()) {
+            const int need_pages = static_cast<int>((best_ssd_len + 15) / 16);
+            ensure_free_kv_pages(runner, need_pages + 32);
+
+            bool loaded = false;
+            bool file_invalid = false;
+            SlotCheckpoint promoted;
+            if (runner.kv_pool().free_page_count() >= need_pages) {
+                std::string serr;
+                loaded = runner.load_ssd_checkpoint_to_slot(slot_id, best_ssd_path, &promoted, &serr, &file_invalid);
+            }
+            {
+                std::lock_guard<std::mutex> lk(ssd_index_mu_);
+                active_read_path_.clear();
+                if (!loaded && file_invalid) {
+                    // Only unlink/drop when the on-disk file itself failed validation (never on transient VRAM pressure!)
+                    for (size_t i = 0; i < ssd_entries_.size(); ++i) {
+                        if (ssd_entries_[i].path == best_ssd_path) {
+                            if (ssd_own_bytes_ >= ssd_entries_[i].file_bytes) ssd_own_bytes_ -= ssd_entries_[i].file_bytes;
+                            else ssd_own_bytes_ = 0;
+                            ssd_entries_.erase(ssd_entries_.begin() + static_cast<ptrdiff_t>(i));
+                            break;
+                        }
+                    }
+                    std::error_code rm_ec;
+                    std::filesystem::remove(std::filesystem::path(best_ssd_path), rm_ec);
+                }
+            }
+            if (loaded) {
+                runner.seed_slot_suffix(slot_id, best_ssd_tokens.data(), static_cast<int>(best_ssd_tokens.size()));
+                promote_ram_checkpoint(runner, best_ssd_tokens, std::move(promoted));
+                {
+                    std::lock_guard<std::mutex> lk(ssd_index_mu_);
+                    ++ssd_hits_;
+                    ssd_reused_tokens_ += best_ssd_len;
+                }
+                ++hits_;
+                reused_tokens_ += best_ssd_len;
+                return static_cast<int>(best_ssd_len);
+            }
         }
-        return best;
+
+        // 4. Re-resolve RAM CoW tier (entries_ may have been mutated by ensure_free_kv_pages above!)
+        if (HybridPrefixEntry* best_ram = find_best_ram()) {
+            const size_t ram_len = best_ram->tokens.size();
+            std::string rerr;
+            if (runner.restore_slot_checkpoint(slot_id, best_ram->ckpt, &rerr)) {
+                best_ram->lru_tick = ++tick_;
+                runner.seed_slot_suffix(slot_id, best_ram->tokens.data(), static_cast<int>(ram_len));
+                ++hits_;
+                reused_tokens_ += ram_len;
+                return static_cast<int>(ram_len);
+            }
+        }
+
+        ++misses_;
+        return 0;
     }
 
     bool insert(Qwen4CudaRunner& runner, int slot_id, const std::vector<int32_t>& prefix_tokens) {
-        if (ram_budget_bytes_ == 0 || prefix_tokens.size() < 16) return false;
+        if ((ram_budget_bytes_ == 0 && !ssd_enabled_) || prefix_tokens.size() < 16) return false;
+
+        SlotCheckpoint* existing_ram = nullptr;
         for (auto& e : entries_) {
             if (e.tokens == prefix_tokens) {
                 e.lru_tick = ++tick_;
-                return true;
+                existing_ram = &e.ckpt;
+                break;
             }
         }
+        if (existing_ram) {
+            maybe_enqueue_ssd(runner, *existing_ram, prefix_tokens);
+            return true;
+        }
+
         SlotCheckpoint ckpt;
         if (!runner.export_slot_checkpoint(slot_id, ckpt, nullptr)) return false;
+
+        // Enqueue async SSD snapshot BEFORE releasing/evicting ckpt!
+        maybe_enqueue_ssd(runner, ckpt, prefix_tokens);
+
         const size_t bytes = ckpt.host_bytes();
-        if (bytes > ram_budget_bytes_) {
+        if (ram_budget_bytes_ == 0 || bytes > ram_budget_bytes_) {
             runner.release_checkpoint(ckpt);
-            return false;
+            return ssd_enabled_;
         }
         while (!entries_.empty() && (ram_used_bytes_ + bytes > ram_budget_bytes_)) {
             evict_oldest(runner);
@@ -865,7 +1154,206 @@ public:
     uint64_t misses() const { return misses_; }
     uint64_t reused_tokens() const { return reused_tokens_; }
 
+    SsdCacheTelemetry ssd_telemetry() const {
+        SsdCacheTelemetry t{};
+        std::lock_guard<std::mutex> lk(ssd_index_mu_);
+        t.enabled = ssd_enabled_;
+        t.dir = ssd_root_dir_;
+        t.ns_name = ssd_ns_name_;
+        t.entries = ssd_entries_.size();
+        t.foreign_files = foreign_entries_.size();
+        t.own_disk_mib = ssd_own_bytes_ / (1024.0 * 1024.0);
+        t.foreign_disk_mib = ssd_foreign_bytes_ / (1024.0 * 1024.0);
+        t.total_disk_mib = (ssd_own_bytes_ + ssd_foreign_bytes_) / (1024.0 * 1024.0);
+        t.budget_mib = ssd_budget_bytes_ / (1024.0 * 1024.0);
+        t.hits = ssd_hits_;
+        t.writes = ssd_writes_;
+        t.evictions = ssd_evictions_;
+        t.reused_tokens = ssd_reused_tokens_;
+        {
+            std::lock_guard<std::mutex> qlk(ssd_queue_mu_);
+            t.pending_writes = ssd_queue_.size();
+        }
+        return t;
+    }
+
 private:
+    void promote_ram_checkpoint(Qwen4CudaRunner& runner, const std::vector<int32_t>& tokens, SlotCheckpoint ckpt) {
+        const size_t bytes = ckpt.host_bytes();
+        if (ram_budget_bytes_ == 0 || bytes > ram_budget_bytes_) {
+            runner.release_checkpoint(ckpt);
+            return;
+        }
+        for (auto& e : entries_) {
+            if (e.tokens == tokens) {
+                e.lru_tick = ++tick_;
+                runner.release_checkpoint(ckpt);
+                return;
+            }
+        }
+        while (!entries_.empty() && (ram_used_bytes_ + bytes > ram_budget_bytes_)) {
+            evict_oldest(runner);
+        }
+        ram_used_bytes_ += bytes;
+        entries_.push_back(HybridPrefixEntry{tokens, std::move(ckpt), ++tick_});
+    }
+
+    void maybe_enqueue_ssd(Qwen4CudaRunner& runner, const SlotCheckpoint& ckpt, const std::vector<int32_t>& tokens) {
+        if (!ssd_enabled_) return;
+        const uint64_t th = Qwen4CudaRunner::hash_tokens_fnv1a(tokens.data(), tokens.size());
+        const std::string key = hex16_u64(th) + "_" + std::to_string(tokens.size());
+        {
+            std::lock_guard<std::mutex> lk(ssd_index_mu_);
+            for (auto& se : ssd_entries_) {
+                if (se.token_hash == th && se.tokens == tokens) {
+                    se.lru_tick = ++ssd_tick_;
+                    return;
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> qlk(ssd_queue_mu_);
+            if (ssd_queue_.size() >= kMaxPendingSsdWrites || pending_ssd_keys_.count(key)) return;
+        }
+        Qwen4CudaRunner::SsdCheckpointPayload snap;
+        if (!runner.snapshot_checkpoint_for_ssd(ckpt, tokens, snap, nullptr)) return;
+
+        const std::string fpath = (std::filesystem::path(ssd_ns_dir_) / ("q4_" + key + ".bin")).string();
+        {
+            std::lock_guard<std::mutex> qlk(ssd_queue_mu_);
+            if (ssd_queue_.size() >= kMaxPendingSsdWrites || pending_ssd_keys_.count(key)) return;
+            pending_ssd_keys_.insert(key);
+            ssd_queue_.push_back(SsdWriteJob{key, fpath, std::move(snap)});
+        }
+        ssd_queue_cv_.notify_one();
+    }
+
+    bool evict_ssd_lru_locked(uint64_t extra_bytes_needed) {
+        if (extra_bytes_needed > ssd_budget_bytes_) return false;
+        while (ssd_own_bytes_ + ssd_foreign_bytes_ + extra_bytes_needed > ssd_budget_bytes_) {
+            size_t best_own = ssd_entries_.size();
+            uint64_t best_own_tick = UINT64_MAX;
+            for (size_t i = 0; i < ssd_entries_.size(); ++i) {
+                if (ssd_entries_[i].path == active_read_path_) continue;
+                if (ssd_entries_[i].lru_tick < best_own_tick) {
+                    best_own_tick = ssd_entries_[i].lru_tick;
+                    best_own = i;
+                }
+            }
+            size_t best_for = foreign_entries_.size();
+            uint64_t best_for_tick = UINT64_MAX;
+            for (size_t i = 0; i < foreign_entries_.size(); ++i) {
+                if (foreign_entries_[i].lru_tick < best_for_tick) {
+                    best_for_tick = foreign_entries_[i].lru_tick;
+                    best_for = i;
+                }
+            }
+            if (best_own == ssd_entries_.size() && best_for == foreign_entries_.size()) break;
+
+            std::error_code rm_ec;
+            if (best_for < foreign_entries_.size() &&
+                (best_own == ssd_entries_.size() || best_for_tick <= best_own_tick)) {
+                auto& fe = foreign_entries_[best_for];
+                std::filesystem::remove(std::filesystem::path(fe.path), rm_ec);
+                if (ssd_foreign_bytes_ >= fe.file_bytes) ssd_foreign_bytes_ -= fe.file_bytes;
+                else ssd_foreign_bytes_ = 0;
+                foreign_entries_.erase(foreign_entries_.begin() + static_cast<ptrdiff_t>(best_for));
+                ++ssd_evictions_;
+            } else {
+                auto& oe = ssd_entries_[best_own];
+                std::filesystem::remove(std::filesystem::path(oe.path), rm_ec);
+                if (ssd_own_bytes_ >= oe.file_bytes) ssd_own_bytes_ -= oe.file_bytes;
+                else ssd_own_bytes_ = 0;
+                ssd_entries_.erase(ssd_entries_.begin() + static_cast<ptrdiff_t>(best_own));
+                ++ssd_evictions_;
+            }
+        }
+        return (ssd_own_bytes_ + ssd_foreign_bytes_ + extra_bytes_needed <= ssd_budget_bytes_);
+    }
+
+    void ssd_writer_loop() {
+        while (true) {
+            SsdWriteJob job;
+            {
+                std::unique_lock<std::mutex> qlk(ssd_queue_mu_);
+                ssd_queue_cv_.wait(qlk, [&]() { return !ssd_queue_.empty() || ssd_stop_; });
+                if (ssd_queue_.empty() && ssd_stop_) break;
+                job = std::move(ssd_queue_.front());
+                ssd_queue_.pop_front();
+            }
+
+            // Pre-check budget & evict BEFORE writing so an oversized checkpoint NEVER wipes the shared pool
+            // and disk usage never spikes above ssd_budget_bytes_ or eats into the 4 GiB drive reserve!
+            const uint64_t est_bytes = Qwen4CudaRunner::estimate_ssd_checkpoint_bytes(job.payload);
+            bool can_write = false;
+            {
+                std::lock_guard<std::mutex> lk(ssd_index_mu_);
+                uint64_t prev_same_bytes = 0;
+                for (const auto& se : ssd_entries_) {
+                    if (se.path == job.path) { prev_same_bytes = se.file_bytes; break; }
+                }
+                const uint64_t delta = (est_bytes > prev_same_bytes) ? (est_bytes - prev_same_bytes) : 0ULL;
+                if (est_bytes <= ssd_budget_bytes_ && evict_ssd_lru_locked(delta)) {
+                    can_write = true;
+                }
+            }
+
+            if (can_write) {
+                size_t written_bytes = 0;
+                std::string werr;
+                const bool ok = Qwen4CudaRunner::write_ssd_checkpoint_file(job.payload, job.path, &written_bytes, &werr);
+                if (ok) {
+                    const uint64_t th = Qwen4CudaRunner::hash_tokens_fnv1a(job.payload.tokens.data(), job.payload.tokens.size());
+                    std::lock_guard<std::mutex> lk(ssd_index_mu_);
+                    bool replaced = false;
+                    for (auto& se : ssd_entries_) {
+                        if (se.path == job.path) {
+                            if (ssd_own_bytes_ >= se.file_bytes) ssd_own_bytes_ -= se.file_bytes;
+                            else ssd_own_bytes_ = 0;
+                            se.tokens = std::move(job.payload.tokens);
+                            se.token_hash = th;
+                            se.file_bytes = written_bytes;
+                            se.lru_tick = ++ssd_tick_;
+                            ssd_own_bytes_ += written_bytes;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        if (written_bytes <= ssd_budget_bytes_ && evict_ssd_lru_locked(written_bytes)) {
+                            ssd_own_bytes_ += written_bytes;
+                            ssd_entries_.push_back(SsdPrefixEntry{
+                                std::move(job.payload.tokens), th, job.path, written_bytes, ++ssd_tick_
+                            });
+                            ++ssd_writes_;
+                        } else {
+                            std::error_code rm_ec;
+                            std::filesystem::remove(std::filesystem::path(job.path), rm_ec);
+                        }
+                    } else {
+                        evict_ssd_lru_locked(0);
+                        ++ssd_writes_;
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> qlk(ssd_queue_mu_);
+                pending_ssd_keys_.erase(job.key);
+            }
+        }
+    }
+
+    void stop_ssd_writer() {
+        {
+            std::lock_guard<std::mutex> qlk(ssd_queue_mu_);
+            ssd_stop_ = true;
+        }
+        ssd_queue_cv_.notify_all();
+        if (ssd_writer_thread_.joinable()) ssd_writer_thread_.join();
+        ssd_enabled_ = false;
+    }
+
     void evict_oldest(Qwen4CudaRunner& runner) {
         if (entries_.empty()) return;
         size_t victim = 0;
@@ -886,6 +1374,32 @@ private:
     uint64_t misses_ = 0;
     uint64_t reused_tokens_ = 0;
     std::vector<HybridPrefixEntry> entries_;
+
+    // Tier-3 SSD state
+    bool ssd_enabled_ = false;
+    std::string ssd_root_dir_;
+    std::string ssd_ns_name_;
+    std::string ssd_ns_dir_;
+    uint64_t ssd_model_fp_ = 0;
+    uint64_t ssd_budget_bytes_ = 0;
+    mutable std::mutex ssd_index_mu_;
+    uint64_t ssd_own_bytes_ = 0;
+    uint64_t ssd_foreign_bytes_ = 0;
+    uint64_t ssd_tick_ = 0;
+    uint64_t ssd_hits_ = 0;
+    uint64_t ssd_writes_ = 0;
+    uint64_t ssd_evictions_ = 0;
+    uint64_t ssd_reused_tokens_ = 0;
+    std::string active_read_path_;
+    std::vector<SsdPrefixEntry> ssd_entries_;
+    std::vector<ForeignSsdEntry> foreign_entries_;
+
+    mutable std::mutex ssd_queue_mu_;
+    std::condition_variable ssd_queue_cv_;
+    std::deque<SsdWriteJob> ssd_queue_;
+    std::unordered_set<std::string> pending_ssd_keys_;
+    bool ssd_stop_ = false;
+    std::thread ssd_writer_thread_;
 };
 
 // -----------------------------------------------------------------------------
@@ -978,6 +1492,7 @@ struct ServerStats {
     double ple_cache_ram_mib = 0.0;
     uint64_t ple_cache_hits = 0;
     uint64_t ple_nvme_reads = 0;
+    SsdCacheTelemetry ssd;
 };
 
 struct OutboxItem {
@@ -993,6 +1508,8 @@ struct ServerContext {
     int max_slots = 4;
     int prefill_chunk = 1024;
     size_t prefix_ram_bytes = 1536ULL << 20;
+    std::string ssd_cache_dir;
+    uint64_t ssd_cache_budget_bytes = 200ULL << 30;
     bool enable_adapt_tree_c1 = true;
 
     std::atomic<uint64_t> next_req_id{1};
@@ -1396,12 +1913,16 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
 // -----------------------------------------------------------------------------
 void scheduler_loop(ServerContext* ctx) {
     HybridPrefixCache prefix_cache(ctx->prefix_ram_bytes);
+    if (!ctx->ssd_cache_dir.empty() && ctx->ssd_cache_budget_bytes > 0) {
+        prefix_cache.init_ssd(ctx->ssd_cache_dir, ctx->ssd_cache_budget_bytes, ctx->runner.model_fingerprint());
+    }
     std::vector<ActiveSlot> slots(static_cast<size_t>(ctx->max_slots));
     for (int i = 0; i < ctx->max_slots; ++i) slots[static_cast<size_t>(i)].slot_id = i;
 
     std::vector<float> logits_f32(static_cast<size_t>(ctx->runner.config().vocab_size));
 
     auto refresh_stats = [&](size_t active_cnt, size_t queued_cnt) {
+        SsdCacheTelemetry ssd_t = prefix_cache.ssd_telemetry();
         std::lock_guard<std::mutex> lk(ctx->stats.mu);
         ctx->stats.active_requests = active_cnt;
         ctx->stats.queued_requests = queued_cnt;
@@ -1418,13 +1939,16 @@ void scheduler_loop(ServerContext* ctx) {
         ctx->stats.ple_cache_ram_mib = ctx->runner.ple_reader().ram_cache_bytes() / (1024.0 * 1024.0);
         ctx->stats.ple_cache_hits = ctx->runner.ple_reader().stats().total_cache_hits;
         ctx->stats.ple_nvme_reads = ctx->runner.ple_reader().stats().total_nvme_reads;
+        ctx->stats.ssd = std::move(ssd_t);
     };
 
     while (!g_stop.load()) {
-        // 1. Admit queued requests into idle slots (or wait if completely idle)
+        // 1. Pop queued requests into idle slots WITHOUT holding queue_mu during SSD restore!
         size_t active_cnt = 0;
         for (const auto& s : slots) if (s.busy) ++active_cnt;
 
+        std::vector<std::pair<int, std::shared_ptr<PendingRequest>>> newly_admitted;
+        size_t queued_after = 0;
         {
             std::unique_lock<std::mutex> lk(ctx->queue_mu);
             if (active_cnt == 0 && ctx->queue.empty()) {
@@ -1446,54 +1970,90 @@ void scheduler_loop(ServerContext* ctx) {
                     req->done_cv.notify_all();
                     continue;
                 }
-
-                // Ensure KV pool headroom before admitting
-                const int need_pages = (static_cast<int>(req->prompt_ids.size()) + req->max_tokens + 63) / 16 + 16;
-                prefix_cache.ensure_free_kv_pages(ctx->runner, std::min(need_pages, 512));
-
                 sl.busy = true;
-                sl.phase = SlotPhase::kPrefilling;
-                sl.sse_started = false;
-                sl.req = req;
-                sl.start_ms = now_ms();
-                sl.generated_tokens = 0;
-                sl.token_counts.clear();
-                sl.utf8_buf.clear();
-                sl.stop_hold_buf.clear();
-                sl.full_text.clear();
-                sl.tag_buf.clear();
-                sl.finish_reason = "stop";
-                sl.in_thinking = (req->is_chat && req->enable_thinking);
-                sl.in_tool_call = false;
-                sl.got_first_tok = false;
-                sl.max_stop_len = 0;
-                for (const auto& st : req->stop_seqs) {
-                    sl.max_stop_len = std::max(sl.max_stop_len, st.size());
-                }
-
-                // CoW Hybrid Prefix Cache lookup
-                const HybridPrefixEntry* hit = prefix_cache.find_longest_match(req->prompt_ids);
-                std::string rerr;
-                if (hit && ctx->runner.restore_slot_checkpoint(sl.slot_id, hit->ckpt, &rerr)) {
-                    sl.prefill_cursor = static_cast<int>(hit->tokens.size());
-                    req->cached_tokens = sl.prefill_cursor;
-                    ctx->runner.seed_slot_suffix(sl.slot_id, hit->tokens.data(), static_cast<int>(hit->tokens.size()));
-                } else {
-                    ctx->runner.reset_slot(sl.slot_id);
-                    sl.prefill_cursor = 0;
-                    req->cached_tokens = 0;
-                }
-
-                sl.ckpt_targets.clear();
-                for (int b : req->turn_boundaries) {
-                    if (b > sl.prefill_cursor && b < static_cast<int>(req->prompt_ids.size())) {
-                        sl.ckpt_targets.push_back(b);
-                    }
-                }
-                sl.ckpt_idx = 0;
+                newly_admitted.emplace_back(sl.slot_id, std::move(req));
                 ++active_cnt;
             }
-            refresh_stats(active_cnt, ctx->queue.size());
+            queued_after = ctx->queue.size();
+        }
+
+        for (auto& [sid, req] : newly_admitted) {
+            auto& sl = slots[static_cast<size_t>(sid)];
+            const int need_pages = (static_cast<int>(req->prompt_ids.size()) + req->max_tokens + 63) / 16 + 16;
+            prefix_cache.ensure_free_kv_pages(ctx->runner, std::min(need_pages, 512));
+
+            sl.phase = SlotPhase::kPrefilling;
+            sl.sse_started = false;
+            sl.req = req;
+            sl.start_ms = now_ms();
+            sl.generated_tokens = 0;
+            sl.token_counts.clear();
+            sl.utf8_buf.clear();
+            sl.stop_hold_buf.clear();
+            sl.full_text.clear();
+            sl.tag_buf.clear();
+            sl.finish_reason = "stop";
+            sl.in_thinking = (req->is_chat && req->enable_thinking);
+            sl.in_tool_call = false;
+            sl.got_first_tok = false;
+            sl.max_stop_len = 0;
+            for (const auto& st : req->stop_seqs) {
+                sl.max_stop_len = std::max(sl.max_stop_len, st.size());
+            }
+
+            // 3-Tier CoW Hybrid Prefix Cache lookup (RAM CoW -> Shared NVMe SSD -> Cold)
+            const int cached = prefix_cache.restore_longest_match(ctx->runner, sl.slot_id, req->prompt_ids);
+            if (cached > 0) {
+                sl.prefill_cursor = cached;
+                req->cached_tokens = cached;
+            } else {
+                ctx->runner.reset_slot(sl.slot_id);
+                sl.prefill_cursor = 0;
+                req->cached_tokens = 0;
+            }
+
+            // Smart Claude Code checkpoint selection:
+            //   1) System+tools boundary (reused across all sessions & subagents)
+            //   2) Intermediate long-prefill milestones every >= 16,384 tokens
+            //   3) Final turn boundary (exact tail right before <|im_start|>assistant\n for 99.9% next-turn hit!)
+            sl.ckpt_targets.clear();
+            const int total_p = static_cast<int>(req->prompt_ids.size());
+            if (!req->turn_boundaries.empty()) {
+                std::vector<int> eligible;
+                for (int b : req->turn_boundaries) {
+                    if (b > sl.prefill_cursor && b < total_p) eligible.push_back(b);
+                }
+                if (!eligible.empty()) {
+                    // System/tools prefix (first boundary >= 32 tok if present, else first)
+                    int sys_b = eligible.front();
+                    for (int b : eligible) {
+                        if (b >= 32) { sys_b = b; break; }
+                    }
+                    sl.ckpt_targets.push_back(sys_b);
+                    int last_kept = sys_b;
+                    for (size_t i = 0; i + 1 < eligible.size(); ++i) {
+                        if (eligible[i] >= last_kept + 16384) {
+                            sl.ckpt_targets.push_back(eligible[i]);
+                            last_kept = eligible[i];
+                        }
+                    }
+                    if (eligible.back() > last_kept) {
+                        sl.ckpt_targets.push_back(eligible.back());
+                    }
+                }
+            } else if (total_p >= 256 && total_p - 1 > sl.prefill_cursor) {
+                // Raw /v1/completions long-prompt checkpointing (every 16K + tail - 1)
+                int m = ((sl.prefill_cursor / 16384) + 1) * 16384;
+                while (m < total_p - 1) {
+                    sl.ckpt_targets.push_back(m);
+                    m += 16384;
+                }
+                sl.ckpt_targets.push_back(total_p - 1);
+            }
+            sl.ckpt_idx = 0;
+        }
+        if (!newly_admitted.empty()) {
+            refresh_stats(active_cnt, queued_after);
         }
 
         // Drop any cancelled active slots immediately
@@ -1785,6 +2345,22 @@ std::string build_status_json(ServerContext& ctx) {
         << "\"ram_mib\":" << ctx.stats.ple_cache_ram_mib << ","
         << "\"hits\":" << ctx.stats.ple_cache_hits << ","
         << "\"nvme_reads\":" << ctx.stats.ple_nvme_reads
+        << "},"
+        << "\"ssd_cache\":{"
+        << "\"enabled\":" << (ctx.stats.ssd.enabled ? "true" : "false") << ","
+        << "\"dir\":\"" << json_escape(ctx.stats.ssd.dir) << "\","
+        << "\"namespace\":\"" << json_escape(ctx.stats.ssd.ns_name) << "\","
+        << "\"entries\":" << ctx.stats.ssd.entries << ","
+        << "\"foreign_files\":" << ctx.stats.ssd.foreign_files << ","
+        << "\"own_disk_mib\":" << ctx.stats.ssd.own_disk_mib << ","
+        << "\"foreign_disk_mib\":" << ctx.stats.ssd.foreign_disk_mib << ","
+        << "\"total_disk_mib\":" << ctx.stats.ssd.total_disk_mib << ","
+        << "\"budget_mib\":" << ctx.stats.ssd.budget_mib << ","
+        << "\"hits\":" << ctx.stats.ssd.hits << ","
+        << "\"writes\":" << ctx.stats.ssd.writes << ","
+        << "\"evictions\":" << ctx.stats.ssd.evictions << ","
+        << "\"reused_tokens\":" << ctx.stats.ssd.reused_tokens << ","
+        << "\"pending_writes\":" << ctx.stats.ssd.pending_writes
         << "},"
         << "\"perf\":{"
         << "\"last_prefill_tps\":" << ctx.stats.last_prefill_tps << ","
@@ -2128,6 +2704,10 @@ int main(int argc, char** argv) {
     int max_slots = 4;
     int kv_tokens = 0;  // 0 => auto-size (267,776 trunk + 4,096 MTP for 4-slot <= 15.50 GiB)
     int prefix_ram_mib = 1536;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 200.0;
+    size_t ssd_cache_mib_override = 0;
+    bool has_ssd_cache_mib = false;
     bool load_mtp = true;
 
     for (int i = 1; i < argc; ++i) {
@@ -2139,7 +2719,13 @@ int main(int argc, char** argv) {
         else if (a == "--max-slots" && i + 1 < argc) max_slots = std::atoi(argv[++i]);
         else if (a == "--kv-tokens" && i + 1 < argc) kv_tokens = std::atoi(argv[++i]);
         else if (a == "--prefix-ram-mib" && i + 1 < argc) prefix_ram_mib = std::atoi(argv[++i]);
-        else if (a == "--no-mtp") load_mtp = false;
+        else if ((a == "--ssd-cache-dir" || a == "--prefix-ssd-dir") && i + 1 < argc) ssd_cache_dir = argv[++i];
+        else if ((a == "--ssd-cache-gb" || a == "--prefix-ssd-gib") && i + 1 < argc) {
+            ssd_cache_gb = std::clamp(std::strtod(argv[++i], nullptr), 0.0, 1048576.0);
+        } else if (a == "--ssd-cache-mib" && i + 1 < argc) {
+            ssd_cache_mib_override = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+            has_ssd_cache_mib = true;
+        } else if (a == "--no-mtp") load_mtp = false;
     }
 
 #ifdef _WIN32
@@ -2159,6 +2745,10 @@ int main(int argc, char** argv) {
     ctx.model_id = model_id;
     ctx.max_slots = std::max(1, std::min(Qwen4CudaRunner::kMaxSlots, max_slots));
     ctx.prefix_ram_bytes = static_cast<size_t>(std::max(0, prefix_ram_mib)) << 20;
+    ctx.ssd_cache_dir = ssd_cache_dir;
+    ctx.ssd_cache_budget_bytes = has_ssd_cache_mib
+                                     ? (static_cast<uint64_t>(ssd_cache_mib_override) << 20)
+                                     : static_cast<uint64_t>(std::llround(ssd_cache_gb * 1024.0 * 1024.0 * 1024.0));
 
     std::string err;
     if (!ctx.runner.init(model_dir, kv_tokens, load_mtp, 16, &err, ctx.max_slots)) {
