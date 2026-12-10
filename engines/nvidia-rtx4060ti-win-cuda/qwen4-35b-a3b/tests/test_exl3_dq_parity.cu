@@ -3,6 +3,7 @@
 #include "format/ple_nvme_reader.hpp"
 #include "cache/qwen4_kv_pool.hpp"
 #include "kernels/exl3_gemv_gemm.cuh"
+#include "kernels/qwen4_ops.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -74,25 +75,29 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     cudaStreamCreate(&stream);
 
-    auto test_matrix = [&](const char* name, const qwen4::Exl3Matrix& mat) -> bool {
-        const int M = 1;
+    auto test_matrix = [&](const char* name, const qwen4::Exl3Matrix& mat, int M) -> bool {
         const int K = mat.in_features;
         const int N = mat.out_features;
-        std::vector<half> h_x(K);
-        for (int i = 0; i < K; ++i) h_x[i] = __float2half_rn(0.05f * std::sin(static_cast<float>(i) * 0.13f));
+        std::vector<half> h_x(static_cast<size_t>(M) * K);
+        for (int m = 0; m < M; ++m) {
+            for (int i = 0; i < K; ++i) {
+                h_x[static_cast<size_t>(m) * K + i] =
+                    __float2half_rn(0.05f * std::sin(static_cast<float>(i + m * 17) * 0.13f));
+            }
+        }
 
         half *d_x = nullptr, *d_xh = nullptr, *d_yh_fast = nullptr, *d_yh_ref = nullptr;
         half *d_y_fast = nullptr, *d_y_ref = nullptr, *d_w = nullptr;
-        cudaMalloc(&d_x, K * sizeof(half));
-        cudaMalloc(&d_xh, K * sizeof(half));
-        cudaMalloc(&d_yh_fast, static_cast<size_t>(M) * N * sizeof(float));
-        cudaMalloc(&d_yh_ref, N * sizeof(half));
-        cudaMalloc(&d_y_fast, N * sizeof(half));
-        cudaMalloc(&d_y_ref, N * sizeof(half));
+        cudaMalloc(&d_x, static_cast<size_t>(M) * K * sizeof(half));
+        cudaMalloc(&d_xh, static_cast<size_t>(M) * K * sizeof(half));
+        cudaMalloc(&d_yh_fast, 8ULL * static_cast<size_t>(M) * N * sizeof(float));
+        cudaMalloc(&d_yh_ref, static_cast<size_t>(M) * N * sizeof(half));
+        cudaMalloc(&d_y_fast, static_cast<size_t>(M) * N * sizeof(half));
+        cudaMalloc(&d_y_ref, static_cast<size_t>(M) * N * sizeof(half));
         cudaMalloc(&d_w, static_cast<size_t>(K) * std::min(N, 4096) * sizeof(half));
-        cudaMemcpy(d_x, h_x.data(), K * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_x, h_x.data(), static_cast<size_t>(M) * K * sizeof(half), cudaMemcpyHostToDevice);
 
-        // Fast streaming GEMV path
+        // Fast streaming GEMV / Tensor Core MMA path
         qwen4::launch_exl3_linear_f16(cublas, mat, d_x, d_y_fast, d_xh, d_yh_fast, d_w, M, stream);
 
         // Exact reconstruct + cuBLAS path
@@ -109,12 +114,12 @@ int main(int argc, char** argv) {
         qwen4::launch_wht128_post_f16(d_yh_ref, reinterpret_cast<const half*>(mat.svh), d_y_ref, M, N, stream);
         cudaStreamSynchronize(stream);
 
-        std::vector<half> h_fast(N), h_ref(N);
-        cudaMemcpy(h_fast.data(), d_y_fast, N * sizeof(half), cudaMemcpyDeviceToHost);
-        cudaMemcpy(h_ref.data(), d_y_ref, N * sizeof(half), cudaMemcpyDeviceToHost);
+        std::vector<half> h_fast(static_cast<size_t>(M) * N), h_ref(static_cast<size_t>(M) * N);
+        cudaMemcpy(h_fast.data(), d_y_fast, static_cast<size_t>(M) * N * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_ref.data(), d_y_ref, static_cast<size_t>(M) * N * sizeof(half), cudaMemcpyDeviceToHost);
 
         float max_abs = 0.0f, rms_diff = 0.0f, rms_ref = 0.0f;
-        for (int i = 0; i < N; ++i) {
+        for (size_t i = 0; i < static_cast<size_t>(M) * N; ++i) {
             float a = __half2float(h_fast[i]);
             float b = __half2float(h_ref[i]);
             float diff = std::fabs(a - b);
@@ -123,24 +128,223 @@ int main(int argc, char** argv) {
             rms_ref += b * b;
         }
         float rel_rms = std::sqrt(rms_diff / std::max(rms_ref, 1e-12f));
-        std::cout << "[PARITY] " << name << " (K=" << (mat.k_x2 * 0.5f) << " bpw, "
+        std::cout << "[PARITY M=" << M << "] " << name << " (K=" << (mat.k_x2 * 0.5f) << " bpw, "
                   << K << "x" << N << "): max_abs=" << max_abs << " rel_rms=" << rel_rms << "\n";
 
         cudaFree(d_x); cudaFree(d_xh); cudaFree(d_yh_fast); cudaFree(d_yh_ref);
         cudaFree(d_y_fast); cudaFree(d_y_ref); cudaFree(d_w);
-        return max_abs < 0.02f && rel_rms < 1e-3f;
+        const bool uses_f16_acc = (M >= 64 && K <= 2048);
+        const float max_abs_lim = uses_f16_acc ? 0.03f : 0.02f;
+        const float rel_rms_lim = uses_f16_acc ? 3.5e-3f : 1e-3f;
+        return max_abs < max_abs_lim && rel_rms < rel_rms_lim;
     };
 
     bool ok = true;
-    ok &= test_matrix("layer0.in_proj_qkv (K=6.0)", weights.layers()[0].gdn.in_proj_qkv);
-    ok &= test_matrix("layer3.q_proj (K=6.0)", weights.layers()[3].qsa.q_proj);
-    ok &= test_matrix("mtp.fc_hidden (K=4.0)", weights.mtp().fc_hidden);
     // Test K=2.5 routed expert
     qwen4::Exl3Matrix exp0;
     const auto& e0 = weights.layers()[0].moe.experts_host[0];
     exp0.trellis = e0.gate_trellis; exp0.suh = e0.gate_suh; exp0.svh = e0.gate_svh;
     exp0.in_features = 2048; exp0.out_features = 512; exp0.k_x2 = 5;
-    ok &= test_matrix("layer0.expert0.gate_proj (K=2.5)", exp0);
+
+    for (int m_sz : {1, 32, 64, 128}) {
+        ok &= test_matrix("layer0.in_proj_qkv (K=6.0)", weights.layers()[0].gdn.in_proj_qkv, m_sz);
+        ok &= test_matrix("layer3.q_proj (K=6.0)", weights.layers()[3].qsa.q_proj, m_sz);
+        ok &= test_matrix("mtp.fc_hidden (K=4.0)", weights.mtp().fc_hidden, m_sz);
+        ok &= test_matrix("layer0.expert0.gate_proj (K=2.5)", exp0, m_sz);
+    }
+    for (int m_sz : {128, 207}) {
+        ok &= test_matrix("layer0.gdn.out_proj (K=4096)", weights.layers()[0].gdn.out_proj, m_sz);
+        ok &= test_matrix("layer3.qsa.o_proj (K=4096)", weights.layers()[3].qsa.o_proj, m_sz);
+    }
+    ok &= test_matrix("lm_head (K=4.0)", weights.lm_head(), 1);
+
+    // 5. Verify Hyper-Connection (M=1, M=5, M=40) fast vs ref parity (mix + post_out + apply_and_mix!)
+    auto test_hc = [&](const char* name, const qwen4::HyperConnectionWeights& hc, int M, bool with_apply) {
+        std::vector<float> h_str(static_cast<size_t>(M) * 8192);
+        std::vector<half> h_br(static_cast<size_t>(M) * 2048);
+        std::vector<float> h_pp(static_cast<size_t>(M) * 4);
+        for (size_t i = 0; i < h_str.size(); ++i) h_str[i] = 0.25f * std::sin(static_cast<float>(i) * 0.031f);
+        for (size_t i = 0; i < h_br.size(); ++i) h_br[i] = __float2half_rn(0.15f * std::cos(static_cast<float>(i) * 0.073f));
+        for (size_t i = 0; i < h_pp.size(); ++i) h_pp[i] = 0.8f + 0.1f * static_cast<float>(i % 4);
+
+        float *d_str_f = nullptr, *d_str_r = nullptr, *d_pp = nullptr, *d_pf = nullptr, *d_pr = nullptr;
+        half *d_br = nullptr, *d_mf = nullptr, *d_mr = nullptr, *d_hn = nullptr, *d_hl = nullptr, *d_hu = nullptr, *d_hi = nullptr;
+        cudaMalloc(&d_str_f, h_str.size() * sizeof(float));
+        cudaMalloc(&d_str_r, h_str.size() * sizeof(float));
+        cudaMalloc(&d_pp, h_pp.size() * sizeof(float));
+        cudaMalloc(&d_pf, static_cast<size_t>(M) * 4 * sizeof(float));
+        cudaMalloc(&d_pr, static_cast<size_t>(M) * 4 * sizeof(float));
+        cudaMalloc(&d_br, h_br.size() * sizeof(half));
+        cudaMalloc(&d_mf, static_cast<size_t>(M) * 2048 * sizeof(half));
+        cudaMalloc(&d_mr, static_cast<size_t>(M) * 2048 * sizeof(half));
+        cudaMalloc(&d_hn, static_cast<size_t>(M) * 8192 * sizeof(half));
+        cudaMalloc(&d_hl, static_cast<size_t>(M) * 256 * sizeof(half));
+        cudaMalloc(&d_hu, std::max<size_t>(M, 16) * 8192 * sizeof(half));
+        cudaMalloc(&d_hi, static_cast<size_t>(M) * 16 * sizeof(float));
+        cudaMemcpy(d_str_f, h_str.data(), h_str.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_str_r, h_str.data(), h_str.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pp, h_pp.data(), h_pp.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_br, h_br.data(), h_br.size() * sizeof(half), cudaMemcpyHostToDevice);
+
+        qwen4::exl3_set_force_reference(false);
+        if (with_apply) {
+            qwen4::launch_hc_apply_and_mix_f16(cublas, hc, d_str_f, d_br, d_pp, d_mf, d_pf, d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream);
+        } else {
+            qwen4::launch_hc_mix_f16(cublas, hc, d_str_f, d_mf, d_pf, d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream);
+        }
+        qwen4::exl3_set_force_reference(true);
+        if (with_apply) {
+            qwen4::launch_hc_apply_and_mix_f16(cublas, hc, d_str_r, d_br, d_pp, d_mr, d_pr, d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream);
+        } else {
+            qwen4::launch_hc_mix_f16(cublas, hc, d_str_r, d_mr, d_pr, d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream);
+        }
+        qwen4::exl3_set_force_reference(false);
+        cudaStreamSynchronize(stream);
+
+        std::vector<half> hm_f(static_cast<size_t>(M) * 2048), hm_r(static_cast<size_t>(M) * 2048);
+        std::vector<float> hp_f(static_cast<size_t>(M) * 4), hp_r(static_cast<size_t>(M) * 4);
+        cudaMemcpy(hm_f.data(), d_mf, hm_f.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hm_r.data(), d_mr, hm_r.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hp_f.data(), d_pf, hp_f.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hp_r.data(), d_pr, hp_r.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        float max_m = 0.f, max_p = 0.f;
+        for (size_t i = 0; i < hm_f.size(); ++i) max_m = std::max(max_m, std::fabs(__half2float(hm_f[i]) - __half2float(hm_r[i])));
+        for (size_t i = 0; i < hp_f.size(); ++i) max_p = std::max(max_p, std::fabs(hp_f[i] - hp_r[i]));
+        std::cout << "[HC PARITY M=" << M << "] " << name << ": mixed_max_abs=" << max_m << " post_max_abs=" << max_p << "\n";
+        cudaFree(d_str_f); cudaFree(d_str_r); cudaFree(d_pp); cudaFree(d_pf); cudaFree(d_pr);
+        cudaFree(d_br); cudaFree(d_mf); cudaFree(d_mr); cudaFree(d_hn); cudaFree(d_hl); cudaFree(d_hu); cudaFree(d_hi);
+        return max_m < 0.03f && max_p < 0.03f;
+    };
+    ok &= test_hc("layer0.attn_hc mix", weights.layers()[0].attn_hc, 1, false);
+    ok &= test_hc("layer0.attn_hc mix", weights.layers()[0].attn_hc, 5, false);
+    ok &= test_hc("layer0.attn_hc mix", weights.layers()[0].attn_hc, 40, false);
+    ok &= test_hc("layer0.attn_hc mix", weights.layers()[0].attn_hc, 207, false);
+    ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 5, true);
+    ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 40, true);
+    ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 207, true);
+
+    // 5b. Verify Dense QSA Prefill TC Kernel (T=207) vs Exact T=1 Decode Reference!
+    {
+        const int T = 207;
+        const int num_pages = (T + 15) / 16;
+        std::vector<half> hq(static_cast<size_t>(T) * 16 * 256);
+        std::vector<half> hg(static_cast<size_t>(T) * 16 * 256);
+        std::vector<uint8_t> hk(static_cast<size_t>(num_pages) * 16 * 2 * 144);
+        std::vector<uint8_t> hv(static_cast<size_t>(num_pages) * 16 * 2 * 144);
+        std::vector<int32_t> hbt(num_pages);
+        for (int p = 0; p < num_pages; ++p) hbt[p] = p;
+        for (size_t i = 0; i < hq.size(); ++i) {
+            hq[i] = __float2half_rn(0.20f * std::sin(static_cast<float>(i) * 0.017f));
+            hg[i] = __float2half_rn(0.30f * std::cos(static_cast<float>(i) * 0.023f));
+        }
+        for (int p = 0; p < num_pages * 16 * 2; ++p) {
+            uint8_t* kp = hk.data() + static_cast<size_t>(p) * 144;
+            uint8_t* vp = hv.data() + static_cast<size_t>(p) * 144;
+            for (int g = 0; g < 8; ++g) {
+                reinterpret_cast<half*>(kp)[g] = __float2half_rn(0.05f + 0.01f * static_cast<float>((p + g) % 5));
+                reinterpret_cast<half*>(vp)[g] = __float2half_rn(0.04f + 0.01f * static_cast<float>((p + g) % 7));
+            }
+            for (int b = 16; b < 144; ++b) {
+                kp[b] = static_cast<uint8_t>((p * 37 + b * 13) & 0xff);
+                vp[b] = static_cast<uint8_t>((p * 53 + b * 19) & 0xff);
+            }
+        }
+        half *dq = nullptr, *dg = nullptr, *do_pf = nullptr, *do_ref = nullptr;
+        uint8_t *dk = nullptr, *dv = nullptr;
+        int32_t *dbt = nullptr;
+        cudaMalloc(&dq, hq.size() * sizeof(half));
+        cudaMalloc(&dg, hg.size() * sizeof(half));
+        cudaMalloc(&do_pf, hq.size() * sizeof(half));
+        cudaMalloc(&do_ref, hq.size() * sizeof(half));
+        cudaMalloc(&dk, hk.size());
+        cudaMalloc(&dv, hv.size());
+        cudaMalloc(&dbt, hbt.size() * sizeof(int32_t));
+        cudaMemcpy(dq, hq.data(), hq.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(dg, hg.data(), hg.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dbt, hbt.data(), hbt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        qwen4::launch_qsa_attn_k4v4_paged(dq, dg, dk, dv, dbt, nullptr, do_pf, T, 0, 2048, stream);
+        for (int t = 0; t < T; ++t) {
+            qwen4::launch_qsa_attn_k4v4_paged(dq + static_cast<size_t>(t) * 4096,
+                                              dg + static_cast<size_t>(t) * 4096,
+                                              dk, dv, dbt, nullptr,
+                                              do_ref + static_cast<size_t>(t) * 4096,
+                                              1, t, 2048, stream);
+        }
+        cudaStreamSynchronize(stream);
+        std::vector<half> ho_pf(hq.size()), ho_ref(hq.size());
+        cudaMemcpy(ho_pf.data(), do_pf, ho_pf.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ho_ref.data(), do_ref, ho_ref.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        float max_qsa = 0.f;
+        int worst_t = -1, worst_d = -1;
+        for (size_t i = 0; i < ho_pf.size(); ++i) {
+            float diff = std::fabs(__half2float(ho_pf[i]) - __half2float(ho_ref[i]));
+            if (diff > max_qsa) {
+                max_qsa = diff;
+                worst_t = static_cast<int>(i / 4096);
+                worst_d = static_cast<int>(i % 4096);
+            }
+        }
+        std::cout << "[QSA PREFILL PARITY T=" << T << "] max_abs=" << max_qsa
+                  << " (worst t=" << worst_t << " d=" << worst_d << ")\n";
+        ok &= (max_qsa < 0.02f);
+        cudaFree(dq); cudaFree(dg); cudaFree(do_pf); cudaFree(do_ref);
+        cudaFree(dk); cudaFree(dv); cudaFree(dbt);
+    }
+
+    // 6. Verify MoE Prefill (T=40) AND MoE Verify Grouped (M=5) vs M=1 reference!
+    {
+        const int T = 40;
+        std::vector<half> hx(T * 2048);
+        std::vector<int32_t> hids(T * 8);
+        std::vector<float> hw(T * 8);
+        for (int t = 0; t < T; ++t) {
+            for (int d = 0; d < 2048; ++d) hx[t * 2048 + d] = __float2half_rn(0.12f * std::sin(static_cast<float>(d + t * 29) * 0.05f));
+            for (int k = 0; k < 8; ++k) { hids[t * 8 + k] = (t * 3 + k * 7) % 32; hw[t * 8 + k] = 0.125f; }
+        }
+        half *dx = nullptr, *dy_pf = nullptr, *dy_grp = nullptr, *dy_m1 = nullptr, *d_mid = nullptr, *d_xh = nullptr, *d_yh = nullptr;
+        int32_t *dids = nullptr, *d_ubuf = nullptr;
+        float *dw = nullptr;
+        void *d_meta = nullptr, *d_act = nullptr;
+        cudaMalloc(&dx, hx.size() * sizeof(half));
+        cudaMalloc(&dy_pf, hx.size() * sizeof(half));
+        cudaMalloc(&dy_grp, 5 * 2048 * sizeof(half));
+        cudaMalloc(&dy_m1, hx.size() * sizeof(half));
+        cudaMalloc(&dids, hids.size() * sizeof(int32_t));
+        cudaMalloc(&dw, hw.size() * sizeof(float));
+        cudaMalloc(&d_meta, 192ULL << 10);
+        cudaMalloc(&d_act, 24ULL << 20);
+        cudaMalloc(&d_mid, 5 * 8 * 512 * sizeof(half));
+        cudaMalloc(&d_xh, 2 * 5 * 8 * 2048 * sizeof(half));
+        cudaMalloc(&d_yh, 2 * 5 * 8 * 2048 * sizeof(half));
+        cudaMalloc(&d_ubuf, 2304 * sizeof(int32_t));
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(dids, hids.data(), hids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        const auto& moe0 = weights.layers()[0].moe;
+        qwen4::launch_moe_top8_prefill_mma(moe0, dx, dids, dw, dy_pf, d_meta, d_act, T, stream);
+        qwen4::launch_moe_top8_exl3_gemv(moe0, dx, dids, dw, dy_grp, d_mid, d_xh, d_yh, 5, stream, d_ubuf);
+        for (int t = 0; t < T; ++t) {
+            qwen4::launch_moe_top8_exl3_gemv(moe0, dx + t * 2048, dids + t * 8, dw + t * 8, dy_m1 + t * 2048, d_mid, d_xh, d_yh, 1, stream, nullptr);
+        }
+        cudaStreamSynchronize(stream);
+
+        std::vector<half> hy_pf(T * 2048), hy_grp(5 * 2048), hy_m1(T * 2048);
+        cudaMemcpy(hy_pf.data(), dy_pf, hy_pf.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hy_grp.data(), dy_grp, hy_grp.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hy_m1.data(), dy_m1, hy_m1.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        float max_pf = 0.f, max_grp = 0.f;
+        for (size_t i = 0; i < hy_pf.size(); ++i) max_pf = std::max(max_pf, std::fabs(__half2float(hy_pf[i]) - __half2float(hy_m1[i])));
+        for (size_t i = 0; i < hy_grp.size(); ++i) max_grp = std::max(max_grp, std::fabs(__half2float(hy_grp[i]) - __half2float(hy_m1[i])));
+        std::cout << "[MOE PARITY] prefill_T40_max_abs=" << max_pf << " verify_M5_grp_max_abs=" << max_grp << "\n";
+        ok &= (max_pf < 0.03f && max_grp < 0.02f);
+        cudaFree(dx); cudaFree(dy_pf); cudaFree(dy_grp); cudaFree(dy_m1);
+        cudaFree(dids); cudaFree(dw); cudaFree(d_meta); cudaFree(d_act);
+        cudaFree(d_mid); cudaFree(d_xh); cudaFree(d_yh); cudaFree(d_ubuf);
+    }
 
     cublasDestroy(cublas);
     cudaStreamDestroy(stream);
