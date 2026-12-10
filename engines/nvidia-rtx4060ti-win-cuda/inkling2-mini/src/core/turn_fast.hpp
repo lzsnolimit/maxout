@@ -29,13 +29,13 @@ constexpr int kTurnFastSsdAsync = 8;
 constexpr int kTurnFastAll = 15;
 constexpr int kTurnFastDefault = kTurnFastStageKeep | kTurnFastSaveStage | kTurnFastUploadStage;
 
-// Switch text -> mask. No text, or a text that is not a number of 0 or more: the default. A number: its low 4 bits.
+// Switch text -> mask. No text, or a text that is not a number of 0..15: the default.
 inline int parse_turn_fast(const char* s) {
     if (!s || !*s) return kTurnFastDefault;
     char* end = nullptr;
     const long v = std::strtol(s, &end, 10);
-    if (end == s || *end != '\0' || v < 0) return kTurnFastDefault;
-    return static_cast<int>(v) & kTurnFastAll;
+    if (end == s || *end != '\0' || v < 0 || v > kTurnFastAll) return kTurnFastDefault;   // not a mask: default
+    return static_cast<int>(v);
 }
 
 // Mask in force: 0 when the master switch text (INK4060_REFERENCE_KERNELS) is a number other than 0.

@@ -47,8 +47,11 @@ int test_switch() {
     CHECK(parse_turn_fast("6") == (kTurnFastSaveStage | kTurnFastUploadStage));
     CHECK(parse_turn_fast("8") == kTurnFastSsdAsync);
     CHECK(parse_turn_fast("15") == kTurnFastAll);
-    CHECK(parse_turn_fast("31") == kTurnFastAll);   // only the low 4 bits
-    CHECK(parse_turn_fast("16") == 0);
+    CHECK(parse_turn_fast("31") == kTurnFastDefault);   // above the mask: default (never bit 8 from a bad value)
+    CHECK(parse_turn_fast("16") == kTurnFastDefault);
+    CHECK(parse_turn_fast("23") == kTurnFastDefault);
+    CHECK(parse_turn_fast("2147483648") == kTurnFastDefault);   // above the range of long on Windows
+    CHECK(parse_turn_fast("99999999999999999999") == kTurnFastDefault);
     CHECK(parse_turn_fast("on") == kTurnFastDefault);   // not a number: default
     CHECK(parse_turn_fast("3x") == kTurnFastDefault);
     CHECK(parse_turn_fast("-1") == kTurnFastDefault);
