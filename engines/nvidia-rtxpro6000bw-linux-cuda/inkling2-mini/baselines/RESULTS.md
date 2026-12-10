@@ -339,3 +339,33 @@ vLLM draft, one run: 107.5 tokens/s, warm-turn TTFT p50 / p95 3.05 / 8.55 s. The
 ### Not measured
 
 - The rival in the client setting of cells D (sampling); 12 streams against a rival; the pool cell K of the rival with its draft model; the session cell in the protocol setting against the rival.
+
+## Final state of 2026-12-10 (evening): server defaults with attention version 2
+
+Tree: commit 14a5994. Server with NO option except the size of the cell (`--streams 16 --stream-ctx N --mem-limit-gib G --expert-weights hf --default-temperature 1.0`): prefix cache on, prefix extension on, draft model on, `--chunks-per-step 16`, `--first-burst 4`, `--attn-def 2`. Attention definition of every number in this section: attention with the rounding points of the publisher's transformers code (version 2, docs/ARCHITECTURE.md section 4.1). It is not the first definition (version 1, FP32 logits and probabilities, `--attn-def 1`) and it is not the attention of vLLM (docs/ARCHITECTURE.md section 5 item 3). The quality rule and the limits of the decision for version 2 as the default are in CONTRACT.md. BF16 activations, BF16 KV.
+
+Card gates of this tree [M]: unit tests 41 of 41; card test; decode gates and stage 3 byte compares (0 different values); speculative gate; version 2: round kernels against the reference kernel `k_attn_v2` (0 of 66 comparisons differ), plain rounds at 1, 4, 8 and 16 streams and launch graphs equal to the reference path under version 2, draft rounds equal to plain rounds under version 2, long anchor, server text with the draft model equal to the server text without it; version 1 gate with no line of version 2 code in its logs; bit lines of the expert kernels with the `__syncwarp` fix (260 lines, 0 not equal; time ratio new / old 0.993); prefix extension against the reference server (`MX_REF=1`, no cache): last-logit hash and 256-token text equal on 3 conversations; server with no option against `--no-draft --no-prefix-cache`: equal text. The 16-byte moves of the version 2 kernels got a host-only branch after the first gate run; the card check of the kernels and the draft gate ran again on the final build.
+
+### Cells, one run each, exclusive card [M] (survey: no claim; the rival was not on this VM)
+
+The version 1 numbers of the same cells (tree 6324e5e, section above) and the rival numbers (same card type, earlier VM) are beside them.
+
+| Cell and metric | version 2 default, 1 run | version 1, tree 6324e5e | vLLM plain | vLLM draft |
+|---|---|---|---|---|
+| agent64k x 16, cold all-streams decode, tokens/s | 574.6 | 489.4..528.9 (n = 5) | 357.7..362.3 (n = 5) | - |
+| agent64k x 16, warm decode (`agg-ttft`), tokens/s | 525.3 | 457.7..488.3 | 364.0..366.2 | - |
+| agent64k x 16, warm all-streams decode, tokens/s | 556.3 | 494.5..521.4 | 364.9..366.1 | - |
+| agent64k x 16, warm TTFT p50, s | 0.14 | 0.15..0.26 | 4.18..5.65 | - |
+| agent64k x 16, cold TTFT p50, s | 90.8 | 139..141 | 42..43 | - |
+| agent64k x 16, cold aggregate with TTFT, tokens/s | 21.4 | 13.9 | 42.2..42.5 | - |
+| agent16k x 16, cold all-streams decode, tokens/s | 1,034.6 | 919.4 (1 run) | 721.6 | 1,482.7 |
+| agent16k x 16, warm decode, tokens/s | 888.4 | 816.7 | 738.0 | 1,406.0 |
+| agent16k x 16, warm TTFT p50, s | 0.08 | 0.08 | 4.95 | 3.70 |
+| session (cell S): generated tokens / session time, tokens/s | 101.1 | 69.3..70.0 (n = 5) | 94.9..105.5 (n = 5) | 107.5 (1 run) |
+| session: session time, s | 162.1 | 234.1..236.5 | 155.4..172.6 | - |
+| session: warm-turn TTFT p50 / p95, s | 0.70 / 1.50 | 0.98..1.08 / 2.02..3.35 | 2.66..2.78 / 5.32..5.49 | 3.05 / 8.55 |
+| session: first-turn TTFT p50 / p95, s | 16.2 / 109.6 | 18.6 / 164.8 | 12.0..25.6 / 50.4..51.0 | - |
+
+Reading: the cells that were won with version 1 stay above the rival range with the final default (one run each, so they are survey values; the claim of the section above is a version 1 claim). The cold prefill is still LOST (cold TTFT p50 90.8 s against 42..43 s; cold aggregate 21.4 against 42.2..42.5). The session total rate moved from lost to inside the rival range (101.1 against 94.9..105.5: no provable difference with one run). The decode at about 19K is still behind the rival with its draft model (0.70x cold, 0.63x warm). Draft statistics of the agent64k run: 3.16 tokens per stream round, verify round 68.4 ms, draft step 8.2 ms.
+
+Memory: the server with no option at all (16 streams x 32,768, `--mem-limit-gib` default 80) starts with a pool of 524,288 tokens and 51.0 GiB on the card; with the old default 30 it did not start when the draft model was on.
