@@ -31,6 +31,8 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"prefill_staged_local", "launches", prefill_staged_local_launches()},
         {"dense_pf_wide", "launches", dense_pf_wide_launches()},
         {"decfix_local_wide2", "launches", decfix_local_wide2_launches()},
+        {"decfix_local_narrow", "launches", decfix_local_narrow_launches()},
+        {"decfix_local_rowfit", "launches", decfix_local_rowfit_launches()},
         {"d10_rel", "launches", d10_launches(0)},
         {"d10_moe", "launches", d10_launches(1)},
         {"d10_ar", "launches", d10_launches(2)},

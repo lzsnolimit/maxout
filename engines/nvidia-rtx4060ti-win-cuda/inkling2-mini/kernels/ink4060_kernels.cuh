@@ -769,6 +769,15 @@ void set_decfix_local_rows_per_block(int rpb);
 void set_decfix_local_split(int split);
 // Launches of the wide kernel V2 (layout 3) of the fast local attention (a graph capture counts once).
 uint64_t decfix_local_wide2_launches();
+// Narrow kernel of the fast local attention (perf/w4-lattn; same output bits). Mask: bit 0 = 1 or 2 rows for each block
+// when each block still gets an SM, bit 1 = full-tile paths; 0 = the wide kernel V2; -1 = default = INK4060_LOCAL_NARROW
+// or 3. It replaces the wide kernel V2 only with layout 3 and the default rows for each block.
+void set_decfix_local_narrow(int mask);
+// Launches of the narrow kernel, and those of them with rows for each block from the row-adaptive rule.
+uint64_t decfix_local_narrow_launches();
+uint64_t decfix_local_rowfit_launches();
+// The row-adaptive rule: rows for each block (1 or 2) for a launch with these rows, 0 = no change.
+int decfix_local_plan_rpb(const int* rows, int num_streams, int kv_heads);
 // Test hook: which m16 MoE kernels use the per-item scale table (mask: 1 NVFP4 W13, 2 NVFP4 W2, 4 NF3 W13,
 // 8 NF3 W2; -1 = default, INK4060_MOE_M16_TAB or 9). Needs the kDecfixMoeTab bit.
 void set_decfix_moe_tab_mask(int mask);
