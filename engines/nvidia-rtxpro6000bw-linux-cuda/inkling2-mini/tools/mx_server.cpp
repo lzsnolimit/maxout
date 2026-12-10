@@ -3,13 +3,17 @@
 // Engine and KvPool interfaces (src/sched/engine.hpp) later; this program then builds it instead of the fake.
 //
 //   mx_server --tokenizer PATH/tokenizer.json --fake-engine [--host 127.0.0.1] [--port 0] [--port-file F]
-//             [--streams 16] [--chunk 2048] [--chunks-per-step 1] [--kv-tokens 2000000] [--max-queue 1024]
+//             [--streams 16] [--chunk 2048] [--chunks-per-step 1] [--first-burst 0] [--kv-tokens 2000000]
+//             [--prefix-cache] [--max-queue 1024]
 //             [--default-max-tokens 1024] [--model-id inkling-2-mini]
 //             [--fake-round-us 0] [--fake-row-us 0] [--fake-prefill-us-per-token 0] [--fake-eos-after 0]
-//             [--fake-max-new 1]
+//             [--fake-max-new 1] [--fake-checkpoints]
 //   mx_server --tokenizer PATH/tokenizer.json --real-engine --model DIR [--expert-weights hf|bf16|exact]
-//             [--stream-ctx 32768] [--mem-limit-gib 30] [--kv-backend auto|mapped|fixed] [the options above
-//             without the --fake ones]
+//             [--stream-ctx 32768] [--mem-limit-gib 30] [--kv-backend auto|mapped|fixed] [--draft] [the options
+//             above without the --fake ones]
+// A3 hook: --draft (default off; a build with cmake/a3.cmake and the CUDA engine): speculative decode rounds with
+// the bundled draft model (src/sched/real_engine_spec.hpp). A greedy request gets 1 to 8 tokens per round; other
+// requests run plain rounds. The memory of the draft model is not in the plan of --mem-limit-gib.
 // --real-engine exists in a build with the CUDA engine (cmake/n1.cmake defines MX_HAVE_REAL_ENGINE): the
 // multi-stream engine core (src/sched/real_engine.hpp). Its KV pool is the largest pool below --mem-limit-gib
 // (--kv-tokens is not used); a stream can have --stream-ctx positions at most.
@@ -28,6 +32,9 @@
 #include "sched/fake_engine.hpp"
 #ifdef MX_HAVE_REAL_ENGINE
 #include "sched/real_engine.hpp"
+#endif
+#ifdef MX_HAVE_SPEC_ENGINE   // A3 hook
+#include "sched/real_engine_spec.hpp"
 #endif
 #include "sched/scheduler.hpp"
 #include "server/api.hpp"
@@ -57,6 +64,7 @@ int main(int argc, char** argv) {
     std::string host = "127.0.0.1", tokenizer, port_file, model_id = "inkling-2-mini";
     int port = 0;
     bool fake = false, real = false;
+    bool draft = false;   // A3 hook
     std::string model_dir, expert_weights = "hf", kv_backend = "auto";
     int64_t stream_ctx = 32768;
     double mem_limit_gib = 30.0;
@@ -77,6 +85,7 @@ int main(int argc, char** argv) {
         else if (a == "--model-id") model_id = val();
         else if (a == "--fake-engine") fake = true;
         else if (a == "--real-engine") real = true;
+        else if (a == "--draft") draft = true;   // A3 hook
         else if (a == "--model") model_dir = val();
         else if (a == "--expert-weights") expert_weights = val();
         else if (a == "--kv-backend") kv_backend = val();
@@ -85,6 +94,9 @@ int main(int argc, char** argv) {
         else if (a == "--streams") sc.max_streams = static_cast<int>(num("--streams", val()));
         else if (a == "--chunk") sc.chunk_tokens = static_cast<int>(num("--chunk", val()));
         else if (a == "--chunks-per-step") sc.chunks_per_step = static_cast<int>(num("--chunks-per-step", val()));
+        else if (a == "--prefix-cache") sc.prefix_cache = true;
+        else if (a == "--fake-checkpoints") fc.checkpoints = true;
+        else if (a == "--first-burst") sc.first_burst = static_cast<int>(num("--first-burst", val()));
         else if (a == "--max-queue") sc.max_queue = static_cast<int>(num("--max-queue", val()));
         else if (a == "--kv-tokens") kv_tokens = num("--kv-tokens", val());
         else if (a == "--default-max-tokens") default_max_tokens = static_cast<int>(num("--default-max-tokens", val()));
@@ -103,6 +115,12 @@ int main(int argc, char** argv) {
 #endif
     if (fake == real) usage("give --fake-engine or --real-engine");
     if (real && model_dir.empty()) usage("--real-engine needs --model");
+    // A3 hook: the draft model needs the device engine; a row can then give up to 8 tokens in a round.
+    if (draft && !real) usage("--draft needs --real-engine");
+#ifndef MX_HAVE_SPEC_ENGINE
+    if (draft) usage("this build has no speculative rounds (cmake/a3.cmake with the CUDA engine)");
+#endif
+    if (draft) sc.max_new_per_row = 8;
     if (tokenizer.empty()) usage("--tokenizer is required");
     try {
         sc.validate();
@@ -150,10 +168,36 @@ int main(int argc, char** argv) {
             bo.expert_weights = expert_weights == "exact" ? mx::ExpertWeightDef::kExact
                                 : expert_weights == "bf16" ? mx::ExpertWeightDef::kBf16 : mx::ExpertWeightDef::kHfLoader;
             bo.kv_backend = kv_backend == "mapped" ? 1 : kv_backend == "fixed" ? 2 : 0;
-            auto re = std::make_unique<mx::RealEngine>(bo);
-            pool_ptr = &re->pool();
+#ifdef MX_BATCH_HAS_CHECKPOINT
+            // Prefix cache on the device: one shadow slab per slot (0.158 GiB), allocated before the pool plan.
+            bo.checkpoints = sc.prefix_cache;
+#endif
+            // A3 hook: with --draft the adapter with speculative rounds takes the place of RealEngine.
+            mx::BatchEngine* be = nullptr;
+#ifdef MX_HAVE_SPEC_ENGINE
+            if (draft) {
+                auto se = std::make_unique<mx::RealEngineSpec>(bo);
+                pool_ptr = &se->pool();
+                be = &se->batch();
+                std::printf("draft: on, loader_gib=%.2f, device memory outside the plan about %.2f GiB\n", se->draft_alloc_gib(),
+                            mx::spec_extra_gib(bo.streams, be->memory().stream_ctx));
+                engine = std::move(se);
+            }
+#endif
+            if (!engine) {
+                auto re = std::make_unique<mx::RealEngine>(bo);
+                pool_ptr = &re->pool();
+                be = &re->batch();
+                engine = std::move(re);
+            }
             kv_tokens = pool_ptr->tokens_total();
-            engine = std::move(re);
+            const mx::BatchMemReport mr = be->memory();   // A3 hook
+            std::printf("memory: weights_gib=%.2f work_gib=%.2f slabs_gib=%.2f pool_gib=%.2f total_gib=%.2f card_used_gib=%.2f "
+                        "pool_tokens=%lld pool_pages=%lld page_tokens=%lld stream_ctx=%lld backend=%s note=\"%s\"\n",
+                        mr.weights_gib, mr.work_gib, mr.slabs_gib, mr.pool_gib, mr.total_gib, mr.card_used_gib,
+                        static_cast<long long>(mr.pool_tokens), static_cast<long long>(mr.pool_pages), static_cast<long long>(mr.page_tokens),
+                        static_cast<long long>(mr.stream_ctx), mr.mapped_pages ? "mapped" : "fixed", mr.backend_note.c_str());
+            std::fflush(stdout);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "mx_server: %s\n", e.what());
             return 1;

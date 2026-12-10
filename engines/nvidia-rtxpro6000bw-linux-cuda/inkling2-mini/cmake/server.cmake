@@ -55,4 +55,11 @@ else()
              COMMAND ${CMAKE_COMMAND} -E env MX_SERVER_BIN=$<TARGET_FILE:mx_server> MX_TOKENIZER_JSON=${MX_TOKENIZER_JSON}
                      ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${_mx_root}/tests/test_server_e2e.py)
     set_tests_properties(server_e2e PROPERTIES TIMEOUT 900)
+    # The cell runner and the text check of this engine (tools/protocol/run_own_cells.sh, own_text_check.py) with
+    # the fake engine. The runner test skips where flock or timeout is absent (macOS).
+    add_test(NAME protocol_own_tools
+             COMMAND ${CMAKE_COMMAND} -E env MX_SERVER_BIN=$<TARGET_FILE:mx_server> MX_TOKENIZER_JSON=${MX_TOKENIZER_JSON}
+                     ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${_mx_root}/tests/test_protocol_own_cells.py
+                     ${_mx_root}/tests/test_protocol_own_text.py)
+    set_tests_properties(protocol_own_tools PROPERTIES TIMEOUT 900)
 endif()

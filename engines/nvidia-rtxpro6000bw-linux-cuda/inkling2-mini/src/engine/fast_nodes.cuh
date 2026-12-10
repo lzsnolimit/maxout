@@ -18,6 +18,7 @@
 #include "kernels/fast_nodes_attn.cuh"
 #include "kernels/fast_nodes_attn2.cuh"
 #include "kernels/fast_nodes_attn3.cuh"
+#include "kernels/fast_nodes_attn3r.cuh"
 #include "kernels/fast_nodes_elem.cuh"
 #include "kernels/ref_kernels.cuh"
 
@@ -49,7 +50,7 @@ public:
         max_rows_ = max_rows;
         d_diff_ = static_cast<unsigned int*>(dev_alloc(sizeof(unsigned int) * kNkCount));
         if (cudaMemset(d_diff_, 0, sizeof(unsigned int) * kNkCount) != cudaSuccess) throw std::runtime_error("FastNodes: cudaMemset failed");
-        d_rowmax_ = static_cast<float*>(dev_alloc(static_cast<size_t>(max_rows) * Model::kHeads * sizeof(float)));
+        d_rowmax_ = static_cast<float*>(dev_alloc(2 * static_cast<size_t>(max_rows) * Model::kHeads * sizeof(float)));
         if (sw.check) {
             chk_elems_ = max_rows * kChkElemsPerRow;
             chk_ = static_cast<uint16_t*>(dev_alloc(static_cast<size_t>(chk_elems_) * 2));
@@ -110,20 +111,34 @@ public:
         const int k = kNkAttn;
         if (!sw.on[k]) return fallback(k, kNfSwitch);
         // A chunk below kAttnMinRows rows (a decode round) stays on the reference kernel.
-        if (a.H != mxn::kAttnGroupHeads * a.KH || a.H != Model::kHeads || !key_runs_ok(a.pos0, T, a.window, a.cap) ||
-            !attn3_scratch_ok(a.pos0, T, a.window, a.maxkeys) || T < kAttnMinRows)
+        if (a.H != mxn::kAttnGroupHeads * a.KH || a.H != Model::kHeads || !key_runs_ok(a.pos0, T, a.window, a.cap) || T < kAttnMinRows)
             return fallback(k, kNfShape);
-        if (!aligned16(a.kc) || !aligned16(a.vc) || !aligned16(a.kcache) || !aligned16(a.vcache) || !aligned16(a.scratch)) return fallback(k, kNfAlign);
-        const mxn::FastAttnArgs p{a, nullptr, T, 0, static_cast<int>(sw.attn_abl)};
+        if (sw.attn3_reg ? !attn3r_ok(a.pos0, T, a.cap) : !attn3_scratch_ok(a.pos0, T, a.window, a.maxkeys)) return fallback(k, kNfShape);
+        if (!aligned16(a.kc) || !aligned16(a.vc) || !aligned16(a.kcache) || !aligned16(a.vcache) || (!sw.attn3_reg && !aligned16(a.scratch)))
+            return fallback(k, kNfAlign);
+        const bool split = sw.attn3_reg && sw.attn3_split && d_rowmax_ && T <= max_rows_;
+        const mxn::FastAttnArgs p{a, split ? d_rowmax_ : nullptr, T, 0, static_cast<int>(sw.attn_abl)};
         const dim3 grid(static_cast<unsigned>(a.KH), static_cast<unsigned>(attn3_blocks(a.pos0, T)));
-        mxn::k_fast_attn3<<<grid, kA3Threads>>>(p);
+        int launches = 1;
+        if (split) {
+            mxn::k_fast_attn3r<1><<<grid, kA3Threads>>>(p);
+            const int part = static_cast<int>(sw.attn_abl % 10);   // measurement only: 1 or 2 = no sweep 3
+            if (part != 1 && part != 2) {
+                mxn::k_fast_attn3r<2><<<grid, kA3Threads>>>(p);
+                launches = 2;
+            }
+        } else if (sw.attn3_reg) {
+            mxn::k_fast_attn3r<0><<<grid, kA3Threads>>>(p);
+        } else {
+            mxn::k_fast_attn3<<<grid, kA3Threads>>>(p);
+        }
         if (check_on(static_cast<int64_t>(T) * a.H * 128)) {
             mxk::AttnArgs b = a;
             b.out = chk_;
             mxk::k_attn_v2<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(b);
             compare(k, a.out, static_cast<int64_t>(T) * a.H * 128);
         }
-        return ran(k, 1);
+        return ran(k, launches);
     }
 
     // q clip, r clip and relative logits of one chunk (replaces 2 x k_l2_clip and k_rel_logits). Arguments of
@@ -290,7 +305,8 @@ private:
 
     int64_t max_rows_ = 0, chk_elems_ = 0;
     unsigned int* d_diff_ = nullptr;
-    float* d_rowmax_ = nullptr;   // [max_rows * heads]: maximum logit per (row, head) of the fast attention
+    float* d_rowmax_ = nullptr;   // [2 * max_rows * heads]: maximum logit per (row, head) of the fast attention (version 1);
+                                  // m and S of each (row, head) between the two launches of k_fast_attn3r (version 2)
     uint16_t* chk_ = nullptr;
     uint16_t* chk_state_ = nullptr;
 };

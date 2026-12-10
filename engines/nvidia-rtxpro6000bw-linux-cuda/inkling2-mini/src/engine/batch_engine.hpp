@@ -15,7 +15,11 @@
 #include <memory>
 #include <string>
 
+#include "engine/draft_ref.hpp"
 #include "engine/ref_engine.hpp"
+
+// C1 hook: BatchEngine has checkpoint, checkpoint_position and rewind (src/sched/real_engine.cpp reads this).
+#define MX_BATCH_HAS_CHECKPOINT 1
 
 namespace mx {
 
@@ -32,6 +36,12 @@ struct BatchOptions {
     double reserve_gib = 0.25;        // kept free below the limit
     bool scalar_gemm = false;
     int kv_backend = 0;               // 0: mapped pages when the driver permits, else fixed; 1: mapped pages; 2: fixed
+    // Node D2: speculative verify rounds (verify_round, commit_round, taps). true: the engine allocates the round
+    // save buffers; max_round_rows = 0 then means streams x 8.
+    bool spec = false;
+    // C1 hook: checkpoint and rewind of a slot. true: the engine allocates one shadow slab per slot
+    // (169,869,312 B each) before it plans the KV pool.
+    bool checkpoints = false;
 };
 
 struct RoundRow {
@@ -79,6 +89,50 @@ public:
     //   host_logits true: returns the soft-capped FP32 logits [R, kVocab] on the host (valid until the next
     //               call); false: returns nullptr and copies no logits
     const float* decode_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits);
+
+    // Speculative verify round (node D2; needs BatchOptions::spec). The rows of one slot are adjacent and are a
+    // run of 1 to 8 successive positions from the position of the slot: the first row runs the anchor token, the
+    // next rows the draft tokens. A row sees the earlier rows of its run. Nothing is written to the state of a
+    // stream and no position moves. Outputs as decode_round. Each row is equal, bit for bit, to the row of a
+    // plain round at the same position after the same tokens (see docs/DECODE_PATH.md section 6 for the proof by test).
+    const float* verify_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits);
+    // Commits the first keep[i] rows of run i of the last verify round (runs in the order of the round;
+    // 0 <= keep[i] <= rows of the run): KV caches, convolution state and position of the slot. One call per verify round.
+    void commit_round(const int* keep, int runs);
+    // Device pointer, BF16 [rows, 4, 2304]: the 4 hidden states that the draft model reads (entry of layer
+    // applications 5, 23, 41 and the final normalised hidden state) for each row of the last prefill chunk or
+    // round. Valid until the next forward call. nullptr without BatchOptions::spec.
+    const uint16_t* taps_device() const;
+    // Device pointers of weights that the draft model shares: 0 embedding, 1 embedding norm, 2 unembedding.
+    const uint16_t* shared_weight(int which) const;
+    // Milliseconds in commit_round since the last call of this function.
+    double take_commit_ms();
+    // Batched draft model (node D2; needs BatchOptions::spec). attach_draft: the weights of a DraftRef object (the
+    // loader; it must live as long as the engine). After it, prefill_chunk and commit_round also write the context
+    // of the draft model for the rows that they commit (state per slot; the context length is the position).
+    void attach_draft(const DraftView& view);
+    // One draft step for S distinct open slots in one batched forward: anchors[i] is the last token of slots[i]
+    // (at the position of the slot). out: [S, 7] draft tokens for the next 7 positions. No state changes.
+    void draft_step(const int32_t* slots, const int32_t* anchors, int S, int32_t* out);
+    // Milliseconds in draft_step (which = 0) or in the context commits of the draft model (1) since the last call.
+    double take_draft_ms(int which);
+
+    // C1 hook: checkpoint and rewind of one slot (needs BatchOptions::checkpoints; src/engine/batch_ckpt.cuh).
+    // checkpoint: copies the slab state of the open slot (40 local rings, convolution state of the 48
+    // applications; with an attached draft model also its 2 local rings and f_rnn) to the shadow of the slot
+    // and keeps the position. One checkpoint per slot; a new call replaces it; release(slot) drops it.
+    void checkpoint(int slot);
+    // Position of the checkpoint of the slot, or -1.
+    int64_t checkpoint_position(int slot) const;
+    // Puts the slab state and the position of the open slot back to its checkpoint (the checkpoint stays). The
+    // global arrays keep the pages of the positions below the checkpoint; the pages above go back to the pool
+    // and the next rows write these positions again. The reservation of the slot becomes
+    // max(reserve_tokens, checkpoint position). False and no change: reserve_tokens is above stream_ctx or the
+    // pool can not promise it. Not between verify_round and commit_round of the slot.
+    bool rewind(int slot, int64_t reserve_tokens);
+    // 0: milliseconds of the last checkpoint; 1: of the last rewind; 2: device bytes of the shadow slabs;
+    // 3: device bytes of the draft model shadows; 4: blocks that the rewinds unmapped.
+    double checkpoint_stat(int which) const;
 
     // Tuning of a decode round (the output does not change): variant of the version 2 GEMM kernel for a class
     // of GEMMs; -1 = the rule of src/engine/fast_plan.hpp. cls: 0 unembedding, 1 dense N >= 2304, 2 dense

@@ -137,6 +137,10 @@ int main() {
         const Json f = Json::parse(chunk_finish(ids, "length"));
         CHECK(f.get("choices")->items()[0].get("finish_reason")->str() == "length");
         const Json u = Json::parse(chunk_usage(ids, 10, 5));
+        CHECK(u.get("usage")->get("prompt_tokens_details") == nullptr);
+        const Json uc = Json::parse(chunk_usage(ids, 10, 5, 10));
+        CHECK(uc.get("usage")->get("prompt_tokens_details")->get("cached_tokens")->as_int() == 10);
+        CHECK(Json::parse(completion_json(ids, OutputDelta{}, "stop", 3, 4, 3)).get("usage")->get("prompt_tokens_details")->get("cached_tokens")->as_int() == 3);
         CHECK(u.get("choices")->size() == 0 && u.get("usage")->get("total_tokens")->as_int() == 15);
         const Json full = Json::parse(completion_json(ids, d, "stop", 3, 4));
         CHECK(full.get("object")->str() == "chat.completion");

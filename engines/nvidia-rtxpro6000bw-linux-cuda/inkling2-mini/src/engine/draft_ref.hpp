@@ -22,6 +22,21 @@ struct DraftOptions {
     int max_commit_rows = 256;    // largest number of rows of one internal commit step
     int fold_threads = 0;         // host threads of the head fold at load; 0 = all hardware threads
     double mem_limit_gib = 8.0;   // the constructor stops when the plan needs more device memory
+    // Node D2: device pointers of the embedding [kVocabPadded, 2304], its norm weight and the unembedding of the
+    // target engine (BatchEngine::shared_weight). When all 3 are set, the draft model makes no copies of them.
+    const uint16_t *shared_embed = nullptr, *shared_embed_norm = nullptr, *shared_unembed = nullptr;
+};
+
+// Device pointers of the weights of the draft model, for the batched draft step of the multi-stream engine
+// (src/spec/draft_batch.cuh). Valid while the DraftRef object lives.
+struct DraftView {
+    struct Layer {
+        const uint16_t *dflare_norm, *input_norm, *post_norm, *q_proj, *k_proj, *v_proj, *o_proj, *k_proj_ctx, *v_proj_ctx;
+        const uint16_t *q_norm, *k_norm, *k_norm_ctx, *gate_proj, *up_proj, *down_proj;
+    };
+    Layer layer[3];
+    const uint16_t *final_norm, *mask_embed, *markov_norm, *markov_w1, *rnn_bias, *rnn_step_w, *rnn_ctx_w, *fold_w, *fold_b;
+    const float* alpha;   // [4, 4]
 };
 
 struct DraftChecksum {
@@ -47,6 +62,8 @@ public:
     // hidden states of each position at the 4 taps (running block at the entry of layer applications 5, 23 and 41,
     // and the final normalised hidden state). Writes the context K/V of the 3 layers and sets f_rnn from the last row.
     void commit_context(int stream, const uint16_t* features, int rows);
+    // The same with the features in device memory (for example BatchEngine::taps_device()).
+    void commit_context_device(int stream, const uint16_t* features, int rows);
 
     // Selects the token of one step from the draft logits (FP32 values of the BF16 logits, [Model::kVocab]).
     // Empty: the largest logit, the lowest index at a tie.
@@ -56,6 +73,8 @@ public:
     // recurrent head (0 <= n_drafts <= 7). Returns the draft tokens for the positions context_len + 1 ...
     // The stream state does not change.
     std::vector<int32_t> draft(int stream, int32_t anchor, int n_drafts, const Chooser& choose = {});
+
+    DraftView view() const;
 
     // Loader check of all tensors of mtp.safetensors: device bytes against file bytes.
     DraftChecksum checksum_all();

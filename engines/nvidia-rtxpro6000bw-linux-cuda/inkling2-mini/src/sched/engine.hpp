@@ -44,6 +44,13 @@ public:
     virtual void decode_round(const std::vector<DecodeRow>& rows, std::vector<std::vector<int32_t>>& out) = 0;
     // The stream of `slot` has ended (finished or cancelled); its slot state can be reused.
     virtual void release(int slot) = 0;
+    // Prefix cache (optional; an engine without it keeps these defaults and nothing is parked).
+    // checkpoint: called after the last prefill chunk of a prompt, before the first decode round. True: the
+    // engine kept the state of the slot at the end of the prompt, and rewind() can put the slot back to it.
+    virtual bool checkpoint(int /*slot*/) { return false; }
+    // rewind: the slot goes back to its checkpoint (position = prompt length) for a new stream with the same
+    // prompt; its reservation becomes reserve_tokens. False: not possible (the caller releases the slot).
+    virtual bool rewind(int /*slot*/, int64_t /*reserve_tokens*/) { return false; }
 };
 
 // KV pool as the scheduler sees it: a promise of tokens per slot. The engine pool (cache/kv_pool.hpp) gives
@@ -55,6 +62,9 @@ public:
     virtual int64_t tokens_free() const = 0;                  // not held and not promised
     virtual bool reserve(int slot, int64_t tokens) = 0;       // false and no change when tokens > tokens_free()
     virtual void release(int slot) = 0;
+    // Changes the promise of a slot that holds one to `tokens` (prefix cache: a parked slot gets a new stream).
+    // False and no change when the slot holds nothing or the larger promise does not fit.
+    virtual bool resize(int /*slot*/, int64_t /*tokens*/) { return false; }
 };
 
 // Pool that counts tokens only (for the fake engine and the tests).
@@ -81,6 +91,14 @@ public:
         if (it == held_.end()) return;
         used_ -= it->second;
         held_.erase(it);
+    }
+    bool resize(int slot, int64_t tokens) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = held_.find(slot);
+        if (it == held_.end() || tokens < 0 || tokens - it->second > total_ - used_) return false;
+        used_ += tokens - it->second;
+        it->second = tokens;
+        return true;
     }
 
 private:

@@ -34,16 +34,43 @@
 //                                    --sweep-n R[,R...]: after that, for rounds of R rows, the round time with
 //                                    each variant of the version 2 GEMM kernels per class (tuning; the output
 //                                    does not change): 12 rounds per variant, p50 and minimum.
+//   --spec                           (node D2) with --batch or --bench: speculative rounds with the bundled draft
+//                                    model: one draft step per stream (7 draft tokens), one verify round of
+//                                    streams x 8 rows, greedy accept rule, commit of the kept rows. --batch --spec
+//                                    writes the same trace files as --batch (the logit row of each emitted token
+//                                    is the verify row that gave it), so `cmp` against the plain traces is the gate.
+//                                    --draft-mem-gib X: device memory limit of the draft model (default 12).
+//                                    --draft-ref: the draft step of each stream alone on the reference class
+//                                    DraftRef (slow; the first stage of node D2). Default: one batched draft step.
+//                                    --plain-rounds K (with --bench --spec): after the speculative rounds of a
+//                                    stream count, K plain greedy rounds of the same streams in the same process
+//                                    (round time without the context commit of the draft model).
+//   --ckpt --streams N --trace-dir DIR [--ckpt-cases C] [--ckpt-ext E] [--ckpt-reps R] [--spec]
+//                                    (C1 hook) card check of checkpoint and rewind of a slot. The first C
+//                                    sequences (default 1) are cases, the next ones (at most N - 1) are
+//                                    other streams that are in each round. For each case, on slot 0:
+//                                    A: prefill of the prompt, checkpoint, NEW tokens. B: rewind, NEW tokens
+//                                    (must be equal to A). C: rewind, prefill of E more tokens (default 300),
+//                                    NEW tokens. D: a new slot with the longer prompt (must be equal to C).
+//                                    Writes DIR/case<i>_{A,B,C,D}.trace and DIR/other<i>.trace. --spec: the
+//                                    batched draft model is attached and its draft tokens are compared too.
+//                                    R > 0: R times checkpoint, one round, rewind (time of the two calls).
+//   --eos                            with --batch: a sequence ends after the end token (Model::kEosToken)
+//   --eos-id ID                      --eos with another token id as the end token (a test of the end token rule
+//                                    on texts that do not hold the real end token)
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "engine/batch_engine.hpp"
+#include "engine/draft_ref.hpp"
+#include "spec/accept.hpp"
 #include "engine/ref_engine.hpp"
 #include "io/token_file.hpp"
 
@@ -58,12 +85,19 @@ struct Seq {
     int start = 0;
 };
 
+// The end token of --eos (--eos-id sets another id: a test of the end token rule with a token that the texts have).
+int32_t g_eos_id = mx::Model::kEosToken;
+inline int32_t a_eos_id() { return g_eos_id; }
+
 struct Args {
     std::string model, ids, trace_dir, json, expert_weights = "hf", backend = "auto", bench_n, sweep_n;
-    int chunk = 256, streams = 0, rounds = 64, warm = 8, prof_rounds = 4, auto_n = 0, auto_new = 16, logits_every = 1;
+    int chunk = 256, streams = 0, rounds = 64, warm = 8, prof_rounds = 4, auto_n = 0, auto_new = 16, logits_every = 1, plain_rounds = 0;
     int64_t stream_ctx = 0, pool_tokens = 0, auto_ctx = 0;
     double mem_limit = 30.0;
-    bool ref_single = false, batch = false, bench = false;
+    bool ref_single = false, batch = false, bench = false, spec = false, eos = false, draft_ref = false;
+    double draft_mem = 12.0;
+    bool ckpt = false;   // C1 hook
+    int ckpt_cases = 1, ckpt_ext = 300, ckpt_reps = 0;
     std::vector<Seq> seqs;
 };
 
@@ -111,10 +145,23 @@ Args parse(int argc, char** argv) {
         else if (k == "--warm") a.warm = std::atoi(val().c_str());
         else if (k == "--prof-rounds") a.prof_rounds = std::atoi(val().c_str());
         else if (k == "--json") a.json = val();
+        else if (k == "--spec") a.spec = true;
+        else if (k == "--eos") a.eos = true;
+        else if (k == "--eos-id") {
+            a.eos = true;
+            g_eos_id = std::atoi(val().c_str());
+        }
+        else if (k == "--ckpt") a.ckpt = true;   // C1 hook
+        else if (k == "--ckpt-cases") a.ckpt_cases = std::atoi(val().c_str());
+        else if (k == "--ckpt-ext") a.ckpt_ext = std::atoi(val().c_str());
+        else if (k == "--ckpt-reps") a.ckpt_reps = std::atoi(val().c_str());
+        else if (k == "--draft-ref") a.draft_ref = true;
+        else if (k == "--plain-rounds") a.plain_rounds = std::atoi(val().c_str());
+        else if (k == "--draft-mem-gib") a.draft_mem = std::atof(val().c_str());
         else usage(("unknown option " + k).c_str());
     }
     if (a.model.empty() || a.ids.empty()) usage("--model and --ids are necessary");
-    if (a.ref_single + a.batch + a.bench != 1) usage("give exactly one mode");
+    if (a.ref_single + a.batch + a.bench + a.ckpt != 1) usage("give exactly one mode");
     if (a.bench) {
         if (a.streams < 1 || a.auto_ctx < 1) usage("--bench needs --streams and --ctx");
         a.auto_n = a.streams;
@@ -125,6 +172,7 @@ Args parse(int argc, char** argv) {
     for (const Seq& s : a.seqs)
         if (s.off < 0 || s.len < 1 || s.n_new < 1 || s.start < 0) usage("bad sequence");
     if (a.batch && a.streams < 1) usage("--batch needs --streams");
+    if (a.ckpt && (a.streams < 1 || a.trace_dir.empty() || a.ckpt_reps < 0)) usage("--ckpt needs --streams and --trace-dir");   // C1 hook
     if ((a.ref_single || a.batch) && a.trace_dir.empty()) usage("--trace-dir is necessary");
     if (a.chunk < 1 || a.rounds < 1 || a.warm < 0 || a.prof_rounds < 0) usage("bad number");
     return a;
@@ -176,7 +224,7 @@ int64_t bench_budget(const Args& a) {
     const int64_t sweeps = static_cast<int64_t>(mx::parse_token_ids(a.sweep_n).size());
     int64_t variants = 1;
     for (int c = 0; c < 6; ++c) variants += mx::BatchEngine::round_variant_count(c);
-    return counts * (a.warm + a.rounds + a.prof_rounds) + sweeps * variants * 14 + 8;
+    return counts * (a.warm + a.rounds + a.prof_rounds + (a.plain_rounds > 0 ? (a.plain_rounds + 11) / 8 + 1 : 0)) + sweeps * variants * 14 + 8;
 }
 
 int64_t longest(const Args& a) {
@@ -220,7 +268,8 @@ mx::BatchOptions batch_options(const Args& a, int streams) {
     mx::BatchOptions bo;
     bo.model_dir = a.model;
     bo.streams = streams;
-    bo.stream_ctx = a.stream_ctx > 0 ? a.stream_ctx : longest(a) + (a.bench ? bench_budget(a) : 0);
+    bo.stream_ctx = a.stream_ctx > 0 ? a.stream_ctx : longest(a) + (a.bench ? bench_budget(a) * (a.spec ? 8 : 1) : 0);
+    bo.spec = a.spec;
     bo.max_chunk = a.chunk;
     bo.pool_tokens = a.pool_tokens;
     bo.expert_weights = weight_def(a.expert_weights);
@@ -294,6 +343,7 @@ int run_batch(const Args& a, const std::vector<int32_t>& file) {
             ac.done = 1;
             ac.last = mx::argmax_lowest(lg, V);
             traces[pick].add(0, ac.last, lg);
+            if (a.eos && ac.last == a_eos_id()) ac.done = q.n_new;
         }
         // Sequences that are complete leave.
         for (int s = 0; s < a.streams; ++s) {
@@ -325,6 +375,7 @@ int run_batch(const Args& a, const std::vector<int32_t>& file) {
                 }
                 ac.last = tok;
                 ac.done += 1;
+                if (a.eos && tok == a_eos_id()) ac.done = a.seqs[static_cast<size_t>(ac.seq)].n_new;   // the sequence ends
             }
             ++rounds_run;
             rows_total += R;
@@ -339,6 +390,362 @@ int run_batch(const Args& a, const std::vector<int32_t>& file) {
                 a.seqs.size(), a.streams, rounds_run, static_cast<long long>(rows_total), max_rows, joins_mid, reuses, greedy_diffs,
                 static_cast<unsigned long long>(eng.replayed_rounds()), ms_since(t0), a.trace_dir.c_str());
     return greedy_diffs == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Speculative rounds (node D2).
+mx::DraftOptions draft_options(const Args& a, const mx::BatchEngine& eng) {
+    mx::DraftOptions d;
+    d.model_dir = a.model;
+    d.max_ctx = a.draft_ref ? eng.memory().stream_ctx : 16;   // batched: this object is the loader only
+    d.streams = a.draft_ref ? eng.streams() : 1;
+    d.max_commit_rows = std::max(a.chunk, 8);
+    d.mem_limit_gib = a.draft_mem;
+    d.shared_embed = eng.shared_weight(0);
+    d.shared_embed_norm = eng.shared_weight(1);
+    d.shared_unembed = eng.shared_weight(2);
+    return d;
+}
+
+// Prefill of one sequence in chunks with the context commit of the draft model for each chunk.
+const float* spec_prefill(mx::BatchEngine& eng, mx::DraftRef& dr, int slot, const std::vector<int32_t>& p, int chunk, bool draft_ref) {
+    const float* lg = nullptr;
+    if (!draft_ref) return prefill(eng, slot, p, chunk, true);   // the engine commits the context of the batched draft model
+    dr.reset(slot);
+    for (size_t at = 0; at < p.size(); at += static_cast<size_t>(chunk)) {
+        const int rows = static_cast<int>(std::min<size_t>(static_cast<size_t>(chunk), p.size() - at));
+        lg = eng.prefill_chunk(slot, p.data() + at, rows, at + rows == p.size());
+        dr.commit_context_device(slot, eng.taps_device(), rows);
+    }
+    return lg;
+}
+
+struct SpecDriver {
+    mx::BatchEngine& eng;
+    mx::DraftRef& dr;
+    bool eos = false;
+    std::vector<mx::RoundRow> rows;
+    std::vector<int32_t> greedy;
+    std::vector<int> run_slot, run_t0, run_len, keep;
+    std::vector<std::vector<int32_t>> drafts;
+    double draft_ms = 0, verify_ms = 0, commit_ms = 0, dcommit_ms = 0;
+    uint64_t hist[8] = {}, stream_rounds = 0, emitted = 0, drafted = 0, accepted = 0, rounds = 0;
+    int last_rows = 0;
+    bool draft_ref = false;
+    std::vector<int32_t> b_slots, b_anchor, b_out;
+    SpecDriver(mx::BatchEngine& e, mx::DraftRef& d, bool eos_, bool draft_ref_) : eng(e), dr(d), eos(eos_), draft_ref(draft_ref_) {
+        greedy.resize(static_cast<size_t>(e.streams()) * 8);
+        drafts.resize(static_cast<size_t>(e.streams()));
+    }
+    void clear_stats() {
+        draft_ms = verify_ms = commit_ms = dcommit_ms = 0;
+        for (uint64_t& h : hist) h = 0;
+        stream_rounds = emitted = drafted = accepted = rounds = 0;
+    }
+    // One round for the slots of `act` (ascending). anchor[s]: the last token of slot s; budget[s] >= 1: most
+    // tokens that slot s can still emit. emit(slot, token, round_row, logits or nullptr) is called for each
+    // new token in order. Returns the host logits of the round (or nullptr).
+    template <class F>
+    void round(const std::vector<int>& act, const int32_t* anchor, const int* budget, bool with_logits, F&& emit) {
+        rows.clear();
+        run_slot.clear();
+        run_t0.clear();
+        run_len.clear();
+        auto t = Clock::now();
+        if (!draft_ref) {
+            b_slots.assign(act.begin(), act.end());
+            b_anchor.clear();
+            for (int s : act) b_anchor.push_back(anchor[s]);
+            b_out.resize(act.size() * 7);
+            eng.draft_step(b_slots.data(), b_anchor.data(), static_cast<int>(act.size()), b_out.data());
+        }
+        for (size_t ai = 0; ai < act.size(); ++ai) {
+            const int s = act[ai];
+            const int n = std::min(8, budget[s]) - 1;
+            if (draft_ref) drafts[static_cast<size_t>(s)] = dr.draft(s, anchor[s], n);
+            else drafts[static_cast<size_t>(s)].assign(b_out.begin() + static_cast<long>(ai) * 7, b_out.begin() + static_cast<long>(ai) * 7 + n);
+            run_slot.push_back(s);
+            run_t0.push_back(static_cast<int>(rows.size()));
+            run_len.push_back(n + 1);
+            rows.push_back(mx::RoundRow{s, anchor[s]});
+            for (int32_t d : drafts[static_cast<size_t>(s)]) rows.push_back(mx::RoundRow{s, d});
+        }
+        draft_ms += ms_since(t);
+        t = Clock::now();
+        const int R = static_cast<int>(rows.size());
+        last_rows = R;
+        const float* lg = eng.verify_round(rows.data(), R, greedy.data(), with_logits);
+        verify_ms += ms_since(t);
+        keep.assign(run_slot.size(), 0);
+        for (size_t i = 0; i < run_slot.size(); ++i) {
+            const int s = run_slot[i], t0 = run_t0[i], n = run_len[i] - 1;
+            const mx::spec::AcceptResult ar = mx::spec::accept_greedy(greedy.data() + t0, drafts[static_cast<size_t>(s)].data(), n);
+            int kept = 0;
+            for (int j = 0; j <= ar.accepted; ++j) {
+                const int32_t tok = greedy[static_cast<size_t>(t0 + j)];
+                emit(s, tok, t0 + j, lg ? lg + static_cast<size_t>(t0 + j) * mx::Model::kVocab : nullptr);
+                ++kept;
+                if (eos && tok == a_eos_id()) break;
+            }
+            keep[i] = kept;
+            hist[ar.accepted]++;
+            stream_rounds++;
+            emitted += static_cast<uint64_t>(kept);
+            drafted += static_cast<uint64_t>(n);
+            accepted += static_cast<uint64_t>(ar.accepted);
+        }
+        eng.take_commit_ms();
+        eng.commit_round(keep.data(), static_cast<int>(keep.size()));
+        commit_ms += eng.take_commit_ms();
+        t = Clock::now();
+        if (draft_ref)
+            for (size_t i = 0; i < run_slot.size(); ++i)
+                dr.commit_context_device(run_slot[i], eng.taps_device() + static_cast<size_t>(run_t0[i]) * 4 * mx::Model::kHidden, keep[i]);
+        dcommit_ms += draft_ref ? ms_since(t) : eng.take_draft_ms(1);
+        ++rounds;
+    }
+    void print_stats(const char* tag) const {
+        std::printf("%s: rounds=%llu stream_rounds=%llu emitted=%llu tokens_per_stream_round=%.3f accept_rate=%.3f kept_hist=[", tag,
+                    static_cast<unsigned long long>(rounds), static_cast<unsigned long long>(stream_rounds), static_cast<unsigned long long>(emitted),
+                    stream_rounds ? static_cast<double>(emitted) / static_cast<double>(stream_rounds) : 0.0,
+                    drafted ? static_cast<double>(accepted) / static_cast<double>(drafted) : 0.0);
+        for (int k = 0; k < 8; ++k) std::printf("%s%llu", k ? "," : "", static_cast<unsigned long long>(hist[k]));
+        const double r = rounds ? static_cast<double>(rounds) : 1.0;
+        std::printf("] mean_ms_per_round: draft=%.3f verify=%.3f commit=%.3f draft_commit=%.3f\n", draft_ms / r, verify_ms / r, commit_ms / r, dcommit_ms / r);
+    }
+};
+
+void print_config(const Args& a) {
+    const char* r = std::getenv("MX_REF");
+    const char* g = std::getenv("MX_SPEC_GRAPH");
+    std::printf("config: MX_REF=%s expert_weights=%s spec=%d eos=%d MX_SPEC_GRAPH=%s chunk=%d draft=%s\n", r ? r : "unset", a.expert_weights.c_str(),
+                a.spec ? 1 : 0, a.eos ? 1 : 0, g ? g : "unset", a.chunk, a.draft_ref ? "reference class, one stream per step" : "batched");
+}
+
+int run_spec_batch(const Args& a, const std::vector<int32_t>& file) {
+    mx::BatchEngine eng(batch_options(a, a.streams));
+    mx::DraftRef dr(draft_options(a, eng));
+    if (!a.draft_ref) eng.attach_draft(dr.view());
+    print_config(a);
+    print_memory(eng);
+    std::printf("draft_model: alloc_gib=%.3f fold_s=%.1f\n", dr.engine_alloc_gib(), dr.fold_seconds());
+    const int V = mx::Model::kVocab;
+    struct Active {
+        int seq = -1;
+        int done = 0;
+    };
+    std::vector<Active> slot(static_cast<size_t>(a.streams));
+    std::vector<int32_t> anchor(static_cast<size_t>(a.streams), 0);
+    std::vector<int> budget(static_cast<size_t>(a.streams), 0);
+    std::vector<Trace> traces(a.seqs.size());
+    std::vector<char> started(a.seqs.size(), 0), slot_used(static_cast<size_t>(a.streams), 0);
+    size_t finished = 0;
+    int round = 0, greedy_diffs = 0, rounds_run = 0, reuses = 0, joins_mid = 0, max_rows = 0, eos_ends = 0;
+    int64_t rows_total = 0;
+    SpecDriver sd(eng, dr, a.eos, a.draft_ref);
+    std::vector<int> act;
+    const auto t0 = Clock::now();
+    while (finished < a.seqs.size()) {
+        for (int s = 0; s < a.streams; ++s) {
+            if (slot[static_cast<size_t>(s)].seq >= 0) continue;
+            size_t pick = a.seqs.size();
+            for (size_t i = 0; i < a.seqs.size(); ++i)
+                if (!started[i] && a.seqs[i].start <= round) {
+                    pick = i;
+                    break;
+                }
+            if (pick == a.seqs.size()) break;
+            const Seq& q = a.seqs[pick];
+            if (!eng.open(s, q.len + q.n_new)) continue;
+            started[pick] = 1;
+            if (slot_used[static_cast<size_t>(s)]) ++reuses;
+            slot_used[static_cast<size_t>(s)] = 1;
+            if (rounds_run > 0) ++joins_mid;
+            const float* lg = spec_prefill(eng, dr, s, prompt_of(file, q), a.chunk, a.draft_ref);
+            Active& ac = slot[static_cast<size_t>(s)];
+            ac.seq = static_cast<int>(pick);
+            ac.done = 1;
+            anchor[static_cast<size_t>(s)] = mx::argmax_lowest(lg, V);
+            traces[pick].add(0, anchor[static_cast<size_t>(s)], lg);
+            if (a.eos && anchor[static_cast<size_t>(s)] == a_eos_id()) {
+                ac.done = q.n_new;
+                ++eos_ends;
+            }
+        }
+        for (int s = 0; s < a.streams; ++s) {
+            Active& ac = slot[static_cast<size_t>(s)];
+            if (ac.seq >= 0 && ac.done >= a.seqs[static_cast<size_t>(ac.seq)].n_new) {
+                traces[static_cast<size_t>(ac.seq)].write(a.trace_dir, static_cast<size_t>(ac.seq));
+                eng.release(s);
+                ac = Active{};
+                ++finished;
+            }
+        }
+        act.clear();
+        for (int s = 0; s < a.streams; ++s)
+            if (slot[static_cast<size_t>(s)].seq >= 0) {
+                act.push_back(s);
+                budget[static_cast<size_t>(s)] = a.seqs[static_cast<size_t>(slot[static_cast<size_t>(s)].seq)].n_new - slot[static_cast<size_t>(s)].done;
+            }
+        if (!act.empty()) {
+            const bool with_logits = a.logits_every > 0 && rounds_run % a.logits_every == 0;
+            sd.round(act, anchor.data(), budget.data(), with_logits, [&](int s, int32_t tok, int, const float* row) {
+                Active& ac = slot[static_cast<size_t>(s)];
+                if (row) {
+                    greedy_diffs += mx::argmax_lowest(row, V) != tok;
+                    traces[static_cast<size_t>(ac.seq)].add(ac.done, tok, row);
+                } else {
+                    traces[static_cast<size_t>(ac.seq)].add_token(ac.done, tok);
+                }
+                anchor[static_cast<size_t>(s)] = tok;
+                ac.done += 1;
+                if (a.eos && tok == a_eos_id()) {
+                    ac.done = a.seqs[static_cast<size_t>(ac.seq)].n_new;
+                    ++eos_ends;
+                }
+            });
+            ++rounds_run;
+            rows_total += sd.last_rows;
+            max_rows = std::max(max_rows, sd.last_rows);
+        }
+        ++round;
+        if (round > 1000000) throw std::runtime_error("batch: no progress");
+    }
+    print_memory(eng);
+    sd.print_stats("spec_stats");
+    std::printf("spec_batch: sequences=%zu streams=%d rounds=%d rows=%lld max_rows=%d joins_after_first_round=%d slot_reuses=%d "
+                "device_greedy_diffs=%d eos_ends=%d graph_rounds=%llu wall_ms=%.0f trace_dir=%s\n",
+                a.seqs.size(), a.streams, rounds_run, static_cast<long long>(rows_total), max_rows, joins_mid, reuses, greedy_diffs, eos_ends,
+                static_cast<unsigned long long>(eng.replayed_rounds()), ms_since(t0), a.trace_dir.c_str());
+    return greedy_diffs == 0 ? 0 : 1;
+}
+
+double pct(std::vector<double> v, double p);
+
+int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
+    mx::BatchEngine eng(batch_options(a, a.streams));
+    mx::DraftRef dr(draft_options(a, eng));
+    if (!a.draft_ref) eng.attach_draft(dr.view());
+    print_config(a);
+    print_memory(eng);
+    std::printf("draft_model: alloc_gib=%.3f fold_s=%.1f\n", dr.engine_alloc_gib(), dr.fold_seconds());
+    const int N = a.streams;
+    std::vector<int32_t> anchor(static_cast<size_t>(N));
+    std::vector<int> budget(static_cast<size_t>(N), 8);
+    auto t0 = Clock::now();
+    for (int s = 0; s < N; ++s) {
+        if (!eng.open(s, a.seqs[static_cast<size_t>(s)].len + bench_budget(a) * 8)) throw std::runtime_error("bench: the pool is too small");
+        anchor[static_cast<size_t>(s)] = mx::argmax_lowest(spec_prefill(eng, dr, s, prompt_of(file, a.seqs[static_cast<size_t>(s)]), a.chunk, a.draft_ref), mx::Model::kVocab);
+    }
+    const double prefill_ms = ms_since(t0);
+    std::printf("bench_prefill: streams=%d ctx=%lld chunk=%d wall_ms=%.0f tokens_per_s=%.1f (with the context commit of the draft model)\n", N,
+                static_cast<long long>(a.auto_ctx), a.chunk, prefill_ms, 1000.0 * static_cast<double>(N) * static_cast<double>(a.auto_ctx) / prefill_ms);
+    print_memory(eng);
+    std::vector<int> ns;
+    if (a.bench_n.empty()) ns.push_back(N);
+    else
+        for (int32_t v : mx::parse_token_ids(a.bench_n)) ns.push_back(v);
+    SpecDriver sd(eng, dr, false, a.draft_ref);
+    mx::Profile& prof = eng.profile();
+    std::string json = "[";
+    bool first = true;
+    for (int n : ns) {
+        if (n < 1 || n > N) usage("--bench-n value out of range");
+        std::vector<int> act;
+        for (int s = 0; s < n; ++s) act.push_back(s);
+        auto one_round = [&]() { sd.round(act, anchor.data(), budget.data(), false, [&](int s, int32_t tok, int, const float*) { anchor[static_cast<size_t>(s)] = tok; }); };
+        prof.enabled = false;
+        for (int i = 0; i < a.warm; ++i) one_round();
+        sd.clear_stats();
+        std::vector<double> ms;
+        const int64_t ctx0 = eng.position(0);
+        t0 = Clock::now();
+        for (int i = 0; i < a.rounds; ++i) {
+            const auto t1 = Clock::now();
+            one_round();
+            ms.push_back(ms_since(t1));
+        }
+        const double wall = ms_since(t0);
+        const double p50 = pct(ms, 0.5), p90 = pct(ms, 0.9), mn = pct(ms, 0.0);
+        const double tps = 1000.0 * static_cast<double>(sd.emitted) / wall;
+        const double tpr = static_cast<double>(sd.emitted) / static_cast<double>(sd.stream_rounds);
+        std::printf("spec_bench_round: streams=%d rows=%d ctx=%lld rounds=%d p50_ms=%.3f p90_ms=%.3f min_ms=%.3f mean_ms=%.3f tokens_per_stream_round=%.3f "
+                    "aggregate_tokens_per_s=%.1f expert_weights=%s mean_distinct_experts=%.1f graph_rounds=%llu\n",
+                    n, n * 8, static_cast<long long>(ctx0), a.rounds, p50, p90, mn, wall / a.rounds, tpr, tps, a.expert_weights.c_str(), eng.take_mean_experts(),
+                    static_cast<unsigned long long>(eng.replayed_rounds()));
+        sd.print_stats("spec_bench_stats");
+        char buf[640];
+        const double r = static_cast<double>(sd.rounds);
+        std::snprintf(buf, sizeof(buf),
+                      "%s{\"streams\": %d, \"ctx\": %lld, \"rounds\": %d, \"p50_ms\": %.4f, \"p90_ms\": %.4f, \"min_ms\": %.4f, \"mean_ms\": %.4f, "
+                      "\"tokens_per_stream_round\": %.4f, \"tokens_per_s\": %.2f, \"draft_ms\": %.4f, \"verify_ms\": %.4f, \"commit_ms\": %.4f, "
+                      "\"draft_commit_ms\": %.4f, \"expert_weights\": \"%s\"",
+                      first ? "" : ", ", n, static_cast<long long>(ctx0), a.rounds, p50, p90, mn, wall / a.rounds, tpr, tps, sd.draft_ms / r, sd.verify_ms / r,
+                      sd.commit_ms / r, sd.dcommit_ms / r, a.expert_weights.c_str());
+        json += buf;
+        first = false;
+        if (a.prof_rounds > 0) {
+            prof.clear();
+            prof.enabled = true;
+            sd.clear_stats();
+            for (int i = 0; i < a.prof_rounds; ++i) one_round();
+            prof.enabled = false;
+            const double pw = sd.verify_ms / a.prof_rounds;
+            double node_ms[mx::kNodeCount] = {};
+            uint64_t node_launch[mx::kNodeCount] = {};
+            for (int v = 0; v <= mx::Model::kVisits; ++v)
+                for (int k = 0; k < mx::kNodeCount; ++k) {
+                    node_ms[k] += prof.ms[v][k];
+                    node_launch[k] += prof.launches[v][k];
+                }
+            const double sum = prof.total_ms() / a.prof_rounds;
+            std::printf("== profile of the verify round: streams=%d rows=%d, mean of %d rounds (a device synchronisation before and after each node group)\n", n, n * 8,
+                        a.prof_rounds);
+            std::printf("%-18s %10s %8s %10s\n", "node", "ms", "share", "launches");
+            json += ", \"profiled_verify_ms\": " + std::to_string(pw) + ", \"nodes\": {";
+            for (int k = 0; k < mx::kNodeCount; ++k) {
+                const double m = node_ms[k] / a.prof_rounds;
+                std::printf("%-18s %10.3f %7.1f%% %10.1f\n", mx::node_name(k), m, 100.0 * m / pw, static_cast<double>(node_launch[k]) / a.prof_rounds);
+                std::snprintf(buf, sizeof(buf), "%s\"%s\": {\"ms\": %.4f, \"launches\": %.1f}", k ? ", " : "", mx::node_name(k), m,
+                              static_cast<double>(node_launch[k]) / a.prof_rounds);
+                json += buf;
+            }
+            std::printf("%-18s %10.3f %7.1f%%\n", "host_between_nodes", pw - sum, 100.0 * (pw - sum) / pw);
+            std::printf("%-18s %10.3f %8s %10.1f\n", "profiled_verify", pw, "", static_cast<double>(prof.total_launches()) / a.prof_rounds);
+            json += "}";
+        }
+        if (a.plain_rounds > 0 && !a.draft_ref) {
+            // Plain greedy rounds of the same streams (the engine also commits the context of the draft model for
+            // each row; that time is measured and taken out).
+            std::vector<mx::RoundRow> prow;
+            std::vector<int32_t> pg(static_cast<size_t>(n));
+            std::vector<double> pms;
+            const int64_t pctx = eng.position(0);
+            for (int i = 0; i < 3 + a.plain_rounds; ++i) {
+                prow.clear();
+                for (int s = 0; s < n; ++s) prow.push_back(mx::RoundRow{s, anchor[static_cast<size_t>(s)]});
+                eng.take_draft_ms(1);
+                const auto t1 = Clock::now();
+                eng.decode_round(prow.data(), n, pg.data(), false);
+                const double all = ms_since(t1);
+                if (i >= 3) pms.push_back(all - eng.take_draft_ms(1));
+                for (int s = 0; s < n; ++s) anchor[static_cast<size_t>(s)] = pg[static_cast<size_t>(s)];
+            }
+            const double pp50 = pct(pms, 0.5);
+            std::printf("plain_round_same_process: rows=%d ctx=%lld rounds=%d p50_ms=%.3f min_ms=%.3f tokens_per_s_at_p50=%.1f graph_rounds=%llu\n", n,
+                        static_cast<long long>(pctx), a.plain_rounds, pp50, pct(pms, 0.0), 1000.0 * n / pp50, static_cast<unsigned long long>(eng.replayed_rounds()));
+            std::snprintf(buf, sizeof(buf), ", \"plain_p50_ms\": %.4f, \"plain_tokens_per_s\": %.2f", pp50, 1000.0 * n / pp50);
+            json += buf;
+        }
+        json += "}";
+    }
+    json += "]\n";
+    if (!a.json.empty()) {
+        std::ofstream f(a.json);
+        f << json;
+    }
+    print_memory(eng);
+    return 0;
 }
 
 double pct(std::vector<double> v, double p) {
@@ -476,6 +883,178 @@ int run_bench(const Args& a, const std::vector<int32_t>& file) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// C1 hook: mode --ckpt, the card check of checkpoint and rewind of a slot (src/engine/batch_ckpt.cuh).
+void write_lines(const std::string& path, const std::vector<std::string>& lines) {
+    std::ofstream f(path);
+    if (!f) throw std::runtime_error("cannot write " + path);
+    for (const std::string& l : lines) f << l << "\n";
+}
+
+int run_ckpt(const Args& a, const std::vector<int32_t>& file) {
+    const int cases = a.ckpt_cases, others = static_cast<int>(a.seqs.size()) - cases, E = a.ckpt_ext;
+    if (cases < 1 || others < 0 || others + 1 > a.streams || E < 1) usage("--ckpt: the first --ckpt-cases sequences are the cases, then at most streams - 1 other sequences");
+    int rounds_total = 0;
+    int64_t need = 0;
+    for (int c = 0; c < cases; ++c) {
+        if (a.seqs[static_cast<size_t>(c)].n_new < 2) usage("--ckpt: NEW of a case must be 2 or more");
+        rounds_total += 4 * (a.seqs[static_cast<size_t>(c)].n_new - 1);
+        need = std::max(need, a.seqs[static_cast<size_t>(c)].len + E + a.seqs[static_cast<size_t>(c)].n_new);
+    }
+    rounds_total += a.ckpt_reps;
+    for (int i = 0; i < others; ++i) need = std::max(need, a.seqs[static_cast<size_t>(cases + i)].len + 1 + rounds_total);
+    mx::BatchOptions bo = batch_options(a, a.streams);
+    bo.checkpoints = true;
+    if (a.stream_ctx <= 0) bo.stream_ctx = need + 16;
+    mx::BatchEngine eng(bo);
+    std::unique_ptr<mx::DraftRef> dr;
+    if (a.spec) {
+        dr = std::make_unique<mx::DraftRef>(draft_options(a, eng));
+        eng.attach_draft(dr->view());
+    }
+    print_memory(eng);
+    const int V = mx::Model::kVocab;
+    std::vector<int32_t> last(static_cast<size_t>(a.streams), 0), greedy(static_cast<size_t>(a.streams));
+    std::vector<Trace> otr(static_cast<size_t>(others));
+    std::vector<int> odone(static_cast<size_t>(others), 0);
+    for (int i = 0; i < others; ++i) {
+        const Seq& q = a.seqs[static_cast<size_t>(cases + i)];
+        if (!eng.open(1 + i, q.len + 1 + rounds_total)) throw std::runtime_error("ckpt: the pool refused another stream");
+        const float* lg = prefill(eng, 1 + i, prompt_of(file, q), a.chunk, true);
+        last[static_cast<size_t>(1 + i)] = mx::argmax_lowest(lg, V);
+        otr[static_cast<size_t>(i)].add(0, last[static_cast<size_t>(1 + i)], lg);
+        odone[static_cast<size_t>(i)] = 1;
+    }
+    int greedy_diffs = 0, fails = 0;
+    std::vector<mx::RoundRow> rows;
+    // n rounds of slot 0 from token `tok`, with the other streams in each round. Round g copies the logits when
+    // g is a multiple of --logits-every (trace line with hash); else the trace line is step and token.
+    auto run_rounds = [&](Trace& tr, int32_t tok, int n) -> int32_t {
+        for (int g = 1; g <= n; ++g) {
+            rows.clear();
+            rows.push_back(mx::RoundRow{0, tok});
+            for (int i = 0; i < others; ++i) rows.push_back(mx::RoundRow{1 + i, last[static_cast<size_t>(1 + i)]});
+            const int R = static_cast<int>(rows.size());
+            const bool with_logits = a.logits_every > 0 && g % a.logits_every == 0;
+            const float* lg = eng.decode_round(rows.data(), R, greedy.data(), with_logits);
+            for (int r = 0; r < R; ++r) {
+                int32_t t = greedy[static_cast<size_t>(r)];
+                const float* row = with_logits ? lg + static_cast<size_t>(r) * V : nullptr;
+                if (row) {
+                    t = mx::argmax_lowest(row, V);
+                    greedy_diffs += t != greedy[static_cast<size_t>(r)];
+                }
+                Trace& dst = r == 0 ? tr : otr[static_cast<size_t>(r - 1)];
+                const int step = r == 0 ? g : odone[static_cast<size_t>(r - 1)]++;
+                if (row) dst.add(step, t, row);
+                else dst.add_token(step, t);
+                if (r == 0) tok = t;
+                else last[static_cast<size_t>(r)] = t;
+            }
+        }
+        return tok;
+    };
+    // The 7 draft tokens of slot 0 after `anchor` (with --spec; the state of the draft model of the slot).
+    auto draft = [&](int32_t anchor) {
+        std::vector<int32_t> out(7, -1);
+        const int32_t s0 = 0;
+        if (a.spec) eng.draft_step(&s0, &anchor, 1, out.data());
+        return out;
+    };
+    bool all_same = true;
+    for (int c = 0; c < cases; ++c) {
+        const Seq& q = a.seqs[static_cast<size_t>(c)];
+        const int K = q.n_new;
+        const std::vector<int32_t> p2 = prompt_of(file, Seq{q.off, q.len + E, 1, 0});
+        const std::vector<int32_t> p1(p2.begin(), p2.begin() + q.len), ext(p2.begin() + q.len, p2.end());
+        Trace A, B, C, D;
+        // A: a new slot: prefill, checkpoint, K tokens.
+        if (!eng.open(0, q.len + K)) throw std::runtime_error("ckpt: the pool refused the case");
+        const float* lg = prefill(eng, 0, p1, a.chunk, true);
+        const int32_t first = mx::argmax_lowest(lg, V);
+        A.add(0, first, lg);
+        eng.checkpoint(0);
+        const double ck_ms = eng.checkpoint_stat(0);
+        fails += eng.checkpoint_position(0) != q.len || eng.position(0) != q.len;
+        const std::vector<int32_t> dA0 = draft(first);
+        const int32_t endA = run_rounds(A, first, K - 1);
+        const std::vector<int32_t> dA1 = draft(endA);
+        // A reservation above stream_ctx is refused with no change.
+        fails += eng.rewind(0, eng.memory().stream_ctx + 1) || eng.position(0) != q.len + K - 1 || eng.checkpoint_position(0) != q.len;
+        // B: rewind, the equal prompt (the first token is the stored one), K tokens.
+        const double unm0 = eng.checkpoint_stat(4);
+        if (!eng.rewind(0, q.len + K)) throw std::runtime_error("ckpt: rewind refused");
+        const double rw_ms = eng.checkpoint_stat(1), unm1 = eng.checkpoint_stat(4);
+        fails += eng.position(0) != q.len;
+        B.lines.push_back(A.lines[0]);
+        const std::vector<int32_t> dB0 = draft(first);
+        const int32_t endB = run_rounds(B, first, K - 1);
+        const std::vector<int32_t> dB1 = draft(endB);
+        // C: rewind, a prompt that has E more tokens: prefill of the E tokens, a new checkpoint, K tokens.
+        if (!eng.rewind(0, q.len + E + K)) throw std::runtime_error("ckpt: rewind refused");
+        const double rw2_ms = eng.checkpoint_stat(1);
+        lg = prefill(eng, 0, ext, a.chunk, true);
+        const int32_t first_c = mx::argmax_lowest(lg, V);
+        C.add(0, first_c, lg);
+        eng.checkpoint(0);
+        fails += eng.checkpoint_position(0) != q.len + E;
+        const std::vector<int32_t> dC0 = draft(first_c);
+        const int32_t endC = run_rounds(C, first_c, K - 1);
+        const std::vector<int32_t> dC1 = draft(endC);
+        // D: a new slot with the longer prompt and the same chunk limits (the first prompt, then the E tokens).
+        eng.release(0);
+        fails += eng.checkpoint_position(0) != -1;
+        if (!eng.open(0, q.len + E + K)) throw std::runtime_error("ckpt: the pool refused the case");
+        prefill(eng, 0, p1, a.chunk, false);
+        lg = prefill(eng, 0, ext, a.chunk, true);
+        const int32_t first_d = mx::argmax_lowest(lg, V);
+        D.add(0, first_d, lg);
+        const std::vector<int32_t> dD0 = draft(first_d);
+        const int32_t endD = run_rounds(D, first_d, K - 1);
+        const std::vector<int32_t> dD1 = draft(endD);
+        eng.release(0);
+        const bool same_ab = A.lines == B.lines, same_cd = C.lines == D.lines;
+        const int draft_same = (dA0 == dB0) + (dA1 == dB1) + (dC0 == dD0) + (dC1 == dD1);
+        all_same = all_same && same_ab && same_cd && draft_same == 4;
+        const std::string base = a.trace_dir + "/case" + std::to_string(c) + "_";
+        write_lines(base + "A.trace", A.lines);
+        write_lines(base + "B.trace", B.lines);
+        write_lines(base + "C.trace", C.lines);
+        write_lines(base + "D.trace", D.lines);
+        std::printf("ckpt_case: case=%d len=%lld ext=%d new=%d equal_prompt_same=%d longer_prompt_same=%d draft_checks_same=%d/4 draft_model=%d "
+                    "checkpoint_ms=%.3f rewind_ms=%.3f rewind_unmapped_blocks=%.0f rewind_longer_ms=%.3f\n",
+                    c, static_cast<long long>(q.len), E, K, same_ab ? 1 : 0, same_cd ? 1 : 0, draft_same, a.spec ? 1 : 0, ck_ms, rw_ms, unm1 - unm0, rw2_ms);
+    }
+    for (int i = 0; i < others; ++i) write_lines(a.trace_dir + "/other" + std::to_string(i) + ".trace", otr[static_cast<size_t>(i)].lines);
+    if (a.ckpt_reps > 0) {
+        // Time of checkpoint and rewind: a slot with the first prompt of case 0; one round between the two calls.
+        const Seq& q = a.seqs[0];
+        if (!eng.open(0, q.len + a.ckpt_reps + 1)) throw std::runtime_error("ckpt: the pool refused the case");
+        const float* lg = prefill(eng, 0, prompt_of(file, q), a.chunk, true);
+        const int32_t first = mx::argmax_lowest(lg, V);
+        std::vector<double> ck, rw;
+        Trace t0;
+        for (int i = 0; i < a.ckpt_reps; ++i) {
+            eng.checkpoint(0);
+            ck.push_back(eng.checkpoint_stat(0));
+            run_rounds(t0, first, 1);
+            if (!eng.rewind(0, q.len + a.ckpt_reps + 1)) throw std::runtime_error("ckpt: rewind refused");
+            rw.push_back(eng.checkpoint_stat(1));
+        }
+        eng.release(0);
+        std::sort(ck.begin(), ck.end());
+        std::sort(rw.begin(), rw.end());
+        std::printf("ckpt_time: reps=%d len=%lld streams=%d checkpoint_ms_min=%.3f checkpoint_ms_p50=%.3f checkpoint_ms_max=%.3f rewind_ms_min=%.3f rewind_ms_p50=%.3f "
+                    "rewind_ms_max=%.3f\n",
+                    a.ckpt_reps, static_cast<long long>(q.len), a.streams, ck.front(), ck[ck.size() / 2], ck.back(), rw.front(), rw[rw.size() / 2], rw.back());
+    }
+    print_memory(eng);
+    std::printf("ckpt: cases=%d others=%d streams=%d all_same=%d fails=%d device_greedy_diffs=%d graph_rounds=%llu shadow_slab_bytes=%.0f draft_shadow_bytes=%.0f trace_dir=%s\n",
+                cases, others, a.streams, all_same ? 1 : 0, fails, greedy_diffs, static_cast<unsigned long long>(eng.replayed_rounds()), eng.checkpoint_stat(2),
+                eng.checkpoint_stat(3), a.trace_dir.c_str());
+    return all_same && fails == 0 && greedy_diffs == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -484,8 +1063,9 @@ int main(int argc, char** argv) {
         const std::vector<int32_t> file = mx::read_token_file(a.ids);
         if (file.empty()) usage("the token id file is empty");
         if (a.ref_single) return run_ref_single(a, file);
-        if (a.batch) return run_batch(a, file);
-        return run_bench(a, file);
+        if (a.ckpt) return run_ckpt(a, file);   // C1 hook
+        if (a.batch) return a.spec ? run_spec_batch(a, file) : run_batch(a, file);
+        return a.spec ? run_spec_bench(a, file) : run_bench(a, file);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "mx_decode: error: %s\n", e.what());
         return 1;

@@ -133,3 +133,52 @@ def test_disconnect_cancels(server):
             break
         time.sleep(0.02)
     assert sch["cancelled"] == before + 1 and sch["decoding"] == 0
+
+
+def test_prefix_cache_hit_reports_cached_tokens(tmp_path):
+    """--prefix-cache with a fake engine that has checkpoints: the same request again takes the parked slot; its
+    usage shows the cached prompt tokens, the text is the same, and no prefill token is added."""
+    port_file = tmp_path / "port"
+    log = open(str(tmp_path / "server.log"), "w")
+    p = subprocess.Popen([SERVER, "--fake-engine", "--fake-checkpoints", "--prefix-cache", "--first-burst", "4",
+                          "--tokenizer", TOK, "--port", "0", "--port-file", str(port_file), "--streams", "2"],
+                         stdout=log, stderr=subprocess.STDOUT)
+    try:
+        for _ in range(600):
+            if port_file.exists() or p.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert p.poll() is None, (tmp_path / "server.log").read_text()
+        port = int(port_file.read_text())
+
+        def ask(text, **extra):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            body = dict({"messages": [{"role": "user", "content": text}], "max_tokens": 12, "temperature": 0}, **extra)
+            c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            d = json.loads(r.read().decode())
+            c.close()
+            return d
+
+        a = ask("alpha beta gamma")
+        b = ask("alpha beta gamma")
+        other = ask("delta")
+        sampled = ask("alpha beta gamma", temperature=0.7)
+        assert "prompt_tokens_details" not in a["usage"]
+        assert b["usage"]["prompt_tokens_details"]["cached_tokens"] == b["usage"]["prompt_tokens"]
+        assert a["choices"][0]["message"] == b["choices"][0]["message"] and b["usage"]["completion_tokens"] == 12
+        assert "prompt_tokens_details" not in other["usage"] and "prompt_tokens_details" not in sampled["usage"]
+        st, status = get(port, "/api/status")
+        sch = status["scheduler"]
+        assert status["config"]["prefix_cache"] == 1 and status["config"]["first_burst"] == 4
+        assert sch["cache_hits"] == 1 and sch["cache_hit_tokens"] == a["usage"]["prompt_tokens"]
+        assert sch["prefill_tokens"] == 2 * a["usage"]["prompt_tokens"] + other["usage"]["prompt_tokens"]
+        assert sch["parked"] >= 1 and sch["errors"] == 0
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=20)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            log.close()

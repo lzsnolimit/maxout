@@ -30,14 +30,21 @@
 
 namespace mxf {
 
-template <int RT, int WC, int CT, int KC>
+// OPT bit 3 of k_nvr: the table rows of the block scale codes kNvrTabLo .. kNvrTabLo + kNvrTabCodes - 1 of the
+// expert of the CTA are in its shared memory (16 values of 2 bytes for each code). A code outside this range is
+// read from the table in device memory, so each set of codes gives the same values.
+inline constexpr int kNvrTabLo = 64, kNvrTabCodes = 64;
+inline constexpr int kNvrTabWords = kNvrTabCodes * 16 * 2 / 4;
+
+template <int RT, int WC, int CT, int KC, int TW = 0>
 struct NvrLayout {
     static constexpr int NT = 32 * WC;          // threads of the CTA
     static constexpr int NC = 8 * CT * WC;      // columns of the CTA tile
     static constexpr int MR = 16 * RT;          // rows of the CTA tile
     static constexpr int RW = KC / 2 + 4;       // words between staged activation rows (as Gemm2Layout)
     static constexpr int oRow = MR * RW;        // MR row pointers after the MR staged rows
-    static constexpr int words = oRow + MR * 2;
+    static constexpr int oTab = oRow + MR * 2;  // TW words of table rows (OPT bit 3)
+    static constexpr int words = oTab + TW;
 };
 
 // The instruction groups of one K step of one warp. b[ct][kg]: the operand registers of the weights.
@@ -108,15 +115,31 @@ __device__ __forceinline__ void nvr_groups(float (*acc)[CT][4], uint32_t (*b)[G]
 // step s (they are in registers when step s + 1 starts). OPT bit 1 (2): no shared memory and no barrier in the
 // K loop: each lane loads its activation operands (4 words for each group and row tile) from device memory.
 // OPT bit 2 (4): the ldmatrix of a row tile comes directly before its instructions (fewer live registers).
+// OPT bit 3 (8): the table rows of the scale codes kNvrTabLo .. kNvrTabLo + kNvrTabCodes - 1 of the expert are
+// copied to the shared memory of the CTA one time (2,048 bytes) and the table reads of these codes are reads of
+// shared memory (the activation rows that pass through the L1 storage in each K step do not push them out). A
+// code outside the range is read from device memory. OPT bit 4 (16) or bit 5 (32): in each K step a lane also
+// reads 4 bytes of each 32-byte half of the stored bytes that K step s + 2 (bit 4) or s + 4 (bit 5) loads (the
+// value is not used).
+// OPT bit 6 (64): a lane loads the table row of the scale code of a block (16 values, two loads of 16 bytes; the
+// 4 lanes of one weight row load the same row, so a warp reads 8 addresses in place of 32 for each read) and
+// takes its 4 values from the registers by select and shift instructions (no read with one address for each
+// lane).
 // These change only when and from where bytes are read, not which values reach the instructions.
-// ABL (benchmark only, the output is then not valid): bit 0 (1): no table read. Bit 1 (2): each load of stored
+// ABL (benchmark only, the output is then not valid): bit 0 (1): no table read. Bit 5 (32): a lane loads one
+// 16-byte piece of the stored bytes of its weight row in each column tile (piece number = lane % 4) in place of
+// all pieces: the same bytes come from device memory with a quarter of the load instructions. Bit 1 (2): each load of stored
 // bytes and scale codes reads those of K step 0 again (the same instructions; the bytes come from the caches
 // near the SM). Bit 2 (4): no tensor-core instruction. Bit 3 (8): the activations are loaded and staged for K
 // step 0 only. Bit 4 (16): the stored bytes and scale codes are loaded for K step 0 only (no load instruction
 // in the later steps).
 template <int RT, int WC, int CT, int KC, int OPT = 0, int ABL = 0>
 __global__ void k_nvr(Nv16Args q, const mx::GemmTile* tiles) {
-    using L = NvrLayout<RT, WC, CT, KC>;
+    constexpr bool kTab = (OPT & 8) != 0;
+    constexpr bool kRowReg = (OPT & 64) != 0;
+    static_assert(!(kTab && kRowReg), "k_nvr: one table form");
+    constexpr int TD = (OPT & 16) != 0 ? 2 : ((OPT & 32) != 0 ? 4 : 0);   // touch distance in K steps
+    using L = NvrLayout<RT, WC, CT, KC, kTab ? kNvrTabWords : 0>;
     constexpr int NT = L::NT, NC = L::NC, MR = L::MR, RW = L::RW;
     constexpr int CH = KC / 8;      // 16-byte pieces of one staged activation row for each K step
     constexpr int G = KC / 16;      // instruction groups (= NVFP4 blocks of one weight row) for each K step
@@ -125,16 +148,20 @@ __global__ void k_nvr(Nv16Args q, const mx::GemmTile* tiles) {
     constexpr bool kDirect = (OPT & 2) != 0;
     static_assert(KC == 64 || KC == 128, "k_nvr: K step");
     static_assert(RT >= 1 && RT <= 8 && L::words * 4 <= 48 * 1024, "k_nvr: tile");
+    static_assert(!(kDirect && kTab), "k_nvr: the table in shared memory needs the barrier of the staged form");
 #ifdef MX_EMU
     static __align__(16) uint32_t smem[L::words];
 #else
     __shared__ __align__(16) uint32_t smem[L::words];
 #endif
     const uint16_t** const sRow = reinterpret_cast<const uint16_t**>(smem + L::oRow);
+    const uint16_t* const sTab = reinterpret_cast<const uint16_t*>(smem + L::oTab);
+    (void)sTab;
 
     const FastGemmArgs& p = q.g;
     const mx::GemmTile t = tiles[blockIdx.y];
     const int row0 = t.row0, rows = t.rows, expert = t.slot;
+    const uint16_t* const T4 = q.nvs ? q.nvs + static_cast<int64_t>(expert) * kDecNibbleEntries : q.nv4;
     const float scale = t.scale;
     const int n0 = blockIdx.x * NC;
     const int ncols = p.N - n0 < NC ? p.N - n0 : NC;
@@ -171,6 +198,12 @@ __global__ void k_nvr(Nv16Args q, const mx::GemmTile* tiles) {
             const int64_t ar = p.rowidx ? p.rowidx[row0 + lr] : row0 + lr;
             sRow[r] = p.A + ar * p.a_stride;
         }
+        if constexpr (kTab) {
+            // The table rows of the expert: 16-byte pieces (8 values each).
+            const uint16_t* const src = T4 + (kNvrTabLo << 4);
+            for (int i = threadIdx.x; i < kNvrTabCodes * 2; i += NT)
+                *reinterpret_cast<uint4*>(const_cast<uint16_t*>(sTab) + i * 8) = ld16(src + i * 8);
+        }
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < NA; ++i) {
@@ -192,7 +225,6 @@ __global__ void k_nvr(Nv16Args q, const mx::GemmTile* tiles) {
         wraw[ct] = static_cast<const uint8_t*>(p.W) + wrow * (p.K / 2);
         wsc[ct] = p.S + wrow * (p.K / 16);
     }
-    const uint16_t* const T4 = q.nvs ? q.nvs + static_cast<int64_t>(expert) * kDecNibbleEntries : q.nv4;
 
     float acc[RT][CT][4];
 #pragma unroll
@@ -211,16 +243,42 @@ __global__ void k_nvr(Nv16Args q, const mx::GemmTile* tiles) {
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             if (ct < nct) {
+                if constexpr ((ABL & 32) != 0) {
+                    const uint4 one = ld16(wraw[ct] + k0 / 2 + 16 * (tid % RP));
 #pragma unroll
-                for (int j = 0; j < RP; ++j) rw[ct][j] = ld16(wraw[ct] + k0 / 2 + 16 * j);
+                    for (int j = 0; j < RP; ++j) rw[ct][j] = one;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < RP; ++j) rw[ct][j] = ld16(wraw[ct] + k0 / 2 + 16 * j);
+                }
 #pragma unroll
                 for (int j = 0; j < SP; ++j) sc[ct][j] = *reinterpret_cast<const uint32_t*>(wsc[ct] + k0 / 16 + 4 * j);
             }
         }
     };
+    // OPT bit 6: value n (0..15) of a table row in the registers lo (values 0..7) and hi (values 8..15).
+    auto row_value = [](const uint4& lo, const uint4& hi, uint32_t n) -> uint32_t {
+        const uint32_t a = (n & 8u) ? hi.x : lo.x, b2 = (n & 8u) ? hi.y : lo.y, c = (n & 8u) ? hi.z : lo.z, d = (n & 8u) ? hi.w : lo.w;
+        const uint32_t e = (n & 4u) ? c : a, f = (n & 4u) ? d : b2;
+        const uint32_t w = (n & 2u) ? f : e;
+        return (w >> ((n & 1u) << 4)) & 0xffffu;
+    };
+    (void)row_value;
     if constexpr ((OPT & 1) != 0 || (ABL & 16) != 0) load_raw(0);
+    uint32_t touch = 0u;
     for (int s = 0; s < steps; ++s) {
         const int k0 = s * KC;
+        if constexpr (TD > 0) {
+            if (s + TD < steps) {
+#pragma unroll
+                for (int ct = 0; ct < CT; ++ct) {
+                    if (ct < nct) {
+#pragma unroll
+                        for (int j = 0; j < KC / 64; ++j) touch ^= *reinterpret_cast<const uint32_t*>(wraw[ct] + (k0 + TD * KC) / 2 + 32 * j);
+                    }
+                }
+            }
+        }
         if constexpr (!kDirect) {
             __syncthreads();   // all warps are after the instructions of step s - 1
             if (!(ABL & 8) || s == 0) {
@@ -249,7 +307,23 @@ __global__ void k_nvr(Nv16Args q, const mx::GemmTile* tiles) {
                     const uint32_t wl = (kg & 1) ? v.z : v.x, wh = (kg & 1) ? v.w : v.y;   // bytes 0..3 and 4..7 of the block
                     const uint32_t code = (sc[ct][kg / 4] >> (8 * (kg & 3))) & 0xffu;
                     const uint32_t bl = (wl >> (8 * tid)) & 0xffu, bh = (wh >> (8 * tid)) & 0xffu;
-                    if constexpr ((ABL & 1) == 0) {
+                    if constexpr ((ABL & 1) == 0 && kTab) {
+                        const uint32_t cw = code - static_cast<uint32_t>(kNvrTabLo);
+                        if (cw < static_cast<uint32_t>(kNvrTabCodes)) {
+                            const uint16_t* t4 = sTab + (cw << 4);
+                            b[ct][kg][0] = static_cast<uint32_t>(t4[bl & 15u]) | (static_cast<uint32_t>(t4[bl >> 4]) << 16);
+                            b[ct][kg][1] = static_cast<uint32_t>(t4[bh & 15u]) | (static_cast<uint32_t>(t4[bh >> 4]) << 16);
+                        } else {
+                            const uint16_t* t4 = T4 + (code << 4);
+                            b[ct][kg][0] = static_cast<uint32_t>(t4[bl & 15u]) | (static_cast<uint32_t>(t4[bl >> 4]) << 16);
+                            b[ct][kg][1] = static_cast<uint32_t>(t4[bh & 15u]) | (static_cast<uint32_t>(t4[bh >> 4]) << 16);
+                        }
+                    } else if constexpr ((ABL & 1) == 0 && kRowReg) {
+                        const uint16_t* t4 = T4 + (code << 4);
+                        const uint4 lo = ld16(t4), hi = ld16(t4 + 8);
+                        b[ct][kg][0] = row_value(lo, hi, bl & 15u) | (row_value(lo, hi, bl >> 4) << 16);
+                        b[ct][kg][1] = row_value(lo, hi, bh & 15u) | (row_value(lo, hi, bh >> 4) << 16);
+                    } else if constexpr ((ABL & 1) == 0) {
                         const uint16_t* t4 = T4 + (code << 4);
                         b[ct][kg][0] = static_cast<uint32_t>(t4[bl & 15u]) | (static_cast<uint32_t>(t4[bl >> 4]) << 16);
                         b[ct][kg][1] = static_cast<uint32_t>(t4[bh & 15u]) | (static_cast<uint32_t>(t4[bh >> 4]) << 16);
@@ -303,6 +377,10 @@ __global__ void k_nvr(Nv16Args q, const mx::GemmTile* tiles) {
         }
     }
     if (nct <= 0) return;
+    // Keeps the touch reads (the test is false for each thread: threadIdx.x is below 1,024).
+    if constexpr (TD > 0) {
+        if (touch == 0x9e3779b9u && threadIdx.x == 0x7fffffffu) static_cast<uint16_t*>(p.C)[0] = 0;
+    }
     if constexpr ((ABL & 4) != 0) {
         // Ablation: one test per thread, so that the sums stay live.
         float sum = 0.0f;

@@ -161,7 +161,7 @@ void ApiServer::chat(HttpRequest& req, HttpConn& conn) {
             } else if (fi.reason != FinishReason::Cancelled) {
                 if (!d.empty()) ctx->out.push(sse_frame(chunk_delta(ctx->rid, d, ctx->tools_sent)));
                 ctx->out.push(sse_frame(chunk_finish(ctx->rid, reason)));
-                if (ctx->include_usage) ctx->out.push(sse_frame(chunk_usage(ctx->rid, fi.prompt_tokens, fi.completion_tokens)));
+                if (ctx->include_usage) ctx->out.push(sse_frame(chunk_usage(ctx->rid, fi.prompt_tokens, fi.completion_tokens, fi.cached_tokens)));
             }
             ctx->out.push(sse_done());
             ctx->out.close();
@@ -219,7 +219,7 @@ void ApiServer::chat(HttpRequest& req, HttpConn& conn) {
     }
     ++n_.completed;
     conn.respond(200, "application/json",
-                 completion_json(ctx->rid, ctx->all, ctx->finish_reason, fi.prompt_tokens, fi.completion_tokens));
+                 completion_json(ctx->rid, ctx->all, ctx->finish_reason, fi.prompt_tokens, fi.completion_tokens, fi.cached_tokens));
 }
 
 std::string ApiServer::status_json() const {
@@ -229,6 +229,8 @@ std::string ApiServer::status_json() const {
     cfg.set("max_streams", Json::integer(sc.max_streams));
     cfg.set("chunk_tokens", Json::integer(sc.chunk_tokens));
     cfg.set("chunks_per_step", Json::integer(sc.chunks_per_step));
+    cfg.set("first_burst", Json::integer(sc.first_burst));
+    cfg.set("prefix_cache", Json::integer(sc.prefix_cache ? 1 : 0));
     cfg.set("max_queue", Json::integer(sc.max_queue));
     cfg.set("max_new_per_row", Json::integer(sc.max_new_per_row));
     Json s = Json::object();
@@ -254,6 +256,11 @@ std::string ApiServer::status_json() const {
     put("decoding", c.decoding);
     put("kv_free_tokens", c.kv_free);
     put("kv_total_tokens", c.kv_total);
+    put("parked", c.parked);
+    put("cache_parks", c.cache_parks);
+    put("cache_hits", c.cache_hits);
+    put("cache_hit_tokens", c.cache_hit_tokens);
+    put("cache_evictions", c.cache_evictions);
     Json hist = Json::object();
     for (int i = 1; i <= kMaxStreams; ++i)
         if (c.rows_hist[i]) hist.set(std::to_string(i), Json::integer(c.rows_hist[i]));

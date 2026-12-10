@@ -10,9 +10,15 @@
 //      lowest free slot is used.
 //   4. Prefill: at most `chunks_per_step` chunks of at most `chunk_tokens` tokens. Each chunk goes to the
 //      prefilling stream that was admitted first. When no stream decodes, the loop runs steps back to back, so
-//      chunks run without pause.
+//      chunks run without pause. With `first_burst` B > 0, a step runs one chunk only while a decoding stream
+//      has fewer than B tokens, and the chunk loop of a step ends at the last chunk of a prompt.
 //   5. Decode round: every stream that has its first token (and has not ended) gives one row; rows in slot
 //      order. A stream whose prefill ended in this step joins this round. A stream that ends leaves at once.
+//   5a. Prefix cache (`prefix_cache`, off by default): after the last prefill chunk of a greedy request the
+//      engine is asked for a checkpoint. When such a stream ends, its slot is parked: the engine state and the
+//      pool promise stay. A later greedy request with the same prompt takes the slot (Engine::rewind), gets the
+//      stored first token at once and joins the next round. A parked slot is released (oldest first) when a
+//      request needs a slot or pool tokens.
 //   6. Timers: each step adds its time to one of intake, cancel, admit, prefill, decode, emit; the rest of the
 //      step is `other`; time waiting for work is `idle`. So the counters sum to the wall time of the loop.
 #pragma once
@@ -42,6 +48,11 @@ struct SchedConfig {
     int chunks_per_step = 1;    // P: prefill chunks between two decode rounds while streams decode
     int max_queue = 1024;       // queued requests (not admitted yet)
     int max_new_per_row = 1;    // tokens one row may give in a round (> 1 with speculative decode)
+    int first_burst = 0;        // B > 0: while a decoding stream has fewer than B tokens, a round follows each
+                                // chunk (its first text is not held back by P chunks); 0: off
+    bool prefix_cache = false;  // true: a stream that ends keeps its slot (parked) when the engine made a
+                                // checkpoint at the end of its prompt; a greedy request with the same prompt
+                                // takes the slot and needs no prefill
     void validate() const;
 };
 
@@ -56,6 +67,7 @@ struct FinishInfo {
     FinishReason reason = FinishReason::Length;
     int64_t prompt_tokens = 0;
     int64_t completion_tokens = 0;
+    int64_t cached_tokens = 0;     // prompt tokens taken from the prefix cache (0 or all of them)
     StreamTimes times;
     std::string error;
 };
@@ -76,12 +88,15 @@ struct SchedCounters {
             errors = 0;
     int64_t admit_waits = 0;      // steps in which the queue head waited for KV
     int64_t queue_peak = 0, active_peak = 0;
+    // Prefix cache: streams parked at their end, requests that took a parked slot, their prompt tokens, parked
+    // slots released for other requests.
+    int64_t cache_parks = 0, cache_hits = 0, cache_hit_tokens = 0, cache_evictions = 0;
     int64_t rows_hist[kMaxStreams + 1] = {};  // decode rounds by row count
     // Phase timers, nanoseconds.
     int64_t ns_intake = 0, ns_cancel = 0, ns_admit = 0, ns_prefill = 0, ns_decode = 0, ns_emit = 0, ns_other = 0,
             ns_idle = 0;
     // Gauges at the end of the last step.
-    int64_t queued = 0, prefilling = 0, decoding = 0, kv_free = 0, kv_total = 0;
+    int64_t queued = 0, prefilling = 0, decoding = 0, kv_free = 0, kv_total = 0, parked = 0;
 };
 
 class Scheduler {
@@ -111,6 +126,9 @@ private:
         int64_t generated = 0;
         int32_t last = -1;
         bool decoding = false;
+        bool checkpointed = false;   // the engine holds a checkpoint at the end of the prompt
+        int32_t first = -1;          // first generated token (the token of the last prefill chunk)
+        int64_t cached = 0;          // prompt tokens from the prefix cache
         uint64_t admit_seq = 0;
         StreamTimes times;
     };
@@ -118,6 +136,16 @@ private:
     void finish(Active& a, FinishReason why, const std::string& err = {});
     bool deliver(Active& a, int32_t tok);  // false: the stream ended
     void publish();                        // copies the gauges into the shared counters
+    void fail_active(const std::string& err);  // ends every active stream with an error (after a fault in a step)
+    // Prefix cache: a free slot whose engine state and pool promise are kept for a request with the same prompt.
+    struct Parked {
+        bool valid = false;
+        std::vector<int32_t> prompt;
+        int32_t first = -1;
+        uint64_t seq = 0;
+    };
+    void evict(int slot);                  // releases a parked slot in the engine and in the pool
+    int oldest_parked() const;             // -1: none
 
     SchedConfig cfg_;
     Engine& engine_;
@@ -134,6 +162,8 @@ private:
     // Owned by the scheduler thread.
     std::deque<std::pair<std::shared_ptr<StreamRequest>, int64_t>> queue_;
     std::vector<Active> slots_;      // index = slot; req == nullptr when free
+    std::vector<Parked> parked_;     // index = slot; valid only while the slot is free
+    uint64_t park_seq_ = 0;
     uint64_t seq_ = 0;
     SchedCounters c_;
     std::thread th_;

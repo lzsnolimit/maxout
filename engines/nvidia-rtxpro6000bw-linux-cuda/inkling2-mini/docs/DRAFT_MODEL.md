@@ -139,6 +139,13 @@ Verify round of one stream: 8 rows of the target at the positions `L .. L + 7`: 
 
 After the accept rule with k kept drafts the stream has k + 1 new tokens (`x_1 .. x_k` and one more token), the rows 0..k are committed, `L` grows by k + 1, and the last new token is the new anchor. An end token or the token limit cuts the list; the number of committed rows is the number of emitted tokens (`apply_accept`).
 
+Multi-stream core (node D2, 2026-12-10; design in `docs/DECODE_PATH.md` section 6) [M where a number has the label]:
+
+- Draft step for S streams in one batched forward: `BatchEngine::draft_step` (`src/spec/draft_batch.cuh`, `kernels/draft_batch.cuh`): S x 8 block rows through the 3 layers, then the 7 steps of the recurrent head for S rows; the base logits are one GEMM of S x 7 rows; each step picks its token on the device (the lowest index at a tie). The dense GEMMs run on the fast dense kernel of the engine; the embedding and the unembedding are those of the target (no copies). Measured at 16 streams x 0.65K: 3.6 ms per draft step (the reference class, one stream per step: 159.5 ms) [M, in situ, clean]. The draft tokens are equal to those of the reference class on the gate set (same tokens per round and the same histogram of kept drafts) [M].
+- State per slot at a fixed stride (not in the page pool): 8,388,608 B for the 2 local rings, 4,096 B per position of `stream_ctx` for layer 1, 4,608 B for `f_rnn`. The context length of a slot is the position of the slot in the target.
+- Verify round: `BatchEngine::verify_round`, rows in stream order as `compose_round` gives them; the round keeps the greedy token of each row on the device and the 4 taps of all rows (`taps_device()`).
+- Tokens per stream round with the greedy rule on the protocol texts [M]: 4.47 (10 prompts of 630 to 657 tokens, 300 new tokens each), 4.72 to 4.91 in the timing runs at 0.65K. A prompt that repeats its own text (the token file read as a ring above 16,384 tokens) gave 7.2: not a real value.
+
 ## 5. Acceptance rules
 
 Source: vLLM verify `rejection_sampler_utils.py:604-772` (accept loop), `:946-1025` (replacement), `:632` (one uniform value per position, zero excluded).
@@ -183,6 +190,8 @@ Two designs give the exact state:
 - Eager write with an undo log (what a small change of the stage 1 reference engine needs, because its forward writes the caches): save the ring entries that the round will overwrite (`ring_saves`), restore those of the rows that are not kept (`ring_restores`), and build the convolution state again. Undo bytes for 8 rows per stream: rings 1,310,720 B, convolution state 1,916,928 B, convolution inputs 5,111,808 B; total 8,339,456 B [C, `undo_bytes`].
 
 A ring of 1,024 + 7 slots would also make the restore unnecessary; it changes the cache layout of the reference path and is not used.
+
+Multi-stream core (node D2): the deferred commit is built (`BatchEngine::verify_round` writes no stream state; `commit_round` writes the kept rows with `k_spec_kv_commit` and `k_spec_conv_commit` of `kernels/decode_round.cuh`). The convolution state rule of the table above is the kernel `k_spec_conv_commit`. The global pool gets pages for the kept positions only. Host emulation test: `tests/cpp/test_decode_spec_emu.cpp` (a verify round and its commit against plain round kernels, with runs that pass the end of a ring and with 0 to 8 kept rows). Card gate: `docs/DECODE_PATH.md` section 6.2.
 
 ## 7. Differences of this reference path from the reference engines, and open points
 

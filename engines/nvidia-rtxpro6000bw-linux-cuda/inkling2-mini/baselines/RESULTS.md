@@ -155,3 +155,77 @@ Differences from the published recipes, and why:
 - SGLang with the draft model and more than 4 running requests (not a published recipe for this card). Note 2026-12-09: the 8- and 16-stream values of `sglang-dspark` are limits of its admission cap, not of the engine; docs/PROTOCOL.md requires a run with the cap removed (`SGL_DSPARK_MAX_RUNNING=16`) before a claim at 8 and 16 streams.
 - The largest KV pool of each engine (cell K of docs/PROTOCOL.md): the pools above are those of the measured configurations (vLLM at memory fraction 0.93 and a 131,072-token length limit, SGLang at its default memory fraction with 11.4 GB left free).
 - Output equality between the engines, and between speculative and plain decode.
+
+## Own engine behind its HTTP server, first protocol cells (2026-12-10)
+
+All values [M], in situ, clean: one run per cell, `baselines/bench_http.py` (tool version 2: cold + warm pass, neutral header, `ignore_eos`, 256 tokens, temperature 0) on the server host, the server alone on the card inside one exclusive hold of the card lock (`tools/protocol/run_own_cells.sh`), card mark `exclusive` in every cell, 0 errors. One-run values are survey values (docs/PROTOCOL.md section 3): no claim.
+
+Engine: `mx_server --real-engine`, tree of 2026-12-10 03:40 UTC, PLAIN decode (no draft model), expert weight definition `hf`, fast kernels and launch graphs at their defaults, BF16 KV. Server: 16 slots x 92,160 positions, prefill chunk 2,048 rows, 8 chunks between two decode rounds (`--chunks-per-step 8`), `--first-burst 4`, memory limit 93 GiB. (`chat` with 16 streams ran in the hold before, with 86,016 positions and without the first burst.) The engine has no prefix cache: in the warm pass the full prefill runs again, so its warm values equal its cold values.
+
+Memory of the server [M]: weights 17.59 GiB, work buffers 18.83 GiB (of it the attention key scratch 2,048 rows x 24 heads x 92,160 keys x 4 B = 16.88 GiB), slabs 2.53 GiB, KV pool 45.00 GiB = 1,474,560 tokens (1,440 pages of 1,024 tokens, mapped), total 83.96 GiB.
+
+Rival columns: `vllm-plain` and `vllm-dspark` from the tables above (one run of 2026-12-09, tool version 1; not the same batch). `d_warm` = warm aggregate decode tokens/s without TTFT (protocol cell D, version 1 metric); `d_all_cold` = cold all-streams window (protocol section 4); the rival files have no chunk times, so the steady rate of the rival (streams / round time) stands in its place.
+
+| Cell | Own `d_all_cold` (window s) | Own `d_warm` | Own aggregate with TTFT, cold | Own round ms (chunk gap p50) | Own TTFT p50 / p95 s, cold | Own prefill tokens/s (all streams / last first token) | `vllm-plain`: `d_warm`, round ms, streams / round | `vllm-dspark`: `d_warm` | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| chat (0.65K) x 8 | 328.7 (6.0) | 296.7 | 289.2 | 24.77 | 0.56 / 0.92 | 5,833 | 628.8, 13.00, 615 | 932.8 | lost |
+| chat (0.65K) x 16 | 550.3 (7.3) | 502.2 | 456.9 | 29.63 | 1.55 / 1.57 | 6,904 | 957.0, 17.21, 930 | 1,548.3 | lost |
+| agent16k (19K) x 8 | 254.5 (7.3) | 79.1 | 71.9 | 31.18 | 10.45 / 20.60 | 7,448 | 513.8, 15.80, 506 | 990.7 | lost |
+| agent16k (19K) x 16 | 445.0 (7.6) | 85.6 | 81.7 | 36.47 | 20.53 / 41.09 | 7,432 | 748.1, 21.65, 739 | 1,418.0 | lost |
+| agent64k (83K) x 8 | 139.3 (11.7) | 13.9 | 12.5 | 57.01 | 75.46 / 150.08 | 4,446 | 304.2, 26.36, 303 | 615.5 | lost |
+| agent64k (83K) x 16 | 236.3 (10.1) | 13.5 | 12.7 | 69.41 | 149.74 / 305.65 | 4,407 | 366.1, 44.10, 363 | 61.6 | lost |
+
+What the table shows:
+
+1. The server holds 16 streams x 83K tokens (prompts of 79,987 to 91,434 tokens, 1.334M in total) and decodes all 16 together; admission never waited (`admit_waits` 0). `vllm-plain` also holds them; only the rival variants with the draft model fall by admission in this cell.
+2. Plain decode round: 1.57x to 2.16x slower than `vllm-plain` in every cell (29.6 against 17.2 ms at 0.65K x 16; 69.4 against 44.1 ms at 83K x 16).
+3. Prefill: 7.4K tokens/s at 19K and 4.4K tokens/s at 83K, against 22.0K and 15.4K (`vllm-plain`, cold, 16 streams): 3.0x and 3.5x slower.
+4. `d_warm`: without a prefix cache the warm window holds the prefill of the other streams: 85.6 against 748..1,418 at 19K x 16, 13.5 against 366 at 83K x 16. With a cache hit the own warm value would be near the own `d_all_cold` value [E], still below `vllm-plain`.
+5. The same request gives the same text in the cold and in the warm pass in every cell (first 200 characters of each stream: 16 of 16, 8 of 8).
+
+Not measured here: the rivals in the same batch (the rival environment of `baselines/` is not on the present VM), repeats, 1 and 4 streams, the speculative round.
+
+### Own engine, cell K (KV pool hold test, 2026-12-10)
+
+`tools/protocol/kv_hold_test.py --streams 16 --start-tokens 178300 --growth 1.25 --refine 0 --gen-tokens 1024` (one step at the stream limit; the word list of the tool gives 0.739 tokens per unit of its size setting) against `mx_server --real-engine` with 16 slots x 133,120 positions, prefill chunk 512, 16 chunks between rounds, weights `hf`, memory limit 93.5 GiB, alone on the card in one exclusive hold [M, one run]:
+
+- Memory of the server: weights 17.59 GiB, work buffers 7.54 GiB, slabs 2.53 GiB, KV pool 65.00 GiB = 2,129,920 tokens (2,080 mapped pages), total 92.67 GiB (nvidia-smi 95,691 of 97,887 MiB).
+- Step 1 PASS: 2,107,939 prompt tokens held for 16 streams (131.7K per stream, from the usage of the server); 2,110,116 tokens at the start of the window; window 65.5 s with 750 or more chunks per stream; chunk gap p50 in the window 87.1 ms (the round of 16 rows at 132K context, 184 tokens/s); `reprefill_excluded` true; `counters_checked` false (the server has no `/metrics`; it has no preemption or offload path). Step 2 (164.6K per stream) is above the stream limit: HTTP 400.
+- Prefill in this run: 2.108M tokens in 845 s = 2,495 tokens/s (chunk 512, positions 0 to 132K).
+- Rival: the vLLM pool at memory fraction 0.93 is about 1.5M tokens [C from M, section "KV pool and memory"]; its largest pool with this tool is not measured. No claim.
+- The pool grows when the chunk falls: the attention key scratch of the engine is chunk x 24 heads x positions x 4 B (16.9 GiB at chunk 2,048 x 92,160 positions, 6.1 GiB at 512 x 133,120). Largest pool for 16 equal streams: about 1.67M tokens at chunk 2,048 [C], 2.13M at chunk 512 [M], about 2.36M with no scratch [C].
+
+### Own engine, cell P (cold prefill) and the chunk size (2026-12-10)
+
+Same server and rules as the table above (plain, weights `hf`, chunk 2,048, card exclusive, one run, 0 errors) [M, in situ, clean]. `p_cold` = prompt tokens of all streams / time to the last first token, cold pass.
+
+| Cell | Own `p_cold` tokens/s | Own TTFT p50 s, cold | Own round ms | Best rival `p_cold` (tables above) | Result |
+|---|---|---|---|---|---|
+| agent16k (19K) x 1 | 7,259 | 2.66 | 24.18 | 21,000..23,000 | lost |
+| agent16k (19K) x 16 | 7,432 | 20.53 | 36.47 | 21,991 (`vllm-plain`) | lost |
+| agent64k (83K) x 1 | 4,522 | 18.43 | 46.95 | 16,274 (`vllm-dspark`) | lost |
+| agent64k (83K) x 16 | 4,407 | 149.74 | 69.41 | 15,479 (`vllm-dspark`) | lost |
+
+Chunk size, agent16k x 16 (one run each, 16 slots x 22,528 positions for chunk 4,096): chunk 4,096 gives `p_cold` 8,354 tokens/s and `d_warm` 94.9 against 7,432 and 85.6 at chunk 2,048 (+12 %); the round is the same (36.58 and 36.47 ms). Chunk 4,096 needs 2x the attention key scratch, so it does not fit with 16 x 92,160 positions; chunk 512 (cell K) gives 2,495 tokens/s over positions 0 to 132K. The text of the chunk 4,096 run was not compared with the reference path.
+
+## Rival cell K: vLLM plain at its largest pool, hold test (2026-12-10)
+
+All values [M]: vLLM 0.35.0rc1.dev663 (system Python of the VM, torch 2.14.0+cu132, triton 3.8.0, flashinfer 0.7.6.post1), alone on the card in one exclusive hold of the card lock, one search. Start: `baselines/serve_vllm.sh plain` with `VLLM_VENV=/usr/local HF_HOME=/content/hf`, a new empty `TRITON_CACHE_DIR` and `VLLM_EXTRA_FLAGS="--gpu-memory-utilization 0.99 --max-model-len 262144"`. Effective command: `vllm serve thinkingmachines/Inkling-2-Mini --tensor-parallel-size 1 --reasoning-parser inkling --max-model-len 131072 --max-num-seqs 16 --gpu-memory-utilization 0.93 --limit-mm-per-prompt {"image":0,"video":0} --host 127.0.0.1 --port 8017 --revision fcd43a42 --gpu-memory-utilization 0.99 --max-model-len 262144` (the later flag wins). 0.99 is the largest fraction below 1.00; it started in 2 of 2 starts (healthy after 100 to 105 s).
+
+Server log at 0.99: "Available KV cache memory: 74.5 GiB", 36,384 KV cache blocks (71.06 GiB), weights + non-torch 17.73 GiB, peak activation 1.78 GiB, "GPU KV cache size: 821,024 tokens" (a planner value for the worst case of its layout, not the pool in tokens), nvidia-smi 91,889 of 97,887 MiB.
+
+Tool: `tools/protocol/kv_hold_test.py --streams 16 --chars-per-token 5.41 --start-tokens 104000 --growth 1.035 --refine 1 --gen-tokens 1024 --metrics-url URL/metrics --counter-regex '^(?!.*_(bucket|count|created)$).*(preempt|retract|evict|swap|offload)'`. The counter rule leaves out the `_bucket`, `_count` and `_created` series of the histogram `vllm:request_num_preemptions`: they grow with every finished request, also with 0 preemptions, and the default rule of the tool then fails every step against this vLLM version. The `_sum` series and `vllm:num_preemptions_total` stay in the check.
+
+| Prompt tokens per stream | New tokens per stream | Result | Prompt tokens of the 16 streams (usage) | Window s | Chunk gap p50 in the window ms |
+|---|---|---|---|---|---|
+| 88,000 (an earlier hold, default counter rule) | 1,024 | rules 1 to 3 pass, preemptions 0 | 1,407,190 | 37.1 | 43.4 |
+| 104,000 | 1,024 | PASS | 1,663,021 | 40.2 | 48.7 |
+| 107,640 | 1,024 | PASS | 1,721,314 | 41.5 | 50.9 |
+| 111,408 | 1,024, then 5,067 | FAIL 2 of 2: no common window, the 16th request waits while 15 decode | 1,781,522 sent | - | - |
+| 109,524 | 5,067 | PASS | 1,751,428 | 247.3 | 51.1 |
+
+- Cell K of `vllm-plain` at its largest pool: 1,751,428 prompt tokens held for 16 streams; first failing size 1,781,522. Own engine with the same tool (section "Own engine, cell K"): 2,107,939. Own / rival = 1.204x. One search per engine: survey values, no claim by docs/PROTOCOL.md (missing: the other rivals, repeats, the 16 x 83K warm cell at 0.99).
+- vLLM does not preempt above its limit (both preemption counters stay 0): the 16th request waits. While it waited, the usage gauge `vllm:kv_cache_usage_perc` showed 0.76 to 0.79. The gauge has its maximum while the streams prefill (0.996 at 16 x 109.5K) and falls by 0.15 to 0.20 when the last prefill ends (0.795 at 16 x 109.5K), so the limit of the hold test is the prefill peak of its KV layout. The steady gauge gives about 2.2M tokens per 100 % [C]; vLLM did not reach that value with 16 equal streams (the two failing steps had 15 streams in decode and the 16th still was not admitted).
+- This corrects the value "about 1.5M tokens at memory fraction 0.93 [C from M]" of the section "KV pool and memory" only for the fraction: the hold value at 0.99 is 1.75M; 0.93 was not measured with the hold test.
+- Not measured: `vllm-dspark` at 0.99 (see below if a later section gives it), SGLang (not installed on this VM), fraction 1.00, other stream counts, unequal streams.
+

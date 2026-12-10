@@ -15,7 +15,9 @@
 #include "engine/batch_engine.hpp"
 #include "engine/stream_layout.hpp"
 #include "engine/stream_vmm.hpp"
+#include "engine/batch_ckpt.cuh"   // C1 hook
 #include "kernels/decode_round.cuh"
+#include "spec/draft_batch.cuh"
 
 namespace mx {
 
@@ -23,6 +25,27 @@ namespace mx {
 // The round kernels at the hooks of the forward code ("N1 hook" in ref_engine.cu).
 void RefEngine::Impl::n1_sconv(const mxk::ConvArgs& a, uint16_t* state) {
     const int64_t total = static_cast<int64_t>(a.T) * a.C;
+    if (n1.spec) {
+        // Verify round: no state update; the input rows go to the round save buffer for the commit.
+        const bool comb = n1.fuse && a.x == moe_out && !a.dyn && a.C == D;   // the input is the sum of the expert rows
+        if (comb && !n1.spec_fuse) {
+            mxk::k_combine<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_down, d_src2dst, moe_out, a.T, D);
+            count();
+        }
+        const int64_t o = reinterpret_cast<const char*>(state) - reinterpret_cast<const char*>(V[0].st_k);
+        const int64_t kvb = 3 * 2 * static_cast<int64_t>(Model::kKvDim), hidb = 3 * 2 * static_cast<int64_t>(D);
+        const int64_t app = o / KvGeometry::kConvAppBytes, rem = o % KvGeometry::kConvAppBytes;
+        const int which = rem == 0 ? 0 : (rem == kvb ? 1 : (rem == 2 * kvb ? 2 : (rem == 2 * kvb + hidb ? 3 : -1)));
+        if (o < 0 || app >= Model::kVisits || which < 0 || a.C != (which < 2 ? Model::kKvDim : D)) throw std::runtime_error("verify round: unknown convolution state");
+        const int64_t per = 2 * static_cast<int64_t>(Model::kKvDim) + 2 * static_cast<int64_t>(D);
+        const int64_t cb = app * per + (which == 0 ? 0 : (which == 1 ? Model::kKvDim : (which == 2 ? 2 * Model::kKvDim : 2 * Model::kKvDim + D)));
+        if (comb && n1.spec_fuse)
+            mxd::k_spec_combine_sconv<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_down, d_src2dst, a, state, n1.d_slab_off, n1.d_rowj, n1.sv_conv + cb * n1.sv_rows);
+        else
+        mxd::k_spec_sconv<<<static_cast<unsigned>((total + 255) / 256), 256>>>(a, state, n1.d_slab_off, n1.d_rowj, n1.sv_conv + cb * n1.sv_rows);
+        count();
+        return;
+    }
     // The convolution after the experts: with fused launches its input (the sum of the expert rows) is made here.
     if (n1.fuse && a.x == moe_out && !a.dyn && a.C == D)
         mxd::k_dec_combine_sconv<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_down, d_src2dst, a, state, n1.d_slab_off);
@@ -52,15 +75,59 @@ void RefEngine::Impl::n1_kv(VisitState& vs, const LayerW& lw, int T) {
     a.KH = Model::kKvHeads;
     a.threshold = Model::kQkClip;
     a.eps = Model::kRmsEps;
+    if (n1.spec) {   // verify round (idea F4): no state update, no cache write; the round save buffers get the rows
+        const int64_t per = 2 * static_cast<int64_t>(Model::kKvDim) + 2 * static_cast<int64_t>(D);
+        uint16_t* sx = n1.sv_conv + static_cast<int64_t>(cur_visit) * per * n1.sv_rows;           // K inputs; V inputs follow at kKvDim * sv_rows
+        uint16_t* sk = n1.sv_kv + static_cast<int64_t>(cur_visit) * 2 * n1.sv_rows * Model::kKvDim;
+        mxd::k_spec_kv<<<dim3(static_cast<unsigned>(2 * Model::kKvHeads), static_cast<unsigned>(T)), 128>>>(a, n1.d_rowj, sx, sx + static_cast<int64_t>(Model::kKvDim) * n1.sv_rows, sk,
+                                                                                                          sk + n1.sv_rows * Model::kKvDim);
+        count();
+        return;
+    }
     mxd::k_dec_kv<<<dim3(static_cast<unsigned>(2 * Model::kKvHeads), static_cast<unsigned>(T)), 128>>>(a);
     count();
 }
+inline constexpr int kSpecLongRuns = 6, kSpecLongRows = 4;   // rule of the attention kernel of a verify round at long context
 void RefEngine::Impl::n1_attn(const mxk::AttnArgs& a, int T, bool global) {
     if (n1.scratch_rows > 0 && T > n1.scratch_rows) throw std::runtime_error("decode round: more rows than the key scratch holds");
     const int64_t* off = global ? n1.d_glob_off : n1.d_slab_off;
     const bool grp_ok = mxd::dec_attn_grp_ok(a.H, a.KH, a.window, a.cap, n1.max_pos);
     const bool al16 = ((reinterpret_cast<uintptr_t>(a.kc) | reinterpret_cast<uintptr_t>(a.vc) | reinterpret_cast<uintptr_t>(a.kcache) |
                         reinterpret_cast<uintptr_t>(a.vcache)) & 15u) == 0;
+    if (n1.spec) {
+        // Rows of a run per CTA. Fewer rows per CTA load the cache of a stream more times; more rows per CTA leave
+        // SMs with no work when the round has few runs, and the 32 warps of a CTA of 8 rows wait for each other.
+        // Rule (-1), from the measured cells of node D2 (docs/DECODE_PATH.md section 6): short contexts and local
+        // layers: 8 rows; global layers at long context: kSpecLongRows rows for rounds of kSpecLongRuns runs or
+        // more, else the one-row form.
+        const bool is_long = global && !n1.spec_g_run;
+        const int nr_rule = is_long ? (n1.n_sub8 >= kSpecLongRuns ? kSpecLongRows : 0) : 8;
+        const int nr_set = is_long ? n1.spec_attn_long : n1.spec_attn;
+        const int nr = nr_set >= 0 ? nr_set : nr_rule;
+        if (const int nl = d4.attn(a, is_long && nr_set < 0 && n1.attn_kind >= 1 && grp_ok && al16, n1.max_pos, n1.d_pos, off, n1.d_sub8, n1.d_sub8 + 2 * n1.sub_stride,
+                                   n1.n_sub8); nl > 0) {   // D4 hook: 2 launches for a global layer at long context (one read of the cache per run); 0 = the present kernels run
+            for (int i = 0; i < nl; ++i) count();
+            return;
+        }   // D4 hook end
+        if (n1.attn_kind >= 1 && grp_ok && al16 && nr == 8)
+            mxd::k_spec_attn_run<mxd::kDecGroup, 8><<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(n1.n_sub8)), 8 * 128>>>(
+                a, n1.d_pos, off, n1.d_sub8, n1.d_sub8 + n1.sub_stride, n1.d_sub8 + 2 * n1.sub_stride);
+        else if (n1.attn_kind >= 1 && grp_ok && al16 && nr == 4)
+            mxd::k_spec_attn_run<mxd::kDecGroup, 4><<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(n1.n_sub4)), 4 * 128>>>(
+                a, n1.d_pos, off, n1.d_sub4, n1.d_sub4 + n1.sub_stride, n1.d_sub4 + 2 * n1.sub_stride);
+        else if (n1.attn_kind >= 1 && grp_ok && al16 && nr == 2)
+            mxd::k_spec_attn_run<mxd::kDecGroup, 2><<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(n1.n_sub2)), 2 * 128>>>(
+                a, n1.d_pos, off, n1.d_sub2, n1.d_sub2 + n1.sub_stride, n1.d_sub2 + 2 * n1.sub_stride);
+        else if (n1.attn_kind >= 1 && grp_ok && al16)
+            mxd::k_spec_attn_blk<mxd::kDecGroup><<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(T)), 128>>>(a, n1.d_pos, off, n1.d_rowj);
+        else mxd::k_spec_attn<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(a, n1.d_pos, off, n1.d_rowj);
+        count();
+        return;
+    }
+    if (const int nl = d3.attn(a, T, global, n1.max_pos, n1.d_pos, off, n1.attn_kind == 2 && grp_ok && al16); nl > 0) {   // D3 hook: 2 launches at long context; 0 = the present kernel runs
+        for (int i = 0; i < nl; ++i) count();
+        return;
+    }   // D3 hook end
     if (n1.attn_kind == 2 && grp_ok && al16)
         mxd::k_dec_attn_blk<mxd::kDecGroup><<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(T)), 128>>>(a, n1.d_pos, off);
     else if (n1.attn_kind >= 1 && grp_ok)
@@ -70,6 +137,13 @@ void RefEngine::Impl::n1_attn(const mxk::AttnArgs& a, int T, bool global) {
 }
 void RefEngine::Impl::n1_kv_write(VisitState& vs, int T, bool global) {
     const int64_t n = static_cast<int64_t>(T) * Model::kKvDim;
+    if (n1.spec) {
+        // Verify round: K and V of the rows stay in the round save buffer; the commit writes the kept rows.
+        uint16_t* dst = n1.sv_kv + static_cast<int64_t>(cur_visit) * 2 * n1.sv_rows * Model::kKvDim;
+        cu(cudaMemcpyAsync(dst, b_kc, static_cast<size_t>(n) * 2, cudaMemcpyDeviceToDevice), "save K");
+        cu(cudaMemcpyAsync(dst + n1.sv_rows * Model::kKvDim, b_vc, static_cast<size_t>(n) * 2, cudaMemcpyDeviceToDevice), "save V");
+        return;
+    }
     mxd::k_dec_kv_write<<<static_cast<unsigned>((n + 255) / 256), 256>>>(b_kc, b_vc, vs.kcache, vs.vcache, n1.d_pos,
                                                                          global ? n1.d_glob_off : n1.d_slab_off, nullptr, T, vs.cap, Model::kKvDim);
     count();
@@ -97,6 +171,8 @@ void RefEngine::Impl::n1_attn_proj(const LayerW& lw, const uint16_t* xq, const u
     }
     q.M = T;
     const int warps = 4;
+    if (T > 16) mxd::k_dec_mgemm_rb<<<dim3(static_cast<unsigned>((tiles + warps - 1) / warps), static_cast<unsigned>((T + 15) / 16)), 32 * warps>>>(q);   // idea F3
+    else
     mxd::k_dec_mgemm<<<static_cast<unsigned>((tiles + warps - 1) / warps), 32 * warps>>>(q);
     count();
 }
@@ -140,6 +216,8 @@ void RefEngine::Impl::n1_blend3(const LayerW& lw, const float* const* dests, int
             tiles += mxd::mgemm_tiles(G);
         }
         q.M = T;
+        if (T > 16) mxd::k_dec_mgemm_rb<<<dim3(static_cast<unsigned>((tiles + warps - 1) / warps), static_cast<unsigned>((T + 15) / 16)), 32 * warps>>>(q);   // idea F3
+        else
         mxd::k_dec_mgemm<<<static_cast<unsigned>((tiles + warps - 1) / warps), 32 * warps>>>(q);
         count();
     }
@@ -153,6 +231,8 @@ void RefEngine::Impl::n1_blend3(const LayerW& lw, const float* const* dests, int
             tiles += mxd::mgemm_tiles(D);
         }
         q.M = T;
+        if (T > 16) mxd::k_dec_mgemm_rb<<<dim3(static_cast<unsigned>((tiles + warps - 1) / warps), static_cast<unsigned>((T + 15) / 16)), 32 * warps>>>(q);   // idea F3
+        else
         mxd::k_dec_mgemm<<<static_cast<unsigned>((tiles + warps - 1) / warps), 32 * warps>>>(q);
         count();
     }
@@ -183,6 +263,12 @@ void RefEngine::Impl::n1_blend3(const LayerW& lw, const float* const* dests, int
             count();
         }
     }
+}
+
+void RefEngine::Impl::n1_tap(const uint16_t* src, int T, int tap) {
+    const int64_t total = static_cast<int64_t>(T) * D;
+    mxd::k_spec_tap<<<static_cast<unsigned>((total + 255) / 256), 256>>>(src, n1.taps, T, D, tap);
+    count();
 }
 
 void RefEngine::Impl::n1_greedy(int rows) {
@@ -241,6 +327,34 @@ void RefEngine::Impl::n1_cap(bool begin) {
     cu(cudaGraphLaunch(ex, cudaStreamPerThread), "cudaGraphLaunch");
 #else
     (void)begin;
+#endif
+}
+
+// Idea L2 (node D2): launches with no data dependency between them. A recording from one stream makes a chain:
+// each launch waits for the launch before it, and a small kernel costs about 19 us of device time in sequence.
+// n1_par(0) keeps the dependencies of the stream at the start of a group; n1_par(1) ends a branch (its last
+// launches are kept) and sets the dependencies back to those of the group start; n1_par(2) ends the last branch
+// and makes the next launch wait for the last launches of all branches. The kernels and their arguments do not
+// change, so the output does not change; the branches of a group must not read what another branch writes.
+void RefEngine::Impl::n1_par(int what) {
+#ifdef MX_N1_GRAPH
+    if (!n1.recording || !n1.in_segment || !n1.par || !n1.spec) return;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    const cudaGraphNode_t* deps = nullptr;
+    size_t nd = 0;
+    cu(cudaStreamGetCaptureInfo(cudaStreamPerThread, &st, nullptr, nullptr, &deps, nullptr, &nd), "cudaStreamGetCaptureInfo");
+    if (st != cudaStreamCaptureStatusActive) throw std::runtime_error("launch graph: the recording is not active");
+    if (what == 0) {
+        n1.par_base.assign(deps, deps + nd);
+        n1.par_tails.clear();
+        return;
+    }
+    for (size_t i = 0; i < nd; ++i)
+        if (std::find(n1.par_tails.begin(), n1.par_tails.end(), deps[i]) == n1.par_tails.end()) n1.par_tails.push_back(deps[i]);
+    std::vector<cudaGraphNode_t>& next = what == 1 ? n1.par_base : n1.par_tails;
+    cu(cudaStreamUpdateCaptureDependencies(cudaStreamPerThread, next.data(), nullptr, next.size(), cudaStreamSetCaptureDependencies), "cudaStreamUpdateCaptureDependencies");
+#else
+    (void)what;
 #endif
 }
 
@@ -304,6 +418,25 @@ struct BatchCore {
     int max_rows = 0;
     uint64_t map_calls = 0;
     double map_ms = 0;
+    // Node D2: verify round. Runs of the last verify round (commit_round uses them).
+    static constexpr int64_t kSpecRunMaxPos = 2048;   // below this position the global layers use k_spec_attn_run (an estimate between the 2 measured contexts)
+    struct Run {
+        int slot = 0, t0 = 0, len = 0;
+    };
+    std::vector<Run> runs;
+    bool runs_open = false;
+    int32_t *d_rowj = nullptr, *d_runinfo = nullptr;
+    std::vector<int32_t> h_rowj, h_runinfo;
+    uint16_t *sv_conv = nullptr, *sv_kv = nullptr, *taps = nullptr;
+    mxd::SpecRow* d_crow = nullptr;
+    mxd::SpecRun* d_crun = nullptr;
+    std::vector<mxd::SpecRow> h_crow;
+    std::vector<mxd::SpecRun> h_crun;
+    double commit_ms = 0;
+    using DraftBatch = DraftBatchT<RefEngine::Impl>;
+    std::unique_ptr<DraftBatch> draft;     // batched draft model (attach_draft)
+    std::vector<int32_t> dc_src, dc_slot;
+    std::vector<int64_t> dc_pos;
     // Launch graphs per row count R: round 1 runs direct (first use of each kernel), round 2 is recorded, later
     // rounds are replayed. Only rounds that give greedy tokens and no host logits, with the profiler off.
     struct RoundGraphs {
@@ -311,19 +444,21 @@ struct BatchCore {
         bool ready = false;
         std::vector<cudaGraphExec_t> seg;
     };
-    std::vector<RoundGraphs> graphs;
-    bool graph_on = false;
+    std::vector<RoundGraphs> graphs, spec_graphs;
+    bool graph_on = false, spec_graph_on = false;
     uint64_t replayed = 0, recorded = 0;
+    BatchCkpt ckpt;   // C1 hook: checkpoint and rewind of a slot
     void drop_graphs() {
-        for (RoundGraphs& g : graphs) {
-            for (cudaGraphExec_t e : g.seg) cudaGraphExecDestroy(e);
-            g = RoundGraphs{};
-        }
+        for (std::vector<RoundGraphs>* gs : {&graphs, &spec_graphs})
+            for (RoundGraphs& g : *gs) {
+                for (cudaGraphExec_t e : g.seg) cudaGraphExecDestroy(e);
+                g = RoundGraphs{};
+            }
     }
 
     explicit BatchCore(const BatchOptions& o) : opt(o) {
         if (opt.streams < 1 || opt.max_chunk < 1 || opt.stream_ctx < 1) throw std::runtime_error("BatchEngine: streams, max_chunk and stream_ctx must be positive");
-        if (opt.max_round_rows <= 0) opt.max_round_rows = opt.streams;
+        if (opt.max_round_rows <= 0) opt.max_round_rows = opt.spec ? opt.streams * 8 : opt.streams;
         lay = StreamLayout::make(opt.streams, opt.stream_ctx, opt.page_tokens);
         max_rows = std::max(opt.max_chunk, opt.max_round_rows);
         const int64_t limit = static_cast<int64_t>(opt.mem_limit_gib * 1073741824.0);
@@ -392,7 +527,14 @@ struct BatchCore {
         h_tokens.resize(static_cast<size_t>(opt.max_round_rows));
         d_rplan = core.alloc<int32_t>(3 * 8 * static_cast<size_t>(opt.max_round_rows));
         {
-            const size_t R3 = static_cast<size_t>(std::min(opt.max_round_rows, 16));
+            // MX_SPEC_MGEMM=1 (idea F3, default 0 until measured): the fused projection and controller launches for
+            // rounds of more than 16 rows too (verify rounds).
+            // 1: the controller launches only (idea F3a); 2: the projections too (idea F3: measured slower, off).
+            const char* e = std::getenv("MX_SPEC_MGEMM");
+            if (e && !((e[0] >= '0' && e[0] <= '2') && e[1] == 0)) throw std::runtime_error("MX_SPEC_MGEMM must be 0, 1 or 2");
+            if (opt.spec && core.n1.mgemm && !(e && e[0] == '0')) core.n1.mg_rows_ctrl = opt.max_round_rows;   // default 1 for an engine with verify rounds
+            if (e && e[0] == '2') core.n1.mg_rows = opt.max_round_rows;
+            const size_t R3 = static_cast<size_t>(std::min(opt.max_round_rows, core.n1.mg_rows_ctrl));
             core.n1.rows3 = static_cast<int64_t>(R3);
             core.n1.pair3 = core.alloc<uint16_t>(3 * R3 * 2 * D);
             core.n1.chid3 = core.alloc<uint16_t>(3 * R3 * Model::kGateRank);
@@ -408,7 +550,59 @@ struct BatchCore {
                 pin = static_cast<int32_t*>(hp);
             }
         }
+        if (opt.spec) {
+            static_assert(mxd::kSpecVisits == Model::kVisits, "kSpecVisits");
+            const size_t RM = static_cast<size_t>(opt.max_round_rows);
+            const size_t per = 2 * static_cast<size_t>(Model::kKvDim) + 2 * static_cast<size_t>(D);
+            d_rowj = core.alloc<int32_t>(RM);
+            h_rowj.resize(RM);
+            sv_conv = core.alloc<uint16_t>(static_cast<size_t>(Model::kVisits) * per * RM);
+            sv_kv = core.alloc<uint16_t>(static_cast<size_t>(Model::kVisits) * 2 * RM * Model::kKvDim);
+            taps = core.alloc<uint16_t>(static_cast<size_t>(max_rows) * 4 * D);
+            d_crow = core.alloc<mxd::SpecRow>(RM);
+            d_crun = core.alloc<mxd::SpecRun>(static_cast<size_t>(opt.streams));
+            d_runinfo = core.alloc<int32_t>(36 * static_cast<size_t>(opt.streams));   // parts of 8, 4 and 2 rows: [3 kinds][3][4 S]
+            core.n1.sub_stride = 4 * opt.streams;
+            core.n1.d_sub8 = d_runinfo;
+            core.n1.d_sub4 = d_runinfo + 12 * static_cast<size_t>(opt.streams);
+            core.n1.d_sub2 = d_runinfo + 24 * static_cast<size_t>(opt.streams);
+            {
+                // Attention kernel of a verify round: rows of a run per CTA (ideas F5b, F5c). 0: one CTA per (row, key
+                // group); 8: one CTA per (run, key group); 4, 2: CTAs for parts of 4 or 2 rows of a run.
+                // MX_SPEC_ATTN: the local layers and, below kSpecRunMaxPos positions, the global layers.
+                // MX_SPEC_ATTN_LONG: the global layers above that. Default of both: the rule of n1_attn.
+                // Measured: 8 against 0 is 1.0 ms faster per round at 16 streams x 0.65K and 21.7 ms slower at 4 streams x 19K.
+                auto rows_per_cta = [](const char* name) {
+                    const char* e = std::getenv(name);
+                    if (e && !((e[0] == '0' || e[0] == '2' || e[0] == '4' || e[0] == '8') && e[1] == 0)) throw std::runtime_error(std::string(name) + " must be 0, 2, 4 or 8");
+                    return e ? e[0] - '0' : -1;
+                };
+                core.n1.spec_attn = rows_per_cta("MX_SPEC_ATTN");
+                core.n1.spec_attn_long = rows_per_cta("MX_SPEC_ATTN_LONG");
+            }
+            {
+                const char* e = std::getenv("MX_SPEC_FUSE");   // 0: separate K/V and combine launches in a verify round (idea F4 off)
+                if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_SPEC_FUSE must be 0 or 1");
+                core.n1.spec_fuse = core.n1.fuse && !(e && e[0] == '0');
+            }
+            {
+                const char* e = std::getenv("MX_SPEC_PAR");   // 0: a chain of launches in the launch graph of a verify round (idea L2 off)
+                if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_SPEC_PAR must be 0 or 1");
+                core.n1.par = !(e && e[0] == '0') && core.n1.spec_fuse;   // with the fused K/V launch only (its kernel shares no scratch with the q and r kernels)
+            }
+            core.n1.sv_conv = sv_conv;
+            core.n1.sv_kv = sv_kv;
+            core.n1.sv_rows = static_cast<int64_t>(RM);
+            core.n1.taps = taps;
+            core.n1.d_rowj = d_rowj;
+        }
         graphs.resize(static_cast<size_t>(opt.max_round_rows) + 1);
+        spec_graphs.resize(static_cast<size_t>(opt.max_round_rows) + 1);
+        {
+            const char* e = std::getenv("MX_SPEC_GRAPH");   // 0: no launch graphs for verify rounds
+            if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_SPEC_GRAPH must be 0 or 1");
+            spec_graph_on = !(e && e[0] == '0');
+        }
 #ifdef MX_N1_GRAPH
         {
             const char* e = std::getenv("MX_DEC_GRAPH");   // 0: no launch graphs
@@ -416,6 +610,7 @@ struct BatchCore {
             graph_on = pin != nullptr && !(e && e[0] == '0');
         }
 #endif
+        if (opt.checkpoints) ckpt.init(core, lay);   // C1 hook: the shadow slabs, before the memory plan
         slab = reinterpret_cast<char*>(core.alloc<uint8_t>(static_cast<size_t>(lay.slab_bytes())));
         const int64_t used = static_cast<int64_t>(core.alloc_bytes) - lay.slab_bytes();
 
@@ -517,6 +712,7 @@ struct BatchCore {
         if (mapped) unmap_slot(s);
         pool->close_stream(sl.stream);
         sl = Slot{};
+        ckpt.drop(s);   // C1 hook
     }
 
     // Commits `count` more positions of slot s in the pool and maps the new pages.
@@ -565,6 +761,16 @@ struct BatchCore {
         core.n1.skip_host_logits = false;
         core.n1.d_greedy = nullptr;
         const float* lg = core.forward(ids, n, want_logits ? RefEngine::kLastRow : RefEngine::kNoLogits);
+        if (draft) {   // node D2: the context of the draft model for the rows of the chunk
+            dc_src.resize(static_cast<size_t>(n));
+            dc_slot.assign(static_cast<size_t>(n), s);
+            dc_pos.resize(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                dc_src[static_cast<size_t>(i)] = i;
+                dc_pos[static_cast<size_t>(i)] = sl.pos + i;
+            }
+            draft->commit(taps, dc_src.data(), dc_slot.data(), dc_pos.data(), n);
+        }
         sl.pos += n;
         return lg;
     }
@@ -648,9 +854,222 @@ struct BatchCore {
             throw;
         }
         restore();
+        if (draft) {   // node D2: a plain round keeps the context of the draft model complete
+            dc_src.resize(static_cast<size_t>(R));
+            dc_slot.resize(static_cast<size_t>(R));
+            dc_pos.resize(static_cast<size_t>(R));
+            for (int r = 0; r < R; ++r) {
+                dc_src[static_cast<size_t>(r)] = r;
+                dc_slot[static_cast<size_t>(r)] = rows[r].slot;
+                dc_pos[static_cast<size_t>(r)] = slots[static_cast<size_t>(rows[r].slot)].pos;
+            }
+            draft->commit(taps, dc_src.data(), dc_slot.data(), dc_pos.data(), R);
+        }
         for (int r = 0; r < R; ++r) slots[static_cast<size_t>(rows[r].slot)].pos += 1;
         if (greedy_out) memcpy(greedy_out, h_greedy.data(), static_cast<size_t>(R) * 4);
         return host_logits ? lg : nullptr;
+    }
+
+    // Verify round (node D2): see batch_engine.hpp. The forward code runs with n1.spec: the round kernels read
+    // the state of the streams and write the round save buffers only.
+    const float* verify_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits) {
+        if (!opt.spec) throw std::runtime_error("BatchEngine: verify_round needs BatchOptions::spec");
+        if (R < 1 || R > opt.max_round_rows) throw std::runtime_error("BatchEngine: round rows out of range");
+        const size_t M = static_cast<size_t>(opt.max_round_rows);
+        std::vector<char> seen(static_cast<size_t>(lay.streams), 0);
+        runs.clear();
+        runs_open = false;
+        core.n1.max_pos = 0;
+        for (int r = 0; r < R; ++r) {
+            const int s = rows[r].slot;
+            const Slot& sl = open_slot(s);
+            if (runs.empty() || runs.back().slot != s) {
+                if (seen[static_cast<size_t>(s)]) throw std::runtime_error("BatchEngine: the rows of one slot must be adjacent in a verify round");
+                seen[static_cast<size_t>(s)] = 1;
+                runs.push_back(Run{s, r, 0});
+            }
+            Run& run = runs.back();
+            const int j = run.len++;
+            if (run.len > 8) throw std::runtime_error("BatchEngine: more than 8 rows of one slot in a verify round");
+            if (sl.pos + j >= lay.stream_ctx) throw std::runtime_error("BatchEngine: the stream is above stream_ctx");
+            core.n1.max_pos = std::max(core.n1.max_pos, sl.pos + j);
+            h_rowinfo[static_cast<size_t>(r)] = sl.pos + j;
+            h_rowinfo[M + static_cast<size_t>(r)] = lay.slab_off(s);
+            h_rowinfo[2 * M + static_cast<size_t>(r)] = lay.glob_off(s);
+            h_rowj[static_cast<size_t>(r)] = j;
+            h_tokens[static_cast<size_t>(r)] = rows[r].token;
+        }
+        cu(cudaMemcpy(d_rowinfo, h_rowinfo.data(), h_rowinfo.size() * 8, cudaMemcpyHostToDevice), "copy round rows");
+        cu(cudaMemcpy(d_rowj, h_rowj.data(), static_cast<size_t>(R) * 4, cudaMemcpyHostToDevice), "copy run rows");
+        {
+            // The attention kernel of the global layers (rule of MX_SPEC_ATTN=2). A recorded graph holds the kernel
+            // of the rule at the time of the recording, so the graphs of the verify rounds are dropped when it changes.
+            const bool g_run = core.n1.max_pos < kSpecRunMaxPos;
+            if (g_run != core.n1.spec_g_run) {
+                for (RoundGraphs& g : spec_graphs) {
+                    for (cudaGraphExec_t e : g.seg) cudaGraphExecDestroy(e);
+                    g = RoundGraphs{};
+                }
+                core.n1.spec_g_run = g_run;
+            }
+        }
+        {
+            // The parts of the runs for the attention kernels with 8, 4 and 2 rows per CTA.
+            const size_t S4 = 4 * static_cast<size_t>(opt.streams);
+            h_runinfo.assign(9 * S4, 0);
+            int cnt[3] = {0, 0, 0};
+            for (const Run& run : runs)
+                for (int kind = 0; kind < 3; ++kind) {
+                    const int nr = 8 >> kind;
+                    for (int j0 = 0; j0 < run.len; j0 += nr) {
+                        int32_t* base = h_runinfo.data() + static_cast<size_t>(kind) * 3 * S4;
+                        base[cnt[kind]] = run.t0;
+                        base[S4 + static_cast<size_t>(cnt[kind])] = j0;
+                        base[2 * S4 + static_cast<size_t>(cnt[kind])] = std::min(nr, run.len - j0);
+                        ++cnt[kind];
+                    }
+                }
+            cu(cudaMemcpy(d_runinfo, h_runinfo.data(), h_runinfo.size() * 4, cudaMemcpyHostToDevice), "copy runs");
+            core.n1.n_sub8 = cnt[0];
+            core.n1.n_sub4 = cnt[1];
+            core.n1.n_sub2 = cnt[2];
+        }
+        bind(0);
+        core.pos = 0;
+        core.n1.round_rows = R;
+        core.n1.spec = true;
+        core.n1.h_pos = h_rowinfo.data();
+        core.n1.d_pos = d_rowinfo;
+        core.n1.d_slab_off = d_rowinfo + M;
+        core.n1.d_glob_off = d_rowinfo + 2 * M;
+        core.n1.skip_host_logits = !host_logits;
+        core.n1.d_greedy = greedy_out ? d_greedy : nullptr;
+        core.n1.h_greedy = h_greedy.data();
+        int32_t* const keep[3] = {core.d_rowtok, core.d_rowflat, core.d_src2dst};
+        if (pin) {
+            core.n1.pin_ids = pin;
+            core.n1.pin_plan = pin + 8 * static_cast<size_t>(opt.max_round_rows);
+            core.d_rowtok = d_rplan;
+            core.d_rowflat = d_rplan + 8 * static_cast<size_t>(R);
+            core.d_src2dst = d_rplan + 16 * static_cast<size_t>(R);
+        }
+        auto restore = [&]() {
+            core.n1.round_rows = 0;
+            core.n1.spec = false;
+            core.d_rowtok = keep[0];
+            core.d_rowflat = keep[1];
+            core.d_src2dst = keep[2];
+        };
+        const float* lg = nullptr;
+        // A recorded graph holds the grids of the run kernels, so it is correct only for the same runs. Graphs are
+        // used for rounds in which each run has 8 rows (R then gives the runs); other rounds launch directly.
+        bool full_runs = true;
+        for (const Run& run : runs) full_runs = full_runs && run.len == 8;
+        RoundGraphs* rg = (graph_on && spec_graph_on && full_runs && greedy_out && !host_logits && !core.prof.enabled) ? &spec_graphs[static_cast<size_t>(R)] : nullptr;
+        try {
+            if (rg && rg->ready) {
+                core.n1.play = &rg->seg;
+                core.n1_replay(h_tokens.data(), R);
+                ++replayed;
+            } else {
+                if (rg && rg->rounds >= 1) {
+                    rg->seg.clear();
+                    core.n1.rec_out = &rg->seg;
+                    core.n1.recording = true;
+                }
+                lg = core.forward(h_tokens.data(), R, RefEngine::kAllRows);
+                if (core.n1.recording) {
+                    core.n1.recording = false;
+                    if (core.n1.in_segment || static_cast<int>(rg->seg.size()) != Model::kVisits + 1) throw std::runtime_error("launch graph: unexpected number of segments");
+                    rg->ready = true;
+                    ++recorded;
+                }
+                if (rg) rg->rounds++;
+            }
+        } catch (...) {
+            if (core.n1.in_segment) {
+                cudaGraph_t g = nullptr;
+                cudaStreamEndCapture(cudaStreamPerThread, &g);
+                if (g) cudaGraphDestroy(g);
+                core.n1.in_segment = false;
+            }
+            core.n1.recording = false;
+            restore();
+            throw;
+        }
+        restore();
+        runs_open = true;
+        if (greedy_out) memcpy(greedy_out, h_greedy.data(), static_cast<size_t>(R) * 4);
+        return host_logits ? lg : nullptr;
+    }
+
+    void commit_round(const int* keep, int n) {
+        if (!runs_open || n != static_cast<int>(runs.size())) throw std::runtime_error("BatchEngine: commit_round does not match the last verify round");
+        const auto t0 = Clock::now();
+        runs_open = false;
+        h_crow.clear();
+        h_crun.clear();
+        for (int i = 0; i < n; ++i) {
+            const Run& run = runs[static_cast<size_t>(i)];
+            if (keep[i] < 0 || keep[i] > run.len) throw std::runtime_error("BatchEngine: commit_round keeps more rows than the run has");
+            if (keep[i] == 0) continue;
+            grow(run.slot, keep[i]);   // the pool pages of the kept positions
+            const Slot& sl = slots[static_cast<size_t>(run.slot)];
+            for (int j = 0; j < keep[i]; ++j) h_crow.push_back(mxd::SpecRow{sl.pos + j, lay.slab_off(run.slot), lay.glob_off(run.slot), run.t0 + j, 0});
+            h_crun.push_back(mxd::SpecRun{lay.slab_off(run.slot), run.t0, keep[i]});
+        }
+        if (!h_crow.empty()) {
+            cu(cudaMemcpy(d_crow, h_crow.data(), h_crow.size() * sizeof(mxd::SpecRow), cudaMemcpyHostToDevice), "copy commit rows");
+            cu(cudaMemcpy(d_crun, h_crun.data(), h_crun.size() * sizeof(mxd::SpecRun), cudaMemcpyHostToDevice), "copy commit runs");
+            mxd::SpecKvCommitArgs a{};
+            a.save = sv_kv;
+            a.slab = slab;
+            a.glob = glob;
+            for (int v = 0; v < Model::kVisits; ++v) {
+                a.global[v] = visit_is_global(v) ? 1 : 0;
+                for (int side = 0; side < 2; ++side) a.cache_off[v * 2 + side] = lay.cache_off(v, side);
+            }
+            a.ring_cap = Model::kWindow;
+            a.glob_cap = lay.stream_ctx;
+            a.rmax = opt.max_round_rows;
+            a.kv = Model::kKvDim;
+            mxd::k_spec_kv_commit<<<dim3(static_cast<unsigned>(h_crow.size()), static_cast<unsigned>(Model::kVisits * 2)), 256>>>(a, d_crow);
+            const int64_t chans = static_cast<int64_t>(Model::kVisits) * (2 * Model::kKvDim + 2 * D);
+            mxd::k_spec_conv_commit<<<dim3(static_cast<unsigned>((chans + 255) / 256), static_cast<unsigned>(h_crun.size())), 256>>>(
+                reinterpret_cast<uint16_t*>(slab + conv_offset(0)), sv_conv, d_crun, opt.max_round_rows, Model::kVisits, Model::kKvDim, D);
+            cu(cudaDeviceSynchronize(), "commit_round");
+            cu(cudaGetLastError(), "commit kernels");
+            if (draft) {
+                dc_src.clear();
+                dc_slot.clear();
+                dc_pos.clear();
+                for (int i = 0; i < n; ++i)
+                    for (int j = 0; j < keep[i]; ++j) {
+                        const Run& run = runs[static_cast<size_t>(i)];
+                        dc_src.push_back(run.t0 + j);
+                        dc_slot.push_back(run.slot);
+                        dc_pos.push_back(slots[static_cast<size_t>(run.slot)].pos + j);
+                    }
+                commit_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                draft->commit(taps, dc_src.data(), dc_slot.data(), dc_pos.data(), static_cast<int>(dc_src.size()));
+                for (int i = 0; i < n; ++i) slots[static_cast<size_t>(runs[static_cast<size_t>(i)].slot)].pos += keep[i];
+                return;
+            }
+        }
+        for (int i = 0; i < n; ++i) slots[static_cast<size_t>(runs[static_cast<size_t>(i)].slot)].pos += keep[i];
+        commit_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+
+    void attach_draft(const DraftView& view) {
+        if (!opt.spec) throw std::runtime_error("BatchEngine: attach_draft needs BatchOptions::spec");
+        draft = std::make_unique<DraftBatch>(core, view, lay.streams, lay.stream_ctx, lay.streams, max_rows);
+        cu(cudaDeviceSynchronize(), "attach_draft");
+    }
+    void draft_step(const int32_t* sl, const int32_t* anchors, int S, int32_t* out) {
+        if (!draft) throw std::runtime_error("BatchEngine: no draft model is attached");
+        std::vector<int64_t> len(static_cast<size_t>(S));
+        for (int i = 0; i < S; ++i) len[static_cast<size_t>(i)] = open_slot(sl[i]).pos;
+        draft->draft(sl, len.data(), anchors, S, out);
     }
 
     BatchMemReport memory() const {
@@ -717,6 +1136,40 @@ double BatchEngine::take_mean_experts() {
     return m;
 }
 uint64_t BatchEngine::replayed_rounds() const { return impl_->core.replayed; }
+const float* BatchEngine::verify_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits) {
+    return impl_->core.verify_round(rows, R, greedy_out, host_logits);
+}
+void BatchEngine::commit_round(const int* keep, int runs) { impl_->core.commit_round(keep, runs); }
+const uint16_t* BatchEngine::taps_device() const { return impl_->core.taps; }
+const uint16_t* BatchEngine::shared_weight(int which) const {
+    const auto& c = impl_->core.core;
+    return which == 0 ? c.embed : (which == 1 ? c.embed_norm : (which == 2 ? c.unembed : nullptr));
+}
+void BatchEngine::attach_draft(const DraftView& view) { impl_->core.attach_draft(view); }
+void BatchEngine::draft_step(const int32_t* slots, const int32_t* anchors, int S, int32_t* out) { impl_->core.draft_step(slots, anchors, S, out); }
+double BatchEngine::take_draft_ms(int which) {
+    if (!impl_->core.draft) return 0.0;
+    double& v = which == 0 ? impl_->core.draft->draft_ms : impl_->core.draft->commit_ms;
+    const double r = v;
+    v = 0;
+    return r;
+}
+double BatchEngine::take_commit_ms() {
+    const double v = impl_->core.commit_ms;
+    impl_->core.commit_ms = 0;
+    return v;
+}
+// C1 hook: checkpoint and rewind of a slot (src/engine/batch_ckpt.cuh).
+void BatchEngine::checkpoint(int slot) { impl_->core.ckpt.checkpoint(impl_->core, slot); }
+int64_t BatchEngine::checkpoint_position(int slot) const { return impl_->core.ckpt.position(slot); }
+bool BatchEngine::rewind(int slot, int64_t reserve_tokens) { return impl_->core.ckpt.rewind(impl_->core, slot, reserve_tokens); }
+double BatchEngine::checkpoint_stat(int which) const {
+    const BatchCkpt& c = impl_->core.ckpt;
+    return which == 0 ? c.last_checkpoint_ms
+                      : (which == 1 ? c.last_rewind_ms
+                                    : (which == 2 ? static_cast<double>(c.shadow_bytes)
+                                                  : (which == 3 ? static_cast<double>(c.draft_shadow_bytes) : static_cast<double>(c.unmapped_blocks))));
+}
 Profile& BatchEngine::profile() { return impl_->core.core.prof; }
 BatchMemReport BatchEngine::memory() const { return impl_->core.memory(); }
 uint64_t BatchEngine::weight_bytes() const { return impl_->core.core.weight_bytes; }

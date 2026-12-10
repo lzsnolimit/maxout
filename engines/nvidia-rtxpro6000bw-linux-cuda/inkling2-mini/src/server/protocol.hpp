@@ -49,11 +49,12 @@ struct ResponseIds {
 std::string chunk_role(const ResponseIds& ids);                                       // delta {role, content ""}
 std::string chunk_delta(const ResponseIds& ids, const OutputDelta& d, int tool_index_base);  // content / reasoning / tool_calls
 std::string chunk_finish(const ResponseIds& ids, const std::string& finish_reason);
-std::string chunk_usage(const ResponseIds& ids, int64_t prompt_tokens, int64_t completion_tokens);
+// cached_tokens > 0 adds usage.prompt_tokens_details.cached_tokens (prefix cache hit).
+std::string chunk_usage(const ResponseIds& ids, int64_t prompt_tokens, int64_t completion_tokens, int64_t cached_tokens = 0);
 std::string error_json(const std::string& message, const std::string& type, int code);
 
 // Whole response (stream false).
 std::string completion_json(const ResponseIds& ids, const OutputDelta& all, const std::string& finish_reason,
-                            int64_t prompt_tokens, int64_t completion_tokens);
+                            int64_t prompt_tokens, int64_t completion_tokens, int64_t cached_tokens = 0);
 
 }  // namespace mx

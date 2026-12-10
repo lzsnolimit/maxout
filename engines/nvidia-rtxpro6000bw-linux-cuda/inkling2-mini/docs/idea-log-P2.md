@@ -387,3 +387,78 @@ Not covered: a context above 18,432 positions; a chunk at a position other than 
 - `MX_FAST_ATTN_ABL` is still in the source (default 0).
 - The device time between two kernels at 256 rows was not measured (section 18).
 - 8 to 16 streams: not tested (one stream).
+
+# Part 3 (node N4, 2026-12-10 00:36 to 07:00 UTC, with one stop from 01:17 to 03:45 UTC): attention version 2 on the tensor cores
+
+Labels as in part 1. All timings: in situ (`n4bench`, one prefill chunk of 2,048 rows, expert weights `hf`), attention node of the profiled repeat, exclusive card lock, no other process on the card, 2 or 3 repeats that agree inside 0.2 % ("clean"). Tree: the repository snapshot of 03:40 UTC with the files of this node. Version 1 was measured again in 5 of the 7 batches (135.94..136.07 ms at position 16,384).
+
+## 23. Definition of version 2 and the gate against the Hugging Face reference
+
+Definition: `docs/ARCHITECTURE.md` section 4.1 (fixed before the comparison). Reference kernel `k_attn_v2`. Gate A (24 sequences, 76,032 positions, the saved Hugging Face dumps): the deviation term of version 2 is 2.015e-3 (bootstrap 1.838e-3..2.191e-3) against 2.005e-3 (1.829e-3..2.196e-3) for version 1; KL mean of the 4 pairs 3.942e-3 against 3.931e-3; per-sequence strict rule 10 of 24 against 13 of 24 (the weight definitions `bf16` and `exact` had 9 of 24). Verdict by the rule of the task: pass; the point values of the strict rules are a little worse (the task owner decides the default).
+
+## 24. Limiting factor of the first kernel (`k_fast_attn3`: logits in the scratch, 3 passes)
+
+Chunk of 2,048 rows at position 16,384 = 8.858e9 (row, head, key) values in the 48 layer applications (8 global, 40 local); one product = 2.268e12 FLOP = 4.85 ms at the tensor-core peak.
+
+| Pass (ablation, upper values) | ms | Reading |
+|---|---|---|
+| 1: score product, logits to the scratch, maximum | 66.4 | 34 TFLOPS = 7.3 % of the peak if the pass is the product |
+| 2: block sums from the scratch | 19.7 | |
+| 3: probabilities from the scratch, value product | 60.1 | 38 TFLOPS = 8.1 % |
+| all | 146.2 | version 1: 135.9 |
+
+Found, in this order:
+1. The logit scratch costs 6 bytes of device memory traffic per (row, head, key) (one write, two reads) = 53 GB per chunk = 35 ms at the measured read rate [C]. This alone is near the target, so the second kernel keeps the logits in registers.
+2. Bank conflicts of the shared memory [C from the index arithmetic, then M]. The key stage `[key][64 words]` gives the B operand of a lane at word `key * 64 + lt + 8 s`: the 32 lanes of a warp read 4 banks, an 8-fold conflict on each of the 2 loads per score instruction. With the stage order `[tile][part][key]` (word = part * 32 + lane) the score part of sweep 1 went from 17.4 ms (130 TFLOPS) to 5.65 ms (401 TFLOPS = 86 % of the peak) [C from M: difference of the sweep with and without the instructions].
+3. Occupancy [M]: 134 (first kernel) and 158..160 registers per thread give 2 CTAs = 12 warps per SM, so 376 of the 512 CTAs run at once and 136 run as a second wave: a cell with 1,504 rows (376 CTAs) takes 0.59..0.61 of the time for 0.73 of the rows, that is +21..24 % for the second wave. The limits of one SM: 65,536 registers and 102,400 B of shared memory; 3 CTAs of 192 threads need at most 113 registers and 34,133 B each.
+4. Latency of the instruction stream of a warp: at 12 warps per SM a sweep with no score instruction and no load from device memory still takes 9.7 ms (first form) to 17.3 ms (final form, with the loads): about 2,500 to 3,000 clock cycles per stage of 32 keys for about 200 instructions. The softmax arithmetic itself is small: sweep 2 (all logits, `expf`, block sums) is 3 ms above sweep 1.
+5. Key loads: 4.2 ms per sweep (the CTAs of one KV group read all its keys: 18.3 GB per sweep through the L2 cache).
+
+## 25. The second kernel (`kernels/fast_nodes_attn3r.cuh`, `k_fast_attn3r`)
+
+One CTA = (KV group, 32 rows on the absolute position grid), 6 warps (3 heads x 2 tiles of 16 rows). Three sweeps over the keys in stages of 32 keys: (1) score product and maximum; in a block where no key has a relative term the maximum of the raw dots is taken (the logit is a function of the dot that does not decrease); (2) score product, logits, `expf`, block sums (pairs in the lane, two lane exchanges give the tree of `attn2_sum16`); (3) score product, logits, probabilities, value product: the lane that gets a logit from the score instruction is the lane that holds this probability in the A operand of the value instruction, so no logit leaves the registers. The 4 tiles of a stage are 4 accumulator chains in turn. Blocks are of three kinds per warp (all keys in range and no relative term; all in range with a relative term; general with a test per key). Stages that are one run of rows take their loads with one row base.
+
+## 26. Idea table (part 3)
+
+| # | Idea | Before -> after, attention ms at position 16,384 [M, clean] | Same bits (device compare) | Status |
+|---|---|---|---|---|
+| 1 | First kernel `k_fast_attn3` (logits in the scratch) | version 1 135.9; first kernel 146.2 | yes | kept behind `MX_FAST_ATTN3_REG=0`; not the default |
+| 2 | Second kernel, no scratch, 3 sweeps, query in registers, 2 chains (build A) | 146.20 -> 135.05 | yes (3 shapes) | replaced by 4 |
+| 3 | Query operand in shared memory `[warp][lane][step]`, 4 chains (build B) | 135.05 -> 165.31 | yes | killed: a 32-fold bank conflict on the new load |
+| 4 | Key stage order `[tile][part][key]`, query in registers, 4 chains (build C) | 135.05 -> 106.15 | yes (3 shapes) | kept |
+| 5 | Two launches: sweeps 1 and 2 with 64 registers and 33,536 B (3 CTAs per SM), then sweep 3 | 112.11 against 106.15 (later batch: 113.81 against 107.04) | yes (3 shapes, build C) | killed as the default; switch `MX_FAST_ATTN3_SPLIT=1` |
+| 6 | Value stage order with no bank conflict on the reads (more on the stores) (build D) | 106.15 -> 107.04 | yes | killed, removed |
+| 7 | Lean loads for stages that are one run of rows (build E) | 106.96 -> 104.90 (same batch, switch) | yes (4 shapes) | kept |
+| 8 | Sweep 3 below 114 registers (stages of 16 keys, query in shared memory, the row values of a lane computed where they are used, one tile at a time in the probabilities) | compile only: 128 -> 123 -> 121 registers | - | not reached (needs 113); the "computed where used" part is in the kernel |
+
+## 27. Timeline (one clean batch, 06:05 to 06:12 UTC, build E; chunk of 2,048 rows)
+
+| Position | version 1: chunk / attention ms | version 2, `k_fast_attn3r`: chunk / attention ms | attention ratio |
+|---|---|---|---|
+| 0 | 205.31 / 33.07 | 203.48 / 31.12 | 1.06 |
+| 16,384 | 307.69 / 136.03 | 276.67 / 104.90 | 1.30 |
+| 32,768 (1 repeat, 06:33 UTC) | 403.89 / 232.11 | 347.03 / 175.30 | 1.32 |
+
+Sweeps at position 16,384: 23.15 / 26.38 / 55.37 ms. The target of the task (attention below 45 ms at position 16,384) is NOT reached. Position 65,536 was not measured: the scratch of the reference path alone is 13.3 GB there, above the 30 GiB that this node may use on the shared card.
+Slope [C]: 4.50 ms per 1,000 key positions from 0 to 16,384 and 4.30 from 16,384 to 32,768 (version 1: 6.28 and 5.86).
+
+## 28. What remains, ranked, with floors (position 16,384)
+
+| # | Part | Now, ms | Floor [C] | What bounds it | First idea |
+|---|---|---|---|---|---|
+| 1 | Sweep 3 (probabilities, value stage, value product) | 55.4 | 9.7 (the two products at the peak) + arithmetic | 158 registers = 12 warps per SM and a second wave; `expf` and an FP32 division per value (112 CALL instructions in the machine code of the sweep, not read); the transposed value stage | below 114 registers (3 CTAs, one wave); the probability as a product with 1/S and the true division only near a rounding point (exact, not tested) |
+| 2 | Stage loop of sweeps 1 and 2 | 17.3 of 22.9 per sweep | 4.85 per sweep (product) + 4 (loads) | latency of about 200 instructions per stage at 12 warps per SM | one loop for the far blocks with stages of 64 or more keys; fewer instructions per stage |
+| 3 | Key and value loads | about 4 per pass, 4 passes | 1 pass of each | each CTA of 32 rows reads all keys of its group through the L2 | CTAs of 64 or more rows |
+| 4 | Local layers and the near keys (position 0: 31.1 ms) | 31.1 at position 0 | 2.6 (two products at the peak) | the general and near paths (relative term loads of 2 B, tests per key) | the same structure as 2 |
+
+Not built: the decode-round shape (1 to 128 rows). A chunk below 32 rows runs on `k_attn_v2`; a decode core that wants version 2 must use `mxk::attn2_logit`, `mxk::attn2_sum16` on the blocks of 16 absolute key positions, `mxk::attn2_prob`, `mxk::attn2_out` and the instruction order of `k_attn_v2`.
+
+## 29. Checks and limits (part 3)
+
+- Device compare mode against `k_attn_v2`, build E (default path): chunk 2,048 at position 0 (144 runs); 40-row chunks to 600 tokens (720); 1,000-row chunks to 3,500 tokens (192); 2,048-row chunks to 6,144 tokens (144): 0 different values. Two-launch path: build C only (3 shapes), 0 different values; in the later builds it has the host test only.
+- End-to-end dumps against `MX_REF=1` with `--attn-def 2`, build E, new reference dumps of the same build: 768 tokens in chunks of 256; 2,304 and 16,384 tokens in chunks of 2,048: all arrays byte-equal (top-64 logits, log-sum-exp, last logits, hidden states, sublayer dump), 0 fallbacks.
+- Host test `fast_nodes_emu`: 18,413 checks, 0 failed (the second kernel as one launch and as two launches in all version 2 cases, with 3 new sequences: blocks of the three kinds, a chunk start off the grid of 32, a ring of window - 1 slots). All host tests of the measured tree: 24 of 24 passed (3 skipped).
+- The machine code was not read (instruction counts and register counts only). The bank-conflict cause is from the index arithmetic and the measured effect.
+- The ablation numbers are upper values (the parts overlap). The 401 TFLOPS of the score product is a difference of two ablations.
+- A test of this file, `test_qr`, depends on the random data when the host compiler contracts `a * b + c`: the new cases of this part put the random source back to keep its data.
+- `MX_FAST_ATTN_ABL` (measurement only) is still in the source: units digit 1 or 2 stops after sweep 1 or 2; tens digit bit 1, 2, 4.

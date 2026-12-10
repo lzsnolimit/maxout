@@ -381,6 +381,10 @@ static void test_n5() {
     FastSwitches d;
     parse_nvr_map(kNvrMapDefault, d);
     CHECK(fast_nvr_map_text(s) == fast_nvr_map_text(d) && fast_nvr_map_text(switches_of({})) == fast_nvr_map_text(d) && fast_nvr_map_ok(d));
+    // The default map (part 3 of the idea log): r2w8c2ps up to a mean of 40 rows for each expert, r4w8c2k64ps above.
+    CHECK(fast_nvr_map_text(d) == "37:40,36:1000000" && std::strcmp(kNvr[37].name, "r2w8c2ps") == 0 && std::strcmp(kNvr[36].name, "r4w8c2k64ps") == 0);
+    CHECK(nvr_rule_id(d, 32 * 128, 128, 2304) == 37 && nvr_rule_id(d, 40 * 128 + 1, 128, 2304) == 36 && nvr_rule_id(d, 65536, 128, 1152) == 36);
+    CHECK(nvr_rule_id(d, 4096, 128, 2304 + 64) == -1 && nvr_rule_id(d, 128 * 128, 128, 2304 + 64) == 36);   // K step 128 or 64 of the variant
     for (const char* bad : {"1", "x", "4:", ":40", "4:40,", "4:40;5:96", "4:0", "-1:40", "4:40,5:40", "4:96,5:40", "1:1,2:2,3:3,4:4,5:5", "4:40 ", "256:40",
                             "4:1000001"}) {
         CHECK_THROWS(switches_of({{"MX_FAST_NVR", bad}}));
@@ -388,13 +392,15 @@ static void test_n5() {
     s = switches_of({{"MX_FAST_NVR", "200:40"}});   // the text is good; the launch code refuses the variant
     CHECK(!fast_nvr_map_ok(s) && nvr_rule_id(s, 10, 1, 2304) == -1);
     // Variant tables.
-    CHECK(kNvrCount == 22 && kDenseCwCount == 6);
+    CHECK(kNvrCount == 44 && kDenseCwCount == 6);
     for (int v = 0; v < kNvrCount; ++v) {
         CHECK(nvr_rows(kNvr[v]) == 16 * kNvr[v].rt && nvr_cols(kNvr[v]) == 8 * kNvr[v].ct * kNvr[v].warps);
         CHECK(kNvr[v].rt >= 1 && kNvr[v].rt <= 8 && (kNvr[v].kc == 64 || kNvr[v].kc == 128) && nvr_rows(kNvr[v]) >= kExpert2MinTileRows);
         for (int u = 0; u < v; ++u) CHECK(std::strcmp(kNvr[u].name, kNvr[v].name) != 0);
     }
-    CHECK(nvr_has_abl(0) && nvr_has_abl(5) && !nvr_has_abl(4));
+    CHECK(nvr_has_abl(0) && nvr_has_abl(5) && nvr_has_abl(28) && nvr_has_abl(8) && nvr_has_abl(38) && !nvr_has_abl(4));
+    CHECK(kNvr[38].opt == 64 && kNvr[36].opt == 5 && kNvr[39].opt == 69 && kNvr[43].rt == 1 && kNvr[43].opt == 65);
+    CHECK(kNvr[27].opt == 8 && kNvr[27].kc == 64 && kNvr[27].rt == 4 && kNvr[24].opt == 16 && kNvr[25].opt == 32 && kNvr[33].opt == 9);
     CHECK(nvr_rows(kNvr[5]) == 64 && nvr_cols(kNvr[5]) == 128 && nvr_rows(kNvr[7]) == 128 && nvr_cols(kNvr[7]) == 64);
     for (int v = 0; v < kDenseCwCount; ++v) {
         CHECK(cw_rows(kDenseCw[v]) == 16 * kDenseCw[v].rt * kDenseCw[v].wr && cw_cols(kDenseCw[v]) == 8 * kDenseCw[v].ct * kDenseCw[v].wc);

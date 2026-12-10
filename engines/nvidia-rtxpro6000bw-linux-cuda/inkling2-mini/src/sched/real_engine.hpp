@@ -25,6 +25,11 @@ public:
     int32_t prefill_chunk(const PrefillChunk& c) override;
     void decode_round(const std::vector<DecodeRow>& rows, std::vector<std::vector<int32_t>>& out) override;
     void release(int slot) override;
+    // Prefix cache of the scheduler: they work when BatchEngine has checkpoint() and rewind() (the header
+    // src/engine/batch_engine.hpp then defines MX_BATCH_HAS_CHECKPOINT); without them both return false and
+    // the scheduler parks nothing.
+    bool checkpoint(int slot) override;
+    bool rewind(int slot, int64_t reserve_tokens) override;
 
     // The pool that the scheduler uses with this engine.
     KvPool& pool();

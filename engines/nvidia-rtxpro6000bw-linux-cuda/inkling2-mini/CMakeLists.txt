@@ -59,7 +59,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/server.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/p1.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/p2.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n1.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/a3.cmake OPTIONAL)   # A3 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d1.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d3.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d4.cmake OPTIONAL)
 
 foreach (t numeric safetensors kv_ring io config expert_plan kv_pool fast_plan)
     add_executable(test_${t} tests/cpp/test_${t}.cpp)

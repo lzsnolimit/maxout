@@ -135,6 +135,7 @@ struct DraftRef::Impl {
 
     void load();
     void alloc_buffers();
+    void commit(int stream, const uint16_t* features, int rows, bool on_device);
 };
 
 void DraftRef::Impl::load() {
@@ -151,7 +152,7 @@ void DraftRef::Impl::load() {
         throw std::runtime_error("draft model: unexpected embedding tensors in the main file");
 
     // Device memory plan.
-    uint64_t need = t_embed.nbytes() + t_unembed.nbytes() + t_enorm.nbytes();
+    uint64_t need = (opt.shared_embed && opt.shared_embed_norm && opt.shared_unembed) ? 0 : t_embed.nbytes() + t_unembed.nbytes() + t_enorm.nbytes();
     for (const auto& [name, t] : file->tensors()) need += t.nbytes();
     const double per_stream = static_cast<double>(opt.max_ctx) * spec::DraftStateBytes::kGlobalPerToken + spec::DraftStateBytes::kLocalRings;
     const double work = static_cast<double>(B) * Draft::kHeads * static_cast<double>(opt.max_ctx + B) * 4.0 +
@@ -201,9 +202,15 @@ void DraftRef::Impl::load() {
 
     // Own device copies of the embedding, its norm weight and the unembedding (the reference engine does not
     // give its pointers; the product path will share them).
+    if (opt.shared_embed && opt.shared_embed_norm && opt.shared_unembed) {
+        embed = opt.shared_embed;
+        unembed = opt.shared_unembed;
+        embed_norm = opt.shared_embed_norm;
+    } else {
     embed = upload(reinterpret_cast<const uint16_t*>(main_file.data(t_embed)), static_cast<size_t>(t_embed.numel()));
     unembed = upload(reinterpret_cast<const uint16_t*>(main_file.data(t_unembed)), static_cast<size_t>(t_unembed.numel()));
     embed_norm = upload(reinterpret_cast<const uint16_t*>(main_file.data(t_enorm)), static_cast<size_t>(D));
+    }
 
     // Derived weights (host).
     const std::vector<float> a = spec::fuse_alpha(reinterpret_cast<const uint16_t*>(file->data(file->info("fuse_weight"))), Draft::kFuseRows, Draft::kTaps);
@@ -304,14 +311,17 @@ double DraftRef::engine_alloc_gib() const { return static_cast<double>(impl_->al
 uint64_t DraftRef::launches() const { return impl_->n_launch; }
 double DraftRef::fold_seconds() const { return impl_->fold_s; }
 
-void DraftRef::commit_context(int stream, const uint16_t* features, int rows) {
-    Impl& m = *impl_;
+void DraftRef::commit_context(int stream, const uint16_t* features, int rows) { impl_->commit(stream, features, rows, false); }
+void DraftRef::commit_context_device(int stream, const uint16_t* features, int rows) { impl_->commit(stream, features, rows, true); }
+void DraftRef::Impl::commit(int stream, const uint16_t* features, int rows, bool on_device) {
+    Impl& m = *this;
     StreamCtx& s = m.stream(stream);
     if (rows < 0 || s.len + rows > m.opt.max_ctx) throw std::runtime_error("draft model: context is above max_ctx");
     const size_t row_elems = static_cast<size_t>(Draft::kTaps) * D;
     for (int r0 = 0; r0 < rows; r0 += m.opt.max_commit_rows) {
         const int T = std::min(m.opt.max_commit_rows, rows - r0);
-        cu(cudaMemcpy(m.feat, features + static_cast<size_t>(r0) * row_elems, static_cast<size_t>(T) * row_elems * 2, cudaMemcpyHostToDevice), "copy features");
+        cu(cudaMemcpy(m.feat, features + static_cast<size_t>(r0) * row_elems, static_cast<size_t>(T) * row_elems * 2,
+                      on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice), "copy features");
         m.rope_rows(s.len, T);
         for (int l = 0; l < Draft::kLayers; ++l) {
             const LayerW& w = m.L[l];
@@ -412,6 +422,27 @@ std::vector<int32_t> DraftRef::draft(int stream, int32_t anchor, int n_drafts, c
     cu(cudaDeviceSynchronize(), "draft");
     cu(cudaGetLastError(), "draft kernels");
     return out;
+}
+
+DraftView DraftRef::view() const {
+    const Impl& m = *impl_;
+    DraftView v{};
+    for (int i = 0; i < Draft::kLayers; ++i) {
+        const LayerW& w = m.L[i];
+        v.layer[i] = DraftView::Layer{w.dflare_norm, w.input_norm, w.post_norm, w.q_proj, w.k_proj, w.v_proj, w.o_proj, w.k_proj_ctx, w.v_proj_ctx,
+                                      w.q_norm, w.k_norm, w.k_norm_ctx, w.gate_proj, w.up_proj, w.down_proj};
+    }
+    v.final_norm = m.final_norm;
+    v.mask_embed = m.mask_embed;
+    v.markov_norm = m.markov_norm;
+    v.markov_w1 = m.markov_w1;
+    v.rnn_bias = m.rnn_bias;
+    v.rnn_step_w = m.rnn_step_w;
+    v.rnn_ctx_w = m.rnn_ctx_w;
+    v.fold_w = m.fold_w;
+    v.fold_b = m.fold_b;
+    v.alpha = m.alpha;
+    return v;
 }
 
 DraftChecksum DraftRef::checksum_all() {

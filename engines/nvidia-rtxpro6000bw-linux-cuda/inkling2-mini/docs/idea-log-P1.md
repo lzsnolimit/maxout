@@ -340,3 +340,142 @@ Dense ablation of section 10, repeated clean (a5), attn_wq at 8,192 rows, tile 1
 after the first stage 316 us, copies that read hot bytes 540 us. Idea B was not built in this node.
 
 Verification of the final source (a9): section "Verification" of the node result.
+
+# Part 3 (nodes N5 and N5c, 2026-12-10, 00:36Z to 05:56Z): NVFP4 row tiles of 16 RT rows, copy warps, the loads of the 16-row kernel
+
+Scope of part 3: the new kernels `kernels/fast_gemm_rowsn.cuh` (`k_nvr`) and `kernels/fast_gemm_cw.cuh`
+(`k_gemm2cw`), the switches `MX_FAST_NVR` and `MX_FAST_CW`, the options `--nvr`, `--cw`, `--nvr-map`, `--cw-rule`
+of `tools/mx_bench_kernels`. Parts 1 and 2 are not changed.
+
+Labels as in part 1. "clean" as in part 2. All expert numbers of part 3: NVFP4, weight definition `hf`, real
+scale codes, cold L2 (`--cold`), isolated = one layer application in `tools/mx_bench_kernels`. Batches: b1
+(00:56Z), c1 (04:04Z), c2 (04:33Z), c3 (05:30Z), c4 (05:42Z); all timing jobs clean. Evidence: section 23.
+
+## 17. Limiting factors found in part 3
+
+1. Decode rounds, 16-row kernel (16 streams, 55 experts, gate_up; us) [M, b1, clean]: full 169.7; no table read
+   167.4; stored bytes of K step 0 again 118.8; no stored-byte load after step 0: 129.2; the same and no table
+   read 50.8; byte floor 107.0. The time is the transport of the stored bytes at 0.96..1.03 TB/s (gate_up) and
+   1.02..1.21 TB/s (down) at all four round shapes, against the read peak of 1.536 TB/s. The table reads (78 us
+   when the bytes are hot) are hidden below the wait for the bytes. The MXFP8 kernel of the same rounds (stored
+   bytes through shared memory, each thread loads another 16-byte piece) moves 1.22..1.29 TB/s (part 2).
+2. Not the cause of the 0.98 TB/s [M, c1, c2]: the number of K steps of stored bytes in flight (touch 1, 2 and
+   4 steps ahead: 0 %; loads one step ahead: 0 % for gate_up), the table reads (no table read: -1 %), the
+   activation staging (staged for step 0 only: 0 %).
+3. Prefill, experts with 17 to 512 rows, the new form r4w8c2 (64 x 128, K step 128; gate_up, 2,048 chunk rows;
+   us) [M, b1]: full 1,511; no table read 1,229; stored bytes of step 0 again 1,424; no stored-byte load after
+   step 0: 1,173; the same and no table read 615. The table reads are the largest part, and their cost depends
+   on the shared memory of the CTAs on the SM: 4.9 ns for each warp read and SM here against 1.6 ns in the
+   16-row kernel [C]. The same tile with a K step of 64 (half the staged activation bytes) is 24 % faster.
+4. The best form (r4w8c2k64; gate_up, 2,048 / 8,192 chunk rows; us) [M, c2]: full 1,139 / 3,459; no table read
+   902 / 2,593; no stored-byte load after step 0 and no table read 639 / 2,095; tensor-core floor 372 / 1,488.
+   With no weight work at all the kernel is at 140..170 % of the tensor-core floor: each of the 18 column CTAs of
+   a row tile stages the same 64 activation rows again (1.36 GB of activation bytes for 75 MB of activations at
+   2,048 chunk rows [C]) and has two barriers for each K step.
+5. Reads of shared memory with a different address for each lane are slow [M, c1]: the table reads of r4w8c2
+   cost 558 us from device memory and 1,622 us from a table in shared memory (bank conflicts).
+6. Dense big tile [M, b1]: no copies after the first stage: big2h 157.6 -> 114.0 us (attn_wq, 2,048 rows); the
+   copy warps do not remove this cost (cw8c2 159.7 -> 134.5).
+
+## 18. Idea table of part 3
+
+Times in us. All kept ideas are bit-equal to the reference kernels on the card (kernel benchmark: 922 cases in
+b1, 185 in c1, 77 in c2; each timed line compares its output; end-to-end dumps: section 22).
+
+| # | Idea | Isolated before -> after (same batch) | Output identical | Resource cost | Verdict and reason |
+|---|---|---|---|---|---|
+| 28 | Idea H: `k_nvr`, the form of the 16-row kernel with RT instruction tiles of 16 rows for each warp: one read and one decode of the stored weights of a column block for 16 RT rows, no weight tile in shared memory. Forms: RT 1, 2, 4, 8; 4 or 8 warps; 64 or 128 columns; K step 64 or 128 | against the rule (mid2hk64 or big2h): 512 chunk rows -21 % / -20 % (r2w4c2); 1,024: +1..+3 % / -10 %; 2,048: 1,317.5 -> 1,144.0 / 699.0 -> 570.2; 4,096: 2,320.5 -> 1,902.3 / 1,217.7 -> 950.1; 8,192: 4,119.6 -> 3,465.3 / 2,193.2 -> 1,867.1 (r4w8c2k64) [M, b1, c1, two runs each] | yes | 56 registers for each thread, 9 to 18 KB of shared memory for each CTA | adopted with ideas 31 and 32: the map of section 19 |
+| 29 | `k_nvr` forms that lost: RT 8 (r8w8c1, r8w8c2, r8w8c2k64, r8w8c1k64), 64 columns (r4w8c1, r4w8c1k64), K step 128 at 64 rows (r4w8c2, r4w4c2), RT 2 above 512 chunk rows | all slower than r4w8c2k64 at 2,048 chunk rows and more (1,330..2,053 against 1,144) [M, b1] | yes | - | rejected |
+| 30 | Activation operands by direct loads (no shared memory, no barrier in the K loop; `d`) | 16 streams: 169.3 -> 240.9 (gate_up), 74.6 -> 142.8 (down) [M, b1] | yes | - | rejected: +50..+120 % |
+| 31 | Stored bytes of K step s + 1 loaded before the instructions of step s (`p`) | rounds, down: -3..-5 % at all four shapes in 3 batches; rounds, gate_up: 0 %. Prefill: r4w8c2k64 1,138.6 -> 1,069.4 (2,048), 3,458.7 -> 3,344.7 (8,192); r2w8c2s 495.0 -> 462.7 (512) [M, b1, c1, c2] | yes | 36 registers live over the instructions | adopted in the prefill map. Not adopted for rounds (section 19) |
+| 32 | ldmatrix of a row tile directly before its instructions (`s`; 4 activation operand registers live in place of 4 RT) | r4w8c2 1,511 -> 1,371; r8w8c2 1,544 -> 1,309; r2w8c2 663 -> 495 (512 chunk rows); with `p` on r4w8c2k64: 1,069.4 -> 1,040.4 (2,048), 3,344.7 -> 3,361.9 (8,192) [M, c1, c2] | yes | 0 | adopted in the prefill map |
+| 33 | Table rows of the scale codes 64..127 of the expert in the shared memory of the CTA (`m`; a code outside the range is read from device memory) | prefill: r4w8c2 1,511 -> 1,809, r4w8c2k64 1,146 -> 1,188; rounds: down +10..+14 %, gate_up -6..+7 %; with `p`: gate_up of rounds -2.5..-6 % at all four shapes in two batches, down +4..+17 % [M, c1, c2] | yes | 2 KB of shared memory | rejected: limiting factor 5 |
+| 34 | Touch of the stored bytes 2 or 4 K steps ahead (`u2`, `u4`) | rounds: 0 % at all 8 cells [M, c1] | yes | 0 | rejected |
+| 35 | Table row of a block in registers (`g`: two 16-byte loads for each block, 8 addresses for each warp read, the 4 values of a lane by select and shift) | r4w8c2k64 1,138.6 -> 2,037.5; with `p` and `s` 1,040.4 -> 1,242.6; rounds 166.8 -> 225.6 [M, c2] | yes | - | rejected: the plain instructions cost more than the 4 reads |
+| 36 | Row tiles of 32 rows in rounds (r2w4c2, r2w8c2) | 16 x 8 rows: 270.6 -> 273.5 / 128.1 -> 136.4 (r2w4c2); the other shapes +7..+60 % [M, c1] | yes | - | rejected: the 16-row kernel stays the rule of the rounds |
+| 37 | Idea B: dense kernel with copy warps (`k_gemm2cw`: 6 or 8 tensor-core warps and 1, 2 or 4 copy warps) | attn_wq: 166.3 -> 170.2 (2,048 rows), 259.0 -> 263.6 (4,096), 483.0 -> 482.1 (8,192) (cw8c2, best form); two lines of big2h in the same job differ by up to 7 % [M, b1] | yes | 2 CTAs for each SM as before | rejected: no gain above the noise |
+| 38 | Review R1, finding N1: the copy ring of `k_gemm2` refuses NVFP4 with a K step of 128 (`gemm2_ring_scales_ok`, static_assert) | - | - | - | adopted (no variant used it) |
+
+## 19. Rule of the engine after part 3 (src/engine/fast_plan.hpp)
+
+Experts, NVFP4 (`FastPath::expert`), in this order:
+1. The 16-row kernel n16w8c2nb when the 16-row tiles are at most 2.5 x the experts with rows (part 2; not
+   changed). This is the rule of all round shapes; no variant of part 3 is faster there by more than 5 %, and a
+   caller needs no forced variant (`FastPath::force_expert2` stays -1; a value of 0 or more still skips the
+   16-row kernel and `k_nvr`, as in part 2: it is a benchmark tool).
+2. Else `k_nvr` by the map of `MX_FAST_NVR` ("variant:mean,...": the first entry whose mean is at least the
+   mean rows of the experts with rows). Default "37:40,36:1000000": r2w8c2ps (32 x 128, K step 128) up to a
+   mean of 40 rows, r4w8c2k64ps (64 x 128, K step 64) above. "0": off.
+3. Else (K is not a multiple of the K step, or the map is off) the rule of part 2.
+MXFP8 and dense: not changed. `MX_FAST_CW` (copy warps): default -1 = off.
+
+Not adopted for rounds: r1w8c2pm for gate_up and r1w8c2p for down give -2.2 % (16 streams) to -4.9 % (8 x 8
+rows) of the expert time of a layer [C from M], about 0.2..0.4 ms of a round at 16 streams. It needs one
+variant for each matrix and no cause is known for the sign of the effect; reopen with an in-situ round test.
+
+## 20. Closed doors of part 3
+
+| Idea | Closed by | Evidence | Reopen if |
+|---|---|---|---|
+| Decode table in the shared memory of the CTA, read with one address for each lane | isolated test and ablation, clean | c1: table reads 558 us (device memory) against 1,622 us (shared memory) | a read form with no bank conflict (not known) |
+| Prefetch by a read 1, 2 or 4 K steps ahead in the 16-row form | isolated test, 3 batches | a5 (part 2), c1: 0 % | - |
+| Decode by select and shift from a table row in registers | isolated test | c2: +19..+90 % | - |
+| Activation operands by direct loads | isolated test | b1: +50..+120 % | - |
+| Row tiles of 128 rows (RT 8) in `k_nvr` | isolated test | b1, c1: slower than RT 4 with K step 64 at each size | a form with fewer live registers |
+| Copy warps apart from tensor-core warps in the dense big tile | isolated test and ablation | b1: inside the noise; the copy cost stays (134.5 against 114.0 with no copies) | - |
+| Row tiles of 32 rows for round shapes | isolated test | c1 | - |
+
+## 21. Next ideas after part 3, ranked by expected value
+
+| # | Idea | Attacks | Expected value | Exactness | Cheapest test |
+|---|---|---|---|---|---|
+| J | Prefill experts: stage the activation rows of a row tile one time for more columns (CTA of 64 x 256 with 4 column tiles for each warp needs 64 accumulator registers more: test RT 2 x CT 4; or two column blocks in sequence in one CTA with the staged activations kept for the second pass when K fits the shared memory) | limiting factor 4: 140..170 % of the tensor-core floor with no weight work | 2,048 chunk rows: 1,040 -> about 850 us [E] | same operands | one variant of `k_nvr` with CT 4 and RT 2; the ablation 17 exists |
+| K | Rounds: the cause of the 0.98 TB/s of the stored bytes in the 16-row form is not found. Measured after the table was written (c3, 16 streams, us): full 169.9 / 74.5; a quarter of the load instructions for the same bytes (ablation 32) 160.0 / 71.5; the same and no table read (ablation 33) 156.4 / 65.2. So loads of one 16-byte piece for each thread (the form of the MXFP8 kernel, stored bytes through shared memory) can give 6 % at most, before the cost of the way through shared memory | limiting factor 1 | gate_up 168 -> 158 us at most [C from M]; low | same operands | a variant with raw stored bytes in shared memory (row stride with padding against bank conflicts) |
+| M | Limit of the 16-row kernel of 150 % in place of 250 % now that `k_nvr` takes the calls above it: in situ at a chunk of 256 rows 55.99 -> 51.31 ms (c3, one run, `MX_FAST_NV16_TILES=150` with the default map; experts 19.74 + 9.76 -> 16.62 + 8.13 ms); isolated at 256 chunk rows: n16w8c2nb 434.7 / 193.8 against r2w8c2ps 385.5 / 194.1 | prefill chunks and prompt tails of about 128..384 rows | -8 % of such a chunk [M, one run] | same kernels, other calls | not adopted: a round of 16 streams x 8 rows has a mean of 11 rows for each expert, and row tiles of 32 rows with 8 warps are 35 % slower there (idea 36). Test first: `MX_FAST_NV16_TILES=150` in rounds of 16 x 8 rows with real routing (the kernel that each layer gets, and the round time) |
+| L | Rounds: r1w8c2pm for gate_up and r1w8c2p for down | expert time of a round | -2..-5 % of the expert time [M isolated] | same operands | in-situ round with a switch for the rule kernel of each matrix |
+| A, C | part 1 and 2 | dense | as before | - | - |
+
+## 22. Final numbers of part 3 (batches c3 and c4; all timing jobs clean, exclusive card lock)
+
+In situ, `hf`, ms for one prefill chunk (unprofiled wall of `mx_ref --profile`), default of part 2
+(`MX_FAST_NVR=0`) against the map of section 19, same batch c3 [M, in situ, clean]:
+
+| Chunk rows | part 2 | map | Change | Experts gate_up + down in the profile |
+|---|---|---|---|---|
+| 256 | 55.99 | 55.93 | 0 % (the 16-row kernel does these calls) | 19.74 + 9.76 -> 19.94 + 9.84 |
+| 512 | 78.92 | 72.61 | -8.0 % | 28.78 + 14.19 -> 25.89 + 11.68 |
+| 1,024 | 116.29 | 108.73 | -6.5 % | 39.60 + 20.74 -> 35.18 + 17.17 |
+| 2,048 | 205.12, 205.15 | 179.25, 179.12 | -12.6 % (two runs) | 70.23 + 37.74 -> 53.73 + 28.22 |
+| 8,192 | 751.39 | 696.11 | -7.4 % | 209.78 + 114.94 -> 175.34 + 94.14 |
+
+The decode round of 1 row in the same profiles is not changed (2,048: 55.52 -> 55.03 ms; experts 2.29 + 1.66 ms).
+Final source with no environment setting (c4, one run): 2,048 chunk rows 184.03 ms (experts 55.69 + 29.12);
+the difference to 179.2 is between two batches (no part 2 run in c4).
+
+Output [M]: logit dumps byte-equal to MX_REF=1 (cmp of the npz files) at chunks of 256, 512 and 2,048 rows for `hf`
+and `exact` with the map (c3) and for `hf` with the final source and no environment setting (c4); counters:
+nvr_calls 10 / 174 / 90, fallbacks 0, v2_to_v1 0. Kernel benchmark with the final rule (c4): 24 NVFP4 cases at
+16..8,192 chunk rows and 16 cases at the four round shapes, `hf` and `exact`: all bit-equal; the rule gives
+n16w8c2nb at 16 and 256 chunk rows and at all four round shapes, r2w8c2ps at 512, r4w8c2k64ps at 1,024 to 8,192.
+
+Isolated, one layer application, the rule of part 2 against the rule of part 3 (us, percent of the floor) [M]:
+
+| Chunk rows | gate_up | down |
+|---|---|---|
+| 512 | 615.3 -> 462.7 (185 %) | 311.1 -> 226.3 (173 %) |
+| 1,024 | 752.1 -> 762.4 (303 %) | 383.5 -> 337.1 (247 %) |
+| 2,048 | 1,325.2 -> 1,040.4 (280 %) | 700.6 -> 530.5 (285 %) |
+| 8,192 | 4,125.3 -> 3,361.9 (226 %) | 2,185.0 -> 1,716.8 (231 %) |
+
+The target of 150 % of the floor for 1,024 to 4,096 chunk rows is not reached (226..303 %). Limiting factor 4
+of section 17 and idea J are the next step. At 1,024 chunk rows r2w8c2ps (696.2 / 369.6) is faster for gate_up
+than r4w8c2k64ps (762.4 / 337.1): the sum is equal within 3 %, so the map has one limit.
+
+Rounds: not changed in part 3 (16 streams: 168.0 / 75.1 us, 157 % / 140 % of the byte floor).
+
+## 23. Evidence of part 3
+
+`~/.ai-tmp/maxout-g4/n5c/b1/b1/` (batch b1), `~/.ai-tmp/maxout-g4/n5c/res/c1/`, `c2/`, `c3/`, `c4/` (JSON lines of each
+job, `status` with the lock mode and the processes on the card before and after each timing job, `e2e_*` with the
+byte compare of the dumps, `prof*` with the in-situ profiles), `~/.ai-tmp/maxout-g4/n5c/vm/` (chain script and job
+lists), `~/.ai-tmp/maxout-g4/n5/scr/tab.py` (table script). The node results have the tables of each batch.

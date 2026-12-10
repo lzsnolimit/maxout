@@ -28,6 +28,12 @@
 #          CTX_XL (default 83000).
 #   sweep  (not in the default steps) mx_decode --bench --sweep-n SWEEP_N (default "16,4") at a context of 650
 #          tokens: round time with each variant of the version 2 GEMM kernels per class (tuning data).
+#   spec   (not in the default steps; node D2) speculative rounds with the bundled draft model: mx_decode_pt --batch
+#          --spec at N of GATE_N against plain decoding of the multi-stream core (mx_decode --batch --eos, 16 slots):
+#          12 sequences (short, across position 1,024, longer than the window, above 16,384 tokens), each trace
+#          file must be equal; then the launch graphs with 4 long streams.
+#   spectime (not in the default steps; node D2) round time of speculative rounds for SPEC_CELLS
+#          ("streams:context:bench_n ...", default "16:650:16,8"), with plain rounds in the same process.
 #   server (not in the default steps) mx_server --real-engine with 4 slots: one chat request alone, then the same
 #          request together with 3 other requests; the answer text of the request must be the same.
 # Card lock: /content/mx/card.lock (variable LOCK): shared for the gate, exclusive for the timing commands.
@@ -225,6 +231,58 @@ print("server: same answer alone and with 3 other streams:", ok, "| usage", ua, 
 sys.exit(0 if ok else 1)
 PY
   [ "${PIPESTATUS[0]}" = 0 ] || fail=1
+fi
+
+# Node D2: speculative rounds with the bundled draft model (docs/DECODE_PATH.md section 6).
+# The 12 sequences of the gate: 6 short, 2 that pass position 1,024 in the rounds, 2 longer than the window, 2 above
+# 16,384 tokens; 300 to 320 new tokens each; different start rounds.
+SPEC_SEQS=""
+for i in $(seq 0 5); do SPEC_SEQS="$SPEC_SEQS --seq $((i * 701)):$((630 + i * 3)):$((300 + (i * 5) % 17)):$(((i * 3) % 7))"; done
+SPEC_SEQS="$SPEC_SEQS --seq 12000:1015:320:2 --seq 7000:1021:300:0 --seq 5000:1500:300:4 --seq 3000:2300:310:1 --seq 100:16500:300:0 --seq 9000:17001:304:3"
+# spec_cmp REF_DIR TEST_DIR: a line with a logit hash must be equal; a line without one must have the same token.
+spec_cmp() {
+  local same=0 diff=0 f g
+  for f in "$1"/seq_*.trace; do g="$2/$(basename "$f")"
+    if [ -f "$g" ] && awk 'NR==FNR{full[$1]=$0; tok[$1]=$2; n++; next} {m++; if (NF>=4) {if ($0!=full[$1]) bad=1} else if ($2!=tok[$1]) bad=1} END{exit (bad||m!=n)?1:0}' "$f" "$g"; then same=$((same + 1)); else diff=$((diff + 1)); fi
+  done
+  echo "traces_same=$same traces_diff=$diff"
+}
+if has spec; then
+  echo "== spec (step of node D2)"
+  # Reference: plain greedy decoding of the multi-stream core at 16 slots (fast kernels, the first definition of
+  # WEIGHTS, end token on). Speculative decoding at N of GATE_N must give the same trace files. Then the launch
+  # graphs: 4 long streams that start together, each second round with the logit hash.
+  w=${WEIGHTS%% *}
+  SC="--model $M --ids $IDS --expert-weights $w --chunk $CHUNK --mem-limit-gib $((MEM - 7)) --eos"
+  R="$O/spec_plain_$w"; mkdir -p "$R"; rm -f "$R"/*.trace
+  gpu s "$T_RUN" "$O/6_spec_plain.log" -- "$B/mx_decode" $SC $SPEC_SEQS --batch --streams 16 --trace-dir "$R" || fail=1
+  for n in $GATE_N; do
+    D="$O/spec_${w}_n$n"; mkdir -p "$D"; rm -f "$D"/*.trace
+    gpu s "$T_RUN" "$O/6_spec_n$n.log" -- "$B/mx_decode_pt" $SC $SPEC_SEQS --batch --spec --streams "$n" --trace-dir "$D"
+    rc=$?; c=$(spec_cmp "$R" "$D"); res=PASS; { [ $rc != 0 ] || [ "$c" != "traces_same=12 traces_diff=0" ]; } && { res=FAIL; fail=1; }
+    say "spec gate $w N=$n: $res rc=$rc $c | $(grep -h '^spec_batch:' "$O/6_spec_n$n.log" | tail -1) | $(grep -h '^config:' "$O/6_spec_n$n.log" | tail -1)"
+    say "  $(grep -h '^spec_stats' "$O/6_spec_n$n.log" | tail -1)"
+  done
+  SL="--seq 100:16500:120:0 --seq 9000:17001:120:0 --seq 5000:1500:120:0 --seq 12000:1015:120:0"
+  R="$O/spec_plain_l_$w"; mkdir -p "$R"; rm -f "$R"/*.trace
+  gpu s "$T_RUN" "$O/6_spec_plain_l.log" -- "$B/mx_decode" $SC $SL --batch --streams 4 --trace-dir "$R" || fail=1
+  D="$O/spec_${w}_graphs"; mkdir -p "$D"; rm -f "$D"/*.trace
+  gpu s "$T_RUN" "$O/6_spec_graphs.log" -- "$B/mx_decode_pt" $SC $SL --batch --spec --streams 4 --logits-every 2 --trace-dir "$D"
+  rc=$?; c=$(spec_cmp "$R" "$D"); res=PASS; { [ $rc != 0 ] || [ "$c" != "traces_same=4 traces_diff=0" ]; } && { res=FAIL; fail=1; }
+  say "spec gate $w launch graphs, 4 long streams: $res rc=$rc $c | $(grep -h '^spec_batch:' "$O/6_spec_graphs.log" | tail -1)"
+fi
+if has spectime; then
+  echo "== spectime (step of node D2)"
+  # Round time of speculative rounds and of plain rounds in the same process, under the exclusive card lock:
+  # SPEC_CELLS = "streams:context:bench_n ..." (default: 16 and 8 streams at 650 tokens).
+  w=${WEIGHTS%% *}
+  for c in ${SPEC_CELLS:-"16:650:16,8"}; do
+    IFS=: read -r sn sctx sbn <<< "$c"
+    L="$O/7_spectime_${sn}x${sctx}.log"
+    gpu x "$T_RUN" "$L" -- "$B/mx_decode_pt" --model "$M" --ids "${SPEC_IDS:-$IDS}" --expert-weights "$w" --chunk "$BENCH_CHUNK" --mem-limit-gib "$((MEM - 7))" \
+      --bench --spec --streams "$sn" --ctx "$sctx" --bench-n "$sbn" --rounds 24 --warm 6 --prof-rounds 2 --plain-rounds 16 --json "$O/7_spectime_${sn}x${sctx}.json" || fail=1
+    grep -h '^config\|^card_before\|^bench_prefill\|^spec_bench\|^plain_round' "$L" | while read -r l; do say "spectime ${sn}x${sctx}: $l"; done
+  done
 fi
 
 say "card_decode [$STEPS]: $([ $fail = 0 ] && echo PASS || echo FAIL) (summary: $SUMMARY)"

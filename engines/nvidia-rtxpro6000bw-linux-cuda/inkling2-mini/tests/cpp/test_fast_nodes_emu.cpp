@@ -32,6 +32,7 @@
 #include "kernels/fast_nodes_attn.cuh"
 #include "kernels/fast_nodes_attn2.cuh"
 #include "kernels/fast_nodes_attn3.cuh"
+#include "kernels/fast_nodes_attn3r.cuh"
 #include "kernels/fast_nodes_elem.cuh"
 
 using namespace mx;
@@ -87,6 +88,14 @@ void test_switches() {
     env["MX_FAST_ATTN_FUSED"] = "2";
     CHECK_THROWS(read_node_switches(get));
     env["MX_FAST_ATTN_FUSED"] = "";
+    CHECK(s.attn3_reg);
+    env["MX_FAST_ATTN3_REG"] = "0";
+    CHECK(!read_node_switches(get).attn3_reg);
+    env["MX_FAST_ATTN3_REG"] = "";
+    CHECK(!s.attn3_split);
+    env["MX_FAST_ATTN3_SPLIT"] = "1";
+    CHECK(read_node_switches(get).attn3_split);
+    env["MX_FAST_ATTN3_SPLIT"] = "";
     CHECK(s.attn_rw == 2);
     env["MX_FAST_ATTN_RW"] = "4";
     CHECK(read_node_switches(get).attn_rw == 4);
@@ -525,6 +534,30 @@ void attn2_fast(Attn2Seq& s, const mxk::AttnArgs& a, int T, const uint16_t* want
     CHECK(same);
     if (!same) std::fprintf(stderr, "attn2_fast pos0=%lld T=%d window=%d cap=%lld differs\n", static_cast<long long>(a.pos0), T, s.window,
                             static_cast<long long>(s.cap));
+    // The second kernel (no scratch): the scratch must stay as it is.
+    CHECK(attn3r_ok(a.pos0, T, a.cap));
+    std::memset(out.p(), 0xff, out.n * 2);
+    std::fill(a.scratch, a.scratch + static_cast<size_t>(T) * a.H * a.maxkeys, -7.0f);
+    mx_emu::launch(dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(attn3_blocks(a.pos0, T))), kA3Threads, [&] { mxn::k_fast_attn3r<0>(p); });
+    bool same_r = std::memcmp(out.p(), want, out.n * 2) == 0;
+    CHECK(same_r);
+    // The same kernel as two launches: sweeps 1 and 2 (m and S of each row to a buffer), then sweep 3.
+    std::vector<float> ms(2 * static_cast<size_t>(T) * a.H, -3.0f);
+    const mxn::FastAttnArgs p2{b, ms.data(), T, 0, 0};
+    std::memset(out.p(), 0xff, out.n * 2);
+    mx_emu::launch(dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(attn3_blocks(a.pos0, T))), kA3Threads, [&] { mxn::k_fast_attn3r<1>(p2); });
+    bool untouched = true;
+    for (size_t i = 0; i < out.n; ++i) untouched = untouched && out.p()[i] == 0xffffu;
+    CHECK(untouched);   // part 1 writes no output
+    mx_emu::launch(dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(attn3_blocks(a.pos0, T))), kA3Threads, [&] { mxn::k_fast_attn3r<2>(p2); });
+    const bool same_split = std::memcmp(out.p(), want, out.n * 2) == 0;
+    CHECK(same_split);
+    same_r = same_r && same_split;
+    if (!same_r) std::fprintf(stderr, "attn2_fast (attn3r) pos0=%lld T=%d window=%d cap=%lld differs\n", static_cast<long long>(a.pos0), T, s.window,
+                              static_cast<long long>(s.cap));
+    bool scratch_same = true;
+    for (size_t i = 0; i < static_cast<size_t>(T) * a.H * a.maxkeys; ++i) scratch_same = scratch_same && a.scratch[i] == -7.0f;
+    CHECK(scratch_same);
 }
 // One chunk (pos0, T) of the sequence: the reference kernel of version 2 and the fast kernels against the model.
 // stale: the cache slots and chunk rows that no query of the chunk reads as an in-range key hold this pattern
@@ -596,6 +629,19 @@ void test_attn_v2() {
     attn2_seq(100, 32, 32, 1, 32, {{100}, {-33, 67}, {-64, 1, 2, 33}});
     // One position.
     attn2_seq(1, 0, 16, 1, 4, {{1}});
+    // The cases below were added after the other tests of this file. They put the random source back, so that the
+    // later tests get the same data as before (test_qr compares two sum forms and depends on the data on a host
+    // compiler that contracts a * b + c).
+    const uint64_t seed_before = g_seed;
+    // Global layer with keys with and without a relative term in one chunk (extent 40: blocks of the three kinds),
+    // a chunk start that is not on the grid of 32, and a ring wrap of the cache slots.
+    attn2_seq(150, 0, 160, 1, 40, {{150}, {-50, 100}, {-77, 73}});
+    attn2_seq(90, 0, 64, 2, 24, {{-20, 44, 26}});
+    // Local layer with interior blocks (window 72 = extent), ring of window - 1 slots.
+    attn2_seq(200, 72, 71, 1, 72, {{-71, 129}, {-100, 37, 63}});
+    CHECK(attn3r_ok(16384, 2048, 18432) && attn3r_ok(0, 1, 16) && !attn3r_ok(0, 32, 15) && !attn3r_ok(-1, 32, 64) && !attn3r_ok(0, 0, 64) &&
+          !attn3r_ok((int64_t{1} << 30) - 8, 8, 64));
+    g_seed = seed_before;
 }
 
 }  // namespace

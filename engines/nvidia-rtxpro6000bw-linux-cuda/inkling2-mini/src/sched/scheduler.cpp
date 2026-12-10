@@ -6,6 +6,9 @@
 namespace mx {
 
 namespace {
+// The stored first token of a parked stream is valid for a request only when both are greedy without penalties.
+bool plain_greedy(const SamplingParams& sp) { return sp.greedy() && !sp.has_penalties(); }
+
 int64_t timed_sum(const SchedCounters& c) {
     return c.ns_intake + c.ns_cancel + c.ns_admit + c.ns_prefill + c.ns_decode + c.ns_emit;
 }
@@ -17,6 +20,7 @@ void SchedConfig::validate() const {
     if (chunks_per_step < 1) throw std::invalid_argument("chunks_per_step must be >= 1");
     if (max_queue < 0) throw std::invalid_argument("max_queue must be >= 0");
     if (max_new_per_row < 1) throw std::invalid_argument("max_new_per_row must be >= 1");
+    if (first_burst < 0) throw std::invalid_argument("first_burst must be >= 0");
 }
 
 const char* finish_reason_name(FinishReason r) {
@@ -33,6 +37,7 @@ Scheduler::Scheduler(SchedConfig cfg, Engine& engine, KvPool& pool)
     : cfg_(cfg), engine_(engine), pool_(pool), t0_(std::chrono::steady_clock::now()) {
     cfg_.validate();
     slots_.resize(static_cast<size_t>(cfg_.max_streams));
+    parked_.resize(static_cast<size_t>(cfg_.max_streams));
     c_.kv_total = c_.kv_free = pool_.tokens_total();
     shared_ = c_;
 }
@@ -62,9 +67,34 @@ Scheduler::Submit Scheduler::submit(std::shared_ptr<StreamRequest> r) {
     return Submit::Ok;
 }
 
+void Scheduler::evict(int slot) {
+    engine_.release(slot);
+    pool_.release(slot);
+    parked_[static_cast<size_t>(slot)] = Parked{};
+    ++c_.cache_evictions;
+}
+
+int Scheduler::oldest_parked() const {
+    int best = -1;
+    for (size_t i = 0; i < parked_.size(); ++i)
+        if (parked_[i].valid && !slots_[i].req && (best < 0 || parked_[i].seq < parked_[static_cast<size_t>(best)].seq))
+            best = static_cast<int>(i);
+    return best;
+}
+
 void Scheduler::finish(Active& a, FinishReason why, const std::string& err) {
-    engine_.release(a.slot);
-    pool_.release(a.slot);
+    if (cfg_.prefix_cache && a.checkpointed && why != FinishReason::Error) {
+        // Park: the engine state and the pool promise of the slot stay for a request with the same prompt.
+        Parked& p = parked_[static_cast<size_t>(a.slot)];
+        p.valid = true;
+        p.prompt = a.req->prompt;
+        p.first = a.first;
+        p.seq = park_seq_++;
+        ++c_.cache_parks;
+    } else {
+        engine_.release(a.slot);
+        pool_.release(a.slot);
+    }
     a.times.finish = now_ns();
     switch (why) {
         case FinishReason::Length: ++c_.finished_length; break;
@@ -76,6 +106,7 @@ void Scheduler::finish(Active& a, FinishReason why, const std::string& err) {
     fi.reason = why;
     fi.prompt_tokens = static_cast<int64_t>(a.req->prompt.size());
     fi.completion_tokens = a.generated;
+    fi.cached_tokens = a.cached;
     fi.times = a.times;
     fi.error = err;
     auto req = std::move(a.req);
@@ -153,16 +184,45 @@ bool Scheduler::step() {
 
     // 3. Admission (FIFO, no overtaking).
     while (!queue_.empty()) {
-        auto free_it = std::find_if(slots_.begin(), slots_.end(), [](const Active& a) { return !a.req; });
-        if (free_it == slots_.end()) break;
         auto& head = queue_.front();
         const int64_t need = static_cast<int64_t>(head.first->prompt.size()) + head.first->max_tokens;
-        const int slot = static_cast<int>(free_it - slots_.begin());
-        if (!pool_.reserve(slot, need)) {
-            ++c_.admit_waits;
-            break;
+        int slot = -1;
+        bool hit = false;
+        if (cfg_.prefix_cache && plain_greedy(head.first->sp)) {
+            // Prefix cache: a parked slot with the same prompt.
+            for (size_t i = 0; i < parked_.size() && slot < 0; ++i)
+                if (parked_[i].valid && !slots_[i].req && parked_[i].prompt == head.first->prompt) slot = static_cast<int>(i);
+            if (slot >= 0) {
+                if (pool_.resize(slot, need) && engine_.rewind(slot, need)) {
+                    hit = true;
+                } else {
+                    evict(slot);
+                    slot = -1;
+                }
+            }
         }
-        Active& a = *free_it;
+        if (!hit) {
+            // The lowest free slot that is not parked; when there is none, the oldest parked slot is released.
+            for (size_t i = 0; i < slots_.size() && slot < 0; ++i)
+                if (!slots_[i].req && !parked_[i].valid) slot = static_cast<int>(i);
+            if (slot < 0) {
+                slot = oldest_parked();
+                if (slot < 0) break;
+                evict(slot);
+            }
+            bool ok = pool_.reserve(slot, need);
+            while (!ok) {
+                const int victim = oldest_parked();   // parked slots hold pool tokens: release them, oldest first
+                if (victim < 0) break;
+                evict(victim);
+                ok = pool_.reserve(slot, need);
+            }
+            if (!ok) {
+                ++c_.admit_waits;
+                break;
+            }
+        }
+        Active& a = slots_[static_cast<size_t>(slot)];
         a.req = std::move(head.first);
         a.slot = slot;
         a.admit_seq = seq_++;
@@ -171,11 +231,25 @@ bool Scheduler::step() {
         queue_.pop_front();
         ++c_.admitted;
         work = true;
+        if (hit) {
+            Parked& p = parked_[static_cast<size_t>(slot)];
+            a.prefilled = a.cached = static_cast<int64_t>(a.req->prompt.size());
+            a.decoding = a.checkpointed = true;
+            a.first = p.first;
+            p = Parked{};
+            ++c_.cache_hits;
+            c_.cache_hit_tokens += a.cached;
+            (void)deliver(a, a.first);   // the first token of the stream, with no engine work
+        }
     }
     c_.ns_admit += lap(t);
 
     // 4. Prefill chunks, oldest admitted stream first.
-    for (int k = 0; k < cfg_.chunks_per_step; ++k) {
+    int chunk_budget = cfg_.chunks_per_step;
+    if (cfg_.first_burst > 0)
+        for (const auto& a : slots_)
+            if (a.req && a.decoding && a.generated < cfg_.first_burst) chunk_budget = 1;
+    for (int k = 0; k < chunk_budget; ++k) {
         Active* p = nullptr;
         for (auto& a : slots_)
             if (a.req && !a.decoding && (!p || a.admit_seq < p->admit_seq)) p = &a;
@@ -193,6 +267,7 @@ bool Scheduler::step() {
         int32_t tok = -1;
         try {
             tok = engine_.prefill_chunk(ch);
+            if (ch.last && cfg_.prefix_cache && plain_greedy(p->req->sp)) p->checkpointed = engine_.checkpoint(p->slot);
         } catch (const std::exception& e) {
             c_.ns_prefill += lap(t);
             finish(*p, FinishReason::Error, e.what());
@@ -206,8 +281,10 @@ bool Scheduler::step() {
         c_.ns_prefill += lap(t);
         if (ch.last) {
             p->decoding = true;
+            p->first = tok;
             (void)deliver(*p, tok);
             emit_ns += lap(t);
+            if (cfg_.first_burst > 0) break;  // the round of this step gives the stream its next token now
         }
     }
 
@@ -258,7 +335,9 @@ bool Scheduler::step() {
     c_.ns_emit += emit_ns;
 
     ++c_.steps;
-    int64_t active = 0, pre = 0, dec = 0;
+    int64_t active = 0, pre = 0, dec = 0, parked = 0;
+    for (size_t i = 0; i < parked_.size(); ++i) parked += parked_[i].valid && !slots_[i].req;
+    c_.parked = parked;
     for (const auto& a : slots_)
         if (a.req) {
             ++active;
@@ -275,6 +354,21 @@ bool Scheduler::step() {
     c_.ns_other += step_ns - timed;  // time of this step outside the timed phases (bookkeeping, gauges)
     publish();
     return work;
+}
+
+void Scheduler::fail_active(const std::string& err) {
+    for (auto& a : slots_)
+        if (a.req) {
+            a.checkpointed = false;   // released, not parked
+            try {
+                finish(a, FinishReason::Error, err);
+            } catch (const std::exception&) {
+                // finish() has released the slot before the callback; a second fault of the callback is dropped
+            }
+        }
+    c_.decoding = c_.prefilling = 0;
+    c_.kv_free = pool_.tokens_free();
+    publish();
 }
 
 void Scheduler::publish() {
@@ -302,8 +396,11 @@ void Scheduler::start() {
             bool busy = false;
             try {
                 busy = step();
-            } catch (const std::exception&) {
-                busy = false;  // a callback threw; the step state is kept and the loop goes on
+            } catch (const std::exception& e) {
+                // A callback threw in the middle of a step: a stream can have lost tokens that the engine made, so
+                // its engine state (position, last token) no longer matches. Every active stream ends with an error.
+                fail_active(std::string("scheduler step failed: ") + e.what());
+                busy = true;
             }
             std::unique_lock<std::mutex> lk(mu_);
             if (stopping_) break;
@@ -339,6 +436,9 @@ void Scheduler::stop() {
     }
     cv_.notify_all();
     if (th_.joinable()) th_.join();
+    // The scheduler thread has ended: the parked slots go back to the engine and the pool.
+    for (size_t i = 0; i < parked_.size(); ++i)
+        if (parked_[i].valid && !slots_[i].req) evict(static_cast<int>(i));
 }
 
 }  // namespace mx

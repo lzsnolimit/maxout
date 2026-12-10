@@ -23,6 +23,20 @@ target_compile_options(test_decode_round_emu PRIVATE -Wall -Wextra -Wno-unknown-
 target_link_libraries(test_decode_round_emu PRIVATE mx_host Threads::Threads)
 add_test(NAME decode_round_emu COMMAND test_decode_round_emu)
 
+# The kernels of a speculative verify round and its commit (node D2) against plain rounds, in the emulation.
+add_executable(test_decode_spec_emu ${MX_N1_ROOT}/tests/cpp/test_decode_spec_emu.cpp)
+target_include_directories(test_decode_spec_emu BEFORE PRIVATE ${MX_N1_ROOT}/tests/cpp/emu)
+target_compile_options(test_decode_spec_emu PRIVATE -Wall -Wextra -Wno-unknown-pragmas -fno-strict-aliasing)
+target_link_libraries(test_decode_spec_emu PRIVATE mx_host Threads::Threads)
+add_test(NAME decode_spec_emu COMMAND test_decode_spec_emu)
+
+# C1 hook: checkpoint and rewind of a slot (src/engine/batch_ckpt.cuh): the pool arithmetic and the engine
+# statements with a core that has host memory.
+add_executable(test_stream_ckpt ${MX_N1_ROOT}/tests/cpp/test_stream_ckpt.cpp)
+target_compile_options(test_stream_ckpt PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_stream_ckpt PRIVATE mx_host)
+add_test(NAME stream_ckpt COMMAND test_stream_ckpt)
+
 if (MX_BUILD_CUDA)
     # The engine source again, with the per-thread default stream: only on this stream the launches of a decode
     # round can be recorded as graphs (docs/DECODE_PATH.md, idea L1). mx_ref, mx_spec and mx_ref_engine do not change.
@@ -35,10 +49,10 @@ if (MX_BUILD_CUDA)
     # mx_decode_pt: the same tool on mx_n1_engine (launch graphs).
     add_executable(mx_decode ${MX_N1_ROOT}/tools/mx_decode.cpp)
     target_compile_options(mx_decode PRIVATE -Wall -Wextra -Wpedantic)
-    target_link_libraries(mx_decode PRIVATE mx_ref_engine ${CMAKE_DL_LIBS})
+    target_link_libraries(mx_decode PRIVATE mx_ref_engine mx_draft_ref ${CMAKE_DL_LIBS})   # mx_draft_ref: --spec (node D2; cmake/spec.cmake)
     add_executable(mx_decode_pt ${MX_N1_ROOT}/tools/mx_decode.cpp)
     target_compile_options(mx_decode_pt PRIVATE -Wall -Wextra -Wpedantic)
-    target_link_libraries(mx_decode_pt PRIVATE mx_n1_engine)
+    target_link_libraries(mx_decode_pt PRIVATE mx_n1_engine mx_draft_ref)
 
     # mx_server --real-engine: the scheduler interfaces on the multi-stream engine core.
     add_library(mx_real_engine STATIC ${MX_N1_ROOT}/src/sched/real_engine.cpp)

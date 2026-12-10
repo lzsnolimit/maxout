@@ -145,11 +145,16 @@ std::string choice_chunk(const ResponseIds& ids, Json delta, const Json& finish)
     return j.dump();
 }
 
-Json usage_json(int64_t p, int64_t c) {
+Json usage_json(int64_t p, int64_t c, int64_t cached) {
     Json u = Json::object();
     u.set("prompt_tokens", Json::integer(p));
     u.set("completion_tokens", Json::integer(c));
     u.set("total_tokens", Json::integer(p + c));
+    if (cached > 0) {   // prefix cache hit (the field name of the OpenAI API)
+        Json d = Json::object();
+        d.set("cached_tokens", Json::integer(cached));
+        u.set("prompt_tokens_details", std::move(d));
+    }
     return u;
 }
 
@@ -268,10 +273,10 @@ std::string chunk_finish(const ResponseIds& ids, const std::string& finish_reaso
     return choice_chunk(ids, Json::object(), Json::string(finish_reason));
 }
 
-std::string chunk_usage(const ResponseIds& ids, int64_t p, int64_t c) {
+std::string chunk_usage(const ResponseIds& ids, int64_t p, int64_t c, int64_t cached) {
     Json j = base(ids, "chat.completion.chunk");
     j.set("choices", Json::array());
-    j.set("usage", usage_json(p, c));
+    j.set("usage", usage_json(p, c, cached));
     return j.dump();
 }
 
@@ -286,7 +291,7 @@ std::string error_json(const std::string& message, const std::string& type, int 
 }
 
 std::string completion_json(const ResponseIds& ids, const OutputDelta& all, const std::string& finish_reason,
-                            int64_t prompt_tokens, int64_t completion_tokens) {
+                            int64_t prompt_tokens, int64_t completion_tokens, int64_t cached_tokens) {
     Json j = base(ids, "chat.completion");
     Json msg = Json::object();
     msg.set("role", Json::string("assistant"));
@@ -301,7 +306,7 @@ std::string completion_json(const ResponseIds& ids, const OutputDelta& all, cons
     Json arr = Json::array();
     arr.push(std::move(ch));
     j.set("choices", std::move(arr));
-    j.set("usage", usage_json(prompt_tokens, completion_tokens));
+    j.set("usage", usage_json(prompt_tokens, completion_tokens, cached_tokens));
     return j.dump();
 }
 

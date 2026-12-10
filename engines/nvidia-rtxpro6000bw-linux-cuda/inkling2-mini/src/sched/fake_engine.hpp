@@ -27,6 +27,7 @@ struct FakeEngineConfig {
     int64_t round_us = 0;               // per round
     int64_t round_us_per_row = 0;
     int max_new_per_row = 1;            // > 1 simulates accepted draft tokens
+    bool checkpoints = false;           // true: checkpoint() and rewind() work (prefix cache tests)
 };
 
 class FakeEngine : public Engine {
@@ -83,10 +84,36 @@ public:
         ++releases;
     }
 
+    bool checkpoint(int slot_id) override {
+        if (!cfg_.checkpoints) return false;
+        Slot& s = slot(slot_id);
+        if (!s.decoding || s.gen != 1) throw std::logic_error("checkpoint: not at the end of the prefill");
+        s.ck = true;
+        s.ck_pos = s.pos;
+        s.ck_last = s.last;
+        ++checkpoints;
+        return true;
+    }
+
+    bool rewind(int slot_id, int64_t /*reserve_tokens*/) override {
+        Slot& s = slot(slot_id);
+        if (!s.ck) return false;
+        if (rewind_failures > 0) {
+            --rewind_failures;
+            return false;
+        }
+        s.pos = s.ck_pos;   // the hash of the prompt stays; the output starts again after the first token
+        s.gen = 1;
+        s.last = s.ck_last;
+        ++rewinds;
+        return true;
+    }
+
     bool slot_in_use(int slot_id) const { return st_.at(static_cast<size_t>(slot_id)).used; }
 
     // Calls seen (read after the scheduler thread has stopped, or from the scheduler thread).
-    int64_t chunks = 0, prefill_tokens = 0, rounds = 0, rows_total = 0, releases = 0;
+    int64_t chunks = 0, prefill_tokens = 0, rounds = 0, rows_total = 0, releases = 0, checkpoints = 0, rewinds = 0;
+    int rewind_failures = 0;   // the next rewind calls fail this many times (tests)
 
     // Expected output of a stream (for tests): the tokens the fake gives for this prompt.
     std::vector<int32_t> expected_output(const std::vector<int32_t>& prompt, int n) const {
@@ -105,6 +132,9 @@ private:
         uint64_t hash = 0x1234567ULL;
         int64_t gen = 0;
         int32_t last = -1;
+        bool ck = false;        // checkpoint at the end of the prompt
+        int64_t ck_pos = 0;
+        int32_t ck_last = -1;
     };
     FakeEngineConfig cfg_;
     std::vector<Slot> st_;

@@ -141,6 +141,38 @@ int main() {
         CHECK(s.counters().rows_hist[2] >= 1);
     }
 
+    // First burst: with P = 3 and B = 3, a round follows each chunk while a decoding stream has fewer than 3
+    // tokens, the chunk loop ends at the last chunk of a prompt, and later steps run P chunks again.
+    {
+        SchedConfig sc;
+        sc.max_streams = 4;
+        sc.chunk_tokens = 4;
+        sc.chunks_per_step = 3;
+        sc.first_burst = -1;
+        CHECK_THROWS(sc.validate());
+        sc.first_burst = 3;
+        FakeEngine eng(fake_cfg(4));
+        CountingKvPool pool(1000);
+        Scheduler s(sc, eng, pool);
+        Probe a, b, c;
+        s.submit(req(a, 6, 100));         // 2 chunks
+        s.submit(req(b, 40, 100, 100));   // 10 chunks
+        s.submit(req(c, 2, 1, 200));      // 1 chunk; ends with its first token
+        s.step();  // A: chunks 1 and 2 (last): the loop ends there; round: A has 2 tokens
+        CHECK(eng.chunks == 2 && eng.rounds == 1 && a.toks.size() == 2);
+        s.step();  // A has fewer than 3 tokens: one chunk of B, then a round
+        CHECK(eng.chunks == 3 && eng.rounds == 2 && a.toks.size() == 3);
+        s.step();  // A has 3 tokens: P = 3 chunks of B, one round
+        CHECK(eng.chunks == 6 && eng.rounds == 3 && a.toks.size() == 4);
+        s.step();  // 3 more chunks of B
+        CHECK(eng.chunks == 9 && eng.rounds == 4 && b.toks.empty());
+        s.step();  // B: chunks 8, 9, 10 (last); round: A and B
+        CHECK(eng.chunks == 12 && eng.rounds == 5 && b.toks.size() == 2);
+        s.step();  // B has fewer than 3 tokens: one chunk (C, last): C ends with its first token; round
+        CHECK(eng.chunks == 13 && eng.rounds == 6 && c.finished && c.toks.size() == 1 && b.toks.size() == 3);
+        CHECK(s.counters().finished_length == 1);
+    }
+
     // Admission against the pool: FIFO, the head waits, no overtaking by a smaller request.
     {
         SchedConfig sc;
@@ -349,6 +381,167 @@ int main() {
         CHECK(c.ns_prefill >= 8 * 40 * 10000LL);
         CHECK(c.ns_other >= 0);
         CHECK(s.submit(req(last, 4, 4)) == Scheduler::Submit::Stopped);
+    }
+    // Prefix cache: park at the end of a stream, hit for the same prompt (no prefill, the same output), misses.
+    {
+        auto run = [](Scheduler& s, Probe& p) {
+            for (int k = 0; k < 1000 && !p.finished; ++k) s.step();
+        };
+        SchedConfig sc;
+        sc.max_streams = 2;
+        sc.chunk_tokens = 4;
+        sc.prefix_cache = true;
+        FakeEngineConfig fc = fake_cfg(2);
+        fc.checkpoints = true;
+        FakeEngine eng(fc);
+        CountingKvPool pool(1000);
+        {
+            Scheduler s(sc, eng, pool);
+            Probe a, b, c, d, e, f;
+            s.submit(req(a, 10, 5));
+            run(s, a);
+            CHECK(a.fi.reason == FinishReason::Length && a.fi.cached_tokens == 0);
+            CHECK(eng.checkpoints == 1 && eng.releases == 0 && pool.tokens_free() == 1000 - 15);   // parked
+            CHECK(s.counters().cache_parks == 1 && s.counters().parked == 1);
+            // The same prompt: the slot comes back, no chunk runs, the first token comes at admission.
+            const int64_t chunks0 = eng.chunks;
+            s.submit(req(b, 10, 7));
+            s.step();
+            CHECK(eng.rewinds == 1 && eng.chunks == chunks0 && b.toks.size() == 2);   // first token + one round
+            CHECK(pool.tokens_free() == 1000 - 17);
+            run(s, b);
+            CHECK(b.toks == eng.expected_output(prompt_of(10), 7) && a.toks == eng.expected_output(prompt_of(10), 5));
+            CHECK(b.fi.cached_tokens == 10 && b.fi.prompt_tokens == 10 && b.fi.completion_tokens == 7);
+            CHECK(b.fi.times.admit <= b.fi.times.first_token);
+            auto k = s.counters();
+            CHECK(k.cache_hits == 1 && k.cache_hit_tokens == 10 && k.cache_parks == 2 && k.parked == 1 && k.cache_evictions == 0);
+            CHECK(k.prefill_tokens == 10);
+            // Another prompt: the free slot that is not parked is used; the parked slot stays.
+            s.submit(req(c, 6, 3, 500));
+            run(s, c);
+            CHECK(c.fi.cached_tokens == 0 && c.toks == eng.expected_output(prompt_of(6, 500), 3));
+            CHECK(s.counters().parked == 2 && s.counters().cache_evictions == 0);
+            // A third prompt: no slot is free, the oldest parked slot (prompt A) is released.
+            s.submit(req(d, 5, 3, 900));
+            run(s, d);
+            CHECK(s.counters().cache_evictions == 1 && eng.releases == 1);
+            // Prompt C is still parked; a request that is not greedy does not take it and is not parked itself.
+            auto rs = req(e, 6, 3, 500);
+            rs->sp.temperature = 1.0f;
+            s.submit(rs);
+            run(s, e);
+            CHECK(e.fi.cached_tokens == 0 && s.counters().cache_hits == 1);
+            CHECK(s.counters().cache_evictions == 2);   // E needed a slot: the older parked slot (prompt C) went
+            // A failed rewind: the slot is released and the request runs as a miss with the right output.
+            eng.rewind_failures = 1;
+            s.submit(req(f, 5, 4, 900));
+            run(s, f);
+            CHECK(f.fi.cached_tokens == 0 && f.toks == eng.expected_output(prompt_of(5, 900), 4));
+            CHECK(s.counters().cache_hits == 1 && s.counters().cache_evictions == 3);
+            CHECK(s.counters().parked == 1);
+        }
+        // The scheduler ended: the parked slot went back to the engine and the pool.
+        CHECK(pool.tokens_free() == 1000 && !eng.slot_in_use(0) && !eng.slot_in_use(1));
+    }
+
+    // Prefix cache and the pool: parked slots give their tokens back when a request needs them; a promise that can
+    // not grow makes a miss; an engine without checkpoints parks nothing.
+    {
+        auto run = [](Scheduler& s, Probe& p) {
+            for (int k = 0; k < 1000 && !p.finished; ++k) s.step();
+        };
+        SchedConfig sc;
+        sc.max_streams = 3;
+        sc.chunk_tokens = 8;
+        sc.prefix_cache = true;
+        FakeEngineConfig fc = fake_cfg(3);
+        fc.checkpoints = true;
+        FakeEngine eng(fc);
+        CountingKvPool pool(40);
+        CHECK(!pool.resize(0, 5));   // nothing held
+        Scheduler s(sc, eng, pool);
+        Probe a, b, c, d;
+        s.submit(req(a, 10, 5));
+        run(s, a);                       // slot 0 parked with 15 tokens
+        s.submit(req(b, 20, 10, 300));   // slot 1; 30 tokens do not fit beside 15: the parked slot is released
+        s.step();
+        CHECK(s.counters().cache_evictions == 1 && s.counters().admitted == 2 && pool.tokens_free() == 10);
+        run(s, b);                       // slot 1 parked with 30 tokens
+        CHECK(pool.resize(1, 12) && pool.tokens_free() == 28 && !pool.resize(1, 41) && !pool.resize(1, -1));
+        CHECK(pool.resize(1, 30));
+        s.submit(req(c, 4, 4, 700));     // slot 0, 8 tokens, long enough to stay active
+        s.step();
+        // The prompt of B again with a larger max_tokens: 36 tokens do not fit beside C (8): the promise can not
+        // grow, the parked slot is released, and the request waits for C.
+        s.submit(req(d, 20, 16, 300));
+        s.step();
+        CHECK(s.counters().cache_evictions == 2 && s.counters().cache_hits == 0 && s.counters().admit_waits >= 1);
+        run(s, c);
+        run(s, d);
+        CHECK(d.fi.cached_tokens == 0 && d.toks == eng.expected_output(prompt_of(20, 300), 16));
+
+        FakeEngine plain(fake_cfg(2));   // no checkpoints
+        CountingKvPool pool2(100);
+        SchedConfig sc2;
+        sc2.max_streams = 2;
+        sc2.prefix_cache = true;
+        Scheduler s2(sc2, plain, pool2);
+        Probe x, y;
+        s2.submit(req(x, 6, 3));
+        run(s2, x);
+        s2.submit(req(y, 6, 3));
+        run(s2, y);
+        CHECK(plain.releases == 2 && s2.counters().cache_parks == 0 && y.fi.cached_tokens == 0 && pool2.tokens_free() == 100);
+        CHECK(!plain.rewind(0, 1));
+        Engine& base = plain;
+        CHECK(!base.checkpoint(0));
+        struct NoCache : Engine {
+            int32_t prefill_chunk(const PrefillChunk&) override { return 0; }
+            void decode_round(const std::vector<DecodeRow>&, std::vector<std::vector<int32_t>>&) override {}
+            void release(int) override {}
+        } nc;
+        struct NoResize : KvPool {
+            int64_t tokens_total() const override { return 1; }
+            int64_t tokens_free() const override { return 1; }
+            bool reserve(int, int64_t) override { return true; }
+            void release(int) override {}
+        } nr;
+        CHECK(!nc.checkpoint(0) && !nc.rewind(0, 1) && !nr.resize(0, 1));
+    }
+    // A callback that throws in a step: every active stream ends with an error, the slots and the pool are free,
+    // and the next request runs.
+    {
+        SchedConfig sc;
+        sc.max_streams = 4;
+        FakeEngine eng(fake_cfg(4));
+        CountingKvPool pool(100000);
+        Scheduler s(sc, eng, pool);
+        Probe a, b, c;
+        auto ra = req(a, 4, 1000);
+        ra->on_token = [&a](int32_t t) -> bool {
+            a.toks.push_back(t);
+            if (a.toks.size() == 3) throw std::runtime_error("callback fault");
+            return true;
+        };
+        std::atomic<int> finish_calls{0};
+        auto rb = req(b, 4, 50000, 50);
+        rb->on_finish = [&b, &finish_calls](const FinishInfo& fi) {
+            b.fi = fi;
+            b.finished = true;
+            if (finish_calls.fetch_add(1) == 0) throw std::runtime_error("finish fault");
+        };
+        s.start();
+        CHECK(s.submit(rb) == Scheduler::Submit::Ok);
+        CHECK(s.submit(ra) == Scheduler::Submit::Ok);
+        for (int w = 0; w < 500 && !(a.finished && b.finished); ++w) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(a.finished && a.fi.reason == FinishReason::Error && a.fi.error.find("callback fault") != std::string::npos);
+        CHECK(b.finished && b.fi.reason == FinishReason::Error);
+        s.submit(req(c, 4, 6, 900));
+        for (int w = 0; w < 500 && !c.finished; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        s.stop();
+        CHECK(c.finished && c.fi.reason == FinishReason::Length && c.toks == eng.expected_output(prompt_of(4, 900), 6));
+        CHECK(s.counters().errors == 2 && pool.tokens_free() == 100000);
+        for (int i = 0; i < 4; ++i) CHECK(!eng.slot_in_use(i));
     }
     return test_result("sched_rules");
 }

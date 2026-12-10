@@ -19,6 +19,7 @@
 #include "engine/fast_plan.hpp"
 #include "kernels/fast_gemm_cw.cuh"
 #include "kernels/fast_gemm_rows16.cuh"
+#include "kernels/fast_gemm_rowsl.cuh"
 #include "kernels/fast_gemm_rowsn.cuh"
 #include "kernels/fast_gemm_v2.cuh"
 #include "kernels/fast_kernels.cuh"
@@ -243,6 +244,8 @@ inline bool launch_nvr_k(dim3 grid, const mxf::Nv16Args& a, const GemmTile* tile
             case 17: mxf::k_nvr<RT, WC, CT, KC, OPT, 17><<<grid, 32 * WC>>>(a, tiles); return true;
             case 21: mxf::k_nvr<RT, WC, CT, KC, OPT, 21><<<grid, 32 * WC>>>(a, tiles); return true;
             case 29: mxf::k_nvr<RT, WC, CT, KC, OPT, 29><<<grid, 32 * WC>>>(a, tiles); return true;
+            case 32: mxf::k_nvr<RT, WC, CT, KC, OPT, 32><<<grid, 32 * WC>>>(a, tiles); return true;
+            case 33: mxf::k_nvr<RT, WC, CT, KC, OPT, 33><<<grid, 32 * WC>>>(a, tiles); return true;
             default: break;
         }
     }
@@ -262,7 +265,7 @@ inline bool launch_nvr(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile*
         case 5: return launch_nvr_k<4, 8, 2, 128, 0, true>(grid, a, tiles, abl);
         case 6: return launch_nvr_k<4, 8, 1, 128, 0>(grid, a, tiles, abl);
         case 7: return launch_nvr_k<8, 8, 1, 128, 0>(grid, a, tiles, abl);
-        case 8: return launch_nvr_k<4, 8, 2, 64, 0>(grid, a, tiles, abl);
+        case 8: return launch_nvr_k<4, 8, 2, 64, 0, true>(grid, a, tiles, abl);
         case 9: return launch_nvr_k<8, 8, 2, 64, 0>(grid, a, tiles, abl);
         case 10: return launch_nvr_k<2, 8, 2, 128, 1>(grid, a, tiles, abl);
         case 11: return launch_nvr_k<4, 8, 2, 128, 1>(grid, a, tiles, abl);
@@ -276,10 +279,70 @@ inline bool launch_nvr(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile*
         case 19: return launch_nvr_k<8, 8, 2, 128, 4>(grid, a, tiles, abl);
         case 20: return launch_nvr_k<8, 8, 2, 64, 4>(grid, a, tiles, abl);
         case 21: return launch_nvr_k<2, 8, 2, 128, 4>(grid, a, tiles, abl);
+        case 22: return launch_nvr_k<1, 8, 2, 128, 8>(grid, a, tiles, abl);
+        case 23: return launch_nvr_k<1, 8, 2, 128, 9>(grid, a, tiles, abl);
+        case 24: return launch_nvr_k<1, 8, 2, 128, 16>(grid, a, tiles, abl);
+        case 25: return launch_nvr_k<1, 8, 2, 128, 32>(grid, a, tiles, abl);
+        case 26: return launch_nvr_k<2, 4, 2, 128, 8>(grid, a, tiles, abl);
+        case 27: return launch_nvr_k<4, 8, 2, 64, 8>(grid, a, tiles, abl);
+        case 28: return launch_nvr_k<4, 8, 2, 128, 8, true>(grid, a, tiles, abl);
+        case 29: return launch_nvr_k<8, 8, 2, 64, 8>(grid, a, tiles, abl);
+        case 30: return launch_nvr_k<4, 4, 2, 128, 8>(grid, a, tiles, abl);
+        case 31: return launch_nvr_k<2, 8, 2, 128, 8>(grid, a, tiles, abl);
+        case 32: return launch_nvr_k<8, 8, 2, 128, 8>(grid, a, tiles, abl);
+        case 33: return launch_nvr_k<4, 8, 2, 64, 9>(grid, a, tiles, abl);
+        case 34: return launch_nvr_k<4, 8, 2, 64, 1>(grid, a, tiles, abl);
+        case 35: return launch_nvr_k<4, 8, 2, 64, 4>(grid, a, tiles, abl);
+        case 36: return launch_nvr_k<4, 8, 2, 64, 5>(grid, a, tiles, abl);
+        case 37: return launch_nvr_k<2, 8, 2, 128, 5>(grid, a, tiles, abl);
+        case 38: return launch_nvr_k<4, 8, 2, 64, 64, true>(grid, a, tiles, abl);
+        case 39: return launch_nvr_k<4, 8, 2, 64, 69>(grid, a, tiles, abl);
+        case 40: return launch_nvr_k<4, 8, 2, 128, 68>(grid, a, tiles, abl);
+        case 41: return launch_nvr_k<8, 8, 2, 128, 68>(grid, a, tiles, abl);
+        case 42: return launch_nvr_k<2, 8, 2, 128, 68>(grid, a, tiles, abl);
+        case 43: return launch_nvr_k<1, 8, 2, 128, 65>(grid, a, tiles, abl);
         default: return false;
     }
 }
-static_assert(kNvrCount == 22, "launch_nvr lists each variant");
+static_assert(kNvrCount == 44, "launch_nvr lists each variant");
+
+// The 16-row NVFP4 kernel with line loads (kernels/fast_gemm_rowsl.cuh, node N6), variant v of kNvl. Template
+// arguments: WC, CT, LB, LF. HA: the variant has ablation builds (kernel benchmark only). Returns false when K
+// is not a multiple of the K step (nothing is launched).
+template <int WC, int CT, int LB, int LF, bool HA = false>
+inline bool launch_nvl_k(dim3 grid, const mxf::Nv16Args& a, const GemmTile* tiles, int abl) {
+    if (a.g.K % kNvlKc != 0) return false;
+#ifdef MX_BENCH_ABL
+    if constexpr (HA) {
+        switch (abl) {
+            case 1: mxf::k_nvl<WC, CT, LB, LF, 1><<<grid, 32 * WC>>>(a, tiles); return true;
+            case 4: mxf::k_nvl<WC, CT, LB, LF, 4><<<grid, 32 * WC>>>(a, tiles); return true;
+            case 5: mxf::k_nvl<WC, CT, LB, LF, 5><<<grid, 32 * WC>>>(a, tiles); return true;
+            default: break;
+        }
+    }
+#else
+    (void)abl;
+#endif
+    mxf::k_nvl<WC, CT, LB, LF, 0><<<grid, 32 * WC>>>(a, tiles);
+    return true;
+}
+inline bool launch_nvl(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile* tiles, int abl = 0) {
+    switch (v) {
+        case 0: return launch_nvl_k<8, 2, 1, 0, true>(grid, a, tiles, abl);
+        case 1: return launch_nvl_k<8, 2, 2, 0>(grid, a, tiles, abl);
+        case 2: return launch_nvl_k<8, 2, 1, 1>(grid, a, tiles, abl);
+        case 3: return launch_nvl_k<8, 2, 2, 1, true>(grid, a, tiles, abl);
+        case 4: return launch_nvl_k<8, 2, 2, 2, true>(grid, a, tiles, abl);
+        case 5: return launch_nvl_k<8, 1, 2, 1>(grid, a, tiles, abl);
+        case 6: return launch_nvl_k<8, 1, 2, 2>(grid, a, tiles, abl);
+        case 7: return launch_nvl_k<4, 2, 2, 1>(grid, a, tiles, abl);
+        case 8: return launch_nvl_k<4, 2, 2, 2>(grid, a, tiles, abl);
+        case 9: return launch_nvl_k<4, 4, 2, 2>(grid, a, tiles, abl);
+        default: return false;
+    }
+}
+static_assert(kNvlCount == 10, "launch_nvl lists each variant");
 
 // The dense kernel with copy warps (kernels/fast_gemm_cw.cuh), variant v of kDenseCw. Template arguments: WR, WC,
 // RT, CT, KC, ST, CW. Returns false when the device does not permit the shared memory of the variant or K is not
@@ -341,18 +404,43 @@ public:
     // (MX_FAST_CW, when force_dense2 is not set), -2 = never, 0.. = this variant of kDenseCw for each dense call.
     int force_nvr = -1;
     int force_cw = -1;
+    // Node N6. force_nvl: the 16-row NVFP4 kernel with line bursts: -1 = the rule of the engine (MX_FAST_NVL, for
+    // the calls that the rule gives to the 16-row kernel), -2 = never, 0.. = this variant of kNvl for each NVFP4
+    // call whose K is a multiple of its K step.
+    int force_nvl = -1;
     const char* last_shape = "";   // name of the variant of the last version 2 or 16-row launch
 
-    FastPath() : sw(read_fast_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) { check_switches(); }
+    FastPath() : sw(read_fast_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) {
+        check_switches();
+        open_route_dump();
+    }
     explicit FastPath(const FastSwitches& s) : sw(s) { check_switches(); }
+    // Node N6, measurement tool: MX_FAST_ROUTE_DUMP=FILE appends one text line for each expert call to FILE:
+    // "route FORMAT N K ROWS USED TILES16" and then "EXPERT:ROWS" for each expert with rows (FORMAT: nvfp4 or
+    // mxfp8). Not set: nothing is opened and no statement of a call changes.
+    void open_route_dump() {
+        const char* f = std::getenv("MX_FAST_ROUTE_DUMP");
+        if (f && *f && !route_dump_) route_dump_ = std::fopen(f, "a");
+    }
+    void dump_route(bool mxfp8, int N, int K, const std::vector<int32_t>& offs) {
+        int used = 0;
+        for (size_t e = 0; e + 1 < offs.size(); ++e) used += offs[e + 1] > offs[e] ? 1 : 0;
+        std::fprintf(route_dump_, "route %s %d %d %d %d %lld", mxfp8 ? "mxfp8" : "nvfp4", N, K, offs.empty() ? 0 : static_cast<int>(offs.back()), used,
+                     static_cast<long long>(count_row_tiles(offs, 16)));
+        for (size_t e = 0; e + 1 < offs.size(); ++e)
+            if (offs[e + 1] > offs[e]) std::fprintf(route_dump_, " %d:%d", static_cast<int>(e), static_cast<int>(offs[e + 1] - offs[e]));
+        std::fputc('\n', route_dump_);
+    }
     void check_switches() const {
         if (!fast_nvr_map_ok(sw)) throw std::invalid_argument("MX_FAST_NVR: no such variant of kNvr");
         if (sw.cw < -1 || sw.cw >= kDenseCwCount) throw std::invalid_argument("MX_FAST_CW: no such variant of kDenseCw");
+        if (sw.nvl < -1 || sw.nvl >= kNvlCount) throw std::invalid_argument("MX_FAST_NVL: no such variant of kNvl");
     }
     FastPath(const FastPath&) = delete;
     FastPath& operator=(const FastPath&) = delete;
     ~FastPath() {
         if (sw.stats) std::fprintf(stderr, "%s\n", fast_counters_json(sw, cnt).c_str());
+        if (route_dump_) std::fclose(route_dump_);
         for (auto& d : d_tiles_)
             if (d) cudaFree(d);
         if (d_tiles2_) cudaFree(d_tiles2_);
@@ -544,6 +632,7 @@ public:
     int expert(bool mxfp8, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, const uint8_t* w, const uint8_t* sc,
                const std::vector<int32_t>& offs, const float* scale, int N, int K, uint16_t* C, int64_t c_stride, bool scale_in_weight = false) {
         const int k = mxfp8 ? kFastExpertMxfp8 : kFastExpertNvfp4;
+        if (route_dump_) dump_route(mxfp8, N, K, offs);
         if (!sw.on[k]) return fallback(k, kFallbackSwitch);
         const bool inw = scale_in_weight && !mxfp8 && scale != nullptr;
         if (inw && sw.impl != 2) return fallback(k, kFallbackWdef);
@@ -558,19 +647,31 @@ public:
             // NVFP4, few rows for each expert: the 16-row kernel (weights decoded to the operand registers).
             const int64_t tiles16 = count_row_tiles(offs, 16);
             const int n16 = mxfp8 ? -1 : (force_nv16 >= 0 ? force_nv16 : (force_nv16 == -1 && sw.nv16 && force_expert2 < 0 && force_nvr < 0 ? nv16_rule_id(tiles16, used, K, sw.nv16_tiles_pct) : -1));
-            if (n16 >= 0 && d_tiles2_ && d_dec_nv_ && fast2_scale_ok(reinterpret_cast<uintptr_t>(sc), K / 16)) {
+            // The same calls with line bursts of the stored bytes (node N6): k_nvl in place of k_nv16.
+            const int nl = mxfp8 ? -1 : (force_nvl >= 0 ? (K % kNvlKc == 0 ? force_nvl : -1) : ((force_nvl == -1 && force_nv16 == -1 && n16 >= 0) ? nvl_rule_id(sw.nvl, K) : -1));
+            if ((n16 >= 0 || nl >= 0) && d_tiles2_ && d_dec_nv_ && fast2_scale_ok(reinterpret_cast<uintptr_t>(sc), K / 16)) {
                 make_row_tiles(offs, inw ? nullptr : scale, 16, h_tiles2_);
                 if (static_cast<int64_t>(h_tiles2_.size()) <= cap2_) {
-                    const bool single = (kNv16[n16].opt & 4) != 0;   // tables of single values
+                    const bool single = nl >= 0 || (kNv16[n16].opt & 4) != 0;   // tables of single values
                     const int32_t* bias = nullptr;
                     const uint32_t* pairs = single ? nullptr
                                             : (inw ? scaled_pairs(w, sc, scale, static_cast<int>(offs.size()) - 1, static_cast<int64_t>(N) * (K / 16), &bias) : d_dec_nv_);
                     const uint16_t* nvs = (single && inw) ? scaled_tables(w, scale, static_cast<int>(offs.size()) - 1) : nullptr;
                     if (cudaMemcpy(d_tiles2_, h_tiles2_.data(), h_tiles2_.size() * sizeof(GemmTile), cudaMemcpyHostToDevice) != cudaSuccess)
                         throw std::runtime_error("FastPath: copy of the tile list failed");
-                    const int cols = nv16_cols(kNv16[n16]);
+                    if (nl >= 0) {
+                        const dim3 gridl(static_cast<unsigned>((N + nvl_cols(kNvl[nl]) - 1) / nvl_cols(kNvl[nl])), static_cast<unsigned>(h_tiles2_.size()));
+                        if (launch_nvl(nl, gridl, mxf::Nv16Args{a, nullptr, nullptr, d_dec_nv4_, nvs}, d_tiles2_, abl)) {
+                            cnt.calls[k]++;
+                            cnt.nvl_calls++;
+                            cnt.launches2[k][kS2Wide]++;
+                            last_shape = kNvl[nl].name;
+                            return 1;
+                        }
+                    }
+                    const int cols = n16 >= 0 ? nv16_cols(kNv16[n16]) : 1;
                     const dim3 grid16(static_cast<unsigned>((N + cols - 1) / cols), static_cast<unsigned>(h_tiles2_.size()));
-                    if (launch_nv16(n16, grid16, mxf::Nv16Args{a, pairs, bias, d_dec_nv4_, nvs}, d_tiles2_, abl)) {
+                    if (n16 >= 0 && launch_nv16(n16, grid16, mxf::Nv16Args{a, pairs, bias, d_dec_nv4_, nvs}, d_tiles2_, abl)) {
                         cnt.calls[k]++;
                         cnt.nv16_calls++;
                         cnt.launches2[k][kS2Wide]++;
@@ -648,6 +749,7 @@ private:
         cnt.fallback[kernel][reason]++;
         return 0;
     }
+    std::FILE* route_dump_ = nullptr;
     GemmTile* d_tiles_[kShapeCount] = {nullptr, nullptr};
     int64_t cap_[kShapeCount] = {0, 0};
     FastTiles h_tiles_;

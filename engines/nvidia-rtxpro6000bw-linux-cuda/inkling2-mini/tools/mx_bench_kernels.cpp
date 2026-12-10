@@ -7,6 +7,14 @@
 //                         [--impl 1,2] [--v2 I1,I2,...|all] [--e2 I1,...|all] [--abl A1,A2,...] [--case TEXT]
 //                         [--wdef exact,hf] [--decode] [--n16 I1,...|all] [--nv-codes wide|real]
 //                         [--nvr I1,...|all] [--cw I1,...|all] [--nvr-map TEXT] [--cw-rule V]
+//                         [--routes FILE] [--rd I1,...|all] [--rd-flags F1,...] [--nvl I1,...|all]
+//   --nvl      NVFP4: also run these variants of the 16-row kernel with line bursts (indexes of mx::kNvl)
+//   --routes   with --decode: more expert cases with the routing of FILE. Each line: NAME TOKENS and one row count
+//              for each expert (128 numbers; their sum is 8 TOKENS, each is at most TOKENS). Lines that start
+//              with # are skipped. For the routing of real rounds (MX_FAST_ROUTE_DUMP of the engine)
+//   --rd       NVFP4 expert cases: also time these patterns of the read-only kernel (indexes of mxf::kRd,
+//              kernels/fast_gemm_rd.cuh) on the 16-row tiles of the case (lines with "kernel": "RD")
+//   --rd-flags the flag values of the read-only kernel to run for each pattern (default 0,3,4)
 //   --nvr      NVFP4: also run these variants of the kernel with row tiles of 16 RT rows (indexes of mx::kNvr)
 //   --cw       dense: also run these variants of the kernel with copy warps (indexes of mx::kDenseCw)
 //   --nvr-map  the value of MX_FAST_NVR for the rule of the engine in this run (default: mx::kNvrMapDefault)
@@ -63,6 +71,7 @@
 #include "engine/fast_plan.hpp"
 #include "kernels/ref_kernels.cuh"
 #include "engine/fast_path.cuh"
+#include "kernels/fast_gemm_rd.cuh"
 
 namespace {
 
@@ -143,7 +152,9 @@ struct Options {
     std::string only, name_filter;
     std::vector<int> tokens = {16, 256, 2048, 8192};
     std::vector<int> impls = {mx::kFastImplDefault};
-    std::vector<int> abls, v2, e2, n16, nvr, cw;
+    std::vector<int> abls, v2, e2, n16, nvr, cw, rd, nvl;
+    std::vector<int> rd_flags = {0, 3, 4};
+    std::string routes;
     std::string nvr_map = mx::kNvrMapDefault;
     int cw_rule = mx::kDenseCwDefault;
     bool real_codes = false, cold = false;
@@ -343,6 +354,32 @@ std::vector<int32_t> routed_ids(int tokens, int topk, int experts, int distinct)
     return ids;
 }
 
+// Routing with a given row count for each expert: each token gets topk different experts. The experts are
+// placed in descending order of their count, each one on the tokens that have the fewest experts so far.
+std::vector<int32_t> ids_from_counts(const std::vector<int32_t>& counts, int tokens, int topk) {
+    int64_t sum = 0;
+    for (int32_t c : counts) {
+        if (c < 0 || c > tokens) throw std::runtime_error("ids_from_counts: a count is below 0 or above the tokens");
+        sum += c;
+    }
+    if (sum != static_cast<int64_t>(tokens) * topk) throw std::runtime_error("ids_from_counts: the counts do not sum to tokens * topk");
+    std::vector<int> order(counts.size()), tord(static_cast<size_t>(tokens));
+    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[static_cast<size_t>(a)] > counts[static_cast<size_t>(b)]; });
+    for (int t = 0; t < tokens; ++t) tord[static_cast<size_t>(t)] = t;
+    std::vector<std::vector<int32_t>> tok(static_cast<size_t>(tokens));
+    for (int e : order) {
+        std::stable_sort(tord.begin(), tord.end(), [&](int a, int b) { return tok[static_cast<size_t>(a)].size() < tok[static_cast<size_t>(b)].size(); });
+        for (int i = 0; i < counts[static_cast<size_t>(e)]; ++i) tok[static_cast<size_t>(tord[static_cast<size_t>(i)])].push_back(e);
+    }
+    std::vector<int32_t> ids;
+    for (const auto& v : tok) {
+        if (static_cast<int>(v.size()) != topk) throw std::runtime_error("ids_from_counts: no routing with these counts");
+        ids.insert(ids.end(), v.begin(), v.end());
+    }
+    return ids;
+}
+
 // One expert weight set on the device: stored weights and scales of all experts, and the scratch of the
 // reference path.
 struct ExpertWeights {
@@ -434,10 +471,12 @@ void ref_expert(ExpertWeights& ew, const std::vector<int32_t>& offs, const uint1
 
 // gate_up: the sorted rows read the token rows through rowtok (K = hidden size). Else row r reads A row r.
 // distinct > 0: the routing of a decode round with this number of used experts (routed_ids).
+// counts: the row count of each expert (ids_from_counts), or nullptr.
 void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, bool gate_up, const Options& opt, mx::FastPath& fp, Totals& tot,
-                  int distinct = 0) {
+                  int distinct = 0, const std::vector<int32_t>* counts = nullptr) {
     const int R = tokens * topk;
-    const std::vector<int32_t> ids = distinct > 0 ? routed_ids(tokens, topk, ew.E, distinct) : synthetic_ids(tokens, topk, ew.E);
+    const std::vector<int32_t> ids = counts ? ids_from_counts(*counts, tokens, topk)
+                                            : (distinct > 0 ? routed_ids(tokens, topk, ew.E, distinct) : synthetic_ids(tokens, topk, ew.E));
     mx::ExpertRows rows;
     mx::sort_rows_by_expert(ids.data(), tokens, topk, ew.E, rows);
     Dev<uint16_t> A(static_cast<size_t>(gate_up ? tokens : R) * ew.K);
@@ -458,6 +497,43 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
     const double bytes = used * wbytes + static_cast<double>(gate_up ? tokens : R) * ew.K * 2.0;
     const double flops = mx::gemm_flops(R, ew.N, ew.K);
     const char* kernel = ew.mxfp8 ? "EXPERT_MXFP8" : "EXPERT_NVFP4";
+    {
+        // The routing of the case: experts with rows, 16-row tiles, and the experts by row count.
+        int h[5] = {0, 0, 0, 0, 0}, most = 0;
+        for (int e = 0; e < ew.E; ++e) {
+            const int n = rows.offs[static_cast<size_t>(e) + 1] - rows.offs[static_cast<size_t>(e)];
+            most = n > most ? n : most;
+            if (n > 0) h[n <= 4 ? 0 : (n <= 16 ? 1 : (n <= 32 ? 2 : (n <= 64 ? 3 : 4)))]++;
+        }
+        std::printf("{\"bench\": \"mx_bench_kernels\", \"route\": \"%s\", \"tokens\": %d, \"rows\": %d, \"experts_used\": %d, \"tiles16\": %lld, "
+                    "\"most_rows\": %d, \"experts_1_4\": %d, \"experts_5_16\": %d, \"experts_17_32\": %d, \"experts_33_64\": %d, \"experts_65_up\": %d}\n",
+                    name, tokens, R, used, static_cast<long long>(mx::count_row_tiles(rows.offs, 16)), most, h[0], h[1], h[2], h[3], h[4]);
+    }
+    if (!ew.mxfp8 && !opt.rd.empty() && !opt.quick) {
+        // Read-only kernel on the 16-row tiles of the case (kernels/fast_gemm_rd.cuh).
+        std::vector<mx::GemmTile> tl;
+        mx::make_row_tiles(rows.offs, nullptr, 16, tl);
+        Dev<mx::GemmTile> d_tl(tl.size());
+        d_tl.upload(tl);
+        const dim3 grid(static_cast<unsigned>((ew.N + 127) / 128), static_cast<unsigned>(tl.size()));
+        Dev<uint32_t> sink(static_cast<size_t>(grid.x) * grid.y);
+        const mxf::FastGemmArgs a{A.p, ew.K, rowidx, ew.w.p, ew.sc.p, 0, ew.N, ew.K, c_fast.p, ew.N, 1, 0};
+        const mxf::Nv16Args na{a, nullptr, nullptr, nullptr, nullptr};
+        for (int v : opt.rd) {
+            for (int f : opt.rd_flags) {
+                const double ms = time_ms(opt.reps, [&] { mxf::launch_nv_rd(v, grid, na, d_tl.p, f, ew.E, sink.p); });
+                cu(cudaGetLastError(), "read-only kernel");
+                const double code = static_cast<double>(ew.N) * (ew.K / 2), sc = (f & 1) ? static_cast<double>(ew.N) * (ew.K / 16) : 0.0;
+                const double distinct_bytes = used * (code + sc), asked_bytes = static_cast<double>(tl.size()) * (code + sc);
+                std::printf("{\"bench\": \"mx_bench_kernels\", \"kernel\": \"RD\", \"abl_case\": \"%s\", \"shape\": \"%s\", \"flags\": %d, \"tokens\": %d, "
+                            "\"rows\": %d, \"N\": %d, \"K\": %d, \"experts_used\": %d, \"tiles16\": %zu, \"fast_ms\": %.5f, \"fast_med_ms\": %.5f, "
+                            "\"distinct_bytes\": %.0f, \"gb_s_distinct\": %.1f, \"gb_s_asked\": %.1f, \"pct_of_byte_floor\": %.1f}\n",
+                            name, mxf::kRd[v].name, f, tokens, R, ew.N, ew.K, used, tl.size(), ms, g_last_med_ms, distinct_bytes,
+                            distinct_bytes / (ms * 1e-3) / 1e9, asked_bytes / (ms * 1e-3) / 1e9, 100.0 * ms / (distinct_bytes / mx::kPeakReadBytes * 1e3));
+                std::fflush(stdout);
+            }
+        }
+    }
   for (int wd : opt.wdefs) {
     const bool inw = wd == 1;
     if (ew.mxfp8 && wd != opt.wdefs[0]) continue;   // MXFP8 has one definition: run it one time
@@ -474,7 +550,8 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
         if (inw_k && impl != 2) continue;   // version 1 has no kernel for this definition
         const int ne2 = static_cast<int>(opt.e2.size()), nn16 = ew.mxfp8 ? 0 : static_cast<int>(opt.n16.size());
         const int nnvr = ew.mxfp8 ? 0 : static_cast<int>(opt.nvr.size());
-        const int variants = impl == 2 ? 1 + ne2 + nn16 + nnvr : 1;
+        const int nnvl = ew.mxfp8 ? 0 : static_cast<int>(opt.nvl.size());
+        const int variants = impl == 2 ? 1 + ne2 + nn16 + nnvr + nnvl : 1;
         for (int v = 0; v < variants; ++v) {
             fp.sw.impl = impl;
             fp.abl = 0;
@@ -482,7 +559,9 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
             fp.force_expert2 = (v > 0 && v <= ne2) ? opt.e2[static_cast<size_t>(v) - 1] : -1;
             fp.force_nv16 = (v > ne2 && v <= ne2 + nn16) ? opt.n16[static_cast<size_t>(v - ne2) - 1] : (v > 0 ? -2 : -1);
             // Then the forced variants of the kernel with row tiles of 16 RT rows.
-            fp.force_nvr = v > ne2 + nn16 ? opt.nvr[static_cast<size_t>(v - ne2 - nn16) - 1] : (v > 0 ? -2 : -1);
+            fp.force_nvr = (v > ne2 + nn16 && v <= ne2 + nn16 + nnvr) ? opt.nvr[static_cast<size_t>(v - ne2 - nn16) - 1] : (v > 0 ? -2 : -1);
+            // Then the forced variants of the 16-row kernel with line bursts.
+            fp.force_nvl = v > ne2 + nn16 + nnvr ? opt.nvl[static_cast<size_t>(v - ne2 - nn16 - nnvr) - 1] : (v > 0 ? -2 : -1);
             const int e2 = fp.force_expert2 >= 0 ? fp.force_expert2 : mx::expert_shape2_rule(R, used, mx::count_row_tiles(rows.offs, 16), ew.mxfp8);
             if (inw_k && fp.force_expert2 >= 0 && !mx::expert2_scaled_ok(e2)) continue;
             const int kid = ew.mxfp8 ? mx::kFastExpertMxfp8 : mx::kFastExpertNvfp4;
@@ -502,7 +581,14 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
                     is_nvr = true;
                     nvr_abl = mx::nvr_has_abl(i);
                 }
-            if (v > ne2 + nn16 && !is_nvr) continue;   // a forced variant that cannot run this K
+            bool is_nvl = false, nvl_abl = false;
+            for (int i = 0; is_v2 && i < mx::kNvlCount; ++i)
+                if (shape_s == mx::kNvl[i].name) {
+                    is_nvl = true;
+                    nvl_abl = mx::nvl_has_abl(i);
+                }
+            if (v > ne2 + nn16 && v <= ne2 + nn16 + nnvr && !is_nvr) continue;   // a forced variant that cannot run this K
+            if (v > ne2 + nn16 + nnvr && !is_nvl) continue;
             int64_t first = -1;
             const int64_t diff = launches > 0 ? count_diff(h_ref, c_fast.download(), &first) : -1;
             double fast_ms = 0, fast_med = 0;
@@ -512,10 +598,11 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
                 if (ref_ms < 0) ref_ms = time_ms(opt.reps, [&] { ref_expert(ew, rows.offs, A.p, ew.K, rowidx, c_ref.p, d_tiles.p, h_tiles, h_slot_expert, inw_k); });
             }
             print_case(kernel, name, shape, tokens, R, ew.N, ew.K, used, diff, first, fast_ms, ref_ms < 0 ? 0.0 : ref_ms, flops, bytes, launches, tot, impl, -1, fast_med);
-            if ((is_n16 || (is_nvr ? nvr_abl : (is_v2 ? mx::expert2_has_abl(e2) : impl == 1))) && launches > 0 && !opt.quick) {
+            if ((is_n16 || (is_nvl ? nvl_abl : (is_nvr ? nvr_abl : (is_v2 ? mx::expert2_has_abl(e2) : impl == 1)))) && launches > 0 && !opt.quick) {
                 for (int a : opt.abls) {
                     if (is_n16 && a != 1) continue;
-                    if (is_nvr && a != 1 && a != 2 && a != 4 && a != 5 && a != 8 && a != 16 && a != 17 && a != 21 && a != 29) continue;
+                    if (is_nvl && a != 1 && a != 4 && a != 5) continue;
+                    if (is_nvr && a != 1 && a != 2 && a != 4 && a != 5 && a != 8 && a != 16 && a != 17 && a != 21 && a != 29 && a != 32 && a != 33) continue;
                     fp.abl = a;
                     const double ms = time_ms(opt.reps, [&] { run_fast(); });
                     print_case(kernel, name, shape, tokens, R, ew.N, ew.K, used, 0, -1, ms, 0.0, flops, bytes, 1, tot, impl, a);
@@ -528,7 +615,49 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
     g_wdef = "exact";
     fp.force_nv16 = -1;
     fp.force_nvr = -1;
+    fp.force_nvl = -1;
     fp.force_expert2 = -1;
+}
+
+// The cases of --routes.
+struct RouteCase {
+    std::string name;
+    int tokens = 0;
+    std::vector<int32_t> counts;
+};
+std::vector<RouteCase> read_routes(const std::string& path, int experts) {
+    std::vector<RouteCase> out;
+    if (path.empty()) return out;
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) throw std::runtime_error("--routes: cannot open " + path);
+    std::vector<char> line(1 << 16);
+    while (std::fgets(line.data(), static_cast<int>(line.size()), f)) {
+        char* s = line.data();
+        while (*s == ' ' || *s == '\t') ++s;
+        if (*s == '#' || *s == '\n' || *s == 0) continue;
+        RouteCase rc;
+        char nm[128];
+        int used = 0;
+        if (std::sscanf(s, "%127s %d%n", nm, &rc.tokens, &used) != 2) {
+            std::fclose(f);
+            throw std::runtime_error("--routes: bad line in " + path);
+        }
+        rc.name = nm;
+        s += used;
+        for (int e = 0; e < experts; ++e) {
+            char* end = nullptr;
+            const long v = std::strtol(s, &end, 10);
+            if (end == s) {
+                std::fclose(f);
+                throw std::runtime_error("--routes: too few counts for " + rc.name);
+            }
+            rc.counts.push_back(static_cast<int32_t>(v));
+            s = end;
+        }
+        out.push_back(rc);
+    }
+    std::fclose(f);
+    return out;
 }
 
 Options parse(int argc, char** argv) {
@@ -555,17 +684,18 @@ Options parse(int argc, char** argv) {
             if (o.wdefs.empty()) throw std::runtime_error("--wdef: exact, hf or exact,hf");
         }
         else if (k == "--nvr-map") o.nvr_map = val();
+        else if (k == "--routes") o.routes = val();
         else if (k == "--cw-rule") o.cw_rule = std::atoi(val().c_str());
         else if (k == "--no-unembed") o.unembed = false;
         else if (k == "--reps") o.reps = std::max(1, std::atoi(val().c_str()));
         else if (k == "--rounds") g_rounds = std::max(1, std::atoi(val().c_str()));
         else if (k == "--only") o.only = val();
         else if (k == "--case") o.name_filter = val();
-        else if (k == "--impl" || k == "--abl" || k == "--v2" || k == "--e2" || k == "--n16" || k == "--nvr" || k == "--cw") {
-            std::vector<int>& dst = k == "--impl" ? o.impls : k == "--abl" ? o.abls : k == "--v2" ? o.v2 : k == "--e2" ? o.e2 : k == "--n16" ? o.n16 : k == "--nvr" ? o.nvr : o.cw;
+        else if (k == "--impl" || k == "--abl" || k == "--v2" || k == "--e2" || k == "--n16" || k == "--nvr" || k == "--cw" || k == "--rd" || k == "--rd-flags" || k == "--nvl") {
+            std::vector<int>& dst = k == "--impl" ? o.impls : k == "--abl" ? o.abls : k == "--v2" ? o.v2 : k == "--e2" ? o.e2 : k == "--n16" ? o.n16 : k == "--nvr" ? o.nvr : k == "--rd" ? o.rd : k == "--rd-flags" ? o.rd_flags : k == "--nvl" ? o.nvl : o.cw;
             dst.clear();
             const std::string v = val();
-            const int count = k == "--v2" ? mx::kDense2Count : k == "--e2" ? mx::kExpert2Count : k == "--n16" ? mx::kNv16Count : k == "--nvr" ? mx::kNvrCount : k == "--cw" ? mx::kDenseCwCount : 0;
+            const int count = k == "--v2" ? mx::kDense2Count : k == "--e2" ? mx::kExpert2Count : k == "--n16" ? mx::kNv16Count : k == "--nvr" ? mx::kNvrCount : k == "--cw" ? mx::kDenseCwCount : k == "--rd" ? mxf::kRdCount : k == "--nvl" ? mx::kNvlCount : 0;
             if (v == "all" && count > 0) {
                 for (int i = 0; i < count; ++i) dst.push_back(i);
                 continue;
@@ -577,6 +707,7 @@ Options parse(int argc, char** argv) {
                 if (k == "--impl" && x != 1 && x != 2) throw std::runtime_error("--impl: each value must be 1 or 2");
                 if (count > 0 && (x < 0 || x >= count))
                     throw std::runtime_error(k + ": no such variant");
+                if (k == "--rd-flags" && (x < 0 || x > 7)) throw std::runtime_error("--rd-flags: each value must be 0..7");
                 dst.push_back(x);
                 if (c == std::string::npos) break;
                 p = c + 1;
@@ -632,6 +763,7 @@ int run(const Options& opt) {
             int tokens, distinct;
         };
         const DecodeCase dc[] = {{"dec8", 8, 37}, {"dec16", 16, 55}, {"spec8", 64, 78}, {"spec16", 128, 90}};
+        const std::vector<RouteCase> routes = read_routes(opt.routes, Model::kExperts);
         for (int m = 0; m < 2; ++m) {
             if (!opt.only.empty() && opt.only != (m ? "mxfp8" : "nvfp4")) continue;
             ExpertWeights w13, w2;
@@ -641,6 +773,11 @@ int run(const Options& opt) {
                 const std::string n13 = std::string(c.name) + "_gate_up_w13", n2 = std::string(c.name) + "_down_w2";
                 if (want(n13.c_str())) bench_expert(n13.c_str(), w13, c.tokens, Model::kTopK, true, opt, fp, tot, c.distinct);
                 if (want(n2.c_str())) bench_expert(n2.c_str(), w2, c.tokens, Model::kTopK, false, opt, fp, tot, c.distinct);
+            }
+            for (const RouteCase& rc : routes) {
+                const std::string n13 = rc.name + "_gate_up_w13", n2 = rc.name + "_down_w2";
+                if (want(n13.c_str())) bench_expert(n13.c_str(), w13, rc.tokens, Model::kTopK, true, opt, fp, tot, 0, &rc.counts);
+                if (want(n2.c_str())) bench_expert(n2.c_str(), w2, rc.tokens, Model::kTopK, false, opt, fp, tot, 0, &rc.counts);
             }
         }
     } else if (opt.quick) {

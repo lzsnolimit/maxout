@@ -42,6 +42,13 @@ Run: `mx_server --fake-engine --tokenizer <tokenizer.json> [--port 0 --port-file
 port; the program prints `listening on HOST:PORT` and writes the port to `--port-file`. All options are at the
 head of `tools/mx_server.cpp`.
 
+Device engine (a build with CUDA and `cmake/n1.cmake`): `mx_server --real-engine --model DIR --tokenizer
+DIR/tokenizer.json [--expert-weights hf] [--streams 16] [--stream-ctx 92160] [--mem-limit-gib 93] [--chunk 2048]
+[--chunks-per-step 8] [--first-burst 4]`. The program prints one `memory:` line (weights, work buffers, slabs,
+pool in GiB and tokens, backend) before `listening`. A request whose prompt + max_tokens is above `--stream-ctx`
+gets HTTP 400. The protocol cells run with `tools/protocol/run_own_cells.sh` (one exclusive hold of the card
+lock: start, smoke test, cells, stop). Measured memory and cells: `baselines/RESULTS.md`, own engine section.
+
 ## 2. Scheduler rules
 
 N (`--streams`, `SchedConfig::max_streams`) is a value of the configuration, 1..64 (the target uses 1..16). No
@@ -62,13 +69,29 @@ threads only call `submit()` and set the cancel flag of their request. One step:
    Each chunk goes to the prefilling stream that was admitted first, so one prompt completes before the next
    starts (lowest time to first token for the oldest request). While streams decode, this is the interleave
    rule: P chunks of at most C tokens between two decode rounds. When no stream decodes, steps follow each
-   other without a wait, so chunks run back to back.
+   other without a wait, so chunks run back to back. With `--first-burst B` (default 0 = off), a step runs one
+   chunk only while a decoding stream has fewer than B tokens, and the chunk loop of a step ends at the last
+   chunk of a prompt: the first text of a stream (it needs 3 tokens: 2 marker tokens come first) does not wait
+   for P chunks of other streams.
 5. **Decode round.** Every stream that has its first token gives one row (`DecodeRow`); rows are in ascending
    slot order. A stream whose last prefill chunk ran in this step joins this round. A stream ends (and leaves)
    at once when the token callback asks for it (eos, stop string), at max_tokens, on cancel or on an engine
    error; its slot is free for the admission of the next step. `max_new_per_row` > 1 lets the engine return
    more than one accepted token for a row (speculative decode); the scheduler caps it at the tokens left to
    max_tokens.
+
+   A callback that throws in a step ends every active stream with an engine error (the slots and the pool
+   promises are released): a stream can have lost tokens that the engine made, so its position and last token
+   no longer match the engine state.
+6. **Prefix cache** (`--prefix-cache`, off by default; exact prompts only). After the last prefill chunk of a
+   greedy request the scheduler asks the engine for a checkpoint (`Engine::checkpoint`). When such a stream
+   ends, its slot is parked: the engine state and the pool promise stay. A later greedy request with the same
+   prompt takes the slot (`KvPool::resize`, `Engine::rewind`), gets the stored first token at once (no prefill)
+   and joins the next round; its usage has `prompt_tokens_details.cached_tokens`. A parked slot is released,
+   oldest first, when a request needs a slot or pool tokens. Counters: `parked`, `cache_parks`, `cache_hits`,
+   `cache_hit_tokens`, `cache_evictions`. State 2026-12-10: tested with the fake engine; the device engine
+   needs `BatchEngine::checkpoint` and `rewind` (the adapter uses them when `MX_BATCH_HAS_CHECKPOINT` is
+   defined), so on the card the option changes nothing yet.
 
 Values of C and P for the card are not chosen yet: they trade the time to first token against the decode rate
 of the running streams, and depend on the chunk time of the real kernels (node table, section 4).

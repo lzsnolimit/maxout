@@ -26,6 +26,18 @@ public:
         std::lock_guard<std::mutex> lk(e_.mu_);
         if (slot >= 0 && slot < e_.eng_->streams()) e_.eng_->release(slot);
     }
+    // The promise of a parked slot changes in RealEngine::rewind (BatchEngine::rewind takes the new
+    // reservation and refuses it when the pool can not give it); here only the slot is checked.
+    bool resize(int slot, int64_t tokens) override {
+#ifdef MX_BATCH_HAS_CHECKPOINT
+        std::lock_guard<std::mutex> lk(e_.mu_);
+        return tokens >= 0 && slot >= 0 && slot < e_.eng_->streams() && e_.eng_->is_open(slot);
+#else
+        (void)slot;
+        (void)tokens;
+        return false;
+#endif
+    }
 
 private:
     RealEngine& e_;
@@ -69,6 +81,30 @@ void RealEngine::decode_round(const std::vector<DecodeRow>& rows, std::vector<st
         if (row_is_greedy(r.sp)) out[static_cast<size_t>(i)].push_back(greedy_[static_cast<size_t>(i)]);
         else out[static_cast<size_t>(i)].push_back(sample_logits_host(lg + static_cast<size_t>(i) * Model::kVocab, Model::kVocab, *r.sp, r.sample_salt));
     }
+}
+
+bool RealEngine::checkpoint(int slot) {
+#ifdef MX_BATCH_HAS_CHECKPOINT
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= eng_->streams() || !eng_->is_open(slot)) return false;
+    eng_->checkpoint(slot);
+    return eng_->checkpoint_position(slot) == eng_->position(slot);
+#else
+    (void)slot;
+    return false;
+#endif
+}
+
+bool RealEngine::rewind(int slot, int64_t reserve_tokens) {
+#ifdef MX_BATCH_HAS_CHECKPOINT
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= eng_->streams() || !eng_->is_open(slot) || eng_->checkpoint_position(slot) < 0) return false;
+    return eng_->rewind(slot, reserve_tokens);
+#else
+    (void)slot;
+    (void)reserve_tokens;
+    return false;
+#endif
 }
 
 void RealEngine::release(int slot) {

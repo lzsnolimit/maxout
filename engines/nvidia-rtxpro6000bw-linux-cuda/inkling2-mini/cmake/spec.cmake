@@ -23,6 +23,12 @@ if (EXISTS ${MX_SPEC_ROOT}/tests/cpp/emu/cuda_runtime.h)
     target_compile_options(test_spec_draft_emu PRIVATE -Wall -Wextra -Wno-unknown-pragmas)
     target_link_libraries(test_spec_draft_emu PRIVATE mx_host Threads::Threads)
     add_test(NAME spec_draft_emu COMMAND test_spec_draft_emu)
+    # The kernels of the batched draft step (node D2) against the reference kernels of one stream.
+    add_executable(test_spec_draft_batch_emu ${MX_SPEC_ROOT}/tests/cpp/test_spec_draft_batch_emu.cpp)
+    target_include_directories(test_spec_draft_batch_emu BEFORE PRIVATE ${MX_SPEC_ROOT}/tests/cpp/emu)
+    target_compile_options(test_spec_draft_batch_emu PRIVATE -Wall -Wextra -Wno-unknown-pragmas -fno-strict-aliasing)
+    target_link_libraries(test_spec_draft_batch_emu PRIVATE mx_host Threads::Threads)
+    add_test(NAME spec_draft_batch_emu COMMAND test_spec_draft_batch_emu)
 endif()
 
 if (MX_BUILD_CUDA)

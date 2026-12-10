@@ -42,6 +42,10 @@ struct NodeSwitches {
     int64_t attn_abl = 0;         // MX_FAST_ATTN_ABL: measurement only, parts of the fused kernel are left out (wrong output)
     bool attn_fused = true;       // MX_FAST_ATTN_FUSED: 1 = the fused attention kernel k_fast_attn2 (1 launch); 0 = the two
                                   // kernels k_fast_attn_logits and k_fast_attn_values (same output)
+    bool attn3_reg = true;        // MX_FAST_ATTN3_REG: attention version 2: 1 = k_fast_attn3r (logits stay in registers); 0 = the
+                                  // first kernel k_fast_attn3 (logits in the scratch); same output
+    bool attn3_split = false;     // MX_FAST_ATTN3_SPLIT: 1 = k_fast_attn3r as two launches (sweeps 1 and 2, then sweep 3); 0 = one
+                                  // launch (measured: 106.2 against 112.1 ms); same output
     int64_t logit_rows = 0;   // MX_LOGIT_ROWS=N: the logit buffer holds N rows (0: one row per chunk row, the
                               // reference size). A prefill needs the logits of the last row only.
 };
@@ -69,6 +73,8 @@ NodeSwitches read_node_switches(Get get) {
     s.stats = flag("MX_FAST_STATS", false);
     s.check = flag("MX_FAST_CHECK", false);
     s.attn_fused = flag("MX_FAST_ATTN_FUSED", true);
+    s.attn3_reg = flag("MX_FAST_ATTN3_REG", true);
+    s.attn3_split = flag("MX_FAST_ATTN3_SPLIT", false);
     // A decimal integer of an environment variable; -1 when the variable is not set.
     auto number = [&](const char* name) -> int64_t {
         const char* v = get(name);
@@ -192,6 +198,12 @@ MX_HD constexpr bool attn3_scratch_ok(int64_t pos0, int64_t rows, int window, in
     const int64_t pos = pos0 + rows - 1;
     const int64_t keys = (window > 0 && pos >= window) ? window : pos + 1;
     return maxkeys % 4 == 0 && keys + 30 <= 2 * maxkeys;
+}
+
+// True when k_fast_attn3r can run: 32-bit positions, and a cache slot of a stage of 32 keys needs at most two
+// subtractions of the capacity.
+MX_HD constexpr bool attn3r_ok(int64_t pos0, int64_t rows, int64_t cap) {
+    return cap >= 16 && cap <= (int64_t{1} << 30) && pos0 >= 0 && rows >= 1 && pos0 + rows < (int64_t{1} << 30);
 }
 
 // Fewest rows of a chunk for the fast attention kernels.
