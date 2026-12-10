@@ -216,7 +216,8 @@ SchedConfig spec_cfg(int streams, int max_new) {
 }
 
 // Runs one slot of the bare round logic to n tokens with a fixed max_new; returns the tokens and the rounds.
-std::vector<int32_t> run_bare(FakeCore& core, SpecRounds<FakeCore>& sr, int slot, const std::vector<int32_t>& prompt, int n, int max_new, int* rounds_out) {
+std::vector<int32_t> run_bare(FakeCore& core, SpecRounds<FakeCore>& sr, int slot, const std::vector<int32_t>& prompt, int n, int max_new, int* rounds_out,
+                              int max_run = 8) {
     core.open(slot);
     std::vector<int32_t> got{core.prefill(slot, prompt.data(), static_cast<int>(prompt.size()))};
     int rounds = 0;
@@ -230,7 +231,7 @@ std::vector<int32_t> run_bare(FakeCore& core, SpecRounds<FakeCore>& sr, int slot
         sr.decode_round({r}, out);
         CHECK(out.size() == 1 && !out[0].empty() && static_cast<int>(out[0].size()) <= r.max_new);
         CHECK(core.last_keep.size() == 1 && core.last_keep[0] == static_cast<int>(out[0].size()));
-        CHECK(core.last_run_rows.size() == 1 && core.last_run_rows[0] == std::min(8, r.max_new));
+        CHECK(core.last_run_rows.size() == 1 && core.last_run_rows[0] == std::min(max_run, r.max_new));
         CHECK(!core.pending);
         got.insert(got.end(), out[0].begin(), out[0].end());
         CHECK(core.position(slot) == static_cast<int64_t>(prompt.size() + got.size()) - 1);
@@ -289,6 +290,85 @@ int main() {
             CHECK(line.find("spec_stats: rounds=" + std::to_string(rounds)) == 0 && line.find("emitted=40") != std::string::npos && line.back() == ']');
         }
         CHECK(spec_stats_line(SpecRoundStats{}).find("tokens_per_stream_round=0.000") != std::string::npos);
+    }
+
+    // The run length setting (idea A3-1): the same tokens for every length; a run has at most that many rows.
+    {
+        const std::vector<int32_t> prompt = prompt_of(7, 11);
+        const std::vector<int32_t> want = chain(prompt, 33);
+        for (int run = 1; run <= 8; ++run) {
+            FakeCore core(1);
+            core.fault_mod = 0;   // every draft is right: a round gives `run` tokens
+            SpecRounds<FakeCore> sr(core);
+            CHECK(sr.max_run() == 0);
+            sr.set_max_run(run);
+            CHECK(sr.max_run() == run);
+            int rounds = 0;
+            CHECK(run_bare(core, sr, 0, prompt, 33, 8, &rounds, run) == want);
+            CHECK(rounds == (32 + run - 1) / run);
+            CHECK(sr.stats().verify_rows == 32 && (run > 1 || core.draft_calls == 0));
+        }
+        FakeCore core(1);
+        SpecRounds<FakeCore> sr(core);
+        CHECK_THROWS(sr.set_max_run(-1));
+        CHECK_THROWS(sr.set_max_run(9));
+        CHECK(sr.max_run() == 0);
+        // The rule (max_run 0): 8 rows below 16,384 positions; from there 64 rows per round for the streams at
+        // long context, 4 to 8 rows per stream. A fixed length wins over the rule.
+        CHECK(sr.run_for(0, 16) == 8 && sr.run_for(16383, 16) == 8 && sr.run_for(16384, 16) == 4 && sr.run_for(90000, 16) == 4);
+        CHECK(sr.run_for(90000, 8) == 8 && sr.run_for(90000, 1) == 8 && sr.run_for(90000, 0) == 8 && sr.run_for(90000, 9) == 7);
+        CHECK(sr.run_for(90000, 12) == 5 && sr.run_for(90000, 13) == 4 && sr.run_for(90000, 64) == 4);
+        sr.set_max_run(6);
+        CHECK(sr.run_for(0, 16) == 6 && sr.run_for(90000, 16) == 6);
+        sr.set_max_run(0);
+        // 16 streams at long context in one round: 4 rows each; the same round with 8 streams: 8 rows each;
+        // a stream at short context in the same round keeps 8 rows and does not count.
+        for (int n : {16, 8}) {
+            FakeCore c2(17);
+            c2.fault_mod = 0;
+            SpecRounds<FakeCore> s2(c2);
+            std::vector<DecodeRow> rr;
+            const std::vector<int32_t> sp = prompt_of(5, 2);
+            for (int sl = 0; sl <= n; ++sl) {
+                c2.open(sl);
+                DecodeRow r;
+                r.slot = sl;
+                r.token = c2.prefill(sl, sp.data(), 5);
+                if (sl < n) c2.slots[static_cast<size_t>(sl)].pos = 20000 + sl;   // long context (the fake needs only the position)
+                r.pos = c2.position(sl);
+                r.max_new = 8;
+                rr.push_back(r);
+            }
+            std::vector<std::vector<int32_t>> o2;
+            s2.decode_round(rr, o2);
+            std::vector<int> want_rows(static_cast<size_t>(n), n == 16 ? 4 : 8);
+            want_rows.push_back(8);
+            CHECK(c2.last_run_rows == want_rows);
+            CHECK(o2[0].size() == static_cast<size_t>(n == 16 ? 4 : 8) && o2[static_cast<size_t>(n)].size() == 8);
+        }
+        // A stream that passes position 16,384 inside its output: with a fixed budget of 4 rows at long context
+        // (the rule gives 8 rows to a single stream) the run goes from 8 rows to 4 rows, same tokens.
+        std::vector<int32_t> lp(16384 - 20);
+        for (size_t i = 0; i < lp.size(); ++i) lp[i] = static_cast<int32_t>((i * 7 + 3) % kV);
+        const std::vector<int32_t> lw = chain(lp, 60);
+        core.fault_mod = 0;
+        core.open(0);
+        std::vector<int32_t> got{core.prefill(0, lp.data(), static_cast<int>(lp.size()))};
+        std::vector<int> run_rows;
+        while (got.size() < 60) {
+            DecodeRow r;
+            r.slot = 0;
+            r.token = got.back();
+            r.pos = static_cast<int64_t>(lp.size() + got.size()) - 1;
+            r.max_new = static_cast<int>(std::min<size_t>(r.pos >= SpecRounds<FakeCore>::kLongPos ? 4 : 8, 60 - got.size()));
+            std::vector<std::vector<int32_t>> out;
+            sr.decode_round({r}, out);
+            run_rows.push_back(core.last_run_rows[0]);
+            got.insert(got.end(), out[0].begin(), out[0].end());
+        }
+        CHECK(got == lw);
+        // positions of the anchors: 16364, 16372, 16380 (8 rows each), then 16388 and later (4 rows; the last run 3).
+        CHECK(run_rows == std::vector<int>({8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 3}));
     }
 
     // A round with greedy rows and rows that are not greedy: one verify round for the greedy rows (a draft step

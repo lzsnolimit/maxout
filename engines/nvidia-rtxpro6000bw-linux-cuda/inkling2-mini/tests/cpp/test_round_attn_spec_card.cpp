@@ -1,7 +1,7 @@
 // Card test and isolated benchmark of the verify-round attention kernels of node D4
 // (kernels/decode_attn_spec.cuh) against the present verify kernels (mxd::k_spec_attn_blk<3>,
 // mxd::k_spec_attn_run<3, 4 / 8>), on synthetic inputs (no checkpoint). Compiled as CUDA (cmake/d4.cmake).
-// Usage: test_round_attn_spec_card [--runs S] [--ctx N] [--cap C] [--reps K] [--no-check] [--no-bench] [--full] [--local]
+// Usage: test_round_attn_spec_card [--runs S] [--ctx N] [--cap C] [--reps K] [--no-check] [--no-bench] [--full] [--local] [--local-only]
 //   check  the two launches against k_spec_attn_blk<3>, bit for bit, for several run sets, stripe counts and
 //          dimension splits, and the launch code. Exit code 1 when a value is different.
 //   bench  time of one launch (K launches queued, one synchronisation; 1 warm-up before). S runs of 8 rows; the
@@ -9,7 +9,8 @@
 //          Lines "bench NAME runs rows keys ms GB/s floor_ms pct_of_floor". The byte floor of a line is ONE read
 //          of the key or value bytes of each run (256 B per key and key group and side) at 1,536 GB/s.
 //   --full   the ablations and the geometry sweep.
-//   --local  also the present kernel of the local layers (window 1,024) for S runs.
+//   --local  also a local layer (window 1,024) for S runs: the present kernels and the new launches.
+//   --local-only  the local layer only.
 // Memory: 2 x S x C x 2,048 B + scratch S x 8 x 24 x (C + 1) x 4 B.
 #include <cuda_runtime.h>
 
@@ -162,7 +163,7 @@ Case make_case(int S, int R, int64_t cap, int window) {
     c.a.vc = dev_bf16(static_cast<size_t>(R) * KH * 128, 2.0f);
     c.a.kcache = kcache;
     c.a.vcache = vcache;
-    c.a.maxkeys = window > 0 ? window : cap + 1;
+    c.a.maxkeys = window > 0 ? window : cap + 1;   // local: the scratch of an engine with a stream context of 1,024
     c.a.scratch = dev<float>(static_cast<size_t>(R) * H * static_cast<size_t>(c.a.maxkeys));
     c.out0 = dev<uint16_t>(static_cast<size_t>(R) * H * 128);
     c.out1 = dev<uint16_t>(static_cast<size_t>(R) * H * 128);
@@ -251,8 +252,9 @@ void check_one(Case& c, const std::vector<RunDef>& defs, const char* name) {
         mxk::AttnArgs a = c.a;
         a.out = c.out1;
         cu(cudaMemset(c.out1, 0xAA, n * 2), "memset");
-        const int nl = d4.attn(a, true, c.max_pos, c.d_pos, c.d_off, c.d_t0, c.d_len, c.runs);
-        const AttnSpecPlan p = attn_spec_plan(c.runs, KH, sw);
+        const bool global = c.a.window == 0;
+        const int nl = d4.attn(a, global, global, true, c.max_pos, c.d_pos, c.d_off, c.d_t0, c.d_len, c.runs);
+        const AttnSpecPlan p = attn_spec_plan(c.runs, KH, global, sw);
         compare("launch code", p.ns, p.ds);
         ++g_checks;
         if (nl != 2 || d4.cnt.calls != 1 || d4.cnt.launches != 2) {
@@ -264,8 +266,8 @@ void check_one(Case& c, const std::vector<RunDef>& defs, const char* name) {
         sw.on = false;
         RoundAttnSpec d4o(sw);
         cu(cudaMemset(c.out1, 0xAA, n * 2), "memset");
-        const int n_shape = d4s.attn(a, false, c.max_pos, c.d_pos, c.d_off, c.d_t0, c.d_len, c.runs);
-        const int n_off = d4o.attn(a, true, c.max_pos, c.d_pos, c.d_off, c.d_t0, c.d_len, c.runs);
+        const int n_shape = d4s.attn(a, global, global, false, c.max_pos, c.d_pos, c.d_off, c.d_t0, c.d_len, c.runs);
+        const int n_off = d4o.attn(a, global, global, true, c.max_pos, c.d_pos, c.d_off, c.d_t0, c.d_len, c.runs);
         cu(cudaDeviceSynchronize(), "fallback");
         cu(cudaMemcpy(got.data(), c.out1, n * 2, cudaMemcpyDeviceToHost), "copy");
         size_t touched = 0;
@@ -311,12 +313,13 @@ void bench(Case& c, int S, int64_t keys, int reps, bool full) {
     for (int s = 0; s < S; ++s) defs.push_back(RunDef{S - 1 - s, keys - 8, 8});
     c.set_runs(defs);
     const AttnSpecSwitches sw;
-    const AttnSpecPlan plan = attn_spec_plan(S, KH, sw);
+    const bool is_long = keys >= 2048;   // the rule of the engine for the global layers
+    const AttnSpecPlan plan = attn_spec_plan(S, KH, is_long, sw);
     line("present_row", c, keys, 2, time_ms(reps, [&] { launch_present(c, 0, c.out0); }));
     line("present_run4", c, keys, 2, time_ms(reps, [&] { launch_present(c, 4, c.out0); }));
-    if (full) line("present_run8", c, keys, 2, time_ms(reps, [&] { launch_present(c, 8, c.out0); }));
+    if (full || !is_long) line("present_run8", c, keys, 2, time_ms(reps, [&] { launch_present(c, 8, c.out0); }));
     for (int ns : {1, 2, 3, 4, 6, 8, 12, 16, 24, 32}) {
-        if (!(full ? ns <= 4 * plan.ns : ns == plan.ns)) continue;
+        if (!(full ? ns <= 4 * plan.ns : (ns == plan.ns || (!is_long && ns <= 4)))) continue;
         line(nm("logits_ns%d", ns), c, keys, 1, time_ms(reps, [&] { launch_logits<0>(c, ns); }));
     }
     if (full) {
@@ -326,14 +329,15 @@ void bench(Case& c, int S, int64_t keys, int reps, bool full) {
     launch_logits<0>(c, plan.ns);   // valid logits and maxima for the value launches
     cu(cudaDeviceSynchronize(), "logits");
     for (int ds : {1, 2, 4}) {
-        if (!full && ds != plan.ds) continue;
+        if (!full && is_long && ds != plan.ds) continue;
         line(nm("values_ds%d", ds), c, keys, 1, time_ms(reps, [&] { launch_values(c, ds, plan.ns, c.out1); }));
     }
     if (full) {
-        line("values_ds1_stage_only", c, keys, 1, time_ms(reps, [&] { launch_values_abl<1, 1>(c, plan.ns, c.out1); }));
         line("values_ds1_sums_only", c, keys, 1, time_ms(reps, [&] { launch_values_abl<1, 2>(c, plan.ns, c.out1); }));
-        line("values_ds2_stage_only", c, keys, 1, time_ms(reps, [&] { launch_values_abl<2, 1>(c, plan.ns, c.out1); }));
         line("values_ds2_sums_only", c, keys, 1, time_ms(reps, [&] { launch_values_abl<2, 2>(c, plan.ns, c.out1); }));
+        line("values_ds4_sums_only", c, keys, 1, time_ms(reps, [&] { launch_values_abl<4, 2>(c, plan.ns, c.out1); }));
+        line("values_ds1_fma_registers", c, keys, 1, time_ms(reps, [&] { launch_values_abl<1, 3>(c, plan.ns, c.out1); }));
+        line("values_ds2_fma_registers", c, keys, 1, time_ms(reps, [&] { launch_values_abl<2, 3>(c, plan.ns, c.out1); }));
     }
     line(nm("spec_plan_ns%d_ds%d", plan.ns, plan.ds), c, keys, 2, time_ms(reps, [&] {
              launch_logits<0>(c, plan.ns);
@@ -342,15 +346,30 @@ void bench(Case& c, int S, int64_t keys, int reps, bool full) {
     line("present_run4_again", c, keys, 2, time_ms(reps, [&] { launch_present(c, 4, c.out0); }));
 }
 
-// The present kernel of a local layer (window 1,024; one CTA per run and key group) for S runs of 8 rows.
+// A local layer (window 1,024, ring of 1,024 slots) for S runs of 8 rows: the present kernels and the new launches.
 void bench_local(int S, int reps) {
     Case c = make_case(S, S * 8, 1024, 1024);
     std::vector<RunDef> defs;
-    for (int s = 0; s < S; ++s) defs.push_back(RunDef{S - 1 - s, 5000, 8});
+    for (int s = 0; s < S; ++s) defs.push_back(RunDef{S - 1 - s, 5000 + 131 * s, 8});
     c.set_runs(defs);
+    const AttnSpecSwitches sw;
+    const AttnSpecPlan plan = attn_spec_plan(S, KH, false, sw);
     line("local_present_run8", c, 1024, 2, time_ms(reps, [&] { launch_present(c, 8, c.out0); }));
     line("local_present_run4", c, 1024, 2, time_ms(reps, [&] { launch_present(c, 4, c.out0); }));
     line("local_present_row", c, 1024, 2, time_ms(reps, [&] { launch_present(c, 0, c.out0); }));
+    for (int ns : {1, 2, 3, 4}) line(nm("local_logits_ns%d", ns), c, 1024, 1, time_ms(reps, [&] { launch_logits<0>(c, ns); }));
+    launch_logits<0>(c, plan.ns);
+    cu(cudaDeviceSynchronize(), "logits");
+    for (int ds : {1, 2, 4}) line(nm("local_values_ds%d", ds), c, 1024, 1, time_ms(reps, [&] { launch_values(c, ds, plan.ns, c.out1); }));
+    for (int ns : {1, 2}) {
+        for (int ds : {1, 2}) {
+            line(nm("local_spec_ns%d_ds%d", ns, ds), c, 1024, 2, time_ms(reps, [&] {
+                     launch_logits<0>(c, ns);
+                     launch_values(c, ds, ns, c.out1);
+                 }));
+        }
+    }
+    line("local_present_run8_again", c, 1024, 2, time_ms(reps, [&] { launch_present(c, 8, c.out0); }));
     c.free_all();
 }
 
@@ -359,7 +378,7 @@ void bench_local(int S, int reps) {
 int main(int argc, char** argv) {
     int runs = 8, reps = 3;
     int64_t ctx = 19000, cap = 19456;
-    bool do_check = true, do_bench = true, full = false, local = false;
+    bool do_check = true, do_bench = true, full = false, local = false, local_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         auto val = [&]() -> const char* {
@@ -374,6 +393,7 @@ int main(int argc, char** argv) {
         else if (k == "--no-bench") do_bench = false;
         else if (k == "--full") full = true;
         else if (k == "--local") local = true;
+        else if (k == "--local-only") local = local_only = true;
         else {
             std::fprintf(stderr, "unknown argument %s\n", k.c_str());
             return 2;
@@ -401,12 +421,21 @@ int main(int argc, char** argv) {
                 check_one(c, defs, "runs16");
                 c.free_all();
             }
+            {
+                // Local layers: window 1,024, ring of 1,024 slots.
+                Case c = make_case(6, 40, 1024, 1024);
+                check_one(c, {{0, 0, 8}, {1, 500, 8}, {2, 1015, 8}, {3, 1016, 8}, {4, 1020, 5}}, "local window not full");
+                check_one(c, {{5, 1023, 8}, {1, 1024, 8}, {0, 5000, 7}, {3, 8185, 8}, {2, 2047, 3}}, "local window full");
+                c.free_all();
+            }
             std::printf("check: %d of %d comparisons differ: %s\n", g_bad, g_checks, g_bad ? "FAIL" : "PASS");
         }
         if (do_bench) {
-            Case c = make_case(runs, runs * 8, cap, 0);
-            bench(c, runs, ctx, reps, full);
-            c.free_all();
+            if (!local_only) {
+                Case c = make_case(runs, runs * 8, cap, 0);
+                bench(c, runs, ctx, reps, full);
+                c.free_all();
+            }
             if (local) bench_local(runs, 20);
         }
     } catch (const std::exception& e) {

@@ -36,6 +36,17 @@ Agent interpretation (not confirmed by the owner):
 
 ## Workload (the production configuration)
 
+### Owner definition of 2026-12-10 (it replaces the list below where they differ)
+
+Source: the owner, 2026-12-10, relayed by the coordinator. English translation (the original is Chinese): "The task of this GPU is the coding-agent scenario with high concurrency and large context; prepare for 10 to 16 concurrent streams." Earlier words that stay: at least 8 to 16 streams; the total pool as large as possible; only the total pool counts.
+
+Working rules from it (interpretation of the coordinator and the task owner, not the owner's words):
+- Primary goal cells: the large-context agent cells at 10 to 16 streams (agent16k and agent64k at 16 streams, and one cell at 12 streams). Short chat cells and 1 to 8 streams are secondary: they stay correct and get no optimisation time of their own.
+- A coding-agent session is many turns on a long shared prefix with a short new input and a short to medium output. The deciding measures, in this order: (1) the warm turn with the prefix cache (time to first token; prefill of the new tokens only); (2) the decode rate at long context with 16 streams active, with the bundled draft model; (3) the total KV pool with many long sessions held. Cold prefill of a full long prompt is lower in the ranking unless the warm turn depends on it.
+- Test data: the pi coding-agent session pattern (several turns, tool calls, growing context: `baselines/data/pisub.json`) where the protocol allows it; stated beside each number.
+- Sampling: the pi client sends no temperature (measured in the session file: `stream`, `max_tokens 2048`, `reasoning_effort medium` only), so the server default decides. The generation configuration of the checkpoint is sampling at temperature 1.0. The speculative path of this engine is exact for greedy decoding only until the sampled acceptance (exact rejection sampling) is built; this limit is stated beside each number.
+
+
 No service is live. The configuration below takes the place of "production" until the owner changes it.
 
 - Unit of work: one chat-completion request over HTTP SSE (`/v1/chat/completions`, `stream: true`).
@@ -52,6 +63,25 @@ No service is live. The configuration below takes the place of "production" unti
 - The reference path of this engine against the generic engines: not bit-identical by construction (other operation order). It is checked by logit distance and token agreement and reported with the measured order noise of the model.
 - Fixed for comparison: build, stream count and row grouping of a round, chunk split of the prefill, schedule, seed.
 - Output-changing ideas (examples: KV cache at FP8 or lower, activation quantisation for native FP4 tensor-core instructions, another operation order across stream counts): explored behind default-off switches, measured at unit level, reported with a recommendation; enabled only by the owner.
+
+### Owner decisions of 2026-12-10 (they replace the agent interpretation above where they differ)
+
+Source: the owner, 2026-12-10 after 07:00 UTC, relayed by the coordinator. English translation of the owner's words (the original is Chinese):
+- On native FP4/FP8 expert activations: "Do FP4/FP8 lose quality? If not, they can be tried; if they do, no."
+- On the FP8 KV cache: "The same as above."
+- On the test for "lossless": "The standard for lossless is that the inference quality does not go down."
+- On the capacity goal: "Only the total pool counts."
+
+What this fixes:
+1. The quality rule of this contract is: the inference quality does not go down. Bit-identity is not the definition of "lossless" any more.
+2. Native FP4/FP8 expert activations and an FP8 KV cache are allowed if they do not reduce quality, and not allowed if they do.
+3. The capacity goal is the total KV pool; there is no minimum per stream (open questions 1 to 4 are closed by these decisions).
+
+Working rules of the coordinator and the task owner (interpretation, not the owner's words):
+- Bit-identity to the reference path stays the test for every change that claims to be exact (kernels, scheduling, speculation). It is cheap and it keeps the exact paths honest.
+- A path that changes the output stays behind a default-off switch until measured evidence shows no drop of quality: first the unit-level deviation and a small paired sample (it can kill the idea), then a task-level measure, paired against the BF16 reference on the same items, with an interval. The result that counts as "quality went down" is written down BEFORE the run. A result that cannot show equivalence inside the margin is reported as "not shown" and the path stays off.
+- The coordinator brings the numbers to the owner before an output-changing path becomes the default in a claim.
+- Each comparison cell names the activation path of each side. Like-for-like: the native path of this engine against the default path of the rival; the BF16 path against the rival's BF16 path is the second line.
 
 ## Capacity floor
 

@@ -6,6 +6,10 @@
 //   rows of greedy requests (temperature 0, no penalties): one draft step for the slots that can still give
 //     more than one token, one verify round with a run of 1 + n rows per slot (n = min(8, max_new) - 1), the
 //     greedy accept rule of src/spec/accept.hpp, one commit. A row gets 1..max_new tokens.
+//     Rows of a run: 8 below 16,384 positions; from there 64 / (streams at long context), 4 to 8
+//     (SpecRounds::run_for). MX_SPEC_RUN=1..8
+//     (environment) sets one length for all positions; 0 is the rule. MX_SPEC_RUN_FILE=PATH (measurement aid,
+//     default off): a file with one number 0..8 that the adapter reads again when the file changes.
 //   rows of all other requests: one plain decode round with the logits on the host and the host sampler, as in
 //     RealEngine. So a round with both kinds of rows runs two forwards, the verify round first.
 // A sampling filter (top-k, top-p, min-p) at temperature 0 does not change the greedy token, so such a row is
@@ -87,6 +91,33 @@ public:
 
     const SpecRoundStats& stats() const { return st_; }
 
+    // Most rows of one run (1 anchor + drafts). A shorter run gives fewer tokens per round and a shorter verify
+    // round (idea A3-1: at long context each row costs attention time). The output does not change: the greedy
+    // accept rule is exact for every run length. 1: verify rounds without drafts.
+    // 0 (default): the rule run_for(): kBlock rows below kLongPos positions; from kLongPos the rows of a round
+    // have a budget of kLongRows for the streams at long context: kLongRows / streams, at least kLongRun and at
+    // most kBlock rows per stream (16 streams: 4 rows; 8 or fewer streams: 8 rows).
+    // Measured behind the server (res-a3.md, 2026-12-10), d_all in tokens/s:
+    //   0.65K x 16: 8 rows 1,151, 6 rows 1,052, 4 rows 970, 3 rows 878 (8 rows best);
+    //   19K x 16: 4 rows 629..641, 8 rows 595..611, 3 rows 607..614, 2 rows 500; 19K x 8: 8 rows 407..417, 4 rows 361..368;
+    //   83K x 16: 4 rows 271..273, 3 rows 260..265, 2 rows 226, 8 rows 219; 83K x 8: 8 rows 183..187, 4 rows 160..161.
+    // So about 64 rows per round are best at long context. Between 1.2K and 19K nothing is measured: the rule
+    // keeps 8 rows there. 1..8: this number of rows at every position.
+    static constexpr int64_t kLongPos = 16384;
+    static constexpr int kLongRows = 64;
+    static constexpr int kLongRun = 4;
+    void set_max_run(int rows) {
+        if (rows < 0 || rows > spec::kBlock) throw std::invalid_argument("SpecRounds: max_run must be in 0..8");
+        max_run_ = rows;
+    }
+    int max_run() const { return max_run_; }
+    // Rows of the run of a stream at position `pos` in a round with `long_streams` greedy streams at long context.
+    int run_for(int64_t pos, int long_streams) const {
+        if (max_run_ > 0) return max_run_;
+        if (pos < kLongPos) return spec::kBlock;
+        return std::max(kLongRun, std::min(spec::kBlock, kLongRows / std::max(1, long_streams)));
+    }
+
 private:
     void verify_part(const std::vector<DecodeRow>& rows, std::vector<std::vector<int32_t>>& out) {
         const size_t S = spec_idx_.size();
@@ -94,9 +125,11 @@ private:
         d_slots_.clear();
         d_anchor_.clear();
         d_at_.assign(S, -1);
+        int long_streams = 0;
+        for (size_t k = 0; k < S; ++k) long_streams += rows[spec_idx_[k]].pos >= kLongPos;
         for (size_t k = 0; k < S; ++k) {
             const DecodeRow& r = rows[spec_idx_[k]];
-            n_drafts_[k] = std::min(spec::kBlock, r.max_new) - 1;
+            n_drafts_[k] = std::min(run_for(r.pos, long_streams), r.max_new) - 1;
             if (n_drafts_[k] > 0) {
                 d_at_[k] = static_cast<int>(d_slots_.size());
                 d_slots_.push_back(r.slot);
@@ -163,6 +196,7 @@ private:
     }
 
     Core& core_;
+    int max_run_ = 0;
     SpecRoundStats st_;
     std::vector<size_t> spec_idx_, plain_idx_;
     std::vector<int> n_drafts_, d_at_, run_t0_, keep_;

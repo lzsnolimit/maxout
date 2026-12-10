@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 
+#include "core/sampling.hpp"   // node S1: SamplingParams
 #include "engine/draft_ref.hpp"
 #include "engine/ref_engine.hpp"
 
@@ -116,6 +117,37 @@ public:
     void draft_step(const int32_t* slots, const int32_t* anchors, int S, int32_t* out);
     // Milliseconds in draft_step (which = 0) or in the context commits of the draft model (1) since the last call.
     double take_draft_ms(int which);
+
+    // Node S1: sampled speculative rounds with exact rejection sampling on the device (kernels/spec_sample.cuh,
+    // docs/DECODE_PATH.md section 7). Only tokens come to the host. Supported: temperature, top_k, min_p, top_p
+    // (the rule of mx::compute_sampling_probs). Not supported: penalties (spec_sampling_supported is false; such a
+    // request must use plain rounds with host sampling). The output distribution of each token is that of plain
+    // sampling; the tokens for a seed are not those of mx::sample_logits_host. A random value depends only on
+    // (seed, generated-token index, use), so the tokens of a stream do not depend on the other streams.
+    // One round: draft_step_sampled, verify_round (give greedy_out: launch graphs need it), accept_sampled,
+    // commit_round. The greedy functions do not change; a greedy request can be in the same round (see below).
+    static bool spec_sampling_supported(const SamplingParams& sp);
+    // One batched draft step as draft_step. Stream i samples its 7 drafts from the filtered draft distribution with
+    // the parameters sp[i]; gen0[i] is the generated-token index of the first token after the anchor (draft k is a
+    // candidate for index gen0[i] + k). A greedy sp[i] gives the drafts of draft_step for that stream.
+    void draft_step_sampled(const int32_t* slots, const int32_t* anchors, const SamplingParams* sp, const int64_t* gen0, int S, int32_t* out);
+    // The accept rule for the runs of the last verify_round, in the order of the round, before commit_round. Run i
+    // has the parameters sp[i] and gen0[i] of its stream in the last draft_step_sampled, and its rows must be the
+    // anchor and the first n drafts of that step (n = rows - 1, 0..7). Out: accepted[i] = kept drafts k (0..n) and
+    // next_token[i] = the token after them; the new tokens of the run are drafts 0..k - 1 and next_token (k + 1
+    // tokens; commit k + 1 rows, fewer after an end token or at a token limit). For a greedy sp[i] both outputs are
+    // -1: use mx::spec::accept_greedy with the greedy tokens of verify_round.
+    void accept_sampled(const SamplingParams* sp, const int64_t* gen0, int runs, int32_t* accepted, int32_t* next_token);
+    // Plain sampling on the device: one token for each row of the last decode_round or verify_round from the
+    // filtered distribution of the row (sp[r], generated-token index gen[r]); a greedy sp[r] gives the greedy token.
+    void sample_rows(const SamplingParams* sp, const int64_t* gen, int R, int32_t* out);
+    // Milliseconds in accept_sampled and sample_rows since the last call.
+    double take_sample_ms();
+    // For the card check of the sampling rules. which = 0: the target logits of a row of the last round; 1: the
+    // target weights of a row after accept_sampled; 2: the draft weights of row step * streams() + stream index of
+    // the last sampled draft step. out: [kVocab]. debug_sample_desc: the descriptor of a row of kind 1 or 2.
+    void debug_sample_row(int which, int row, float* out);
+    void debug_sample_desc(int which, int row, double* norm, float* wth, int32_t* ith);
 
     // C1 hook: checkpoint and rewind of one slot (needs BatchOptions::checkpoints; src/engine/batch_ckpt.cuh).
     // checkpoint: copies the slab state of the open slot (40 local rings, convolution state of the 48

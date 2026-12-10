@@ -479,3 +479,188 @@ Rounds: not changed in part 3 (16 streams: 168.0 / 75.1 us, 157 % / 140 % of the
 job, `status` with the lock mode and the processes on the card before and after each timing job, `e2e_*` with the
 byte compare of the dumps, `prof*` with the in-situ profiles), `~/.ai-tmp/maxout-g4/n5c/vm/` (chain script and job
 lists), `~/.ai-tmp/maxout-g4/n5/scr/tab.py` (table script). The node results have the tables of each batch.
+
+# Part 4 (node N6, 2026-12-10, 05:53Z to 09:00Z): the stored bytes of the 16-row kernel in verify rounds, load forms, real routing
+
+Scope of part 4: the read-only kernel `kernels/fast_gemm_rd.cuh` (`k_nv_rd`, benchmark only), the new kernel
+`kernels/fast_gemm_rowsl.cuh` (`k_nvl`), the switches `MX_FAST_NVL` (default 11) and `MX_FAST_NVL_TILES` (250), the new
+default 150 of `MX_FAST_NV16_TILES`, the tool switch
+`MX_FAST_ROUTE_DUMP`, the options `--routes`, `--rd`, `--rd-flags`, `--nvl` of `tools/mx_bench_kernels`, the
+`k_nvr` variants 44 to 46. Parts 1 to 3 are not changed.
+
+Labels as in part 1. "clean" as in part 2. All expert numbers of part 4: NVFP4, weight definition `hf`, real
+scale codes, cold L2 (`--cold`), isolated = one layer application in `tools/mx_bench_kernels`, 10 rounds, switches
+at the defaults of part 3. Batches: r1 (06:36Z), r2 (07:05Z), r3 and r4 (07:36Z), g1 (07:53Z), g2, g3 (08:28Z);
+all timing jobs clean; base tree = snapshot of the live tree of 05:56Z. Evidence:
+section 30.
+
+## 24. Real routing of speculative verify rounds [M, r1, one run of mx_decode_pt --bench --spec at 0.65K]
+
+| Round | experts used (mean) | 16-row tiles (mean) | tiles / experts (p50, p90, max) | most rows of one expert | experts with 1..4 / 5..16 / 17..32 / 33..64 / 65 and more rows |
+|---|---|---|---|---|---|
+| 16 streams x 8 rows (1,024 GEMM rows), 880 NVFP4 calls | 95.2 | 123.8 | 1.31, 1.41, 1.85 | 128 | 38.3 / 38.3 / 12.9 / 4.8 / 1.0 |
+| 8 streams x 8 rows (512 GEMM rows), 880 calls | 77.8 | 86.3 | 1.11, 1.18, 1.49 | 64 | 43.1 / 28.0 / 5.4 / 1.4 / 0.0 |
+| plain 16 rows / 8 rows, 440 calls each | 56.4 / 38.6 | 56.4 / 38.6 | 1.00 | 16 / 8 | - |
+| prefill chunk of 256 rows (2,048 GEMM rows), 2,816 calls | 94.8 | 183.8 | 1.97, 2.22, 3.12 | 256 | - |
+
+- The rule (16-row tiles <= 2.5 x experts) gives the 16-row kernel n16w8c2nb to each NVFP4 call of the verify
+  rounds. With a limit of 150 % (idea M of part 3) 62 of 880 calls of the 128-row rounds and no call of the 64-row
+  rounds go to `k_nvr`.
+- The benchmark has these routings now: `--routes FILE` (cases vr128m, vr128h, vr64m, vr64h = the calls with the
+  median and the 90th percentile of the used experts; vr128x, vr128y = calls with a tile ratio of 1.85 and 1.51).
+  The synthetic case spec16 of part 2 (90 experts) has more experts with 1 to 4 rows than the real rounds.
+
+## 25. Limiting factors found in part 4
+
+1. The byte transport of the 16-row kernel is limited by the FORM OF ITS LOAD INSTRUCTIONS. One load
+   instruction of a warp of n16w8c2nb reads 16 bytes of each of 8 weight rows (the 4 lanes of a row read the same
+   address). Read-only kernel `k_nv_rd` (the grid, the tiles and the CTA of 8 warps of the kernel; loads of the
+   stored bytes only), GB/s of distinct stored bytes [M, r1, clean]:
+
+   | Pattern: bytes of one row in one load instruction of a warp; rows in it; loads back to back | dec16 gate_up | the same with scale loads and 2 barriers for each burst | dec16 down |
+   |---|---|---|---|
+   | dup32: 16 B; 8 rows; 2 loads | 501 | 522 | 717 |
+   | dup64 = the kernel: 16 B; 8 rows; 4 loads | 948 | 828 | 1,221 |
+   | dup128: 16 B; 8 rows; 8 loads | 894 | 808 | 1,068 |
+   | dup256: 16 B; 8 rows; 16 loads | 798 | 738 | 1,069 |
+   | dist64 (ablation 32 of part 3): 64 B; 8 rows; 1 load | 977 | 939 | 1,240 |
+   | row4x64: 64 B; 4 rows; 1 load | 987 | 940 | 1,185 |
+   | dist128: 64 B; 8 rows; 2 loads = one line | 1,193 | 1,272 | 1,223 |
+   | row4x128: 128 B = one line; 4 rows; 1 load | 1,394 | 1,367 | 1,292 |
+   | row1x512: 512 B; 1 row; 1 load | 1,379 | 1,418 | 1,217 |
+
+   The full kernel moves 0.98 TB/s: the rate of its own load pattern in the read-only kernel (0.83..0.95). The
+   rate goes with the bytes of one row (one line of 128 bytes) that one load instruction of a warp reads: 16 B
+   0.8..0.95, 64 B 0.98, two instructions of 64 B back to back 1.19..1.27, 128 B 1.37..1.39 TB/s. This closes
+   item K of part 3 and agrees with the hardware probe (`p_mem_bw` gather of 8 pieces of 64 bytes 1,043 GB/s, 4
+   pieces of 128 bytes 1,506 GB/s).
+2. Not the cause [M, r1]: the number of rows in one load instruction (row4x64 = dist64); bursts over more K
+   steps with the same instruction form (dup128, dup256 are slower than dup64); the scatter of the used experts
+   over the 0.57..1.05 GB of a layer and the TLB reach (tiles read adjacent experts: dup64 967 against 948,
+   row4x128 1,411 against 1,394).
+3. `down` (weight rows of 576 bytes: each second row starts in the middle of a line) is less sensitive to the
+   pattern: 1,221 -> 1,292 GB/s.
+4. The plain instructions of the decode are a limit of the same size as the transport [M, r1, r2]. Synthetic
+   verify routing vs128 (96 experts, 135 tiles), gate_up, us: full 301.6; no table read 269.2; the stored bytes
+   of K step 0 again (no transport) 239.9; the read-only kernel with the load pattern of the kernel alone 251.5
+   (320.6 with the scale loads and barriers); byte floor 187.0. The two parts overlap: each one alone is 80 % and
+   more of the full time. A control kernel with the loads of the rule kernel and about 70 more plain instructions
+   for each K step and thread (l1w8c2 of idea 39) is 13 % slower (283.1 -> 320.2 at vr128m). So a better load
+   form gives time only when it does not add instructions, and the instruction count of the decode (two table
+   reads and about 8 plain instructions for each operand register) is the next limit: with no transport the
+   kernel is at 128 % of the byte floor.
+5. Register budget [M, ptxas]: n16w8c2nb uses 128 registers for each thread = the limit for 2 CTAs of 8 warps on
+   one SM (65,536 registers for each SM). One register more gives 1 CTA for each SM and about 2 x the time
+   (q2w8c2 with 134 registers: 573.9 us against 283.1). Variants with CT = 1 have 56..80 registers (3 or 4 CTAs).
+   The ablations 16 and 17 of `k_nvr` (part 3) have 198 and 62 registers, so they do not have the occupancy of the
+   product kernel: their times are not comparable with the full kernel (ablations 1, 2 and 32: 124, 128, 96).
+6. With line loads the table reads are the limit that is left [M, r4]. x2w8c2 (idea 41) without table reads:
+   214.5 us at vr128m gate_up = 116 % of the byte floor (n16w8c2nb without table reads: 270.1); with table reads
+   292.2. So the transport is solved by the load form; the 64 table reads for each K step and thread (one read
+   for each value, each lane another address) cost 27 % of the kernel then.
+7. A second and later 16-row tile of an expert reads its stored bytes from the L2 cache. So the gain of a better
+   load form falls with the ratio tiles / experts: x2w8c1 against the rule, gate_up: -10 % / -11 % at a ratio
+   of 1.10 (vr64m, vr64h), -6 % at 1.18 (vr128h), +5 % at 1.31 (vr128m), +7 % at 1.85 (vr128x) [M, r4].
+
+## 26. Idea table of part 4
+
+Times in us (gate_up / down). All lines are bit-equal to the reference kernels on the card (each timed line
+compares its output: r2 116 lines, r3 60, r4 72). Real routes of section 24.
+
+| # | Idea | Isolated before -> after (same batch) | Output identical | Resource cost | Verdict and reason |
+|---|---|---|---|---|---|
+| 39 | `k_nvl`, load forms 1 and 2: the lanes of a warp load different 16-byte pieces of a weight row (form 1: 64 B of a row in one instruction, d1 = one K step, d2 = the two halves of a line back to back; form 2: 128 B of a row in one instruction, q2) and get the pieces of their row by warp shuffles | vr128m: 283.1 / 134.8 (rule) -> d1w8c2 326.4 / 164.2, d2w8c2 301.2 / 158.0, d2w8c1 295.5 / 157.8, d2w4c2 290.1 / 152.8, q2w8c1 341.6 / 182.2, q2w8c2 573.9 / 299.5. vr64h: 288.8 / 128.7 -> d2w8c1 265.1 / 141.8. dec16: 168.2 / 75.0 -> d2w8c1 155.0 / 83.1 [M, r2] | yes | registers: d2w8c2 128, q2w8c2 134 (1 CTA for each SM), d2w8c1 72 | rejected: the shuffles (16 to 32 for each column tile and K step) cost more than the transport gives; q2w8c2 is above the register limit |
+| 40 | A lane keeps only its 2 bytes of each block (one register for each 16-byte piece) in place of the loaded 16 bytes (l1w8c2: the loads of the rule kernel) | vr128m 283.1 / 134.8 -> 320.2 / 151.6; dec16 168.2 / 75.0 -> 175.4 / 83.5 [M, r2] | yes | registers 128 -> 106 (still 2 CTAs for each SM) | rejected: +4..+13 %; about 70 more plain instructions for each K step and thread, and the register gain does not reach 3 CTAs |
+| 41 | `k_nvl`, load form 3: the loads of form 2 (128 B of a row in one instruction), the pieces go to shared memory of the warp (144 bytes for each row, no barrier), each lane reads its 2 bytes of each block with byte loads (x2w8c2, x2w8c1, x2w4c2, x2w4c4) | gate_up: vr64m 228.5 -> 206.2 (x2w8c1), vr64h 284.5 -> 254.3, vr128h 333.7 -> 313.7, vr128m 273.2 -> 286.2, vr128y 264.2 -> 268.7, vr128x 218.7 -> 234.1; x2w8c2: 292.2 at vr128m. Plain rounds: dec16 169.0 -> 142.3 (x2w8c1; 133 % of the floor), 155.3 (x2w8c2); dec8 116.0 -> 104.8. down: +5..+15 % in each cell (x2w8c1: 134.6 -> 153.0 at vr128m). Without table reads, x2w8c2: 214.5 at vr128m gate_up (rule 270.1) [M, r4] | yes | registers 94 (x2w8c2) and 72 (x2w8c1: 3 CTAs for each SM); shared memory of a CTA 22.9 KB and 13.7 KB (rule: 4.5 KB) | adopted: `MX_FAST_NVL=11` (default) runs x2w8c1 for the calls of the 16-row kernel with line-aligned weight rows (K / 2 a multiple of 128: gate/up); `MX_FAST_NVL_TILES` (default 250) can limit it by the tile ratio. In situ: sections 29 and 30 (verify round of 64 rows -4.4 %, plain round of 16 rows -6.6 %). The other forms stay benchmark variants |
+| 42 | Round test of idea M of part 3: row tiles of 32 rows with 128 registers at the real verify routing (r2w8c2ps = variant 37, the variant that the map gives to calls above the 16-row limit; r2w8c2s; r2w4c2; r4w8c2k64ps) | r2w8c2ps against the rule: vr128x (ratio 1.85) 218.7 / 111.0 -> 198.7 / 108.6; vr128y (1.51) 264.7 / 131.0 -> 237.9 / 128.8; vr128h (1.18) 335.0 / 153.8 -> 323.4 / 168.4; vr128m (1.31) 273.2 / 134.7 -> 278.7 / 145.3; vr64m 226.4 / 104.7 -> 225.9 / 115.4. r4w8c2k64ps: 502.4 / 158.1 at vr128m [M, r3] | yes | 0 | adopted: the limit of the 16-row kernel is 150 % (`MX_FAST_NV16_TILES`). Only calls with a ratio above 1.5 change kernel in rounds (7 % of the calls at 128 rows, none at 64 rows), and these gain 9..10 % (gate_up) and 2 % (down). Below a ratio of 1.5 the 16-row kernel is right for `down` (+8..+13 % with row tiles of 32 rows). In situ: section 29 (prefill chunk of 256 rows -8.4 %) |
+| 43 | Idea J of part 3: `k_nvr` with 4 column tiles for each warp (variants 44 r4w8c4k64ps, 45 r2w8c4k64ps, 46 r2w8c4ps: the activation rows staged one time for 256 columns) | prefill, synthetic routing of part 3, rule r4w8c2k64ps against 44 / 45 / 46: 2,048 chunk rows 1,040.3 -> 1,269.0 / 1,646.4 / 1,421.6 (gate_up), 537.3 -> 684.5 / 897.6 / 767.7 (down); 1,024 chunk rows 761.7 -> 830.2 / 963.5 / 811.0, 340.6 -> 402.1 / 511.2 / 442.6 [M, r3, clean, 6 rounds; the forced rule variant repeats the rule within 1 %] | yes (24 lines) | registers 202 / 156 / 255: 1 CTA for each SM (the rule variant r4w8c2k64ps: 128, 2 CTAs) | rejected: +9..+58 %. The 16 or 32 more accumulator registers put the CTA above 128 registers, and half the CTAs for each SM cost more than the saved staging. Idea J needs a form with 128 registers or less (for example two column blocks in sequence in one CTA with the staged activations kept) |
+| 44 | Tools: read-only kernel `k_nv_rd` (`--rd`), real routes in the benchmark (`--routes`), routing dump of the engine (`MX_FAST_ROUTE_DUMP=FILE`) | - | - | 0 (the dump runs no statement when the switch is not set) | kept (measurement only) |
+
+## 27. Closed doors of part 4
+
+| Idea | Closed by | Evidence | Reopen if |
+|---|---|---|---|
+| TLB reach or scatter of the used experts as the cause of the round rate | read-only kernel | r1: adjacent experts +1..2 % | - |
+| Bursts over more K steps with the load form of k_nv16 (each lane loads all pieces of its row) | read-only kernel and kernel | r1: dup128 894, dup256 798 against dup64 948 GB/s; r2: l2w8c2 336.5 against l1w8c2 320.2 | - |
+| Exchange of loaded pieces between lanes by warp shuffles | isolated test | r2: idea 39 | a form with fewer than about 4 shuffles for each column tile and K step |
+| Packing the bytes of a lane into fewer registers to get below a register limit | isolated test | r2: idea 40, +13 % | the packed form reaches the next CTA count (85 registers for 3 CTAs of 8 warps) |
+| One more register above 128 in an 8-warp CTA of the round kernels | isolated test | r2: q2w8c2 (134 registers) 2.0 x the time | - |
+| Line loads for `down` (weight rows of 576 bytes) | isolated test | r2, r4: each line form +5..+17 % | weight rows padded to a multiple of 128 bytes in device memory (a resource trade: +11 % of the stored bytes of `down`) |
+| Row tiles of 32 rows for `down` below a tile ratio of 1.5 | isolated test, real routes | r3: +8..+13 % | - |
+| `k_nvr` with 4 column tiles for each warp (idea J by template arguments) | isolated test, register count | r3: idea 43, +9..+58 %, 156 to 255 registers | a form of idea J with 128 registers or less |
+
+## 28. Next ideas after part 4, ranked by expected value
+
+| # | Idea | Attacks | Expected value | Exactness | Cheapest test |
+|---|---|---|---|---|---|
+| N | Fewer table reads for each decoded value in the line-load form: the kernel without table reads is at 116 % of the byte floor (214.5 against 292.2 us at vr128m gate_up). Candidates: (a) a table of byte pairs for the 16 most frequent scale codes of the expert only (4 KiB for each expert in place of 16 to 48 KiB; the other codes use the tables of single values), one read for each operand register; (b) the scale codes through the exchange area too (2 loads fewer for each column tile and K step); (c) x2w8c2 with 85 registers or less (3 CTAs for each SM; it has 94) | limiting factor 6 | gate_up of verify rounds 283 -> about 230..250 us (125..135 % of the floor) [E from the ablation]; about -2 ms of a verify round of 128 rows [E] | the table holds the result of the same expression | one variant of `k_nvl` and the "no table read" ablation again |
+| O | Line loads for `down`: weight rows of `down` at a stride of 640 bytes in a second copy of the stored bytes of `down` (+11 % of these bytes, about +0.3 GB for the 40 NVFP4 layers [C]) or a load plan that reads line by line across row ends | limiting factor 3 | down 1,221 -> about 1,390 GB/s by the read-only kernel (-12 % of the transport) [E] | same bytes | read-only kernel with a padded copy |
+| L, A, C | parts 1 to 3 | as before | as before | - | - |
+
+## 29. In-situ numbers of part 4 (batch g1; one exclusive lock hold, clean, A/B/A)
+
+mx_decode_pt --bench --spec, 16 streams x 0.65K then 8 streams, `hf`, chunk 256, 12 timed rounds after 4 warm
+rounds; the same tokens for each stream round in each run. Round p50 in ms [M, in situ, one run for each line]:
+
+| Configuration | 16 streams x 8 rows | 8 streams x 8 rows | plain, 16 rows | plain, 8 rows | experts gate_up + down, 16 / 8 streams |
+|---|---|---|---|---|---|
+| default of part 3 (first) | 46.996 | 39.047 | 24.043 | 19.953 | 15.60 + 6.99 / 13.51 + 5.61 |
+| `MX_FAST_NVL=11`, `MX_FAST_NVL_TILES=125` | 46.593 | 37.372 | 22.446 | 18.815 | 15.31 + 6.98 / 11.89 + 5.59 |
+| `MX_FAST_NVL=11`, `MX_FAST_NVL_TILES=250` | 46.387 | 37.324 | 22.424 | 18.768 | 15.13 + 6.99 / 11.85 + 5.60 |
+| `MX_FAST_NV16_TILES=150` | 46.846 | 39.054 | 24.052 | 19.934 | 15.51 + 6.93 / 13.50 + 5.60 |
+| default of part 3 (last) | 46.981 | 39.083 | 23.989 | 19.897 | 15.59 + 6.98 / 13.53 + 5.60 |
+
+- Idea 41 (x2w8c1 for gate/up): -4.4 % of a verify round of 64 rows, -6.7 % of a plain round of 16 rows, -5.9 %
+  of a plain round of 8 rows, -1.3 % of a verify round of 128 rows. The noise of the round time is 0.06 ms.
+- The tile limit of idea 41: in situ no limit (250 %) is better than 125 % at 128 rows (46.387 against 46.593),
+  against the isolated cold benchmark (limiting factor 7). The isolated benchmark reads 192 MiB of other memory
+  before each round; in the round the L2 state is another one. Rule: the in-situ result decides.
+- Idea 42 (limit of the 16-row kernel 150 %): -0.3 % of a verify round of 128 rows, 0 elsewhere in rounds; one
+  prefill chunk of 256 rows (mx_ref --profile, unprofiled wall): 57.352 -> 52.546 ms (-8.4 %; default again
+  57.127).
+- End to end (g1, shared lock): plain decoding and speculative decoding at 16 slots with `MX_FAST_NVL=11` give the
+  trace files of plain decoding with the default kernels (8 of 8 each: each token and the hash of its full logit
+  row; nvl_calls 4,935 and 1,679; verify rounds of up to 64 rows).
+
+## 30. Rule of the engine after part 4 (src/engine/fast_plan.hpp)
+
+Experts, NVFP4 (`FastPath::expert`), in this order (tiles16 = 16-row tiles, used = experts with rows):
+1. tiles16 <= 1.5 x used (`MX_FAST_NV16_TILES`, default 150 now; 250 in parts 2 and 3): a 16-row kernel.
+   a. `k_nvl` variant `MX_FAST_NVL` (default 11 = x2w8c1: 8 warps, 16 x 64, line loads through shared memory of
+      the warp) when the weight rows are a multiple of 128 stored bytes (K / 2 % 128 = 0: gate/up) and tiles16 <=
+      `MX_FAST_NVL_TILES` percent of used (default 250: no limit below that of step 1; in situ 250 is better
+      than 125, section 29). `MX_FAST_NVL=-1`: off.
+   b. else n16w8c2nb (`down`).
+2. Else `k_nvr` by the map of `MX_FAST_NVR` (part 3; not changed). With the limit of 150 % this takes the prefill
+   chunks from about 128 rows up, and the 7 % of the calls of a verify round of 128 rows that have a tile ratio
+   above 1.5.
+3. Else the rule of part 2.
+MXFP8 and dense: not changed. A caller needs no forced variant. `FastPath::force_nvl` (-1 rule, -2 never, 0.. a
+variant of kNvl) is a benchmark tool.
+
+Gate of this rule (batch g3, source with these defaults and no environment setting; batch g2: the same with a
+tile limit of 125, same result) [M, card, shared lock]: plain decoding and speculative decoding at 16 slots give
+the trace files of the old rule (`MX_FAST_NVL=-1 MX_FAST_NV16_TILES=250`): 8 of 8 each (speculative: nvl_calls
+1,921, nvr_calls 1,614, each fallback counter 0); prefill logit dumps byte-equal to `MX_REF=1` at chunks of 256
+rows (nvr_calls 264), 16 rows (nvl_calls 176) and 1 row (nvl_calls 1,056). Kernel benchmark: each `k_nvl` variant at the 4 round cases of part 2 and the 6 real
+route cases, `hf` and `exact`: 600 of 600 lines bit-equal (g1); the quick list and 16 / 256 chunk rows: all equal.
+
+In situ, the source with these defaults and no setting against the old rule (batch g3, one exclusive lock hold,
+clean, old / new / old; mx_decode_pt --bench --spec as in section 29; round p50 in ms) [M]:
+
+| | 16 streams x 8 rows | 8 streams x 8 rows | plain, 16 rows | plain, 8 rows | experts gate_up + down, 16 / 8 streams |
+|---|---|---|---|---|---|
+| old rule (first) | 46.950 | 39.067 | 24.044 | 19.943 | 15.60 + 6.98 / 13.51 + 5.60 |
+| new defaults | 46.234 (-1.5 %) | 37.335 (-4.4 %) | 22.455 (-6.6 %) | 18.782 (-5.8 %) | 15.06 + 6.93 / 11.86 + 5.61 |
+| old rule (last) | 46.916 | 39.058 | 24.054 | 19.978 | 15.59 + 6.98 / 13.53 + 5.61 |
+
+One prefill chunk of 256 rows (mx_ref --profile, unprofiled wall, one run each): 55.662 -> 51.330 ms (-7.8 %).
+
+## 31. Evidence of part 4
+
+`~/.ai-tmp/maxout-g4/n6/res/r1/` .. `r4/`, `g1/`, `g2/`, `g3/` (JSON lines of each job; `status` with the lock mode
+and the processes on the card before and after each timing job; `route_16.txt` = the routing dump; `insitu/`,
+`e2e/`, `e2e0/`, `fin/` = the in-situ logs and the gates), `~/.ai-tmp/maxout-g4/n6/vm/` (chain script, job lists,
+`routes_real.txt`, `extra_*.sh`, `sum.py`), `~/.ai-tmp/maxout-g4/n6/nvcc_*.log` (container builds with the register
+counts of ptxas), `~/.ai-tmp/maxout-g4/n6/stage_g2` (the gated source). The node result
+(`tasks/T5/res-n6.md` of the run directory) has the tables of each batch.

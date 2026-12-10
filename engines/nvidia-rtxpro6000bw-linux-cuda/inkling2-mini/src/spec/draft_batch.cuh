@@ -16,6 +16,7 @@
 
 #include "engine/draft_ref.hpp"
 #include "kernels/draft_batch.cuh"
+#include "kernels/spec_sample.cuh"   // node S1: sampled drafts
 #include "spec/draft_math.hpp"
 
 namespace mx {
@@ -51,6 +52,19 @@ struct DraftBatchT {
     // Measured: form 1 is 0.15 ms faster per draft step at 16 streams x 0.65K and 1.07 ms slower at 4 streams x 19K.
     int attn_per_stream = 2;
     static constexpr int64_t kShortCtx = 2048;
+    // Node S1: sampled drafts. The weights and the descriptor of the draft distribution of each step and stream,
+    // [step * max_streams + stream] (the accept kernel reads them). Allocated at the first sampled draft step:
+    // 7 x max_streams x 200,058 x 4 B (89.6 MB for 16 streams).
+    float* wq = nullptr;
+    spec::SsDesc* dq = nullptr;
+    spec::SsRowJob* d_job = nullptr;
+    void sample_buffers() {
+        if (wq) return;
+        const size_t n = static_cast<size_t>(ST) * static_cast<size_t>(max_streams);
+        wq = core.template alloc<float>(n * Model::kVocab);
+        dq = core.template alloc<spec::SsDesc>(n);
+        d_job = core.template alloc<spec::SsRowJob>(n);
+    }
 
     static constexpr int64_t kLocalSlot = 2 * 2 * static_cast<int64_t>(Dr::kWindow) * Dr::kKvDim;   // elements per slot
     int64_t global_slot() const { return 2 * max_ctx * Dr::kKvDim; }
@@ -179,7 +193,10 @@ struct DraftBatchT {
 
     // One draft step for S streams: slot[i] with context length len[i] and anchor token anchor[i].
     // out: [S, 7] draft tokens for the positions len + 1 .. len + 7 of each stream.
-    void draft(const int32_t* slot, const int64_t* len, const int32_t* anchor, int S, int32_t* out) {
+    // jobs (node S1): nullptr = greedy drafts (the index of the largest draft logit). Else [7 * max_streams], job
+    // [i * max_streams + s] of step i and stream s: a sample from the filtered draft distribution with the uniform
+    // value of the job, or the greedy token for a job with inv_t = 0; the weights and descriptors stay in wq and dq.
+    void draft(const int32_t* slot, const int64_t* len, const int32_t* anchor, int S, int32_t* out, const spec::SsRowJob* jobs = nullptr) {
         if (S < 1 || S > max_streams) throw std::runtime_error("draft step: stream count out of range");
         const auto t0 = std::chrono::steady_clock::now();
         const int R8 = S * B, R7 = S * ST, V = Model::kVocab;
@@ -234,6 +251,10 @@ struct DraftBatchT {
         gemm(cat, 2 * DD, w.rnn_ctx_w, R7, Dr::kRnnOut, 2 * DD, ctx, Dr::kRnnOut, false);
         mxd::k_add_bias<<<blocks_of(static_cast<int64_t>(R7) * Dr::kRnnOut, 256), 256>>>(ctx, w.rnn_bias, R7, Dr::kRnnOut);
         cu(cudaMemsetAsync(state, 0, static_cast<size_t>(S) * RK * 2), "draft state");
+        if (jobs) {
+            sample_buffers();
+            cu(cudaMemcpy(d_job, jobs, static_cast<size_t>(ST) * max_streams * sizeof(spec::SsRowJob), cudaMemcpyHostToDevice), "draft sample jobs");
+        }
         const int32_t* prev = d_anchor;
         for (int i = 0; i < ST; ++i) {
             mxd::k_draft_cat_prev_b<<<blocks_of(static_cast<int64_t>(S) * 2 * RK, 256), 256>>>(state, w.markov_w1, prev, sp_in, S, RK);
@@ -241,6 +262,10 @@ struct DraftBatchT {
             mxd::k_draft_gate_b<<<blocks_of(static_cast<int64_t>(S) * RK, 256), 256>>>(ctx, raw, state, latent, S, RK, i);
             gemm(latent, RK, w.fold_w, S, V, RK, bias_sum, V, false);
             int32_t* tok = d_tok + static_cast<size_t>(i) * max_streams;
+            if (jobs)
+                mxd::k_ss_draft_pick<<<S, 1024>>>(base, Model::kVocabPadded, bias_sum, w.fold_b, d_job + static_cast<size_t>(i) * max_streams,
+                                                  wq + static_cast<size_t>(i) * max_streams * V, dq + static_cast<size_t>(i) * max_streams, tok, V, Dr::kLogitCap, i);
+            else
             mxd::k_draft_pick_b<<<S, 1024>>>(base, Model::kVocabPadded, bias_sum, w.fold_b, tok, V, Dr::kLogitCap, i);
             prev = tok;
         }

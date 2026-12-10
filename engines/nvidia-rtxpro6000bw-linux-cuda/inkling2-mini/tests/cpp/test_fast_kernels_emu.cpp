@@ -128,6 +128,10 @@ bool launch_nvl_emu(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile* ti
         case 7: return run_nvl<4, 2, 2, 1>(grid, a, tiles);
         case 8: return run_nvl<4, 2, 2, 2>(grid, a, tiles);
         case 9: return run_nvl<4, 4, 2, 2>(grid, a, tiles);
+        case 10: return run_nvl<8, 2, 2, 3>(grid, a, tiles);
+        case 11: return run_nvl<8, 1, 2, 3>(grid, a, tiles);
+        case 12: return run_nvl<4, 2, 2, 3>(grid, a, tiles);
+        case 13: return run_nvl<4, 4, 2, 3>(grid, a, tiles);
         default: return false;
     }
 }
@@ -187,6 +191,9 @@ bool launch_nvr_emu(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile* ti
         case 41: return run_nvr<8, 8, 2, 128, 68>(grid, a, tiles);
         case 42: return run_nvr<2, 8, 2, 128, 68>(grid, a, tiles);
         case 43: return run_nvr<1, 8, 2, 128, 65>(grid, a, tiles);
+        case 44: return run_nvr<4, 8, 4, 64, 5>(grid, a, tiles);
+        case 45: return run_nvr<2, 8, 4, 64, 5>(grid, a, tiles);
+        case 46: return run_nvr<2, 8, 4, 128, 5>(grid, a, tiles);
         default: return false;
     }
 }
@@ -648,11 +655,12 @@ int main(int, char**) {
     // K step of 64 in all 7 cases; both weight definitions. The scale codes of the cases (8..111) are inside and
     // outside the code range of the table rows in shared memory (variants 22, 23, 26..33). k_gemm2cw: each of the 6 variants in the 9 dense cases
     // and both output types.
-    CHECK(g_nvr_runs == 2 * (31 * 4 + 13 * 7));
+    // Node N6: 3 more variants (44..46, 4 column tiles for each warp): two with a K step of 64, one with 128.
+    CHECK(g_nvr_runs == 2 * (32 * 4 + 15 * 7));
     static_assert(mxf::kNvrTabLo > 0x08 && mxf::kNvrTabLo + mxf::kNvrTabCodes > 0x6f && mxf::kNvrTabLo < 0x6f, "the cases have codes on both sides");
     CHECK(g_cw_runs == 6 * 9 * 2);
-    // Node N6. k_nvl: each of the 10 variants in the 4 NVFP4 cases with K = 128 and 256, both weight definitions.
-    CHECK(g_nvl_runs == 2 * 10 * 4);
+    // Node N6. k_nvl: each of the 14 variants in the 4 NVFP4 cases with K = 128 and 256, both weight definitions.
+    CHECK(g_nvl_runs == 2 * 14 * 4);
     // More K steps than one burst, rows that start at each phase of a burst unit (K / 2 = 320, 576 and 1,152
     // stored bytes for each row), a last burst that is cut by the end of the row: NVFP4, K = 640, 1,152 and 2,304.
     g_nvl_only = true;
@@ -660,7 +668,7 @@ int main(int, char**) {
     expert_case(false, {2, 16, 0, 6}, 2, 24, 1152, false);
     expert_case(false, {1, 3}, 2, 24, 2304, true);
     g_nvl_only = false;
-    CHECK(g_nvl_runs == 2 * 10 * 7);
+    CHECK(g_nvl_runs == 2 * 14 * 7);
     // Review R1, finding N1: the copy ring of k_gemm2 holds 4 block scales for each K step. NVFP4 with a K step
     // of 128 in the ring is refused (static_assert with this function); the variants with plain loads are not.
     CHECK(mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 32, 7) && mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 64, 7));

@@ -47,25 +47,32 @@ namespace mxf {
 //   2 (LB = 2): lane 8 r + l loads piece l of the line of weight row 4 h + r, for h = 0 and 1 (one instruction:
 //      128 bytes of each of 4 rows). The lanes of the rows 4 h .. 4 h + 3 get the 8 pieces of their row by
 //      shuffles.
-// A lane keeps only the stored bytes that its two operand registers use (2 of the 8 bytes of each block): one
-// register for each 16-byte piece.
+//   3 (LB = 2): the loads of form 2, but the pieces go to shared memory of the warp (8 rows of 128 bytes for
+//      each column tile, row stride kNvlXStride so that the 8 rows are in different banks), and a lane reads its
+//      2 bytes of each block from there with byte loads: no shuffle and no shift and mask for the bytes. No
+//      barrier is needed: the lanes of one warp run each instruction together.
+// Forms 0 to 2: a lane keeps only the stored bytes that its two operand registers use (2 of the 8 bytes of each
+// block): one register for each 16-byte piece.
 // ABL (benchmark only, the output is then not valid): bit 0 (1): no table read. Bit 2 (4): no tensor-core
 // instruction.
+inline constexpr int kNvlXStride = 144;   // bytes between the rows of the exchange area (form 3): 36 words
 template <int WC, int CT, int LB, int LF = 0, int ABL = 0>
 __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
     constexpr int KC = 128;
     using L = Nv16Layout<WC, CT, KC>;
+    constexpr int XW = LF == 3 ? 8 * kNvlXStride / 4 : 0;   // words of the exchange area of one warp and column tile
     constexpr int NT = L::NT, NC = L::NC, RW = L::RW;
     constexpr int CH = KC / 8;      // 16-byte pieces of one staged activation row for each K step
     constexpr int G = KC / 16;      // instruction groups (= NVFP4 blocks of one weight row) for each K step
     constexpr int RP = KC / 32;     // 16-byte pieces of the stored bytes of one weight row for each K step
     constexpr int SP = KC / 64;     // 4-byte pieces of its scale codes
     static_assert(LB == 1 || LB == 2, "k_nvl: K steps of one burst");
-    static_assert(LF == 0 || LF == 1 || (LF == 2 && LB == 2), "k_nvl: load form");
+    static_assert(LF == 0 || LF == 1 || ((LF == 2 || LF == 3) && LB == 2), "k_nvl: load form");
+    static_assert(L::words % 4 == 0 && kNvlXStride % 16 == 0 && kNvlXStride >= 64 * LB, "k_nvl: exchange area");
 #ifdef MX_EMU
-    static __align__(16) uint32_t smem[L::words];
+    static __align__(16) uint32_t smem[L::words + WC * CT * XW + 4];
 #else
-    __shared__ __align__(16) uint32_t smem[L::words];
+    __shared__ __align__(16) uint32_t smem[L::words + WC * CT * XW + 4];
 #endif
     const uint16_t** const sRow = reinterpret_cast<const uint16_t**>(smem + L::oRow);
 
@@ -107,24 +114,19 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
         const int64_t wrow = static_cast<int64_t>(expert) * p.N + n0 + (ln < ncols ? ln : (ncols > 0 ? ncols - 1 : 0));
         return static_cast<const uint8_t*>(p.W) + wrow * RB;
     };
-    // wraw, wsc: the weight row of this lane in each column tile of its warp. wld (LF 2): the weight rows whose
-    // pieces this lane loads. ph: 1 when the first weight row of the column tile starts in the second half of a
+    // wraw, wsc: the weight row of this lane in each column tile of its warp. ph: 1 when the first weight row of the column tile starts in the second half of a
     // unit of 128 bytes (LB 2): the same value in each lane of the warp, so the bursts and the shuffles of a
     // warp are in step.
     const uint8_t* wraw[CT];
     const uint8_t* wsc[CT];
-    const uint8_t* wld[CT][2];
     int ph[CT];
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
         const int c0 = (warp * CT + ct) * 8;
         wraw[ct] = wrow_ptr(c0 + g);
         wsc[ct] = p.S + (wraw[ct] - static_cast<const uint8_t*>(p.W)) / RB * (p.K / 16);
-        wld[ct][0] = LF == 2 ? wrow_ptr(c0 + (lane >> 3)) : wraw[ct];
-        wld[ct][1] = LF == 2 ? wrow_ptr(c0 + 4 + (lane >> 3)) : wraw[ct];
         ph[ct] = static_cast<int>((reinterpret_cast<uintptr_t>(wrow_ptr(c0)) >> 6) & static_cast<uintptr_t>(LB - 1));
     }
-    (void)wld;
     const uint16_t* const T4 = q.nvs ? q.nvs + static_cast<int64_t>(expert) * kDecNibbleEntries : q.nv4;
     (void)T4;
 
@@ -140,6 +142,11 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
     // (byte 0 and 1: the first block of the piece, byte 2 and 3: the second block).
     uint32_t pk[CT][LB][RP];
     uint32_t sc[CT][LB][SP];
+    // Form 3: first K step of the current burst of each column tile (the same value in each lane of the warp).
+    int bs[CT];
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) bs[ct] = 0;
+    (void)bs;
     const unsigned tsh = 8u * static_cast<unsigned>(tid);
     auto pack = [&](const uint4& v) -> uint32_t {
         return ((v.x >> tsh) & 0xffu) | (((v.y >> tsh) & 0xffu) << 8) | (((v.z >> tsh) & 0xffu) << 16) | (((v.w >> tsh) & 0xffu) << 24);
@@ -203,12 +210,25 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
 #pragma unroll
                             for (int j = 0; j < RP; ++j)
                                 if (i < n) pk[ct][i][j] = pack(from_lane(mine[i], (lane & ~3) | j));
+                    } else if constexpr (LF == 3) {
+                        // Lane 8 r + l stores piece l of weight row 4 h + r of the column tile to the exchange
+                        // area of its warp. The byte loads of the decode come later in the same warp.
+                        bs[ct] = s;
+                        const int li = lane & 7;
+                        char* const xw = reinterpret_cast<char*>(smem + L::words + (warp * CT + ct) * XW);
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            if (li < RP * n)
+                                *reinterpret_cast<uint4*>(xw + (4 * h + (lane >> 3)) * kNvlXStride + 16 * li) =
+                                    ld16(wrow_ptr((warp * CT + ct) * 8 + 4 * h + (lane >> 3)) + k0 / 2 + 16 * li);
+                        }
                     } else {
                         const int li = lane & 7;
 #pragma unroll
                         for (int h = 0; h < 2; ++h) {
                             uint4 mine = make_uint4(0u, 0u, 0u, 0u);
-                            if (li < RP * n) mine = ld16(wld[ct][h] + k0 / 2 + 16 * li);
+                            // This lane loads piece li of weight row 4 h + lane / 8 of the column tile.
+                            if (li < RP * n) mine = ld16(wrow_ptr((warp * CT + ct) * 8 + 4 * h + (lane >> 3)) + k0 / 2 + 16 * li);
 #pragma unroll
                             for (int i = 0; i < LB; ++i) {
 #pragma unroll
@@ -232,8 +252,10 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
                 } else {
 #pragma unroll
                     for (int i = 0; i + 1 < LB; ++i) {
+                        if constexpr (LF != 3) {
 #pragma unroll
-                        for (int j = 0; j < RP; ++j) pk[ct][i][j] = pk[ct][i + 1][j];
+                            for (int j = 0; j < RP; ++j) pk[ct][i][j] = pk[ct][i + 1][j];
+                        }
 #pragma unroll
                         for (int j = 0; j < SP; ++j) sc[ct][i][j] = sc[ct][i + 1][j];
                     }
@@ -249,10 +271,26 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             if (ct < nct) {
+#if defined(MX_EMU)
+                // Form 3 in the emulation (one thread at a time, so no exchange between lanes): the bytes come
+                // from memory. These are the bytes that the exchange area holds on the device.
+                const uint8_t* const xb = wraw[ct] + k0 / 2 + tid;
+#else
+                // Form 3: byte tid of the first block of this K step of the weight row of this lane.
+                const uint8_t* const xb = reinterpret_cast<const uint8_t*>(smem + L::words + (warp * CT + ct) * XW) + g * kNvlXStride + (s - bs[ct]) * (KC / 2) + tid;
+#endif
+                (void)xb;
 #pragma unroll
                 for (int kg = 0; kg < G; ++kg) {
-                    const uint32_t w = pk[ct][0][kg / 2] >> (16 * (kg & 1));
-                    const uint32_t bl = w & 0xffu, bh = (w >> 8) & 0xffu;   // bytes tid and 4 + tid of the block
+                    uint32_t bl, bh;   // bytes tid and 4 + tid of the block
+                    if constexpr (LF == 3) {
+                        bl = xb[8 * kg];
+                        bh = xb[8 * kg + 4];
+                    } else {
+                        const uint32_t w = pk[ct][0][kg / 2] >> (16 * (kg & 1));
+                        bl = w & 0xffu;
+                        bh = (w >> 8) & 0xffu;
+                    }
                     const uint32_t code = (sc[ct][0][kg / 4] >> (8 * (kg & 3))) & 0xffu;
                     if constexpr ((ABL & 1) == 0) {
                         const uint16_t* t4 = T4 + (code << 4);

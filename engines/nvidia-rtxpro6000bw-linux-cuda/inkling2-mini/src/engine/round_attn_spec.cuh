@@ -45,15 +45,16 @@ struct RoundAttnSpec {
         if (sw.stats) std::fprintf(stderr, "%s\n", attn_spec_counters_json(sw, cnt).c_str());
     }
 
-    // The attention of a global layer of a verify round in place of the present verify kernels.
-    // present_ok: see attn_spec_decide. max_pos: the largest position of a row. run_t0, run_len: first round row
-    // and row count (1..8) of each of the `runs` runs (the rows of a run are adjacent round rows of one stream).
+    // The attention of a layer of a verify round in place of the present verify kernels.
+    // global, is_long, present_ok: see attn_spec_decide. max_pos: the largest position of a row. d_off: the
+    // cache offsets of the rows for this layer kind. run_t0, run_len: first round row and row count (1..8) of
+    // each of the `runs` runs (the rows of a run are adjacent round rows of one stream).
     // Returns the number of launches (2), or 0: the present kernel must run.
-    // The grid depends on the run count only (a recorded launch graph of a run count stays valid when the
-    // positions grow).
-    int attn(const mxk::AttnArgs& a, bool present_ok, int64_t max_pos, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0,
-             const int32_t* run_len, int runs) {
-        const int why = attn_spec_decide(sw, present_ok, runs, a.H, a.KH, a.window, max_pos, a.cap, a.maxkeys);
+    // The grid depends on the run count, the layer kind and is_long only (a recorded launch graph of a run count
+    // stays valid when the positions grow; the engine drops its graphs when is_long changes).
+    int attn(const mxk::AttnArgs& a, bool global, bool is_long, bool present_ok, int64_t max_pos, const int64_t* d_pos, const int64_t* d_off,
+             const int32_t* run_t0, const int32_t* run_len, int runs) {
+        const int why = attn_spec_decide(sw, global, is_long, present_ok, runs, a.H, a.KH, a.window, max_pos, a.cap, a.maxkeys);
         if (why != 0) {
             ++cnt.fallback[why - 1];
             return 0;
@@ -65,12 +66,17 @@ struct RoundAttnSpec {
             if (e != cudaSuccess) throw std::runtime_error(std::string("cudaMalloc stripe maxima: ") + cudaGetErrorString(e));
             segmax = static_cast<float*>(p);
         }
-        const AttnSpecPlan p = attn_spec_plan(runs, a.KH, sw);
+        const AttnSpecPlan p = attn_spec_plan(runs, a.KH, global && is_long, sw);
         attn_spec_logits(a, runs, d_pos, d_off, run_t0, run_len, segmax, p.ns);
         attn_spec_values(a, runs, d_pos, d_off, run_t0, run_len, segmax, p.ns, p.ds);
         ++cnt.calls;
         cnt.launches += 2;
         return 2;
+    }
+    // The call of the first hook block (global layers at long context only): present_ok is false for the other layers.
+    int attn(const mxk::AttnArgs& a, bool present_ok, int64_t max_pos, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0,
+             const int32_t* run_len, int runs) {
+        return attn(a, true, true, present_ok, max_pos, d_pos, d_off, run_t0, run_len, runs);
     }
 };
 

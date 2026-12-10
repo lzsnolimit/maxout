@@ -63,11 +63,12 @@ struct RunDef {
 
 // The runs in round order; S streams of cap slots (KH x 128 values per slot).
 // zero_keys: all keys and queries are zero, so each logit is zero or a relative logit (a zero maximum).
-void attn_case(const std::vector<RunDef>& runs, int S, int64_t cap, const std::vector<int>& stripes, bool zero_keys = false) {
+// window 0: a global layer; else a local layer with a ring of cap slots.
+void attn_case(const std::vector<RunDef>& runs, int S, int64_t cap, const std::vector<int>& stripes, bool zero_keys = false, int window = 0) {
     const int H = 6, KH = 2, extent = 16;
     int R = 0;
     for (const RunDef& r : runs) R += r.len;
-    const int64_t maxkeys = cap + 1;
+    const int64_t maxkeys = window > 0 ? window + (cap % 3 == 0 ? 7 : 0) : cap + 1;   // local: the scratch of a small engine (window keys) or a larger one
     const int64_t per = cap * KH * 128, stride = per + 64;
     std::vector<uint16_t> q = rnd_bf16(static_cast<size_t>(R) * H * 128, 1.0f), rel = rnd_bf16(static_cast<size_t>(R) * H * extent, 1.0f);
     std::vector<uint16_t> gate = rnd_bf16(static_cast<size_t>(R) * H * 128, 2.0f), sink = rnd_bf16(static_cast<size_t>(R) * H, 2.0f);
@@ -106,7 +107,7 @@ void attn_case(const std::vector<RunDef>& runs, int S, int64_t cap, const std::v
     a.pos0 = -1;
     a.cap = cap;
     a.maxkeys = maxkeys;
-    a.window = 0;
+    a.window = window;
     a.extent = extent;
     a.H = H;
     a.KH = KH;
@@ -145,43 +146,71 @@ void test_attn() {
     attn_case({{0, 376, 8}, {1, 383, 2}, {2, 504, 8}, {3, 63, 6}}, 4, 600, {1, 2, 5});   // edges of the piece loads
     attn_case({{0, 200, 8}, {1, 3, 4}}, 2, 300, {2, 1, 3}, true);                   // zero logits: a zero maximum
     attn_case({{0, 291, 8}}, 1, 299, {1, 2, 3});                                    // last position of the cache
+    // Local layers: window 160, ring of 160 slots.
+    attn_case({{0, 0, 8}, {1, 100, 5}, {2, 151, 8}}, 3, 160, {1, 2, 3}, false, 160);              // window not full
+    attn_case({{1, 152, 8}, {0, 155, 8}, {2, 159, 8}, {3, 160, 3}}, 4, 160, {1, 2, 3}, false, 160);   // the window gets full inside the run
+    attn_case({{2, 1000, 8}, {0, 5003, 7}, {1, 317, 1}, {3, 639, 8}}, 4, 160, {2, 1, 3}, false, 160);  // full window, the ring wraps
+    attn_case({{0, 700, 8}, {1, 257, 8}}, 2, 257, {1, 2, 3}, false, 250);                         // ring larger than the window; 2 blocks
+    attn_case({{0, 900, 8}, {1, 131, 6}}, 2, 129, {3, 2, 1}, true, 130);                          // zero maximum; window at a block edge
+    attn_case({{0, 300, 8}, {1, 121, 8}, {2, 127, 3}, {3, 128, 8}, {4, 4000, 5}}, 5, 128, {1, 2}, false, 128);   // scratch of window keys, one block
 }
 
 void test_rules() {
-    CHECK(mxsl::kSpecThreads == 1024 && mxsl::kSpecNr == kAttnSpecRunRows);
-    CHECK(mxsl::spec_l(2, 8, 5, 3, 7, 24, 1000) == 2 * 24 * 1000 + 5 * 8 * 24 + 3 * 24 + 7);
-    CHECK(mxsl::spec_l(0, 1, 999, 0, 23, 24, 1000) == 24 * 1000 - 1);   // the last value of the scratch rows of a run of one row
+    CHECK(mxsl::kSpecThreads == 640 && mxsl::kSpecWorkers == 384 && mxsl::kSpecNr == kAttnSpecRunRows);
+    CHECK(mxsl::spec_l(2, 8, 5, 7, 23, 3, 24, 1000) == 2 * 24 * 1000 + 5 * 8 * 3 * 1000 + 7 * 24 + 23);
+    CHECK(mxsl::spec_l(0, 1, 7, 999, 2, 3, 24, 1000) == 24 * 1000 - 1);   // the last value of the scratch rows of a run of one row
+    CHECK(mxsl::spec_l(2, 8, 5, 1006, 23, 3, 24, 1000) == mxsl::spec_l(2, 8, 5, 6, 23, 3, 24, 1000));   // union key above maxkeys: place u - maxkeys
+    CHECK(mxsl::spec_l(3, 8, 0, 0, 0, 3, 24, 1000) % 4 == 0 && mxsl::spec_l(3, 8, 5, 77, 4, 3, 24, 1001) % 4 == 0);   // 16-byte pieces of a full run
     AttnSpecSwitches sw;
-    CHECK(sw.on && !sw.ref && !sw.stats && sw.ns == 0 && sw.ds == 0);
+    CHECK(sw.on && sw.local && sw.shrt && !sw.ref && !sw.stats && sw.ns == 0 && sw.ds == 0);
     {
-        const AttnSpecPlan p8 = attn_spec_plan(8, 8, sw), p16 = attn_spec_plan(16, 8, sw), p1 = attn_spec_plan(1, 8, sw), p64 = attn_spec_plan(64, 8, sw);
-        CHECK(p8.ns * 64 >= kAttnSpecLogitCtas && (p8.ns - 1) * 64 < kAttnSpecLogitCtas);
-        CHECK(p16.ns * 128 >= kAttnSpecLogitCtas && (p16.ns - 1) * 128 < kAttnSpecLogitCtas);
-        CHECK(p1.ns == kAttnSpecMaxNs && p64.ns == 1);
-        CHECK(p1.ds == 4 && p64.ds == 1 && p16.ds == 1 && p8.ds * 64 >= kAttnSpecValueCtas && p8.ds <= 4);
+        // Stripes: waves / stripes within 10 % of the best count (188 SMs).
+        CHECK(attn_spec_cost(64, 1) == 1000 && attn_spec_cost(64, 2) == 500 && attn_spec_cost(64, 3) == 666 && attn_spec_cost(64, 8) == 375);
+        const AttnSpecPlan p8 = attn_spec_plan(8, 8, true, sw), p16 = attn_spec_plan(16, 8, true, sw), p1 = attn_spec_plan(1, 8, true, sw),
+                           p64 = attn_spec_plan(64, 8, true, sw), p2 = attn_spec_plan(2, 8, true, sw);
+        CHECK(p8.ns == 8 && p16.ns == 7 && p2.ns == 11 && p1.ns == 21 && p64.ns == 4);
+        CHECK(p1.ds == 4 && p2.ds == 4 && p64.ds == 1 && p16.ds == 1 && p8.ds == 2);
+        const AttnSpecPlan s8 = attn_spec_plan(8, 8, false, sw), s16 = attn_spec_plan(16, 8, false, sw), s64 = attn_spec_plan(64, 8, false, sw);
+        CHECK(s8.ns == kAttnSpecShortNs && s8.ds == 2 && s16.ns == 1 && s16.ds == 1 && s64.ns == 1 && s64.ds == 1);
         AttnSpecSwitches f = sw;
         f.ns = 5;
         f.ds = 2;
-        const AttnSpecPlan pf = attn_spec_plan(16, 8, f);
+        const AttnSpecPlan pf = attn_spec_plan(16, 8, false, f);
         CHECK(pf.ns == 5 && pf.ds == 2);
     }
-    // decide: 0 = run.
-    CHECK(attn_spec_decide(sw, true, 8, 24, 8, 0, 19000, 20000, 20000) == 0);
-    CHECK(attn_spec_decide(sw, false, 8, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);     // the engine would not run a staged verify kernel
-    CHECK(attn_spec_decide(sw, true, 8, 24, 8, 1024, 19000, 20000, 20000) == 1 + kAsShape);   // local layer
-    CHECK(attn_spec_decide(sw, true, 0, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);
-    CHECK(attn_spec_decide(sw, true, kAttnSpecMaxRuns + 1, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);
-    CHECK(attn_spec_decide(sw, true, kAttnSpecMaxRuns, 24, 8, 0, 19000, 20000, 20000) == 0);
-    CHECK(attn_spec_decide(sw, true, 8, 16, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);      // not 3 heads per key group
-    CHECK(attn_spec_decide(sw, true, 8, 24, 0, 0, 19000, 20000, 20000) == 1 + kAsShape);
-    CHECK(attn_spec_decide(sw, true, 8, 3 * 22, 22, 0, 19000, 20000, 20000) == 1 + kAsShape);   // more heads than the buffer holds
-    CHECK(attn_spec_decide(sw, true, 8, 24, 8, 0, 20001, 20000, 30000) == 1 + kAsShape);      // position above the cache
-    CHECK(attn_spec_decide(sw, true, 8, 24, 8, 0, 20000, 20000, 30000) == 0);
-    CHECK(attn_spec_decide(sw, true, 8, 24, 8, 0, 20000, 30000, 20000) == 1 + kAsShape);      // more keys than the scratch holds
-    CHECK(attn_spec_decide(sw, true, 8, 24, 8, 0, 19999, 30000, 20000) == 0);
+    // decide: 0 = run. Arguments: global, is_long, present_ok, runs, H, KH, window, max_pos, cap, maxkeys.
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 24, 8, 0, 19000, 20000, 20000) == 0);
+    CHECK(attn_spec_decide(sw, true, false, true, 8, 24, 8, 0, 600, 20000, 20000) == 0);            // global layer at short context
+    CHECK(attn_spec_decide(sw, false, false, true, 8, 24, 8, 1024, 19000, 1024, 20000) == 0);       // local layer
+    CHECK(attn_spec_decide(sw, false, true, true, 8, 24, 8, 1024, 19000, 1023, 20000) == 0);        // ring of window - 1 slots
+    CHECK(attn_spec_decide(sw, false, true, true, 8, 24, 8, 1024, 19000, 1022, 20000) == 1 + kAsShape);
+    CHECK(attn_spec_decide(sw, false, true, true, 8, 24, 8, 1024, 19000, 1024, 1023) == 1 + kAsShape);   // a row does not fit the scratch
+    CHECK(attn_spec_decide(sw, false, true, true, 8, 24, 8, 1024, 19000, 1024, 1024) == 0);
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 24, 8, 1024, 19000, 20000, 20000) == 1 + kAsShape);  // layer kind and window do not fit
+    CHECK(attn_spec_decide(sw, false, true, true, 8, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);
+    CHECK(attn_spec_decide(sw, true, true, false, 8, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);    // the engine would not run a staged verify kernel
+    CHECK(attn_spec_decide(sw, true, true, true, 0, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);
+    CHECK(attn_spec_decide(sw, true, true, true, kAttnSpecMaxRuns + 1, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);
+    CHECK(attn_spec_decide(sw, true, true, true, kAttnSpecMaxRuns, 24, 8, 0, 19000, 20000, 20000) == 0);
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 16, 8, 0, 19000, 20000, 20000) == 1 + kAsShape);     // not 3 heads per key group
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 24, 0, 0, 19000, 20000, 20000) == 1 + kAsShape);
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 3 * 22, 22, 0, 19000, 20000, 20000) == 1 + kAsShape);  // more heads than the buffer holds
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 24, 8, 0, 20001, 20000, 30000) == 1 + kAsShape);     // position above the cache
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 24, 8, 0, 20000, 20000, 30000) == 0);
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 24, 8, 0, 20000, 30000, 20000) == 1 + kAsShape);     // more keys than the scratch holds
+    CHECK(attn_spec_decide(sw, true, true, true, 8, 24, 8, 0, 19999, 30000, 20000) == 0);
     AttnSpecSwitches off = sw;
     off.on = false;
-    CHECK(attn_spec_decide(off, true, 8, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsSwitch);
+    CHECK(attn_spec_decide(off, true, true, true, 8, 24, 8, 0, 19000, 20000, 20000) == 1 + kAsSwitch);
+    off = sw;
+    off.local = false;
+    CHECK(attn_spec_decide(off, false, false, true, 8, 24, 8, 1024, 19000, 1024, 20000) == 1 + kAsSwitch);
+    CHECK(attn_spec_decide(off, true, false, true, 8, 24, 8, 0, 600, 20000, 20000) == 0);
+    off = sw;
+    off.shrt = false;
+    CHECK(attn_spec_decide(off, true, false, true, 8, 24, 8, 0, 600, 20000, 20000) == 1 + kAsSwitch);
+    CHECK(attn_spec_decide(off, true, true, true, 8, 24, 8, 0, 19000, 20000, 20000) == 0);
+    CHECK(attn_spec_decide(off, false, false, true, 8, 24, 8, 1024, 19000, 1024, 20000) == 0);
 
     std::map<std::string, std::string> env;
     auto get = [&](const char* n) -> const char* {
@@ -189,18 +218,21 @@ void test_rules() {
         return it == env.end() ? nullptr : it->second.c_str();
     };
     AttnSpecSwitches s = read_attn_spec_switches(get);
-    CHECK(s.on && !s.ref && !s.stats && s.ns == 0 && s.ds == 0);
+    CHECK(s.on && s.local && s.shrt && !s.ref && !s.stats && s.ns == 0 && s.ds == 0);
     env = {{"MX_REF", "1"}};
     s = read_attn_spec_switches(get);
     CHECK(s.ref && !s.on);
     env = {{"MX_ATTN_SPEC", "0"}, {"MX_FAST_STATS", "1"}};
     s = read_attn_spec_switches(get);
     CHECK(!s.on && s.stats);
+    env = {{"MX_ATTN_SPEC_LOCAL", "0"}, {"MX_ATTN_SPEC_SHORT", "0"}};
+    s = read_attn_spec_switches(get);
+    CHECK(s.on && !s.local && !s.shrt);
     env = {{"MX_ATTN_SPEC", "1"}, {"MX_ATTN_SPEC_NS", "4"}, {"MX_ATTN_SPEC_DS", "4"}, {"MX_REF", ""}};
     s = read_attn_spec_switches(get);
     CHECK(s.on && s.ns == 4 && s.ds == 4);
     for (const char* bad : {"MX_ATTN_SPEC=2", "MX_ATTN_SPEC=x", "MX_REF=11", "MX_ATTN_SPEC_NS=33", "MX_ATTN_SPEC_NS=2k", "MX_ATTN_SPEC_NS=-1",
-                            "MX_ATTN_SPEC_DS=3", "MX_ATTN_SPEC_DS=5"}) {
+                            "MX_ATTN_SPEC_DS=3", "MX_ATTN_SPEC_DS=5", "MX_ATTN_SPEC_LOCAL=2", "MX_ATTN_SPEC_SHORT=y"}) {
         const std::string kv = bad;
         const size_t eq = kv.find('=');
         env = {{kv.substr(0, eq), kv.substr(eq + 1)}};

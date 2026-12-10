@@ -55,6 +55,19 @@
 //                                    Writes DIR/case<i>_{A,B,C,D}.trace and DIR/other<i>.trace. --spec: the
 //                                    batched draft model is attached and its draft tokens are compared too.
 //                                    R > 0: R times checkpoint, one round, rewind (time of the two calls).
+//   --temperature T [--top-p P] [--top-k K] [--min-p M] [--seed S]
+//                                    (node S1) with --spec: sampled speculative rounds with exact rejection
+//                                    sampling on the device (draft_step_sampled, verify_round, accept_sampled).
+//                                    Sequence i has the seed S + i, so its tokens do not depend on the slot or on
+//                                    the number of streams. The first token of a sequence is a host sample.
+//                                    --sample-check R: in the first R rounds, each run is computed again on the
+//                                    host from the dumped device rows (the row program of spec/sample_dev.hpp on
+//                                    the target logits, accept_sampling of spec/accept.hpp on the distributions)
+//                                    and compared with the device result. With --bench --plain-rounds K: also K
+//                                    plain sampled rounds with the device sampler and K with host sampling.
+//   --drafts K                       with --spec: at most K drafts per stream and round (1..7, default 7): rounds of
+//                                    streams x (K + 1) rows. Rounds with fewer than 8 rows per stream do not run
+//                                    from launch graphs.
 //   --eos                            with --batch: a sequence ends after the end token (Model::kEosToken)
 //   --eos-id ID                      --eos with another token id as the end token (a test of the end token rule
 //                                    on texts that do not hold the real end token)
@@ -68,9 +81,12 @@
 #include <string>
 #include <vector>
 
+#include "core/sampling.hpp"
 #include "engine/batch_engine.hpp"
 #include "engine/draft_ref.hpp"
 #include "spec/accept.hpp"
+#include "spec/sample_dev.hpp"
+#include "spec/sample_keys.hpp"
 #include "engine/ref_engine.hpp"
 #include "io/token_file.hpp"
 
@@ -98,6 +114,8 @@ struct Args {
     double draft_mem = 12.0;
     bool ckpt = false;   // C1 hook
     int ckpt_cases = 1, ckpt_ext = 300, ckpt_reps = 0;
+    mx::SamplingParams sp;   // node S1: temperature 0 = greedy
+    int sample_check = 0, drafts = 7;
     std::vector<Seq> seqs;
 };
 
@@ -158,6 +176,13 @@ Args parse(int argc, char** argv) {
         else if (k == "--draft-ref") a.draft_ref = true;
         else if (k == "--plain-rounds") a.plain_rounds = std::atoi(val().c_str());
         else if (k == "--draft-mem-gib") a.draft_mem = std::atof(val().c_str());
+        else if (k == "--temperature") a.sp.temperature = static_cast<float>(std::atof(val().c_str()));
+        else if (k == "--top-p") a.sp.top_p = static_cast<float>(std::atof(val().c_str()));
+        else if (k == "--top-k") a.sp.top_k = std::atoi(val().c_str());
+        else if (k == "--min-p") a.sp.min_p = static_cast<float>(std::atof(val().c_str()));
+        else if (k == "--seed") a.sp.seed = std::strtoull(val().c_str(), nullptr, 10);
+        else if (k == "--sample-check") a.sample_check = std::atoi(val().c_str());
+        else if (k == "--drafts") a.drafts = std::atoi(val().c_str());
         else usage(("unknown option " + k).c_str());
     }
     if (a.model.empty() || a.ids.empty()) usage("--model and --ids are necessary");
@@ -175,6 +200,8 @@ Args parse(int argc, char** argv) {
     if (a.ckpt && (a.streams < 1 || a.trace_dir.empty() || a.ckpt_reps < 0)) usage("--ckpt needs --streams and --trace-dir");   // C1 hook
     if ((a.ref_single || a.batch) && a.trace_dir.empty()) usage("--trace-dir is necessary");
     if (a.chunk < 1 || a.rounds < 1 || a.warm < 0 || a.prof_rounds < 0) usage("bad number");
+    if (!a.sp.greedy() && (!a.spec || a.draft_ref || a.ckpt)) usage("--temperature needs --spec with the batched draft step");
+    if (a.drafts < 1 || a.drafts > 7) usage("--drafts must be 1..7");
     return a;
 }
 
@@ -433,11 +460,84 @@ struct SpecDriver {
     int last_rows = 0;
     bool draft_ref = false;
     std::vector<int32_t> b_slots, b_anchor, b_out;
+    // Node S1: sampled rounds. slot_sp[s]: the parameters of the stream in slot s (temperature 0: greedy rounds for
+    // all streams); gen[s]: the generated-token index of the next token of the stream.
+    bool sampling = false;
+    std::vector<mx::SamplingParams> slot_sp, b_sp;
+    std::vector<int64_t> gen, b_gen;
+    std::vector<int32_t> s_acc, s_tok;
+    double sample_ms = 0;
+    int check_rounds = 0;
+    int max_drafts = 7;   // --drafts
+    uint64_t chk_runs = 0, chk_accept_diff = 0, chk_token_diff = 0, chk_draft_diff = 0, chk_drafts = 0, chk_support_diff = 0;
+    double chk_p_maxdiff = 0;
     SpecDriver(mx::BatchEngine& e, mx::DraftRef& d, bool eos_, bool draft_ref_) : eng(e), dr(d), eos(eos_), draft_ref(draft_ref_) {
         greedy.resize(static_cast<size_t>(e.streams()) * 8);
         drafts.resize(static_cast<size_t>(e.streams()));
+        slot_sp.resize(static_cast<size_t>(e.streams()));
+        gen.assign(static_cast<size_t>(e.streams()), 0);
+    }
+    // The host rules on the dumped device rows of one run (node S1, --sample-check).
+    void check_run(int ai, int t0, int n, const int32_t* d, int32_t dev_acc, int32_t dev_tok) {
+        using namespace mx::spec;
+        const int V = mx::Model::kVocab, N = eng.streams();
+        const mx::SamplingParams& sp = b_sp[static_cast<size_t>(ai)];
+        static SsShared sh;
+        std::vector<float> logits(static_cast<size_t>(V)), w(static_cast<size_t>(V)), ref;
+        std::vector<std::vector<double>> p(static_cast<size_t>(n + 1), std::vector<double>(static_cast<size_t>(V))), q(static_cast<size_t>(n), std::vector<double>(static_cast<size_t>(V)));
+        SsRowJob job;
+        job.prm = ss_params(sp);
+        job.active = 1;
+        for (int j = 0; j <= n; ++j) {
+            eng.debug_sample_row(0, t0 + j, logits.data());
+            SsDesc hd;
+            ss_row_host(SsSrcF32{logits.data()}, w.data(), job, &hd, V, 1024, sh);   // the row program with host arithmetic
+            for (int v = 0; v < V; ++v) p[static_cast<size_t>(j)][static_cast<size_t>(v)] = ss_prob(w[static_cast<size_t>(v)], v, hd);
+            // The device row against the plain host rule (mx::compute_sampling_probs).
+            mx::compute_sampling_probs(logits.data(), V, sp, ref);
+            SsDesc dd;
+            eng.debug_sample_row(1, t0 + j, w.data());
+            eng.debug_sample_desc(1, t0 + j, &dd.norm, &dd.wth, &dd.ith);
+            for (int v = 0; v < V; ++v) {
+                const double pd = ss_prob(w[static_cast<size_t>(v)], v, dd);
+                chk_p_maxdiff = std::max(chk_p_maxdiff, std::fabs(pd - static_cast<double>(ref[static_cast<size_t>(v)])));
+                chk_support_diff += (pd > 0.0) != (ref[static_cast<size_t>(v)] > 0.0f) ? 1 : 0;
+            }
+        }
+        SsRun keys;
+        ss_run_keys(sp.seed, b_gen[static_cast<size_t>(ai)], keys);
+        for (int j = 0; j < n; ++j) {
+            SsDesc dd;
+            eng.debug_sample_row(2, j * N + ai, w.data());
+            eng.debug_sample_desc(2, j * N + ai, &dd.norm, &dd.wth, &dd.ith);
+            std::vector<double> kw(static_cast<size_t>(V));
+            for (int v = 0; v < V; ++v) {
+                kw[static_cast<size_t>(v)] = ss_kept(w[static_cast<size_t>(v)], v, dd);
+                q[static_cast<size_t>(j)][static_cast<size_t>(v)] = kw[static_cast<size_t>(v)] / dd.norm;
+            }
+            // The draft token: the inverse distribution function of the dumped draft weights (sample_index).
+            ++chk_drafts;
+            chk_draft_diff += sample_index(kw.data(), V, ss_draft_u(sp.seed, b_gen[static_cast<size_t>(ai)] + j)) != d[j] ? 1 : 0;
+        }
+        int k = 0;
+        while (k < n && keys.u_acc[k] * q[static_cast<size_t>(k)][static_cast<size_t>(d[k])] < p[static_cast<size_t>(k)][static_cast<size_t>(d[k])]) ++k;
+        struct List final : RandomSource {
+            std::vector<double> v;
+            size_t at = 0;
+            double uniform() override { return v.at(at++); }
+        } src;
+        for (int j = 0; j < std::min(k + 1, n); ++j) src.v.push_back(keys.u_acc[j]);
+        src.v.push_back(keys.u_fin[k]);
+        std::vector<const double*> pr, qr;
+        for (const auto& x : p) pr.push_back(x.data());
+        for (const auto& x : q) qr.push_back(x.data());
+        const AcceptResult res = accept_sampling(pr, qr, d, V, src);
+        ++chk_runs;
+        chk_accept_diff += res.accepted != dev_acc ? 1 : 0;
+        chk_token_diff += res.next_token != dev_tok ? 1 : 0;
     }
     void clear_stats() {
+        sample_ms = 0;
         draft_ms = verify_ms = commit_ms = dcommit_ms = 0;
         for (uint64_t& h : hist) h = 0;
         stream_rounds = emitted = drafted = accepted = rounds = 0;
@@ -457,11 +557,20 @@ struct SpecDriver {
             b_anchor.clear();
             for (int s : act) b_anchor.push_back(anchor[s]);
             b_out.resize(act.size() * 7);
+            if (sampling) {
+                b_sp.clear();
+                b_gen.clear();
+                for (int s : act) {
+                    b_sp.push_back(slot_sp[static_cast<size_t>(s)]);
+                    b_gen.push_back(gen[static_cast<size_t>(s)]);
+                }
+                eng.draft_step_sampled(b_slots.data(), b_anchor.data(), b_sp.data(), b_gen.data(), static_cast<int>(act.size()), b_out.data());
+            } else
             eng.draft_step(b_slots.data(), b_anchor.data(), static_cast<int>(act.size()), b_out.data());
         }
         for (size_t ai = 0; ai < act.size(); ++ai) {
             const int s = act[ai];
-            const int n = std::min(8, budget[s]) - 1;
+            const int n = std::min(std::min(8, budget[s]), max_drafts + 1) - 1;
             if (draft_ref) drafts[static_cast<size_t>(s)] = dr.draft(s, anchor[s], n);
             else drafts[static_cast<size_t>(s)].assign(b_out.begin() + static_cast<long>(ai) * 7, b_out.begin() + static_cast<long>(ai) * 7 + n);
             run_slot.push_back(s);
@@ -477,17 +586,36 @@ struct SpecDriver {
         const float* lg = eng.verify_round(rows.data(), R, greedy.data(), with_logits);
         verify_ms += ms_since(t);
         keep.assign(run_slot.size(), 0);
+        if (sampling) {
+            s_acc.resize(run_slot.size());
+            s_tok.resize(run_slot.size());
+            eng.accept_sampled(b_sp.data(), b_gen.data(), static_cast<int>(run_slot.size()), s_acc.data(), s_tok.data());
+            sample_ms += eng.take_sample_ms();
+            if (check_rounds > 0) {
+                --check_rounds;
+                for (size_t i = 0; i < run_slot.size(); ++i)
+                    if (s_acc[i] >= 0) check_run(static_cast<int>(i), run_t0[i], run_len[i] - 1, drafts[static_cast<size_t>(run_slot[i])].data(), s_acc[i], s_tok[i]);
+            }
+        }
         for (size_t i = 0; i < run_slot.size(); ++i) {
             const int s = run_slot[i], t0 = run_t0[i], n = run_len[i] - 1;
-            const mx::spec::AcceptResult ar = mx::spec::accept_greedy(greedy.data() + t0, drafts[static_cast<size_t>(s)].data(), n);
+            const bool smp = sampling && s_acc[i] >= 0;   // a greedy stream of a sampled round uses the greedy rule
+            mx::spec::AcceptResult ar;
+            if (smp) {
+                ar.accepted = s_acc[i];
+                ar.next_token = s_tok[i];
+            } else {
+                ar = mx::spec::accept_greedy(greedy.data() + t0, drafts[static_cast<size_t>(s)].data(), n);
+            }
             int kept = 0;
             for (int j = 0; j <= ar.accepted; ++j) {
-                const int32_t tok = greedy[static_cast<size_t>(t0 + j)];
+                const int32_t tok = smp ? (j < ar.accepted ? drafts[static_cast<size_t>(s)][static_cast<size_t>(j)] : ar.next_token) : greedy[static_cast<size_t>(t0 + j)];
                 emit(s, tok, t0 + j, lg ? lg + static_cast<size_t>(t0 + j) * mx::Model::kVocab : nullptr);
                 ++kept;
                 if (eos && tok == a_eos_id()) break;
             }
             keep[i] = kept;
+            gen[static_cast<size_t>(s)] += kept;
             hist[ar.accepted]++;
             stream_rounds++;
             emitted += static_cast<uint64_t>(kept);
@@ -511,7 +639,14 @@ struct SpecDriver {
                     drafted ? static_cast<double>(accepted) / static_cast<double>(drafted) : 0.0);
         for (int k = 0; k < 8; ++k) std::printf("%s%llu", k ? "," : "", static_cast<unsigned long long>(hist[k]));
         const double r = rounds ? static_cast<double>(rounds) : 1.0;
-        std::printf("] mean_ms_per_round: draft=%.3f verify=%.3f commit=%.3f draft_commit=%.3f\n", draft_ms / r, verify_ms / r, commit_ms / r, dcommit_ms / r);
+        std::printf("] mean_ms_per_round: draft=%.3f verify=%.3f commit=%.3f draft_commit=%.3f sample_accept=%.3f\n", draft_ms / r, verify_ms / r, commit_ms / r, dcommit_ms / r,
+                    sample_ms / r);
+        if (chk_runs)
+            std::printf("sample_check: runs=%llu accepted_count_diffs=%llu next_token_diffs=%llu drafts=%llu draft_token_diffs=%llu "
+                        "target_prob_max_abs_diff_to_plain_rule=%.3g target_support_diffs=%llu\n",
+                        static_cast<unsigned long long>(chk_runs), static_cast<unsigned long long>(chk_accept_diff), static_cast<unsigned long long>(chk_token_diff),
+                        static_cast<unsigned long long>(chk_drafts), static_cast<unsigned long long>(chk_draft_diff), chk_p_maxdiff,
+                        static_cast<unsigned long long>(chk_support_diff));
     }
 };
 
@@ -520,6 +655,11 @@ void print_config(const Args& a) {
     const char* g = std::getenv("MX_SPEC_GRAPH");
     std::printf("config: MX_REF=%s expert_weights=%s spec=%d eos=%d MX_SPEC_GRAPH=%s chunk=%d draft=%s\n", r ? r : "unset", a.expert_weights.c_str(),
                 a.spec ? 1 : 0, a.eos ? 1 : 0, g ? g : "unset", a.chunk, a.draft_ref ? "reference class, one stream per step" : "batched");
+    const char* dt = std::getenv("MX_SPEC_DRAFT_T");
+    if (!a.sp.greedy())
+        std::printf("sampling: temperature=%g top_p=%g top_k=%d min_p=%g seed=%llu MX_SPEC_DRAFT_T=%s (exact rejection sampling on the device)\n",
+                    static_cast<double>(a.sp.temperature), static_cast<double>(a.sp.top_p), a.sp.top_k, static_cast<double>(a.sp.min_p),
+                    static_cast<unsigned long long>(a.sp.seed), dt ? dt : "unset");
 }
 
 int run_spec_batch(const Args& a, const std::vector<int32_t>& file) {
@@ -543,6 +683,9 @@ int run_spec_batch(const Args& a, const std::vector<int32_t>& file) {
     int round = 0, greedy_diffs = 0, rounds_run = 0, reuses = 0, joins_mid = 0, max_rows = 0, eos_ends = 0;
     int64_t rows_total = 0;
     SpecDriver sd(eng, dr, a.eos, a.draft_ref);
+    sd.sampling = !a.sp.greedy();
+    sd.check_rounds = a.sample_check;
+    sd.max_drafts = a.drafts;
     std::vector<int> act;
     const auto t0 = Clock::now();
     while (finished < a.seqs.size()) {
@@ -566,6 +709,13 @@ int run_spec_batch(const Args& a, const std::vector<int32_t>& file) {
             ac.seq = static_cast<int>(pick);
             ac.done = 1;
             anchor[static_cast<size_t>(s)] = mx::argmax_lowest(lg, V);
+            if (sd.sampling) {   // node S1: sequence i has its own seed; token index 0 is a host sample
+                mx::SamplingParams sp = a.sp;
+                sp.seed += pick;
+                sd.slot_sp[static_cast<size_t>(s)] = sp;
+                sd.gen[static_cast<size_t>(s)] = 1;
+                anchor[static_cast<size_t>(s)] = mx::sample_logits_host(lg, V, sp, 0);
+            }
             traces[pick].add(0, anchor[static_cast<size_t>(s)], lg);
             if (a.eos && anchor[static_cast<size_t>(s)] == a_eos_id()) {
                 ac.done = q.n_new;
@@ -592,7 +742,7 @@ int run_spec_batch(const Args& a, const std::vector<int32_t>& file) {
             sd.round(act, anchor.data(), budget.data(), with_logits, [&](int s, int32_t tok, int, const float* row) {
                 Active& ac = slot[static_cast<size_t>(s)];
                 if (row) {
-                    greedy_diffs += mx::argmax_lowest(row, V) != tok;
+                    if (!sd.sampling) greedy_diffs += mx::argmax_lowest(row, V) != tok;
                     traces[static_cast<size_t>(ac.seq)].add(ac.done, tok, row);
                 } else {
                     traces[static_cast<size_t>(ac.seq)].add_token(ac.done, tok);
@@ -637,6 +787,8 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
         if (!eng.open(s, a.seqs[static_cast<size_t>(s)].len + bench_budget(a) * 8)) throw std::runtime_error("bench: the pool is too small");
         anchor[static_cast<size_t>(s)] = mx::argmax_lowest(spec_prefill(eng, dr, s, prompt_of(file, a.seqs[static_cast<size_t>(s)]), a.chunk, a.draft_ref), mx::Model::kVocab);
     }
+    std::vector<mx::SamplingParams> bench_sp(static_cast<size_t>(N), a.sp);
+    for (int s = 0; s < N; ++s) bench_sp[static_cast<size_t>(s)].seed += static_cast<uint64_t>(s);
     const double prefill_ms = ms_since(t0);
     std::printf("bench_prefill: streams=%d ctx=%lld chunk=%d wall_ms=%.0f tokens_per_s=%.1f (with the context commit of the draft model)\n", N,
                 static_cast<long long>(a.auto_ctx), a.chunk, prefill_ms, 1000.0 * static_cast<double>(N) * static_cast<double>(a.auto_ctx) / prefill_ms);
@@ -646,6 +798,11 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
     else
         for (int32_t v : mx::parse_token_ids(a.bench_n)) ns.push_back(v);
     SpecDriver sd(eng, dr, false, a.draft_ref);
+    sd.sampling = !a.sp.greedy();
+    sd.check_rounds = a.sample_check;
+    sd.max_drafts = a.drafts;
+    sd.slot_sp = bench_sp;
+    sd.gen.assign(static_cast<size_t>(N), 1);
     mx::Profile& prof = eng.profile();
     std::string json = "[";
     bool first = true;
@@ -671,7 +828,7 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
         const double tpr = static_cast<double>(sd.emitted) / static_cast<double>(sd.stream_rounds);
         std::printf("spec_bench_round: streams=%d rows=%d ctx=%lld rounds=%d p50_ms=%.3f p90_ms=%.3f min_ms=%.3f mean_ms=%.3f tokens_per_stream_round=%.3f "
                     "aggregate_tokens_per_s=%.1f expert_weights=%s mean_distinct_experts=%.1f graph_rounds=%llu\n",
-                    n, n * 8, static_cast<long long>(ctx0), a.rounds, p50, p90, mn, wall / a.rounds, tpr, tps, a.expert_weights.c_str(), eng.take_mean_experts(),
+                    n, sd.last_rows, static_cast<long long>(ctx0), a.rounds, p50, p90, mn, wall / a.rounds, tpr, tps, a.expert_weights.c_str(), eng.take_mean_experts(),
                     static_cast<unsigned long long>(eng.replayed_rounds()));
         sd.print_stats("spec_bench_stats");
         char buf[640];
@@ -736,6 +893,42 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
                         static_cast<long long>(pctx), a.plain_rounds, pp50, pct(pms, 0.0), 1000.0 * n / pp50, static_cast<unsigned long long>(eng.replayed_rounds()));
             std::snprintf(buf, sizeof(buf), ", \"plain_p50_ms\": %.4f, \"plain_tokens_per_s\": %.2f", pp50, 1000.0 * n / pp50);
             json += buf;
+            if (sd.sampling) {
+                // Node S1: plain sampled rounds of the same streams. Form 0: the device sampler (sample_rows; only
+                // tokens come to the host). Form 1: the logits of all rows to the host and mx::sample_logits_host.
+                for (int form = 0; form < 2; ++form) {
+                    std::vector<int32_t> tok(static_cast<size_t>(n));
+                    std::vector<int64_t> g(static_cast<size_t>(n));
+                    pms.clear();
+                    for (int i = 0; i < 3 + a.plain_rounds; ++i) {
+                        prow.clear();
+                        for (int s = 0; s < n; ++s) {
+                            prow.push_back(mx::RoundRow{s, anchor[static_cast<size_t>(s)]});
+                            g[static_cast<size_t>(s)] = sd.gen[static_cast<size_t>(s)]++;
+                        }
+                        eng.take_draft_ms(1);
+                        const auto t1 = Clock::now();
+                        if (form == 0) {
+                            eng.decode_round(prow.data(), n, pg.data(), false);
+                            eng.sample_rows(bench_sp.data(), g.data(), n, tok.data());
+                        } else {
+                            const float* lg = eng.decode_round(prow.data(), n, nullptr, true);
+                            for (int s = 0; s < n; ++s)
+                                tok[static_cast<size_t>(s)] = mx::sample_logits_host(lg + static_cast<size_t>(s) * mx::Model::kVocab, mx::Model::kVocab, bench_sp[static_cast<size_t>(s)],
+                                                                                    static_cast<uint64_t>(g[static_cast<size_t>(s)]));
+                        }
+                        const double all = ms_since(t1);
+                        if (i >= 3) pms.push_back(all - eng.take_draft_ms(1));
+                        for (int s = 0; s < n; ++s) anchor[static_cast<size_t>(s)] = tok[static_cast<size_t>(s)];
+                    }
+                    const double sp50 = pct(pms, 0.5);
+                    std::printf("plain_sampled_round_same_process: form=%s rows=%d rounds=%d p50_ms=%.3f min_ms=%.3f tokens_per_s_at_p50=%.1f\n",
+                                form == 0 ? "device_sampler" : "host_logits_and_host_sampler", n, a.plain_rounds, sp50, pct(pms, 0.0), 1000.0 * n / sp50);
+                    std::snprintf(buf, sizeof(buf), ", \"plain_sampled_%s_p50_ms\": %.4f", form == 0 ? "device" : "host", sp50);
+                    json += buf;
+                }
+                eng.take_sample_ms();
+            }
         }
         json += "}";
     }

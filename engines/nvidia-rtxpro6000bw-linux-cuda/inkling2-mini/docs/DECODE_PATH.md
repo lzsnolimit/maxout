@@ -122,3 +122,53 @@ Limiting factors that these numbers show:
 - Greedy decoding only. The sampling accept rule of `src/spec/accept.hpp` is not wired to the multi-stream core.
 - A stream needs 8 free positions below `stream_ctx` for a draft step.
 - The draft model reads its context from fixed regions per slot (4,096 B per position of `stream_ctx` for its global layer), not from the page pool.
+
+## 7. Sampled speculative rounds: exact rejection sampling on the device (node S1)
+
+Sources: `src/spec/sample_dev.hpp` (the rules, host and device), `src/spec/sample_keys.hpp` (parameters and random values), `kernels/spec_sample.cuh` (3 kernels), `src/spec/draft_batch.cuh` (sampled drafts), `src/engine/batch_engine.hpp` and `.cuh` (`draft_step_sampled`, `accept_sampled`, `sample_rows`), `tools/mx_decode.cpp` (`--temperature`, `--sample-check`), `tools/card_decode.sh` step `specsample`. Tests: `tests/cpp/test_spec_sample.cpp`, `tests/cpp/test_spec_sample_emu.cpp`. Numbers: the result file of node S1 (`res-s1b.md` of the task).
+
+This section replaces the first limit of section 6.5 ("greedy decoding only"). Why: the generation configuration of the checkpoint is sampling at temperature 1.0, and a client that sends no temperature gets it. The greedy functions of section 6 do not change (the sampled path is in new functions and in one `if (jobs)` branch of the draft step).
+
+### 7.1 Definition (what keeps the output distribution exact)
+
+- Target distribution `p` of a row: the plain rule of `src/core/sampling.hpp` (`candidates`): `z = (logit - max) / temperature` in FP32, weight `expf(z)` for `z > -18`, order by weight descending and index ascending, top-k, min-p, top-p in this sequence. Each filter keeps a prefix of the order, so the kept set is `{w > wth} + {w == wth and index <= ith}` (`SsDesc`).
+- Draft distribution `q` of a draft position: the same rule with the same parameters on the draft logits (the choice of the RTX 4060 Ti engine: the same nucleus filter on the draft, the verify rows and the last token), with one difference: the top-k / top-p bisection of a draft row stops after 6 passes and the row keeps each weight above the low end of the interval (`MX_SPEC_DRAFT_COARSE`, default 6; 0 gives the exact filter). The kept set of the draft is then a little larger than the exact one (the lowest kept weight is at most a factor of about 1.4 below the exact threshold weight per filter). The target rows always use the exact filters. Any `q` is exact when the test uses the `q` that the draft token was sampled from; the kernel keeps the weights and the descriptor of each draft row for the test, so this holds bit for bit. The same filter on the draft is the best simple choice: draft mass outside the kept set of the target is always rejected. A sharper draft distribution (lower draft temperature, greedy drafts) was measured: it gives fewer accepted tokens (`MX_SPEC_DRAFT_T`, default 1).
+- Rule per run (`docs/DRAFT_MODEL.md` section 5): draft i stays if `u * q_i(x_i) < p_i(x_i)`; at the first draft that does not stay the token is a sample of `max(p_i - q_i, 0)`; if all stay, the last token is a sample of `p_n`. Samples use the inverse distribution function in ascending token index.
+- Random values: `mx::uniform01(seed, generated-token index, lane)`, lanes 1 (test), 2 (last token), 3 (draft sample). They depend on the request only. A value of a token index can be used again in a later round, because the drafts after the first rejection are dropped before any test or sample reads them (`src/spec/sample_keys.hpp`; the joint distribution of 3 tokens is in the host test).
+- Penalties (repetition, presence, frequency) are not supported: `BatchEngine::spec_sampling_supported` is false and the request must use plain rounds.
+- The tokens for a seed are not those of plain host sampling (`mx::sample_logits_host`); the distribution is the same.
+
+### 7.2 Device form
+
+One CTA of 1,024 threads per row or run. A CTA program has phases with 3 steps: each thread does its tokens; the first thread of each group of 32 threads adds the 32 results of its group; thread 0 reads the 32 group results and selects the next phase. In a pass over the vocabulary, group g has a contiguous range of 6,252 tokens and lane l of the group has the tokens `r0 + l, r0 + l + 32, ...`, so the 32 lanes of a warp read 32 successive values in each step (one memory transaction). A search in ascending token index (the sample, the rank of a tie) selects the group from the group sums, then one more phase gives the sum of a contiguous mini-segment of 7 tokens per thread in the range of that group, then one thread walks its 7 tokens. All sums are FP64 in a fixed order, so the result does not depend on thread timing.
+
+The two earlier forms and their limiting factors (measured, see the result file): (1) thread 0 read all 1,024 results in each control step: one device thread alone is slow, 1.2 ms per draft pick; (2) a contiguous segment of 196 tokens per thread: 32 memory transactions per load, 0.9 ms per draft pick.
+
+- `k_ss_draft_pick` (7 launches per draft step, in place of `k_draft_pick_b`): largest draft logit, weights (kept in `wq`), filters (coarse form, section 7.1), one sample per stream.
+- `k_ss_rows` (1 launch per round): largest logit, weights (kept in `ss_wp`) and descriptor of each target row. Top-k and top-p find the threshold weight by bisection on the bits of the weight (at most 28 passes over the kept weights each; a pass also gives the smallest and the largest kept weight in the interval, and the bisection ends when they are equal), then the tie rank; temperature alone needs 2 passes.
+- `k_ss_accept` (1 launch per round, one CTA per run): thread 0 does the tests of the drafts; all threads do the segment sums of the residual (or of the last target row); one thread walks its segment. Out: kept drafts and one token per run.
+
+Only the draft tokens (7 x 4 B per stream) and the result (8 B per run) go to the host. The host form would copy 128 target rows (102.4 MB) and 112 draft rows (89.6 MB as FP32) per round at 16 streams, with a device synchronisation in each of the 7 draft steps.
+
+### 7.3 Limits
+
+- Penalties: plain rounds. A logit row with no finite value gives token 0.
+- The device `expf` is not the host `expf`, so a weight can differ in the last bit from the host rule; the card check (`--sample-check`) compares tokens and kept sets, and a uniform value closer than about 1e-7 (relative) to a boundary of the running sum can give another token than the host rule. The distribution error from this is below the FP32 rounding of the plain rule itself.
+- Memory, allocated at the first sampled call and not in the plan of `mem_limit_gib`: 7 x streams x 200,058 x 4 B for the draft weights, max_round_rows x 200,058 x 4 B for the target weights.
+- The draft step has no launch graph. A bisection pass of top-k / top-p reads all 200,058 weights of the row (idea, not built: a list of the weights above a floor per thread, so that a pass reads a few values).
+- A round with fewer than 7 drafts per stream (`mx_decode --drafts K`) is not faster: the verify step did not get shorter with 64 rows in place of 128 and such a round has no launch graph (measured: 800.9 against 861.8 tokens/s at 16 streams, K = 3).
+
+### 7.4 Measured (card, exclusive lock, 1 run per cell, agent text unless a line says another text; plain rounds of the same process)
+
+| cell | round p50 ms | draft | sampler in accept | tokens per stream round | tokens/s | plain sampled rounds, device sampler (tokens/s) | host logits + host sampler |
+|---|---|---|---|---|---|---|---|
+| 4 x 0.65K greedy | 30.99 | 3.36 | 0 | 2.281 | 294.8 | 228 (greedy) | - |
+| 4 x 0.65K temperature 1.0 | 33.37 | 4.20 | 0.55 | 2.375 | 285.1 | 227.4 | 196.5 |
+| 4 x 0.65K temperature 1.0, top_p 0.9 | 38.40 | 7.74 | 1.69 | 2.641 | 274.6 | 220.8 | 202.1 |
+| 4 x 0.65K temperature 0.8, top_k 40, min_p 0.02, top_p 0.95 | 38.00 | 7.70 | 1.74 | 2.344 | 245.8 | 218.9 | - |
+| 16 x 0.65K greedy | 47.68 | 3.59 | 0 | 2.758 | 925.6 | 624.7 (greedy) | - |
+| 16 x 0.65K temperature 1.0 | 49.24 | 4.46 | 0.64 | 2.652 | 861.8 | 626.4 | 470.8 |
+| 16 x 0.65K temperature 1.0, top_p 0.9 | 55.74 | 9.02 | 2.55 | 2.520 | 725.4 | 598.9 | - |
+| 8 x 19K temperature 1.0 (the 19K text of node D2) | 52.89 | 6.47 | 0.55 | 4.242 | 642.9 | 325.7 | 256.7 |
+
+The tokens per stream round of a cell come from 128 to 256 stream rounds (noise about 0.2). A sampled speculative round pays when its tokens per stream round are above (speculative round time / plain round time) = 1.9 to 2.2 in these cells.

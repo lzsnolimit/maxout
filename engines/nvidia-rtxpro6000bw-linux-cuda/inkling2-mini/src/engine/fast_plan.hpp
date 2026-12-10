@@ -26,14 +26,21 @@ inline const char* fast_kernel_name(int k) {
 
 // Version of the fast GEMM kernels that runs when MX_FAST_IMPL is not set.
 inline constexpr int kFastImplDefault = 2;
-// Limit of the 16-row NVFP4 kernel when MX_FAST_NV16_TILES is not set (see nv16_rule_id).
-inline constexpr int kNv16TilesPctDefault = 250;
+// Limit of the 16-row NVFP4 kernel when MX_FAST_NV16_TILES is not set (see nv16_rule_id). 150 since node N6 (250
+// before): the calls above it go to k_nvr. Measured in situ, `hf`: one prefill chunk of 256 rows 57.35 -> 52.55 ms;
+// verify round of 128 rows 46.98 -> 46.85 ms; no change in the other rounds (docs/idea-log-P1.md, part 4).
+inline constexpr int kNv16TilesPctDefault = 150;
 // MX_FAST_NVR and MX_FAST_CW when they are not set (see FastSwitches; measured: docs/idea-log-P1.md, part 3).
 inline constexpr int kNvrMapMax = 4;
 inline constexpr const char* kNvrMapDefault = "37:40,36:1000000";   // r2w8c2ps up to a mean of 40 rows, r4w8c2k64ps above
 inline constexpr int kDenseCwDefault = -1;
-// MX_FAST_NVL when it is not set (see FastSwitches; node N6; docs/idea-log-P1.md, part 4).
-inline constexpr int kNvlDefault = -1;
+// MX_FAST_NVL when it is not set (see FastSwitches; node N6; docs/idea-log-P1.md, part 4): 11 = x2w8c1. Measured in
+// situ, `hf`, round p50, the defaults of node N6 against the old rule (MX_FAST_NVL=-1 MX_FAST_NV16_TILES=250):
+// verify round of 64 rows 39.07 -> 37.34 ms, of 128 rows 46.95 -> 46.23 ms, plain round of 16 rows 24.04 -> 22.46
+// ms, of 8 rows 19.94 -> 18.78 ms; traces and dumps byte-equal.
+inline constexpr int kNvlDefault = 11;
+// Limit of k_nvl when MX_FAST_NVL_TILES is not set (see nvl_rule_id).
+inline constexpr int kNvlTilesPctDefault = 250;
 
 struct FastSwitches {
     bool on[kFastKernelCount] = {true, true, true};
@@ -57,9 +64,16 @@ struct FastSwitches {
     // the calls that the dense rule gives to the big tile; -1: off. Not set: kDenseCwDefault.
     int cw = kDenseCwDefault;
     // MX_FAST_NVL (node N6): variant of the 16-row NVFP4 kernel with line bursts of the stored bytes
-    // (kernels/fast_gemm_rowsl.cuh, kNvl) for the calls that the rule gives to the 16-row kernel; -1: off (the
-    // 16-row kernel k_nv16 runs them). Not set: kNvlDefault.
+    // (kernels/fast_gemm_rowsl.cuh, kNvl) for the calls that the rule gives to the 16-row kernel and whose weight
+    // rows are a multiple of 128 stored bytes (gate/up); -1: off (the 16-row kernel k_nv16 runs them). Not set:
+    // kNvlDefault.
     int nvl = kNvlDefault;
+    // MX_FAST_NVL_TILES: k_nvl runs a call only when its 16-row tiles are at most this percent of the experts
+    // with rows (100..100000). Isolated with a cold L2 cache (part 4) the line loads gain 6 to 11 % for gate/up
+    // up to a ratio of about 1.2 and lose 2 to 7 % above 1.3. In situ a limit of 250 is 0.2 ms faster than 125
+    // in a verify round of 128 rows (46.39 against 46.59 ms), so the default is 250 (no limit below that of the
+    // 16-row kernel).
+    int nvl_tiles_pct = kNvlTilesPctDefault;
 };
 
 // Reads the value of MX_FAST_NVR into s ("0" or "variant:mean,..."; up to kNvrMapMax entries, `mean` ascending).
@@ -126,6 +140,13 @@ FastSwitches read_fast_switches(Getenv&& get) {
         const long v = std::strtol(nvl, &end, 10);
         if (*end != 0 || v < -1 || v > 63) throw std::invalid_argument("MX_FAST_NVL must be -1 or a variant of kNvl");
         s.nvl = static_cast<int>(v);
+    }
+    const char* nvlp = get("MX_FAST_NVL_TILES");
+    if (nvlp && *nvlp) {
+        char* end = nullptr;
+        const long v = std::strtol(nvlp, &end, 10);
+        if (*end != 0 || v < 100 || v > 100000) throw std::invalid_argument("MX_FAST_NVL_TILES must be 100..100000");
+        s.nvl_tiles_pct = static_cast<int>(v);
     }
     const char* impl = get("MX_FAST_IMPL");
     if (impl && *impl) {
@@ -467,6 +488,11 @@ inline constexpr NvrVariant kNvr[] = {
     {8, 8, 2, 128, "r8w8c2sg", 68},      // 41: as 19
     {2, 8, 2, 128, "r2w8c2sg", 68},      // 42: as 21
     {1, 8, 2, 128, "r1w8c2pg", 65},      // 43: as 1
+    // Node N6, idea J: 4 column tiles for each warp (the activation rows of a row tile are staged one time for
+    // 256 columns in place of 128).
+    {4, 8, 4, 64, "r4w8c4k64ps", 5},     // 44: 64 x 256, K step 64
+    {2, 8, 4, 64, "r2w8c4k64ps", 5},     // 45: 32 x 256, K step 64
+    {2, 8, 4, 128, "r2w8c4ps", 5},       // 46: 32 x 256
 };
 inline constexpr int kNvrCount = static_cast<int>(sizeof(kNvr) / sizeof(kNvr[0]));
 inline constexpr int nvr_cols(const NvrVariant& v) { return 8 * v.ct * v.warps; }
@@ -524,7 +550,8 @@ inline constexpr int dense_cw_rule_id(int cw, int64_t M, int64_t N, int64_t K) {
 // line of 128 stored bytes of each weight row). lf: 0 = each lane loads all pieces of its weight row (k_nv16),
 // 1 = the 4 lanes of a row load different pieces (64 bytes of a row in one instruction), 2 = 8 lanes load the 8
 // pieces of a line of a row (128 bytes of a row in one instruction); 1 and 2: the lanes exchange the pieces by
-// warp shuffles. CTA tile: 16 rows x (8 * ct * warps) columns.
+// warp shuffles; 3 = the loads of 2, the lanes exchange the pieces through shared memory of the warp and read
+// their bytes with byte loads. CTA tile: 16 rows x (8 * ct * warps) columns.
 struct NvlVariant {
     int warps, ct, lb, lf;
     const char* name;
@@ -540,14 +567,25 @@ inline constexpr NvlVariant kNvl[] = {
     {4, 2, 2, 1, "d2w4c2"},   // 7: 4 warps, 16 x 64
     {4, 2, 2, 2, "q2w4c2"},   // 8
     {4, 4, 2, 2, "q2w4c4"},   // 9: 4 warps, 16 x 128
+    {8, 2, 2, 3, "x2w8c2"},   // 10: 128 bytes of a row in one instruction, exchange through shared memory of the warp
+    {8, 1, 2, 3, "x2w8c1"},   // 11: 16 x 64
+    {4, 2, 2, 3, "x2w4c2"},   // 12: 4 warps, 16 x 64
+    {4, 4, 2, 3, "x2w4c4"},   // 13: 4 warps, 16 x 128
 };
 inline constexpr int kNvlCount = static_cast<int>(sizeof(kNvl) / sizeof(kNvl[0]));
 inline constexpr int kNvlKc = 128;   // K step of k_nvl
 inline constexpr int nvl_cols(const NvlVariant& v) { return 8 * v.ct * v.warps; }
-inline constexpr bool nvl_has_abl(int v) { return v == 0 || v == 3 || v == 4; }   // variants with ablation builds (benchmark)
+inline constexpr bool nvl_has_abl(int v) { return v == 0 || v == 3 || v == 4 || v == 10; }   // variants with ablation builds (benchmark)
 // Rule of the engine: the variant of kNvl that runs a call of the 16-row kernel (sw_nvl: FastSwitches::nvl), or
-// -1 (k_nv16 runs it). K must be a multiple of the K step.
-inline constexpr int nvl_rule_id(int sw_nvl, int64_t K) { return (sw_nvl >= 0 && sw_nvl < kNvlCount && K % kNvlKc == 0) ? sw_nvl : -1; }
+// -1 (k_nv16 runs it). K must be a multiple of the K step, and a weight row (K / 2 stored bytes) must be a
+// multiple of the line of 128 bytes: only then each load of a line is one full line of each row (gate/up with
+// K = 2,304: yes; down with K = 1,152: no, and the line forms are 5 to 15 % slower there; docs/idea-log-P1.md,
+// part 4).
+// tiles16, experts_used, tiles_pct: the limit of FastSwitches::nvl_tiles_pct.
+inline constexpr int nvl_rule_id(int sw_nvl, int64_t K, int64_t tiles16 = 0, int64_t experts_used = 1, int64_t tiles_pct = kNvlTilesPctDefault) {
+    if (experts_used < 1 || tiles16 * 100 > experts_used * tiles_pct) return -1;
+    return (sw_nvl >= 0 && sw_nvl < kNvlCount && K % kNvlKc == 0 && (K / 2) % 128 == 0) ? sw_nvl : -1;
+}
 
 // Name of the kernel variant that did a call, for the benchmark lines: a call that version 2 gave to version 1
 // (counter v2_to_v1) has the name of the version 1 shapes, not the name of the version 2 variant that was asked.

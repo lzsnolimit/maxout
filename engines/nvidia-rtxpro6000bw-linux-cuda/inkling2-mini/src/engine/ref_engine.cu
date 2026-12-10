@@ -21,6 +21,7 @@
 #include "engine/round_fused.cuh"  // D1 hook: kernels of a decode round behind MX_FUSED* switches (docs/idea-log-D1.md)
 #include "engine/round_attn_long.cuh"  // D3 hook: attention of a decode round at long context behind MX_ATTN_LONG (docs/idea-log-D3.md)
 #include "engine/round_attn_spec.cuh"  // D4 hook: attention of a verify round at long context behind MX_ATTN_SPEC (docs/idea-log-D4.md)
+#include "engine/native_path.cuh"   // X1 hook: native path of the expert GEMMs behind MX_NATIVE (default off; docs/NATIVE_PATH.md)
 
 namespace mx {
 
@@ -127,6 +128,18 @@ struct RefEngine::Impl {
     float* d_slot_scale = nullptr;
     ExpertRows h_rows;
     uint16_t *b_gu = nullptr, *b_act = nullptr, *b_down = nullptr, *wscratch = nullptr;
+    // X1 hook: native path of the expert GEMMs (src/engine/native_path_hooks.cuh). MX_NATIVE: 0 off (default),
+    // 1 on (the output changes), 2 compare (both paths for each layer application; the BF16 result is kept).
+    struct X1 {
+        int mode = std::getenv("MX_NATIVE") ? std::atoi(std::getenv("MX_NATIVE")) : 0;
+        int app = 0;
+        bool rule_read = false;
+        mxn::NativePath np;
+        std::vector<uint16_t> h_gu, h_down, g_gu, g_down;
+    } x1;
+    bool x1_native(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K, uint16_t* C, int64_t c_stride);
+    void x1_compare(const LayerW& lw, const uint16_t* x, int T);
+    // X1 hook end
     unsigned int* d_inexact = nullptr;
     unsigned long long* d_sum = nullptr;
     int64_t maxkeys = 0;
@@ -773,6 +786,7 @@ void RefEngine::Impl::gemm_group(const uint16_t* A, int64_t a_stride, const int3
 bool RefEngine::Impl::fast_expert(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K,
                                   uint16_t* C, int64_t c_stride) {
     if (opt.scalar_gemm) return false;
+    if (x1.mode == 1) return x1_native(lw, w13, A, a_stride, rowidx, N, K, C, c_stride);   // X1 hook: native path (default off)
     // N3 hook. NVFP4 weight definition: kExact: the kernel applies the FP32 outer scale to the sum. kHfLoader, kBf16:
     // the outer scale of the definition is inside the weight (per-expert value tables of the version 2 kernel); the
     // scale array is the one that plan_tiles gives to k_dequant_nvfp4_scaled.
@@ -810,6 +824,10 @@ void RefEngine::Impl::moe_route_host(int T) {
 
 // The two grouped expert GEMMs with the SwiGLU between them (b_gu, b_act, b_down).
 void RefEngine::Impl::moe_experts(const LayerW& lw, const uint16_t* x, int T) {
+    if (x1.mode == 2) {   // X1 hook: compare the native path with the BF16 path (default off)
+        x1_compare(lw, x, T);
+        return;
+    }
     const int J = Model::kInter;
     const int R = T * 8;
     {
@@ -1221,3 +1239,4 @@ GemmSelfTest RefEngine::gemm_self_test() {
 
 #include "engine/batch_engine.cuh"   // N1 hook: the multi-stream engine core (BatchEngine) on this forward code
 #include "engine/round_fused_hooks.cuh"   // D1 hook: the kernels of node D1 that use the buffers of the engine
+#include "engine/native_path_hooks.cuh"   // X1 hook: the native path of the expert GEMMs inside the engine

@@ -229,3 +229,64 @@ Tool: `tools/protocol/kv_hold_test.py --streams 16 --chars-per-token 5.41 --star
 - This corrects the value "about 1.5M tokens at memory fraction 0.93 [C from M]" of the section "KV pool and memory" only for the fraction: the hold value at 0.99 is 1.75M; 0.93 was not measured with the hold test.
 - Not measured: `vllm-dspark` at 0.99 (see below if a later section gives it), SGLang (not installed on this VM), fraction 1.00, other stream counts, unequal streams.
 
+## Rival cells with tool version 2: vLLM plain and vLLM with the draft model (2026-12-10)
+
+All values [M], in situ, clean: one run per cell, `baselines/bench_http.py` tool version 2 with the call of `tools/protocol/run_own_cells.sh` (`--max-tokens 256 --ignore-eos --warm --neutral-header --server-pids PID --run-tag a1 --rep-offset 0`), the server alone on the card in one exclusive hold of the card lock per variant, card mark `exclusive` in all 12 cells, 0 errors. vLLM 0.35.0rc1.dev663 in the system Python of the VM, started with `baselines/serve_vllm.sh plain` and `serve_vllm.sh dspark` at their defaults (the commands of the table "Engines and commands"; environment `VLLM_VENV=/usr/local HF_HOME=/content/hf`, a new empty `TRITON_CACHE_DIR`). Before the cells of each variant one pass of other requests ran (chat x 8, chat x 16, agent16k x 16 with another run tag), so the kernel compilation of vLLM at the first use is not in the cold values. These files give the first rival values of the primary metric `d_all_cold` (the files of 2026-12-09 have no chunk times). One-run values are survey values: no claim.
+
+Rows `own-plain`: the cells of the section "Own engine behind its HTTP server" (plain decode, no prefix cache, tree of 03:40 UTC, measured about 2.5 hours before the rival cells). Their run tag was `a1j2`, so their header line has 2 more characters (2 tokens per request) than the rival prompts; the rest of the prompt is equal. Columns: `d_all_cold` = cold all-streams window with its length; `d_all_warm` = the same window in the warm pass; `d_warm` = warm aggregate decode tokens/s without TTFT; round = median time between two chunks of a stream (with the draft model a chunk holds several tokens); `p_cold` = prompt tokens of all streams / time to the last first token, cold.
+
+| Cell | Engine | d_all_cold (window s) | d_all_warm | d_warm | Aggregate with TTFT cold / warm | Round ms cold / warm | p_cold tokens/s | TTFT p50 / p95 s cold | TTFT p50 / p95 s warm | Prompt tokens, all streams | Errors | Card |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| chat x 8 | own-plain | 328.7 (6.0) | 328.6 | 296.7 | 289.2 / 289.0 | 24.77 / 24.69 | 5,833 | 0.56 / 0.92 | 0.54 / 0.91 | 5,341 | 0 / 0 | exclusive |
+| chat x 8 | vllm-plain | 627.5 (3.2) | 640.1 | 640.6 | 339.5 / 395.2 | 13.04 / 12.73 | 1,907 | 2.79 / 2.79 | 2.01 / 2.01 | 5,325 | 0 / 0 | exclusive |
+| chat x 8 | vllm-dspark | 1099.2 (1.4) | 1101.4 | 872.7 | 272.6 / 835.0 | 23.38 / 23.35 | 1,002 | 5.31 / 5.31 | 0.13 / 0.13 | 5,325 | 0 / 0 | exclusive |
+| chat x 16 | own-plain | 550.3 (7.3) | 549.4 | 502.2 | 456.9 / 456.2 | 29.63 / 29.66 | 6,904 | 1.55 / 1.57 | 1.55 / 1.57 | 10,872 | 0 / 0 | exclusive |
+| chat x 16 | vllm-plain | 981.7 (4.1) | 976.5 | 976.2 | 811.3 / 645.4 | 16.66 / 16.94 | 11,873 | 0.90 / 0.91 | 2.18 / 2.18 | 10,840 | 0 / 0 | exclusive |
+| chat x 16 | vllm-dspark | 1871.0 (1.4) | 1996.3 | 1600.7 | 512.2 / 844.8 | 28.14 / 28.41 | 2,082 | 5.18 / 5.21 | 2.32 / 2.32 | 10,840 | 0 / 0 | exclusive |
+| agent16k x 8 | own-plain | 254.5 (7.3) | 254.9 | 79.1 | 71.9 / 71.9 | 31.18 / 31.30 | 7,448 | 10.45 / 20.60 | 10.41 / 20.59 | 153,433 | 0 / 0 | exclusive |
+| agent16k x 8 | vllm-plain | 518.9 (3.7) | 521.4 | 520.8 | 156.7 / 341.0 | 15.41 / 15.55 | 16,631 | 4.51 / 9.22 | 2.10 / 2.10 | 153,417 | 0 / 0 | exclusive |
+| agent16k x 8 | vllm-dspark | 1040.5 (1.1) | 1056.7 | 942.9 | 178.4 / 907.1 | 25.12 / 25.14 | 16,195 | 4.18 / 9.47 | 0.14 / 0.16 | 153,417 | 0 / 0 | exclusive |
+| agent16k x 16 | own-plain | 445.0 (7.6) | 445.0 | 85.6 | 81.7 / 81.7 | 36.47 / 36.48 | 7,432 | 20.53 / 41.09 | 20.57 / 41.09 | 305,390 | 0 / 0 | exclusive |
+| agent16k x 16 | vllm-plain | 721.6 (4.8) | 738.9 | 738.0 | 192.7 / 391.4 | 22.14 / 21.93 | 19,261 | 8.19 / 15.87 | 4.95 / 4.97 | 305,586 | 0 / 0 | exclusive |
+| agent16k x 16 | vllm-dspark | 1482.7 (1.1) | 1586.0 | 1406.0 | 214.7 / 624.7 | 33.46 / 33.37 | 18,379 | 7.54 / 16.63 | 3.70 / 3.73 | 305,586 | 0 / 0 | exclusive |
+| agent64k x 8 | own-plain | 139.3 (11.7) | 141.9 | 13.9 | 12.5 / 12.5 | 57.01 / 57.14 | 4,446 | 75.46 / 150.08 | 75.20 / 150.09 | 667,198 | 0 / 0 | exclusive |
+| agent64k x 8 | vllm-plain | 302.4 (4.8) | 306.2 | 306.0 | 41.6 / 191.3 | 26.50 / 26.40 | 15,436 | 21.17 / 43.22 | 4.06 / 4.06 | 667,210 | 0 / 0 | exclusive |
+| agent64k x 8 | vllm-dspark | 633.2 (0.4) | 688.8 | 627.3 | 44.8 / 582.4 | 37.32 / 37.43 | 15,341 | 20.88 / 43.49 | 0.34 / 0.37 | 667,210 | 0 / 0 | exclusive |
+| agent64k x 16 | own-plain | 236.3 (10.1) | 233.9 | 13.5 | 12.7 / 12.7 | 69.41 / 69.27 | 4,407 | 149.74 / 305.65 | 149.30 / 305.52 | 1,346,897 | 0 / 0 | exclusive |
+| agent64k x 16 | vllm-plain | 357.6 (4.3) | 363.4 | 362.9 | 42.7 / 226.0 | 44.48 / 44.35 | 15,436 | 42.98 / 87.32 | 6.91 / 6.94 | 1,347,827 | 0 / 0 | exclusive |
+| agent64k x 16 | vllm-dspark | - (-34.0) | - | 56.4 | 45.8 / 56.4 | 458.23 / 441.77 | 15,434 | 41.55 / 87.33 | 21.94 / 70.34 | 1,347,827 | 0 / 0 | exclusive |
+
+What the table shows:
+
+1. `d_all_cold`, own plain against `vllm-plain` (lossless comparison): the own engine has 0.46x to 0.66x of the rival value in the 6 cells.
+2. `vllm-dspark` (output-changing) has the highest `d_all_cold` in 5 cells (short windows of 0.4 to 1.4 s). In agent64k x 16 it has no common window and `d_warm` 56.4: requests wait for pool memory (warm TTFT p95 70.3 s).
+3. `p_cold`: vLLM 15.4K tokens/s at 83K and 16.2K to 19.3K at 19K.
+4. `vllm-plain` repeats its `d_warm` values of 2026-12-09 inside 2 %; `vllm-dspark` inside 9 %.
+5. The warm TTFT of `vllm-plain` is 2.0 to 6.9 s in every cell, also with a prefix cache hit, so its warm aggregate with TTFT is far below its `d_warm`.
+6. Prompt tokens of all streams, own against vLLM: inside 0.07 % for agent16k and agent64k; 0.30 % for chat (2 tokens per request, above the 0.1 % rule of docs/PROTOCOL.md section 3; not explained).
+
+## Own engine with the prefix cache on the card: warm cells (2026-12-10)
+
+`mx_server --real-engine --prefix-cache` (tools/mx_server.cpp sets `BatchOptions::checkpoints`; the scheduler parks a finished greedy stream and a request with an equal prompt takes the slot back with `rewind`). All values [M], in situ, clean: one run per cell, `tools/protocol/run_own_cells.sh` with `SERVER_FLAGS="--first-burst 4 --prefix-cache" RUN_TAG=a1 REP=0` in one exclusive hold, card mark `exclusive`, 0 errors. Tree: copy of 2026-12-10 05:46 UTC, PLAIN decode, weights `hf`, default kernels, 16 slots x 92,160 positions, chunk 2,048, 8 chunks between rounds, `MX_FAST_STATS=1`. Memory: weights 17.59, work 21.36 (with 2.53 GiB of shadow slabs for the checkpoints), slabs 2.53, pool 45.00 GiB = 1,474,560 tokens, total 86.49 GiB. The prompts are byte-equal to the prompts of the rival cells of the section above (prompt_sha256, 16 of 16 streams).
+
+| Cell | Engine | d_all_cold (window s) | d_all_warm | d_warm | Aggregate with TTFT cold / warm | Round ms cold / warm | p_cold tokens/s | TTFT p50 / p95 s cold | TTFT p50 / p95 s warm | Prompt tokens, all streams | Errors | Card |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| agent16k x 16 | own-plain-pc | 529.2 (6.4) | 532.3 | 531.2 | 91.2 / 529.6 | 30.64 / 30.46 | 8,159 | 18.88 / 37.42 | 0.08 / 0.08 | 305,358 | 0 / 0 | exclusive |
+| agent64k x 16 | own-plain-pc | 288.6 (8.1) | 291.2 | 291.2 | 13.6 / 289.9 | 55.66 / 55.48 | 4,681 | 140.11 / 287.74 | 0.16 / 0.16 | 1,346,865 | 0 / 0 | exclusive |
+
+| Cell | Metric | own-plain-pc | vllm-plain | vllm-dspark (output-changing) |
+|---|---|---|---|---|
+| agent64k x 16 | `d_warm` tokens/s | 291.2 | 362.9 | 56.4 |
+| agent64k x 16 | `d_all_cold` tokens/s | 288.6 | 357.6 | no common window |
+| agent64k x 16 | warm TTFT p50 / p95 s | 0.16 / 0.16 | 6.91 / 6.94 | 21.94 / 70.34 |
+| agent64k x 16 | warm aggregate with TTFT tokens/s | 289.9 | 226.0 | 56.4 |
+| agent16k x 16 | `d_warm` tokens/s | 531.2 | 738.0 | 1,406.0 |
+| agent16k x 16 | `d_all_cold` tokens/s | 529.2 | 721.6 | 1,482.7 |
+| agent16k x 16 | warm TTFT p50 / p95 s | 0.08 / 0.08 | 4.95 / 4.97 | 3.70 / 3.73 |
+| agent16k x 16 | warm aggregate with TTFT tokens/s | 529.6 | 391.4 | 624.7 |
+
+- Every warm request was a full cache hit (cached_tokens = prompt_tokens, 16 of 16 streams); the cold and the warm pass give the same text head for 16 of 16 streams in both cells.
+- Text check at 19K context (shared lock, 3 slots): a request of 19,273 prompt tokens gives the same 64-token text cold, as a cache hit beside 2 cold streams, after a second and a third rewind of the slot, and on a server with `MX_REF=1` without the cache.
+- Both goal cells stay lost on `d_warm` and `d_all_cold` against `vllm-plain` (0.80x and 0.72x); the warm TTFT and the warm aggregate with TTFT are better than those of `vllm-plain` (1.28x and 1.35x). The gap that is left in the warm cell is the plain decode round (55.7 against 44.4 ms at 83K x 16, 30.6 against 21.9 ms at 19K x 16).
+- Survey values (one run, rivals not in the same hold): no claim.
+

@@ -34,6 +34,14 @@
 #          file must be equal; then the launch graphs with 4 long streams.
 #   spectime (not in the default steps; node D2) round time of speculative rounds for SPEC_CELLS
 #          ("streams:context:bench_n ...", default "16:650:16,8"), with plain rounds in the same process.
+#   specsample (not in the default steps; node S1) sampled speculative rounds (exact rejection sampling on the
+#          device, docs/DECODE_PATH.md section 7): 4 sequences at N = 4 with temperature 1.0 and top_p 0.9 and the
+#          host rules on the dumped device rows for 3 rounds (--sample-check: no difference is permitted); the same
+#          sequences at N = 2 and a second run at N = 4 (each trace file must be equal: a fixed seed gives fixed
+#          tokens, and the tokens of a stream do not depend on the other streams); temperature 1.0 alone and a mix
+#          of filters with the host check. Then, under the exclusive lock, the round time and the tokens per stream
+#          round for SAMPLE_CELLS ("streams:context ...", default "4:650"): greedy, temperature 1.0, temperature
+#          1.0 with top_p 0.9, each with plain rounds in the same process. SAMPLE_IDS: token id file (default IDS).
 #   server (not in the default steps) mx_server --real-engine with 4 slots: one chat request alone, then the same
 #          request together with 3 other requests; the answer text of the request must be the same.
 # Card lock: /content/mx/card.lock (variable LOCK): shared for the gate, exclusive for the timing commands.
@@ -282,6 +290,51 @@ if has spectime; then
     gpu x "$T_RUN" "$L" -- "$B/mx_decode_pt" --model "$M" --ids "${SPEC_IDS:-$IDS}" --expert-weights "$w" --chunk "$BENCH_CHUNK" --mem-limit-gib "$((MEM - 7))" \
       --bench --spec --streams "$sn" --ctx "$sctx" --bench-n "$sbn" --rounds 24 --warm 6 --prof-rounds 2 --plain-rounds 16 --json "$O/7_spectime_${sn}x${sctx}.json" || fail=1
     grep -h '^config\|^card_before\|^bench_prefill\|^spec_bench\|^plain_round' "$L" | while read -r l; do say "spectime ${sn}x${sctx}: $l"; done
+  done
+fi
+if has specsample; then
+  echo "== specsample (step of node S1)"
+  w=${WEIGHTS%% *}
+  SI=${SAMPLE_IDS:-$IDS}
+  SSC="--model $M --ids $SI --expert-weights $w --chunk $CHUNK --mem-limit-gib $((MEM - 7))"
+  SSEQ="--seq 0:650:128:0 --seq 6000:650:128:0 --seq 3000:640:96:0 --seq 9000:660:96:2"
+  # ss_run NAME STREAMS OPTIONS...: one sampled run; with --sample-check the host rules must agree in each run.
+  ss_run() {
+    local name=$1 n=$2; shift 2
+    local D="$O/ss_$name"; mkdir -p "$D"; rm -f "$D"/*.trace
+    gpu s "$T_RUN" "$O/8_ss_$name.log" -- "$B/mx_decode_pt" $SSC $SSEQ --batch --spec --streams "$n" --logits-every 0 --trace-dir "$D" "$@"
+    local rc=$? res=PASS
+    [ $rc != 0 ] && res=FAIL
+    if grep -q '^sample_check:' "$O/8_ss_$name.log"; then
+      grep -q '^sample_check: runs=[1-9][0-9]* accepted_count_diffs=0 next_token_diffs=0 drafts=[0-9]* draft_token_diffs=0 .* target_support_diffs=0$' "$O/8_ss_$name.log" || res=FAIL
+    else
+      case " $* " in *" --sample-check "*) res=FAIL;; esac
+    fi
+    [ $res = FAIL ] && fail=1
+    say "specsample $name N=$n: $res rc=$rc | $(grep -h '^sample_check:' "$O/8_ss_$name.log" | tail -1) | $(grep -h '^spec_stats' "$O/8_ss_$name.log" | tail -1 | cut -c1-200)"
+  }
+  ss_same() {
+    local same=0 diff=0 f
+    for f in "$O/ss_$1"/seq_*.trace; do if cmp -s "$f" "$O/ss_$2/$(basename "$f")"; then same=$((same + 1)); else diff=$((diff + 1)); fi; done
+    local res=PASS; { [ $same != 4 ] || [ $diff != 0 ]; } && { res=FAIL; fail=1; }
+    say "specsample traces $1 against $2: $res same=$same diff=$diff"
+  }
+  ss_run p9_n4 4 --temperature 1.0 --top-p 0.9 --seed 7 --sample-check 3
+  ss_run p9_n2 2 --temperature 1.0 --top-p 0.9 --seed 7
+  ss_run p9_n4b 4 --temperature 1.0 --top-p 0.9 --seed 7
+  ss_run t1_n4 4 --temperature 1.0 --seed 7 --sample-check 2
+  ss_run mix_n4 4 --temperature 0.8 --top-k 40 --min-p 0.02 --top-p 0.95 --seed 7 --sample-check 2
+  ss_same p9_n4 p9_n2
+  ss_same p9_n4 p9_n4b
+  for c in ${SAMPLE_CELLS:-"4:650"}; do
+    IFS=: read -r sn sctx <<< "$c"
+    for v in greedy t1 t1p9; do
+      case $v in greedy) so="";; t1) so="--temperature 1.0 --seed 7";; *) so="--temperature 1.0 --top-p 0.9 --seed 7";; esac
+      L="$O/8_sstime_${sn}x${sctx}_$v.log"
+      gpu x "$T_RUN" "$L" -- "$B/mx_decode_pt" --model "$M" --ids "$SI" --expert-weights "$w" --chunk "$BENCH_CHUNK" --mem-limit-gib "$((MEM - 7))" \
+        --bench --spec --streams "$sn" --ctx "$sctx" --rounds 32 --warm 4 --prof-rounds 0 --plain-rounds 8 --json "$O/8_sstime_${sn}x${sctx}_$v.json" $so || fail=1
+      grep -h '^card_before\|^sampling\|^spec_bench\|^plain_' "$L" | while read -r l; do say "specsample time ${sn}x${sctx} $v: $l"; done
+    done
   done
 fi
 

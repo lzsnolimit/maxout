@@ -301,10 +301,13 @@ inline bool launch_nvr(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile*
         case 41: return launch_nvr_k<8, 8, 2, 128, 68>(grid, a, tiles, abl);
         case 42: return launch_nvr_k<2, 8, 2, 128, 68>(grid, a, tiles, abl);
         case 43: return launch_nvr_k<1, 8, 2, 128, 65>(grid, a, tiles, abl);
+        case 44: return launch_nvr_k<4, 8, 4, 64, 5>(grid, a, tiles, abl);
+        case 45: return launch_nvr_k<2, 8, 4, 64, 5>(grid, a, tiles, abl);
+        case 46: return launch_nvr_k<2, 8, 4, 128, 5>(grid, a, tiles, abl);
         default: return false;
     }
 }
-static_assert(kNvrCount == 44, "launch_nvr lists each variant");
+static_assert(kNvrCount == 47, "launch_nvr lists each variant");
 
 // The 16-row NVFP4 kernel with line loads (kernels/fast_gemm_rowsl.cuh, node N6), variant v of kNvl. Template
 // arguments: WC, CT, LB, LF. HA: the variant has ablation builds (kernel benchmark only). Returns false when K
@@ -339,10 +342,14 @@ inline bool launch_nvl(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile*
         case 7: return launch_nvl_k<4, 2, 2, 1>(grid, a, tiles, abl);
         case 8: return launch_nvl_k<4, 2, 2, 2>(grid, a, tiles, abl);
         case 9: return launch_nvl_k<4, 4, 2, 2>(grid, a, tiles, abl);
+        case 10: return launch_nvl_k<8, 2, 2, 3, true>(grid, a, tiles, abl);
+        case 11: return launch_nvl_k<8, 1, 2, 3>(grid, a, tiles, abl);
+        case 12: return launch_nvl_k<4, 2, 2, 3>(grid, a, tiles, abl);
+        case 13: return launch_nvl_k<4, 4, 2, 3>(grid, a, tiles, abl);
         default: return false;
     }
 }
-static_assert(kNvlCount == 10, "launch_nvl lists each variant");
+static_assert(kNvlCount == 14, "launch_nvl lists each variant");
 
 // The dense kernel with copy warps (kernels/fast_gemm_cw.cuh), variant v of kDenseCw. Template arguments: WR, WC,
 // RT, CT, KC, ST, CW. Returns false when the device does not permit the shared memory of the variant or K is not
@@ -648,7 +655,7 @@ public:
             const int64_t tiles16 = count_row_tiles(offs, 16);
             const int n16 = mxfp8 ? -1 : (force_nv16 >= 0 ? force_nv16 : (force_nv16 == -1 && sw.nv16 && force_expert2 < 0 && force_nvr < 0 ? nv16_rule_id(tiles16, used, K, sw.nv16_tiles_pct) : -1));
             // The same calls with line bursts of the stored bytes (node N6): k_nvl in place of k_nv16.
-            const int nl = mxfp8 ? -1 : (force_nvl >= 0 ? (K % kNvlKc == 0 ? force_nvl : -1) : ((force_nvl == -1 && force_nv16 == -1 && n16 >= 0) ? nvl_rule_id(sw.nvl, K) : -1));
+            const int nl = mxfp8 ? -1 : (force_nvl >= 0 ? (K % kNvlKc == 0 ? force_nvl : -1) : ((force_nvl == -1 && force_nv16 == -1 && n16 >= 0) ? nvl_rule_id(sw.nvl, K, tiles16, used, sw.nvl_tiles_pct) : -1));
             if ((n16 >= 0 || nl >= 0) && d_tiles2_ && d_dec_nv_ && fast2_scale_ok(reinterpret_cast<uintptr_t>(sc), K / 16)) {
                 make_row_tiles(offs, inw ? nullptr : scale, 16, h_tiles2_);
                 if (static_cast<int64_t>(h_tiles2_.size()) <= cap2_) {

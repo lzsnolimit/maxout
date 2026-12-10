@@ -18,6 +18,7 @@
 #include "engine/batch_ckpt.cuh"   // C1 hook
 #include "kernels/decode_round.cuh"
 #include "spec/draft_batch.cuh"
+#include "spec/sample_keys.hpp"   // node S1
 
 namespace mx {
 
@@ -104,8 +105,8 @@ void RefEngine::Impl::n1_attn(const mxk::AttnArgs& a, int T, bool global) {
         const int nr_rule = is_long ? (n1.n_sub8 >= kSpecLongRuns ? kSpecLongRows : 0) : 8;
         const int nr_set = is_long ? n1.spec_attn_long : n1.spec_attn;
         const int nr = nr_set >= 0 ? nr_set : nr_rule;
-        if (const int nl = d4.attn(a, is_long && nr_set < 0 && n1.attn_kind >= 1 && grp_ok && al16, n1.max_pos, n1.d_pos, off, n1.d_sub8, n1.d_sub8 + 2 * n1.sub_stride,
-                                   n1.n_sub8); nl > 0) {   // D4 hook: 2 launches for a global layer at long context (one read of the cache per run); 0 = the present kernels run
+        if (const int nl = d4.attn(a, global, is_long, nr_set < 0 && n1.attn_kind >= 1 && grp_ok && al16, n1.max_pos, n1.d_pos, off, n1.d_sub8,
+                                   n1.d_sub8 + 2 * n1.sub_stride, n1.n_sub8); nl > 0) {   // D4 hook: 2 launches with one read of the cache per run (local and global layers); 0 = the present kernels run
             for (int i = 0; i < nl; ++i) count();
             return;
         }   // D4 hook end
@@ -448,6 +449,31 @@ struct BatchCore {
     bool graph_on = false, spec_graph_on = false;
     uint64_t replayed = 0, recorded = 0;
     BatchCkpt ckpt;   // C1 hook: checkpoint and rewind of a slot
+    // Node S1: sampled speculative rounds (kernels/spec_sample.cuh). Target weights and descriptors per round row,
+    // the runs of the accept kernel and their results. Allocated at the first use: max_round_rows x 200,058 x 4 B.
+    float* ss_wp = nullptr;
+    spec::SsDesc* ss_dp = nullptr;
+    spec::SsRowJob* ss_job = nullptr;
+    spec::SsRun* ss_run = nullptr;
+    spec::SsRunOut* ss_out = nullptr;
+    std::vector<spec::SsRowJob> h_ssjob, h_ssdjob;
+    std::vector<spec::SsRun> h_ssrun;
+    std::vector<spec::SsRunOut> h_ssout;
+    std::vector<spec::SsDesc> h_ssdesc;
+    std::vector<int32_t> ss_dindex, ss_dtok;   // per slot: its stream index in the last sampled draft step (-1: none); the drafts of that step [S, 7]
+    int last_round_rows = 0;                   // rows of the last decode or verify round (their logits are on the device)
+    double sample_ms = 0;
+    float draft_t_factor = 1.0f;               // MX_SPEC_DRAFT_T: draft temperature = request temperature x this factor
+    int draft_coarse = spec::kSsDraftCoarse;   // MX_SPEC_DRAFT_COARSE: bisection passes of top-k / top-p in a draft row (0: exact form)
+    void ss_buffers() {
+        if (ss_wp) return;
+        const size_t M = static_cast<size_t>(opt.max_round_rows);
+        ss_wp = core.alloc<float>(M * Model::kVocab);
+        ss_dp = core.alloc<spec::SsDesc>(M);
+        ss_job = core.alloc<spec::SsRowJob>(M);
+        ss_run = core.alloc<spec::SsRun>(M);
+        ss_out = core.alloc<spec::SsRunOut>(M);
+    }
     void drop_graphs() {
         for (std::vector<RoundGraphs>* gs : {&graphs, &spec_graphs})
             for (RoundGraphs& g : *gs) {
@@ -602,6 +628,14 @@ struct BatchCore {
             const char* e = std::getenv("MX_SPEC_GRAPH");   // 0: no launch graphs for verify rounds
             if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_SPEC_GRAPH must be 0 or 1");
             spec_graph_on = !(e && e[0] == '0');
+        }
+        if (const char* e = std::getenv("MX_SPEC_DRAFT_T")) {   // node S1: draft temperature factor of sampled rounds (default 1)
+            draft_t_factor = static_cast<float>(std::atof(e));
+            if (!(draft_t_factor >= 0.05f && draft_t_factor <= 4.0f)) throw std::runtime_error("MX_SPEC_DRAFT_T must be in 0.05..4");
+        }
+        if (const char* e = std::getenv("MX_SPEC_DRAFT_COARSE")) {
+            draft_coarse = std::atoi(e);
+            if (draft_coarse < 0 || draft_coarse > 64) throw std::runtime_error("MX_SPEC_DRAFT_COARSE must be in 0..64");
         }
 #ifdef MX_N1_GRAPH
         {
@@ -760,6 +794,7 @@ struct BatchCore {
         core.n1.round_rows = 0;
         core.n1.skip_host_logits = false;
         core.n1.d_greedy = nullptr;
+        last_round_rows = 0;   // node S1: the device logits are not the rows of a round
         const float* lg = core.forward(ids, n, want_logits ? RefEngine::kLastRow : RefEngine::kNoLogits);
         if (draft) {   // node D2: the context of the draft model for the rows of the chunk
             dc_src.resize(static_cast<size_t>(n));
@@ -866,6 +901,7 @@ struct BatchCore {
             draft->commit(taps, dc_src.data(), dc_slot.data(), dc_pos.data(), R);
         }
         for (int r = 0; r < R; ++r) slots[static_cast<size_t>(rows[r].slot)].pos += 1;
+        last_round_rows = R;   // node S1
         if (greedy_out) memcpy(greedy_out, h_greedy.data(), static_cast<size_t>(R) * 4);
         return host_logits ? lg : nullptr;
     }
@@ -999,6 +1035,7 @@ struct BatchCore {
         }
         restore();
         runs_open = true;
+        last_round_rows = R;   // node S1
         if (greedy_out) memcpy(greedy_out, h_greedy.data(), static_cast<size_t>(R) * 4);
         return host_logits ? lg : nullptr;
     }
@@ -1070,6 +1107,123 @@ struct BatchCore {
         std::vector<int64_t> len(static_cast<size_t>(S));
         for (int i = 0; i < S; ++i) len[static_cast<size_t>(i)] = open_slot(sl[i]).pos;
         draft->draft(sl, len.data(), anchors, S, out);
+    }
+
+    // Node S1: see batch_engine.hpp.
+    void draft_step_sampled(const int32_t* sl, const int32_t* anchors, const SamplingParams* sp, const int64_t* gen0, int S, int32_t* out) {
+        if (!draft) throw std::runtime_error("BatchEngine: no draft model is attached");
+        if (S < 1 || S > lay.streams) throw std::runtime_error("BatchEngine: draft_step_sampled: stream count out of range");
+        std::vector<int64_t> len(static_cast<size_t>(S));
+        const size_t N = static_cast<size_t>(lay.streams);
+        h_ssdjob.assign(7 * N, spec::SsRowJob{});
+        ss_dindex.assign(N, -1);
+        for (int i = 0; i < S; ++i) {
+            len[static_cast<size_t>(i)] = open_slot(sl[i]).pos;
+            if (!spec::ss_supported(sp[i])) throw std::runtime_error("BatchEngine: draft_step_sampled: a request with penalties must use plain rounds");
+            ss_dindex[static_cast<size_t>(sl[i])] = i;
+            const spec::SsParams prm = spec::ss_draft_params(sp[i], draft_t_factor, draft_coarse);
+            for (int k = 0; k < 7; ++k) {
+                spec::SsRowJob& job = h_ssdjob[static_cast<size_t>(k) * N + static_cast<size_t>(i)];
+                job.prm = prm;
+                job.active = 1;
+                job.sample = 1;
+                job.u = spec::ss_draft_u(sp[i].seed, gen0[i] + k);
+            }
+        }
+        draft->draft(sl, len.data(), anchors, S, out, h_ssdjob.data());
+        ss_dtok.assign(out, out + static_cast<size_t>(S) * 7);
+    }
+    void accept_sampled(const SamplingParams* sp, const int64_t* gen0, int n, int32_t* accepted, int32_t* next_token) {
+        if (!runs_open || n != static_cast<int>(runs.size())) throw std::runtime_error("BatchEngine: accept_sampled does not match the last verify round");
+        const auto t0 = Clock::now();
+        ss_buffers();
+        const int R = last_round_rows, V = Model::kVocab;
+        h_ssjob.assign(static_cast<size_t>(R), spec::SsRowJob{});
+        h_ssrun.assign(static_cast<size_t>(n), spec::SsRun{});
+        bool any = false;
+        for (int i = 0; i < n; ++i) {
+            const Run& run = runs[static_cast<size_t>(i)];
+            accepted[i] = -1;
+            next_token[i] = -1;
+            if (sp[i].greedy()) continue;
+            if (!spec::ss_supported(sp[i])) throw std::runtime_error("BatchEngine: accept_sampled: a request with penalties must use plain rounds");
+            any = true;
+            const spec::SsParams prm = spec::ss_params(sp[i]);
+            for (int j = 0; j < run.len; ++j) {
+                spec::SsRowJob& job = h_ssjob[static_cast<size_t>(run.t0 + j)];
+                job.prm = prm;
+                job.active = 1;
+            }
+            spec::SsRun& r = h_ssrun[static_cast<size_t>(i)];
+            r.row0 = run.t0;
+            r.n = run.len - 1;
+            r.active = 1;
+            if (r.n > 0) {
+                const int di = ss_dindex.empty() ? -1 : ss_dindex[static_cast<size_t>(run.slot)];
+                if (di < 0 || !draft || !draft->wq) throw std::runtime_error("BatchEngine: accept_sampled: the slot has no sampled drafts");
+                r.ds = di;
+                for (int j = 0; j < r.n; ++j) {
+                    r.drafts[j] = h_tokens[static_cast<size_t>(run.t0 + 1 + j)];
+                    if (r.drafts[j] != ss_dtok[static_cast<size_t>(di) * 7 + static_cast<size_t>(j)])
+                        throw std::runtime_error("BatchEngine: accept_sampled: the rows of a run are not the drafts of the last sampled draft step");
+                }
+            }
+            spec::ss_run_keys(sp[i].seed, gen0[i], r);
+        }
+        if (any) {
+            cu(cudaMemcpy(ss_job, h_ssjob.data(), static_cast<size_t>(R) * sizeof(spec::SsRowJob), cudaMemcpyHostToDevice), "copy sample jobs");
+            cu(cudaMemcpy(ss_run, h_ssrun.data(), static_cast<size_t>(n) * sizeof(spec::SsRun), cudaMemcpyHostToDevice), "copy sample runs");
+            mxd::k_ss_rows<<<static_cast<unsigned>(R), 1024>>>(core.d_logits, Model::kVocabPadded, ss_job, ss_wp, ss_dp, V);
+            const spec::SsAcceptArgs a{ss_wp, ss_dp, draft ? draft->wq : nullptr, draft ? draft->dq : nullptr, V, lay.streams};
+            mxd::k_ss_accept<<<static_cast<unsigned>(n), 1024>>>(a, ss_run, ss_out);
+            h_ssout.resize(static_cast<size_t>(n));
+            cu(cudaMemcpy(h_ssout.data(), ss_out, static_cast<size_t>(n) * sizeof(spec::SsRunOut), cudaMemcpyDeviceToHost), "copy sample results");
+            cu(cudaGetLastError(), "sample kernels");
+            for (int i = 0; i < n; ++i)
+                if (h_ssrun[static_cast<size_t>(i)].active) {
+                    accepted[i] = h_ssout[static_cast<size_t>(i)].accepted;
+                    next_token[i] = h_ssout[static_cast<size_t>(i)].token;
+                }
+        }
+        sample_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+    void sample_rows(const SamplingParams* sp, const int64_t* gen, int R, int32_t* out) {
+        if (R < 1 || R != last_round_rows) throw std::runtime_error("BatchEngine: sample_rows does not match the last round");
+        const auto t0 = Clock::now();
+        ss_buffers();
+        h_ssjob.assign(static_cast<size_t>(R), spec::SsRowJob{});
+        for (int r = 0; r < R; ++r) {
+            if (!spec::ss_supported(sp[r])) throw std::runtime_error("BatchEngine: sample_rows: penalties are not supported on the device");
+            spec::SsRowJob& job = h_ssjob[static_cast<size_t>(r)];
+            job.prm = spec::ss_params(sp[r]);
+            job.active = 1;
+            job.sample = 1;
+            job.u = uniform01(sp[r].seed, static_cast<uint64_t>(gen[r]), spec::kSsLaneFinal);
+        }
+        cu(cudaMemcpy(ss_job, h_ssjob.data(), static_cast<size_t>(R) * sizeof(spec::SsRowJob), cudaMemcpyHostToDevice), "copy sample jobs");
+        mxd::k_ss_rows<<<static_cast<unsigned>(R), 1024>>>(core.d_logits, Model::kVocabPadded, ss_job, ss_wp, ss_dp, Model::kVocab);
+        h_ssdesc.resize(static_cast<size_t>(R));
+        cu(cudaMemcpy(h_ssdesc.data(), ss_dp, static_cast<size_t>(R) * sizeof(spec::SsDesc), cudaMemcpyDeviceToHost), "copy sampled tokens");
+        cu(cudaGetLastError(), "sample kernels");
+        for (int r = 0; r < R; ++r) out[r] = h_ssdesc[static_cast<size_t>(r)].tok;
+        sample_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+    // Debug access for the card check of the sampling rules: host copies of device rows.
+    void debug_sample_rows(int which, int row, float* out) {
+        const int V = Model::kVocab;
+        const float* src = nullptr;
+        if (which == 0) src = core.d_logits + static_cast<size_t>(row) * Model::kVocabPadded;   // target logits of a row of the last round
+        else if (which == 1 && ss_wp) src = ss_wp + static_cast<size_t>(row) * V;               // target weights
+        else if (which == 2 && draft && draft->wq) src = draft->wq + static_cast<size_t>(row) * V;   // draft weights, row = step * streams + stream
+        if (!src) throw std::runtime_error("BatchEngine: debug_sample_rows: no such rows");
+        cu(cudaMemcpy(out, src, static_cast<size_t>(V) * 4, cudaMemcpyDeviceToHost), "copy debug rows");
+    }
+    spec::SsDesc debug_sample_desc(int which, int row) {
+        spec::SsDesc d;
+        const spec::SsDesc* src = which == 1 ? ss_dp : (draft ? draft->dq : nullptr);
+        if (!src) throw std::runtime_error("BatchEngine: debug_sample_desc: no such rows");
+        cu(cudaMemcpy(&d, src + row, sizeof(d), cudaMemcpyDeviceToHost), "copy debug descriptor");
+        return d;
     }
 
     BatchMemReport memory() const {
@@ -1147,6 +1301,27 @@ const uint16_t* BatchEngine::shared_weight(int which) const {
 }
 void BatchEngine::attach_draft(const DraftView& view) { impl_->core.attach_draft(view); }
 void BatchEngine::draft_step(const int32_t* slots, const int32_t* anchors, int S, int32_t* out) { impl_->core.draft_step(slots, anchors, S, out); }
+// Node S1: sampled speculative rounds.
+bool BatchEngine::spec_sampling_supported(const SamplingParams& sp) { return spec::ss_supported(sp); }
+void BatchEngine::draft_step_sampled(const int32_t* slots, const int32_t* anchors, const SamplingParams* sp, const int64_t* gen0, int S, int32_t* out) {
+    impl_->core.draft_step_sampled(slots, anchors, sp, gen0, S, out);
+}
+void BatchEngine::accept_sampled(const SamplingParams* sp, const int64_t* gen0, int runs, int32_t* accepted, int32_t* next_token) {
+    impl_->core.accept_sampled(sp, gen0, runs, accepted, next_token);
+}
+void BatchEngine::sample_rows(const SamplingParams* sp, const int64_t* gen, int R, int32_t* out) { impl_->core.sample_rows(sp, gen, R, out); }
+double BatchEngine::take_sample_ms() {
+    const double v = impl_->core.sample_ms;
+    impl_->core.sample_ms = 0;
+    return v;
+}
+void BatchEngine::debug_sample_row(int which, int row, float* out) { impl_->core.debug_sample_rows(which, row, out); }
+void BatchEngine::debug_sample_desc(int which, int row, double* norm, float* wth, int32_t* ith) {
+    const spec::SsDesc d = impl_->core.debug_sample_desc(which, row);
+    *norm = d.norm;
+    *wth = d.wth;
+    *ith = d.ith;
+}
 double BatchEngine::take_draft_ms(int which) {
     if (!impl_->core.draft) return 0.0;
     double& v = which == 0 ? impl_->core.draft->draft_ms : impl_->core.draft->commit_ms;

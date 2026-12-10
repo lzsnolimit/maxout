@@ -3,6 +3,9 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <filesystem>
 #include <mutex>
 
 #include "engine/batch_engine.hpp"
@@ -85,13 +88,38 @@ struct RealEngineSpec::Impl {
         d.shared_unembed = e.shared_weight(2);
         dr = std::make_unique<DraftRef>(d);
         e.attach_draft(dr->view());
+        if (const char* v = std::getenv("MX_SPEC_RUN")) {
+            if (!(v[0] >= '0' && v[0] <= '8' && v[1] == 0)) throw std::runtime_error("MX_SPEC_RUN must be 0..8");
+            rounds.set_max_run(v[0] - '0');
+        }
+        if (const char* f = std::getenv("MX_SPEC_RUN_FILE")) run_file = f;
+    }
+
+    // Measurement aid: the run length from a file, read again when its change time moves.
+    std::string run_file;
+    long long run_file_stamp = -1;
+    void poll_run_file() {
+        if (run_file.empty()) return;
+        std::error_code ec;
+        const auto wt = std::filesystem::last_write_time(run_file, ec);
+        if (ec) return;
+        const long long stamp = static_cast<long long>(wt.time_since_epoch().count());
+        if (stamp == run_file_stamp) return;
+        run_file_stamp = stamp;
+        std::ifstream in(run_file);
+        int v = 0;
+        if (in >> v && v >= 0 && v <= spec::kBlock && v != rounds.max_run()) {
+            std::printf("%s\nspec_run: max rows of a run (0 = rule) %d -> %d\n", spec_stats_line(rounds.stats()).c_str(), rounds.max_run(), v);
+            std::fflush(stdout);
+            rounds.set_max_run(v);
+        }
     }
 };
 
 RealEngineSpec::RealEngineSpec(const BatchOptions& opt) : impl_(std::make_unique<Impl>(opt)) {}
 
 RealEngineSpec::~RealEngineSpec() {
-    std::printf("%s\n", spec_stats_line(impl_->rounds.stats()).c_str());
+    std::printf("%s\nspec_run: max rows of a run (0 = rule) %d at the end\n", spec_stats_line(impl_->rounds.stats()).c_str(), impl_->rounds.max_run());
     std::fflush(stdout);
 }
 
@@ -111,6 +139,7 @@ int32_t RealEngineSpec::prefill_chunk(const PrefillChunk& c) {
 
 void RealEngineSpec::decode_round(const std::vector<DecodeRow>& rows, std::vector<std::vector<int32_t>>& out) {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->poll_run_file();
     impl_->rounds.decode_round(rows, out);
 }
 
