@@ -58,7 +58,7 @@ Not done: host emulation test; engine in situ; real model data (the synthetic ou
 
 ## 6. Files (private tree, not in this tree)
 
-`/Users/jolu/.ai-tmp/maxout-g4/d5/tree/`: `kernels/decode_attn_v2.cuh`, `src/engine/round_attn_v2.hpp`, `src/engine/round_attn_v2.cuh`, `tests/cpp/test_round_attn_v2_card.cpp`, `cmake/d5.cmake`, one line in `CMakeLists.txt` (D5 hook).
+`~/.ai-tmp/maxout-g4/d5/tree/`: `kernels/decode_attn_v2.cuh`, `src/engine/round_attn_v2.hpp`, `src/engine/round_attn_v2.cuh`, `tests/cpp/test_round_attn_v2_card.cpp`, `cmake/d5.cmake`, one line in `CMakeLists.txt` (D5 hook).
 
 ## 7. Hardware facts for other nodes [M]
 
@@ -75,4 +75,4 @@ State: PARTIAL. The engine switch and the host emulation test exist in a private
 - Host emulation test `tests/cpp/test_round_attn_v2_emu.cpp` against `k_attn_v2` [M, host]: 114 checks, 0 failed (19 cases; zero outputs, zero maximum, keys not a multiple of the block, runs of 1 to 8 rows, ring wrap, last position of the context, plain rounds).
 - Container compile check with the card compiler version: exit 0.
 - Not done: gates on the card (version 2 against the reference, speculative gate, version 1 unchanged), timing in situ, the two kernel ideas of section 4.
-- Files: `/Users/jolu/.ai-tmp/maxout-g4/d5b/` (`tree2`, `pk/apply_hooks.py`, `pk/d5b_new_files.tgz`, `pk/chain_1.sh`).
+- Files: `~/.ai-tmp/maxout-g4/d5b/` (`tree2`, `pk/apply_hooks.py`, `pk/d5b_new_files.tgz`, `pk/chain_1.sh`).

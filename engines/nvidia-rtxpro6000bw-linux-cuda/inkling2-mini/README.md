@@ -1,6 +1,6 @@
 # Inkling 2 Mini (official precision) on RTX PRO 6000 Blackwell 96 GB, Linux
 
-State on 2026-12-09: preparation step. The engine is not written yet.
+State on 2026-12-10: the engine is written and serves the workload (`mx_server --real-engine`, `docs/SERVER.md`). It is ahead of the generic engine in the long-context decode and warm TTFT cells and behind it in cold prefill and in decode at about 19K against the draft configuration. **What is not optimised yet, the cell table and the things not verified (the merge gate of `docs/BENCHMARK_STANDARD.md` was not run): [`docs/OPEN_WORK.md`](docs/OPEN_WORK.md).**
 
 | File | Content |
 |---|---|
