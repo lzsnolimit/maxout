@@ -15,9 +15,9 @@
 
 </div>
 
-| `~295K tok` KV Pool | `203.3 tok/s` 4 x 72K Decode | `130.8 s` 4 x 72K Cold Prefill (`-27.9%`) | `KLD 0.0322 / 95.65%` Weights vs Unquantised |
+| `303,616..307,984 tok` KV Pool | `191.00` / `198.33 tok/s` 4-Stream Decode | `2,604 -> 2,106 tok/s` Prefill (3.3K -> 100K) | `KLD 0.0322 / 95.65%` Weights vs Unquantised |
 | :---: | :---: | :---: | :---: |
-| Production server, `k4v4-g3`, `--chunk 1024` (live pool about `295,100..296,200` tokens with `--dspark-kv-window 16384`; `302,160..303,280` with `8192`), `0` expert spill | HTTP perf gate of the production configuration (`INK4060_ATTN_TC_DECODE=7`, not bit-identical), cold `4 x 72K`, 4 streams, sum of all streams (client), one run each: `137.9 tok/s` with the switch off; fused-4 round `93.82 -> 63.10 ms` | HTTP, 4 streams, `287,842` prompt tokens, RAM tier full (`181.3 s` before); bit-identical kernels, switch off (perf gate, one run each: `128.70 s` off, `128.46 s` on) | Production weights file `12g-tight-dq6-pi` + `k4v4-g3` against the unquantised reference `sq15-lossless-pi`, 10K corpus tokens: KLD `0.0322`, top-1 `95.65 %`, top-5 `99.95 %` ([`docs/BASELINES.md`](docs/BASELINES.md) 11.1). Default kernels against the reference kernels on the same weights, 11,861 tokens: NLL `+0.0016`, KLD `0.0239`, top-1 `96.05 %` ([section 2.0](#20-standard-measurement-of-the-deployed-build-2026-12-09)). The loop core (`L6..17`) is a bit copy of the NVFP4 codes of the checkpoint ([section 6](#6-quantization-precision--loss-vs-original)) |
+| Test servers of 2026-12-10 with the production start arguments (`k4v4-g3`, `--chunk 1024`, `--dspark-kv-window 16384`, `--vram-headroom-mib 152`), pool at start; the pool follows the free VRAM at each start; `0` expert spill | HTTP measure ([section 2.0](#20-http-measure-of-the-deployed-build-2026-12-10)), final exe, 4 streams, end to end (prefill included), 256 output tokens for each stream, cold / hit, one run each. `4 x 72K` cold + `4 x 1,024` output tokens: 4 of 4 complete, wall `143.9 s` | HTTP measure, 1 stream, cold, new prompt tokens / server prefill time: `2,604` (3.3K), `2,706` (15K), `2,407` (54K), `2,106 tok/s` (100K), one run each; 100K hit: time to first token `279 ms` | Production weights file `12g-tight-dq6-pi` + `k4v4-g3` against the unquantised reference `sq15-lossless-pi`, 10K corpus tokens: KLD `0.0322`, top-1 `95.65 %`, top-5 `99.95 %` ([`docs/BASELINES.md`](docs/BASELINES.md) 11.1). Default kernels against the reference kernels on the same weights, 11,861 tokens: NLL `+0.0016`, KLD `0.0239`, top-1 `96.05 %` ([section 2.0.1](#201-build-of-2026-12-09-integ8-history)). Quality gate of the final exe: PASS (partial), L1 NLL delta `-0.00136` on 1,024 tokens, L2 exact `4 of 4`. The loop core (`L6..17`) is a bit copy of the NVFP4 codes of the checkpoint ([section 6](#6-quantization-precision--loss-vs-original)) |
 
 <div align="center">
   <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — Full-VRAM Context Pool & 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
@@ -44,27 +44,122 @@
 
 ## 2. Performance (RTX 4060 Ti 16 GB)
 
-**Current state (2026-12-09).** Production runs the build `nl-integ8` of commit `0721365` (server exe `48CF926F...8D46`, CLI `A734ACFF...4638`, start command `1EE3E7FE...ADF4`) since the deploy of 2026-12-09. In this build `INK4060_ROWCLASS16` (on) and `INK4060_ATTN_TC_DECODE=7` are the code defaults, so the code defaults and the production configuration give the same decode arithmetic, and speculative output is equal to plain greedy output (quality gate L2: 4 of 4 cases exact). Section 2.0 has the measurement of this build by the repository standard ([`docs/BENCHMARK_STANDARD.md`](../../../docs/BENCHMARK_STANDARD.md)) and by the common public conventions. Sections 2.1 to 2.5 are earlier results; they are kept as history.
+**Current state (2026-12-10).** Production runs the build `nl-integ9-h2` of commit `c9485b7` after the integ9 deploy of 2026-12-10 (deployment block in section 2.0). Since 2026-12-10 all speed numbers of this file come from one HTTP measure (Protocol H of [`docs/BENCHMARK_STANDARD.md`](../../../docs/BENCHMARK_STANDARD.md), stated below). This file gives no CLI speed number outside the last section, ["History: CLI measure (before 2026-12-10), not comparable with the HTTP measure"](#history-cli-measure-before-2026-12-10-not-comparable-with-the-http-measure). Section 2.0.1 is the state of 2026-12-09. Sections 2.1 to 2.5 are earlier results; they are kept as history.
 
-### 2.0 Standard Measurement of the Deployed Build (2026-12-09)
+**The measure (all numbers of section 2.0).** HTTP replay. Server: test port `18081` on the host, a new server process and a new SSD cache directory for each run (cold), production start arguments (`--kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152`, SSD prefix cache on, 40 GB) and the production environment. Client: `i5cli2` on the server host, loopback (`127.0.0.1`), streamed `POST /v1/chat/completions`, greedy. Two values for each cell: **end to end** = all output tokens that the client got / client wall time (prefill included); **server decode-phase** = all output tokens / decode GPU time of the scheduler trace. SM clock under load `2,775 MHz` in the session runs. "Hit" = the same request again on the same server (prefix cache hit). Prefill tok/s = new prompt tokens / server prefill ms.
 
-**Method.** Copies of the binaries of the build `nl-integ8` (same SHA-256 as the production binaries; measured before the deploy), live server stopped, one stream or one test server at a time, test port `18081`, a new SSD cache directory for each server, temperature 0, greedy. Two configurations: **production** = the environment of the start command (`INK4060_MULTI_FUSE=31 INK4060_MOE_PF_BATCH=1 INK4060_ADMIT_WARMUP=0 INK4060_ATTN_TC_DECODE=7 INK4060_GRAPH_CACHE_MIB=120 INK4060_ROWCLASS16=1`), and **defaults** = no `INK4060_*` variable (the configuration of the quality gate; the row class and the tensor-core decode attention are on by default). Neither configuration is bit-identical to the reference kernels (`INK4060_REFERENCE_KERNELS=1`); the measured difference is in the quality gate table below. Server options of the start command: `--kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152`. One window of 877 s on 2026-12-09 19:28..19:43 UTC. Every cell is 1 run, but the `pp512` and public HTTP cells (5 runs). Machine-readable record: [`scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json`](../../../scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json) (top level = defaults; `production`, `public`, `pi_session`).
+- **A** = production exe before this deploy: server `48CF926F...8D46` (build `nl-integ8` of `0721365`), environment of its start command (`INK4060_MULTI_FUSE=31 INK4060_MOE_PF_BATCH=1 INK4060_ADMIT_WARMUP=0 INK4060_ATTN_TC_DECODE=7 INK4060_GRAPH_CACHE_MIB=120 INK4060_ROWCLASS16=1`).
+- **B** = final exe: server `737E4EB3...74F0DB`, CLI `F7C9E3B9...0A09`, build `nl-integ9-h2` of commit `c9485b7`; environment of the new start command = the environment of A + `INK4060_SPEC_SMALL=1 INK4060_DRAFT_CONF_RULE=3` (these two are also the code defaults of B when the row class is in force).
 
-**Common public conventions** (defaults; the production configuration gave the same server-side values, see below). Decode tok/s excludes the time to first token (TTFT): `(output tokens - 1) / (last token - first token)` (vLLM `1/TPOT`, AIPerf per-user, llama.cpp `predicted_per_second`). End-to-end tok/s includes it: `output tokens / (last token - request sent)` (Artificial Analysis v3, OpenRouter). System tok/s = output tokens of all requests / wall time of the level. Every HTTP request has a new prefix at token 0 (cold, `cached_tokens` 0); the prompt is book text with the instruction to continue it.
+### 2.0 HTTP Measure of the Deployed Build (2026-12-10)
 
-| Convention | Value | Form |
+**Standard HTTP cells** (window w3, 2026-12-10 12:29..12:54 UTC, one server for each side, cells in this order, **one run each**, so no spread):
+
+| Cell | Streams | Prompt tokens (cached) | Output tokens for each stream | B: end to end tok/s | B: server decode tok/s | B: TTFT ms | B: server prefill ms (tok/s) | A: end to end | A: server decode | A: TTFT ms | A: prefill ms (tok/s) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| decode 1 stream, cold, short context (`pc1`) | 1 | 64 (0) | 128 | **`72.31`** | `82.91` | `369` | `192` | `67.19` | `76.86` | `376` | `201` |
+| decode 4 streams, cold (`pc4a` / `pc4b` / `pc4c`: three prefixes) | 4 | 56..64 (0) | 128 | **`133.81` / `138.33` / `140.87`** | `158.52` / `164.30` / `168.26` | `769` / `748` / `756` | `580` / `569` / `575` | `133.18` / `137.88` / `140.24` | `157.88` / `164.36` / `168.51` | `772` / `758` / `770` | `580` / `578` / `592` |
+| decode 4 streams, hit (`pc4aw`) | 4 | 56..64 (48) | 128 | **`149.26`** | `159.02` | `378` | `179` | `150.16` | `160.06` | `375` | `180` |
+| decode 4 streams, cold, code prompts (`m4`) | 4 | 38..46 (0) | 256 | **`191.00`** | `206.35` | `558` | `381` | `188.66` | `204.25` | `580` | `392` |
+| decode 4 streams, hit (`m4w`) | 4 | 38..46 (32) | 256 | **`198.33`** | `205.48` | `333` | `146` | `197.76` | `204.85` | `338` | `147` |
+| decode 1 stream, hit (`m1`) | 1 | 38 (32) | 256 | **`96.37`** | `98.92` | `212` | `30` | `88.54` | `90.70` | `206` | `31` |
+| plain decode 1 stream, speculation off (`"draft": false`), hit (`m1p`) | 1 | 38 (32) | 256 | **`64.74`** | `65.86` | `209` | `30` | `63.12` | `64.18` | `203` | `30` |
+| prefill 3.3K cold | 1 | 3,341 (0) | 64 | `33.31` | `106.79` | `1,459` | **`1,283` (`2,604`)** | `31.75` | `94.31` | `1,474` | `1,294` (`2,582`) |
+| prefill 15K cold | 1 | 15,140 (0) | 64 | `10.29` | `112.36` | `5,784` | **`5,594` (`2,706`)** | `10.12` | `100.11` | `5,820` | `5,623` (`2,692`) |
+| prefill 54K cold | 1 | 53,863 (0) | 64 | `2.74` | `73.13` | `22,593` | **`22,381` (`2,407`)** | `2.73` | `67.14` | `22,628` | `22,410` (`2,403`) |
+| prefill 100K cold | 1 | 100,440 (0) | 64 | `1.30` | `53.74` | `47,923` | **`47,691` (`2,106`)** | `1.30` | `50.98` | `47,962` | `47,738` (`2,104`) |
+| prefill 100K hit | 1 | 100,440 (100,432) | 64 | `51.23` | `57.63` | **`279`** | `63` | `45.78` | `52.31` | `315` | `63` |
+
+- The prefill prompts are the public text `tests/data/long_context_source.txt`. The planned sizes were 2K / 8K / 32K / 64K tokens by an estimate of 4 characters for each token; the true counts are those in the table.
+- The 4-stream rounds have the same shape in A and B (the two draft rules act on 1-stream steps and on rounds of 2 and 3 streams), so the 4-stream cells are equal within the run spread; the 1-stream cells gain.
+- **Not measured** on the final exe: decode 1 stream, hit, 128 output tokens; any cell with more than one run (no spread); C = 6; `1 x 200K + 3 x 28K`; warm (cache-hit) pi sessions; Monte Carlo L2; ASan / UBSan; a capability test.
+
+**Capacity cell** (B with the new start command, window w1): 4 streams x `71.8K..72.0K` prompt tokens cold + 4 x 1,024 output tokens: 4 of 4 HTTP 200; 0 failed; `rr_reason_blocks` 0; `victim_pauses` 0; 0 fallbacks; KV pool `303,616` tokens (floor `292,096`); wall `143.9 s`; first token after `118.3..118.4 s`; lowest free VRAM `491 MiB`; 16 decode graphs alive (budget 120 MiB), 5 evictions. End to end 4,096 tokens / `143.9 s` = `28.5 tok/s` (computed); prefill of 287,540 tokens in `118.3 s` = `2,430 tok/s` to the first token (computed). The A side was not measured.
+
+**Owner's primary scene: pi `sub`** (one pi main session with concurrent subagents, 67 requests, contexts 12K..50K; window w1, 2026-12-10 11:17..11:42 UTC, order A B B):
+
+| Value | A | B run 1 | B run 2 | B against A |
+|---|---|---|---|---|
+| Wall s | `281.73` | **`266.33`** | **`266.45`** | **`-5.4 %`** |
+| Output tokens | `26,624` | `26,624` | `26,624` | same text |
+| Prefill s (server sum) | `51.18` | `49.47` | `49.45` | `-3.4 %` |
+| Decode s (server sum) | `165.98` | `152.41` | `152.59` | `-8.1 %` |
+| Decode s on the fixed token mix 10,562 / 5,596 / 7,631 / 3,320 (computed) | `166.50` | `153.36` | `153.32` | `-7.9 %` |
+| Step or round GPU ms, 1 / 2 / 3 / 4 streams | `39.17` / `42.30` / `51.77` / `57.79` | `37.06` / `48.49` / `55.89` / `57.63` | `37.19` / `48.44` / `55.73` / `57.40` | rounds of 2 and 3 streams have more rows |
+| Tokens for each step or round | `5.24` / `6.67` / `10.35` / `13.33` | `5.41` / `8.92` / `11.56` / `13.52` | `5.42` / `8.92` / `11.54` / `13.58` | |
+| ms for each token (computed) | `7.428` / `6.343` / `5.000` / `4.336` | `6.807` / `5.434` / `4.835` / `4.264` | `6.823` / `5.430` / `4.829` / `4.226` | `-8.3` / `-14.4` / `-3.4` / `-2.1 %` |
+| Admission s (server sum) | `2.58` | `1.42` | `1.39` | |
+| First-token sum s; largest queue wait s; longest turn s | `83.81`; `1.88`; `29.52` | `78.14`; `1.45`; `25.74` | `79.15`; `1.52`; `25.47` | |
+| Turns with another text than A | - | `0 of 67` | `0 of 67` | |
+| Failed requests; `rr_reason_blocks`; `victim_pauses`; pair and restore fallbacks | `0`; `0`; `0`; `0` | `0`; `0`; `0`; `0` | `0`; `0`; `0`; `0` | |
+| Decode graph captures; capture ms | `182`; `631` | `462`; `1,654` | `474`; `1,758` | |
+| Lowest free VRAM MiB; KV pool tokens at start | `475`; `304,192` | `447`; `307,984` | `469`; `304,672` | |
+| Finish reasons tool calls / stop / token limit | `53` / `12` / `2` | `53` / `12` / `2` | `53` / `12` / `2` | |
+
+**pi `sub-long`** (derived from `sub`: main context 55K..69K, subagents 37K..56K, largest active context 176K; window w2, 2026-12-10 11:53..12:18 UTC, order A B B):
+
+| Value | A | B run 1 | B run 2 | B against A |
+|---|---|---|---|---|
+| Wall s | `448.39` | **`432.76`** | **`433.16`** | **`-3.4 %`** |
+| Output tokens | `27,231` | `27,231` | `27,231` | same text |
+| Prefill s (server sum) | `184.50` | `182.61` | `182.78` | `-1.0 %` |
+| Decode s (server sum) | `197.86` | `186.18` | `186.63` | `-5.8 %` |
+| Step or round GPU ms, 1 / 2 / 3 / 4 streams | `39.97` / `44.45` / `54.83` / `62.27` | `38.13` / `45.82` / `58.25` / `62.16` | `38.25` / `45.86` / `58.47` / `62.13` | |
+| Tokens for each step or round | `4.80` / `5.46` / `9.83` / `12.85` | `4.94` / `6.23` / `10.86` / `12.47` | `4.95` / `6.16` / `10.91` / `12.73` | |
+| First-token sum s; largest queue wait s; longest turn s; slowest turn tok/s | `439.61`; `25.79`; `75.73`; `7.62` | `435.08`; `21.93`; `72.55`; `8.65` | `435.34`; `21.93`; `72.62`; `8.64` | |
+| Turns with another text than A | - | `0 of 67` | `0 of 67` | |
+| Failed; `rr_reason_blocks`; `victim_pauses`; fallbacks | `0`; `0`; `0`; `0` | `0`; `0`; `0`; `0` | `0`; `0`; `0`; `0` | |
+| Decode graph captures; capture ms | `164`; `581` | `445`; `1,653` | `444`; `1,615` | |
+| Lowest free VRAM MiB; KV pool tokens at start | `477`; `305,248` | `437`; `307,984` | `465`; `303,616` | |
+
+**Parts of the gain** (other exes, exploration, one or two runs; HTTP replay, same measure):
+
+- pi `sub`, exe of `c754201` (agent `w4-integ`, 2 runs each): production `281.8` / `281.7 s`; candidate with the two draft rules off `274.5` / `274.1 s`; with the rules on `267.1` / `267.3 s`.
+- pi `sub-long`, exe of `6c9774e` (integ9 window e1, 1 run each, A from an earlier batch): `449.5` / `448.9 s`; rules off `438.5 s`; rules on `432.9 s`.
+
+**Quality gate of the final exe** (`eval/check_quality.py`, code defaults, window w1 + one ctest run): **`QUALITY GATE: PASS (partial: 6 parts not supported by this engine)`**.
+
+| Level | Result | Detail |
 |---|---|---|
-| `pp512` (llama-bench form) | **`2,557 +/- 5 tok/s`** | CLI, 1 stream, 512 synthetic tokens from position 0, 5 runs after 1 warm-up run |
-| `tg128` (llama-bench form, plain decode) | **`59.6 +/- 0.2 tok/s`** | same runs: 128 plain greedy steps at depth 512 (depth 0 is not supported by the CLI). Before the row class: `66.4 +/- 0.3` (a 1-row launch is slower on the kernels of the 16-row class) |
-| Decode, 1 stream, speculative decoding on (server default) | **`73.8 +/- 6.1 tok/s`** (client `75.4 +/- 6.3`) | HTTP, `425..564` prompt tokens, 128 output tokens, 5 runs after 1 warm-up; server `timings.predicted_per_second`. Before the row class: `72.1 +/- 3.6` |
-| Decode, 1 stream, plain (`"draft": false`) | **`58.2 +/- 0.5 tok/s`** (client `59.2 +/- 0.5`) | HTTP, `595..736` prompt tokens of the next part of the book, 5 runs, same form. Before the row class: `65.8 +/- 0.3` |
-| TTFT, 1 stream, cold | **`273 +/- 15 ms`** server; `752 +/- 14 ms` client | the speculative requests above; server = `timings.prompt_ms` (prefill to first token, no network); client = request sent to first token, with about `0.45 s` of network (see below) |
-| End-to-end output speed, 1 stream | `52.5 +/- 3.0 tok/s` | client, the same requests (128 output tokens, so TTFT with the network time is a large part) |
-| Prompt rate, server side | `1,795 +/- 156 tok/s` | llama.cpp-style `timings.prompt_per_second`, the same requests (about 490 prompt tokens; `2,217 +/- 50 tok/s` at about 690 tokens) |
-| System throughput, 4 streams | **`101.1 tok/s`** | HTTP, 4 streams closed loop, 12 requests of about 1,050 prompt tokens and 128 output tokens, client through the tunnel; decode per stream `42.0` (client) / `39.3 tok/s` (server); TTFT p50 `2,004 ms` client, server prompt time mean `1,131 ms` (prefill waits for decode rounds of the other streams) |
-| System throughput, 2 / 1 streams | `73.1` / `50.8 tok/s` | same, 8 and 4 requests |
+| L0 unit tests | PASS (partial) | ctest 27 of 27 (one run, 320 s, beside the live server). Not supported: tests with `INK4060_REFERENCE_KERNELS=1`, sanitizer builds, zero-warning build |
+| L1 NLL parity | PASS | teacher-forced NLL `0.25798` (ppl `1.2943`) against `0.25934` with the reference kernels, 1,024 tokens, delta `-0.00136` (limit `0.015`) |
+| L2 speculative exact match | PASS (partial) | exact greedy match 4 of 4, wrap rewind exact. Not supported: Monte Carlo test for sampling |
+| L3 server | PASS (partial) | health, OpenAI SSE, Anthropic SSE, tool call, warm = cold 4 of 4; not supported: 4 streams at the same time, leak check |
 
-The HTTP client ran on another machine through an ssh tunnel: each request has about `0.45 s` of network time (`/health` round trip p50 `444 ms`). This time is in each client TTFT and end-to-end value and lowers the system values of short requests; the server-side values (`timings` of the last SSE event) do not have it. The same cells with the production environment, server side: decode `73.9 +/- 6.2` (speculative) and `58.5 +/- 0.4 tok/s` (plain), prompt time `268 +/- 15 ms`. The client side of the production run had network stalls in several requests (one client TTFT of `4,263 ms` with a server prompt time of `544 ms`), so its client values are not valid as engine numbers: system throughput `94.4` / `68.3` / `30.6 tok/s` at 4 / 2 / 1 streams. The cells were not run again.
+The server with no `INK4060` variable prints `[SCHED] draft rules in force: INK4060_SPEC_SMALL=16 INK4060_DRAFT_CONF_RULE=3 | one row class for decode launches of 1..16 rows: yes`. The default kernels are not bit-identical to the reference kernels (Known Issues). In the pi sessions above, B gave the text of A in 67 of 67 turns.
+
+**New default paths of this merge** (code defaults of the build `nl-integ9-h2`; details in [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md)):
+
+- `INK4060_LOCAL_NARROW` = `3`: narrow kernel of the local verify attention (same output bits).
+- `INK4060_SOLO_FUSED` (on): single-stream verify blocks of 2..8 rows run the body of the fused round with one stream (same output bits).
+- `INK4060_ROW1` = `2`: the unembed of a 1-row decode launch on the m16 shared-memory kernel (same bits).
+- `INK4060_TURN_FAST` = `7`: less host work at the start of a turn with a cached prefix (the same checkpoint bytes).
+- The two draft rules `INK4060_SPEC_SMALL` (not set = `16`) and `INK4060_DRAFT_CONF_RULE` (not set = `3`), only while one row class for decode launches of 1..16 rows is in force (the row class guard). Same output tokens as plain greedy decode. Cost: about 3.9 MiB of row buffers = 624 KV pool tokens.
+- `INK4060_GRAPH_CACHE_MIB`: a graph byte budget of 120 MiB by default while a draft rule is in force.
+- Off by default (not in the start command): `INK4060_SCHED_PF_WIDTH`, `INK4060_SCHED_QUEUE_ROUNDS`.
+
+**Options measured and not turned on:**
+
+- `INK4060_SCHED_PF_WIDTH=2` on pi `sub-long` (final exe, window w3, one run, against the two B runs of w2): wall `432.85 s` (`432.76` / `433.16`); first-token sum `388.6 s` (`435.1` / `435.3`: `-10.7 %`); first token of the 14 cold requests, mean `24.3 s` (`27.4`); largest queue wait `19.7 s` (`21.9`); longest turn `72.2 s` (`72.6`); slowest turn `4.67 tok/s` (`8.65`); 4-stream round `63.10 ms` (`62.16` / `62.13`); 0 of 67 turns differ. Not run on `sub` with the final exe. Stays off (code default 0, not in the start command).
+- `INK4060_ADMIT_WARMUP=1` against `=0` on pi `sub` (final exe, window w3, one pair): wall `266.73` against `266.74 s`; prefill `49.23` against `49.76 s`; 0 of 67 turns differ. No net gain: stays `0`.
+- `INK4060_SCHED_QUEUE_ROUNDS`: not measured in this task (owner decision of before: off). Numbers of agent `w4-sched` on its own build: `sub-long` with `8`: largest queue wait `27.0` / `25.8` -> `3.7 s`, slowest turn `7.5` -> `18.9 tok/s`, first-token sum `+22 s`, wall equal.
+
+**Deployment** (state after the integ9 deploy of 2026-12-10; [`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md)):
+
+| Item | Value |
+|---|---|
+| Commit / build | `c9485b7380f1726da26ff8ed0b9f64500432c1ac` / `nl-integ9-h2` |
+| Server exe SHA-256 | `737E4EB38CBDDECE77FA3CD79193602685E8EAE5F3018DAC5C271BDB7D74F0DB` |
+| CLI exe SHA-256 | `F7C9E3B93B793D40C6CF9079A746855F61C3F875C4064D237452C14BC0DB0A09` |
+| Start command SHA-256 | `1D3C3C1779F435BEDDCD7C9D885BA652C3737821A4C0F51DBC856A16419B43B8` (the command of before + `set INK4060_SPEC_SMALL=1`, `set INK4060_DRAFT_CONF_RULE=3` and their two `[ENV]` log lines) |
+| Environment | `INK4060_MULTI_FUSE=31 INK4060_MOE_PF_BATCH=1 INK4060_ADMIT_WARMUP=0 INK4060_ATTN_TC_DECODE=7 INK4060_GRAPH_CACHE_MIB=120 INK4060_ROWCLASS16=1 INK4060_SPEC_SMALL=1 INK4060_DRAFT_CONF_RULE=3` |
+| Rollback target | server exe `48CF926F...8D46`, CLI `A734ACFF...4638`, start command `1EE3E7FE...ADF4` (build `nl-integ8` of `0721365`) |
+
+Machine-readable record: [`scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json`](../../../scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json) (`speed.http_measure`, `pi_session`, `quality`, `deployment`; the old CLI and tunnel values are under `history_cli_measure`).
+
+### 2.0.1 Build of 2026-12-09 (integ8), History
+
+**State of 2026-12-09.** Production ran the build `nl-integ8` of commit `0721365` (server exe `48CF926F...8D46`, CLI `A734ACFF...4638`, start command `1EE3E7FE...ADF4`) from the deploy of 2026-12-09 to the integ9 deploy of 2026-12-10. In this build `INK4060_ROWCLASS16` (on) and `INK4060_ATTN_TC_DECODE=7` are the code defaults, so the code defaults and the production configuration give the same decode arithmetic, and speculative output is equal to plain greedy output (quality gate L2: 4 of 4 cases exact).
 
 **Owner's primary scene: pi main session with concurrent subagents** (suite `sub`, 67 requests, cold, production configuration, test port, client on the server host, new server and SSD directory for each run, order A B B, 2026-12-09 18:52..19:09 UTC). A = the build of before (exe `2ADF5397`, row class off), B = the deployed exe `48CF926F` (row class on). The A run agrees within 1 % with the two runs of the same exe in the A/B of the morning (`40.15` / `40.43 ms` for the 1-stream step).
 
@@ -83,38 +178,6 @@ The HTTP client ran on another machine through an ssh tunnel: each request has a
 | Failed requests; lowest free VRAM | `0`; `484 MiB` | `0`; `482` / `488 MiB` | |
 
 Capacity cell on B (4 x 72K cold + 4 x 1,024 output tokens): 4 of 4 complete, `rr_reason_blocks` 0, `victim_pauses` 0, 0 failed, pool `308,592` tokens, wall `144.0 s`.
-
-**Protocol A** (CLI `--ctx-only`, 1 stream, synthetic context, prefill from position 0 with no cache, then 128 plain greedy decode steps at that depth, 1 run):
-
-| Length | Prefill tok/s, defaults | Prefill tok/s, production | `tg128` tok/s, defaults | `tg128` tok/s, production |
-|---|---|---|---|---|
-| 512 | `2,511.2` (first prefill after load; repeats `2,557 +/- 5`) | `2,523.4` (repeats `2,546 +/- 8`) | `59.93` | `60.06` |
-| 2K | `3,012.2` | `3,003.8` | `55.95` | `56.05` |
-| 4K | `2,968.9` | `2,956.4` | `55.78` | `55.38` |
-| 8K | `2,909.5` | `2,900.5` | `54.97` | `55.45` |
-| 16K | `2,813.2` | `2,809.1` | `54.71` | `54.40` |
-| 32K | `2,655.9` | `2,651.0` | `53.11` | `53.18` |
-| 64K | `2,389.7` | `2,380.8` | `51.39` | `51.47` |
-
-Plain 1-row decode is slower than with the row class off: the build of before gave `66.29` (512) and `58.79 tok/s` (64K, production) in the same cells, so the cost is `9.6 %` to `12.5 %`. It is the price of one arithmetic class: a 1-row launch now runs on the kernels of the 16-row round. Speculative decoding, which the server uses by default, is not slower (tables above and below). Not run: max-context prefill; not supported: `tg` at depth 0. Harness roofline: `3.23 GB x 59.93 / 255 GB/s` = `75.9 %` of the measured memory bandwidth; `active_weight_gb` of `engine.json` is now derived from the tensor table of the weights file (the bytes that one plain decode step of one row reads: experts 8 of 128 `1.600`, Q6 attention linears `1.047`, unembed `0.375`, small tensors `0.212 GB`; KV reads are not in it).
-
-**Protocol B** (CLI `--test-dspark`, built-in prompts `code` and `math`, 256 tokens, 1 run). Speculative output is equal to plain greedy output in 4 of 4 cases (it was 0 of 4 before the row class).
-
-| Cell | Defaults | Production |
-|---|---|---|
-| 1 stream, plain (code / math) | `64.01` / `64.42 tok/s` | `63.88` / `64.17 tok/s` |
-| 1 stream, Adapt-K (code / math) | `77.92` / `92.62 tok/s` (`1.22x` / `1.44x`) | `78.01` / `92.66 tok/s` |
-| 1 stream, Fixed-8 (code / math) | `65.88` / `83.75 tok/s` | `65.95` / `84.42 tok/s` |
-| Fused 2 / 3 / 4 streams, sum of all streams (mixed; code) | `124.5`; `138.5` / `165.0`; `178.5` / `193.6`; `208.1 tok/s` | `124.9`; `138.8` / `164.6`; `178.9` / `193.5`; `208.2 tok/s` |
-
-**Protocol C** (harness, HTTP SSE, `max_tokens` 128, short prompts of 65 tokens for each stream, cold pass then warm pass, 1 run; client through the ssh tunnel, so each TTFT holds about `0.45 s` of network time):
-
-| Level | Sum of all streams (TTFT included), defaults / production | Decode per stream | TTFT p50 cold / warm |
-|---|---|---|---|
-| C = 1 | `53.61` / `57.44 tok/s` | `75.72` / `82.35 tok/s` | `689` / `497 ms`; `682` / `501 ms` |
-| C = 4 | `113.32` / `116.50 tok/s` | `42.19` / `41.25 tok/s` | `1,242` / `658 ms`; `1,059` / `661 ms` |
-| C = 6 (2 requests wait: 4 streams) | `112.27` / `114.17 tok/s` | `45.12` / `42.71 tok/s` | `1,238` / `656 ms`; `1,076` / `671 ms` |
-| Prefix cache, 15,139-token prompt | TTFT cold `6,546` / `6,564 ms`, warm `1,032` / `1,020 ms` (15,136 tokens from the cache) | | |
 
 **Quality gate** (`eval/check_quality.py`, code defaults): **PASS (partial: 6 parts are not supported by this engine)**; the same verdict with the production environment.
 
@@ -146,7 +209,7 @@ These numbers were measured with `INK4060_ATTN_TC_DECODE` off. Production start 
 | `4 short` fused-4 decode round / decode, sum of all streams | `57.01 ms` / `198.3 tok/s` | `55.95 ms` / `215.2 tok/s` |
 | `1 short` decode | `48.1 tok/s` | `49.1 tok/s` |
 
-A second run of the production configuration (same process, RAM tier partly used) gave `63.47 ms` and `203.0 tok/s`. Earlier CLI numbers of the switch (full model, fixed schedule, `4 x 72K`, 4 streams, one run each): fused-4 round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s` (sum of all streams). Sections 2.1 to 2.3 are earlier results; they are kept as history.
+A second run of the production configuration (same process, RAM tier partly used) gave `63.47 ms` and `203.0 tok/s`. The CLI numbers of the switch are in the last section (History: CLI measure). Sections 2.1 to 2.3 are earlier results; they are kept as history.
 
 ### 2.1 Kernel & Multi-Stream Benchmarks, History (2026-12-05, RTX 4060 Ti)
 
@@ -155,18 +218,12 @@ All kernel speedups below are **bit-identical** to their reference kernels (veri
 | Benchmark | Branch / Harness | Before (Ref / Baseline) | After (Optimized) | Speedup / Notes |
 | :--- | :--- | :---: | :---: | :--- |
 | **Staged Global Attention Microbench** (`rows=512`, `P=75K / 131K / 299K`) | `perf/prefill` / `perf/integ` (`pf_bench`) | `23.60 / 41.20 / 93.14 ms` (`~20.1 TF`) | **`15.31 / 26.72 / 60.16 ms`** (`30.9–31.3 TF`) | **`1.54×–1.55×`**, bit-identical (`diff=0`, hash equal) |
-| **End-to-End Prefill (`75K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 75000`) | `60.35 s` (`1,242.7 tok/s`) | **`51.53 s`** (`1,455.5 tok/s`) | **`1.17×`**, bit-identical logit FNV (`integ3` verify: `60.47s → 51.72s`) |
-| **End-to-End Prefill (`299K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 299000`) | `403.20 s` (`741.6 tok/s`) | **`310.78 s`** (`962.1 tok/s`) | **`1.30×`**, bit-identical logit FNV |
 | **HTTP Server 4-Way × `~74.1K` (`296,487` prompt tok, `k4v4-g3`)** | `perf/integ` (`integ3` A/B, `0` host KV) | Prefill `245.0–245.7 s` · Decode `77.4–77.6 tok/s` (`~74.6` earlier baseline) | Prefill **`210.6–210.8 s`** · Decode **`95.2–95.3 tok/s`** | `170.2 → 137.7 ms/round`, bit-identical 4-stream SHA |
 | **HTTP Server 4-Way × `72K` / `74.1K`, Prefix Cache ON** (live flags, warm cache, strict A/B `A B B A A B`) | `perf/fusefix` / `main` (same exe, `INK4060_FUSE_EVICT=0` vs default) | Decode `51.9 / 51.9 tok/s` (`47.1–55.4`) | Decode **`118.3 / 116.1 tok/s`** (`104.6–125.2`) | Aggregate decode tok/s, mean of 3 runs per side; `rr_reason_blocks` `169–199 → 0`; prefill unchanged (`208.7 → 208.1 s`, `220.6 → 220.1 s`). Scheduler fix, no kernel change |
 | **HTTP Server 4-Way × `72K`, Cold Prompts, RAM Cache Tier Full** (`287,858..287,870` prompt tok, live flags, cache on, strict A/B `A B B A A B`) | `perf/evictwalk` / `main` (exe of `38404c5` against the exe with the eviction fix) | Prefill `220.9 s` (`220.6..221.3`), of it `43.2 s` outside the prefill steps | Prefill **`182.9 s`** (`182.4..183.3`), of it `5.4 s` outside the prefill steps | **`-38.0 s` (`-17.2%`)** prefill time (first request start .. first token of the last stream), 3 runs per side. Timed prefill steps `177.6 → 177.5 s`, aggregate decode `124.3 → 127.2 tok/s` (ranges overlap), fused-4 round `102.7 → 102.9 ms`: not changed. CPU bookkeeping only, same blocks evicted in the same order |
 | **HTTP Server 4-Way × `~74.1K`, All Kernels** (`296,487` prompt tok, `k4v4-g3`) | `perf/final` / `main` (A/B against the deployed exe, order A B B A A B) | Prefill `245.9 s` · Decode `77.4 tok/s` | Prefill **`211.1 s`** · Decode **`124.6 tok/s`** | `170.8 → 104.7 ms/round` (**`+61.0%`** decode, **`-14.2%`** prefill time), bit-identical |
-| **CLI Fused 4-Way × `74K`, All Kernels** (`--multi-ctx 74000`) | `perf/final` / `main` (all fast vs `INK4060_REFERENCE_KERNELS=1`) | `85.2 tok/s` (`174.69 ms/round`) | **`136.7 tok/s`** (`108.91 ms/round`) | Prefill `241.2 → 206.6 s`, bit-identical 4-stream token hashes |
 | **HTTP Server 4-Way × `~74.1K`, Global Verify Rows Kernel** (`296,487` prompt tok) | `perf/attn2` / `main` (A/B against the `perf/integ` build, order A B B A) | Prefill `210.6–211.4 s` · Decode `95.1–95.2 tok/s` | Prefill `211.0–211.2 s` · Decode **`106.6 tok/s`** | `137.8 → 122.4 ms/round` (**`+12.0%`** decode, prefill unchanged), bit-identical 4-stream SHA |
 | **Global Verify Attention Microbench** (`rows=4`, 8-visit slab, `P=75K / 299K`) | `perf/attn2` / `perf/integ` (`ink4060_test_attn_fast --bench 8`) | `2.769 / 10.677 ms` (reference) · `1.724 / 6.619 ms` (first fast rows kernel) | **`1.233 / 4.392 ms`** | **`2.25× / 2.43×`** vs reference (`1.40× / 1.51×` vs first fast kernel), bit-identical (`quick` / `--full` / `--big`: `0` mismatching words) |
-| **CLI Fused 4-Way × `74K`, Global Verify Rows Kernel** (`--multi-ctx 74000`) | `perf/attn2` / `perf/integ` (same exe, `INK4060_ATTN_FAST=0` vs default) | `85.20 tok/s` (`174.67 ms/round`; `105.0 tok/s`, `141.8 ms/round` before `perf/attn2`) | **`117.04 tok/s`** (`127.16 ms/round`) | `14.88 tok/round`, bit-identical 4-stream token hashes |
-| **CLI Fused 4-Way × `74K` (`--multi-ctx 74000`)** | `perf/decfix` p3 (`--test-dspark --multi-ctx 74000`) | `105.00 tok/s` (`decfix` p1 CLI; `~75 tok/s` pre-integ server S4) | Prefill **`204.80 s`** (`1,445.3 tok/s`) · Decode **`115.40 tok/s`** | `128.96 ms/round`, `14.88 tok/round`, bit-identical |
-| **CLI Fused 4-Way × `2K` (`--multi-ctx 2000`)** | `perf/decfix` p3 (`INK4060_DECFIX=0` vs all) | `149.13 tok/s` (`87.99 ms/round`) | **`175.83 tok/s`** (`74.62 ms/round`) | **`1.18×`** (`177.04 tok/s` local-attn-only), bit-identical |
 
 ### 2.2 Baseline Comparison, History (Release v1.0 / former production branch `perf/300k-150tps`)
 
@@ -245,14 +302,7 @@ This batch merges the single-node kernel work (MoE prefill wide kernel and two-p
 - **Output over HTTP.** Cold `4 x 72K` runs with the same prompts gave the same 12 output hashes with A and B. In a burst of four cache-hit requests on an idle server the first stream (in the VRAM-hit burst up to three streams) has another output than with A, and B gave two output sets for the VRAM-hit burst: the asynchronous restore admits the four requests in one pass, so the first stream no longer runs single-stream steps before the others join. The bits of a stream depend on the fused width of its rounds (see Known Issues); no kernel differs.
 - **VRAM.** The pair prefill uses 63 MiB of scratch; the headroom of the pool sizing is lower by the same amount, so the KV pool is equal (315,296 tokens for both configurations at the same budget in one session). Physical free VRAM of B: `541..575 MiB` when the server is ready, `293..353 MiB` after a cold `4 x 72K` run with the RAM tier full, `113 MiB` in the worst state of the stress (54 CUDA graph captures).
 
-**CLI, full model, fixed schedule (one run each; the CLI prefills one stream after the other, or two pairs).**
-
-| Measurement | `fe4eb9b` (before the batch) | This batch | With `INK4060_MOE_PF_BATCH=1` |
-|---|---|---|---|
-| Prefill of `4 x 72K` | `173.40 s` (1,660.9 tok/s) | `131.35 s` (2,192.6 tok/s) | `124.86 s` (2,306.6 tok/s) |
-| Fused-4 decode round, `4 x 72K` / `4 x 1.2K` | `106.43` / `68.19 ms` | `99.53` / `62.59 ms` | `99.82` / `62.00 ms` |
-| One 1024-row prefill chunk, 1 stream, at position 0 / 36K / 72K (component profile) | `458.8` / `605.2` / `723.1 ms` | `349.3` / `460.2` / `559.5 ms` | not applicable (one stream) |
-| Reference kernels in the same build (`INK4060_REFERENCE_KERNELS=1`) | | prefill `201.09 s`, round `171.37 ms` | |
+The CLI numbers of this batch (full model, fixed schedule) are in the last section (History: CLI measure).
 
 Isolated kernel numbers of the single nodes (micro-benchmarks, each against its own baseline in the same batch) are in the node reports and in `docs/PERF_SWITCHES.md`; they are not end-to-end numbers.
 
@@ -296,12 +346,7 @@ Measured with exe B and the window 8192 (one pair each, output identical to A in
 `54.72` -> `52.01 s`.
 
 - **Drafter window.** A stream whose text repeats a passage that lies more than 8,192 tokens back had a low draft
-  acceptance. CLI, 4 equal prompts of 20,005 tokens (the copy source about 9,930 tokens back): accepted drafts for each
-  round `1.463` of 3 (window 8192), `2.874` (12288), `2.869` (16384), `2.869` (24576); `245.1` -> `377.0 tok/s`. CLI,
-  `4 x 72K` code: stream 3 `1.270` -> `2.714` of 3, all streams `186.6` -> `205.4 tok/s` (12288: `206.7`; 24576:
-  `204.2`). Drafter time for each round `5.08` (8192), `5.44`, `5.74`, `6.51 ms`. Prefill time does not change
-  (`118.44` -> `118.24 s`). The tokens are the same for all windows over the common length of each stream (577..890
-  tokens, fixed 4-stream schedule).
+  acceptance. The CLI numbers of this choice (fixed schedule) are in the last section (History: CLI measure).
 - **Pool cost.** The drafter KV grows from 50.9 to 95.9 MiB: about 7,090 tokens of the KV pool at equal free VRAM
   (12288: about 3,545). The production pool becomes about `295,100..296,200` tokens (calculated). `4 x 74.1K` + 1,024 new
   tokens for each stream (300,583 tokens) fitted the pool of the window 8192 and does not fit this pool: the capacity
@@ -335,8 +380,8 @@ Measured with exe B and the window 8192 (one pair each, output identical to A in
 
 ## 3. Known Issues
 
-- **The Default Kernels Are Not Bit-Identical to the Reference Kernels (measured, no capability test)**: since 2026-12-09 `INK4060_ATTN_TC_DECODE=7` (tensor-core decode global attention; in production since 2026-12-08 01:21 UTC) and `INK4060_ROWCLASS16` (one arithmetic class for decode launches of 1..16 rows) are the code defaults (see [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md), "Paths that change output bits against the reference kernels"). Measured difference against `INK4060_REFERENCE_KERNELS=1`, teacher-forced on the full corpus (11,861 tokens, one run): NLL `0.78695` against `0.78536` (`+0.0016`; gate limit `0.015`), KLD mean `0.0239`, top-1 token equal in `96.05 %`, top-5 `99.92 %` (section 2.0). The capability A/B (task suite) is paused and has no verdict, so there is no claim on task quality; output texts differ from those of the reference kernels for the same prompts. `INK4060_ROWCLASS16=0` and `INK4060_ATTN_TC_DECODE=0` give the paths of before. Speed only: HTTP perf gate, one run each, `4 x 72K` fused-4 round `93.82 -> 63.10 ms`, decode `137.9 -> 203.3 tok/s` (section 2); CLI (one run each): round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s`. All numbers of section 2.4 were measured with the switch off. To turn the tensor-core attention off, set `INK4060_ATTN_TC_DECODE=0` in the start command (the variable must be set: no variable now means `7`) and use the `long72` gate limits of commit `fe713ae`.
-- **Small Physical VRAM Margin in the Production Configuration**: the MoE pair prefill (`INK4060_MOE_PF_BATCH=1`) holds 63 MiB more scratch; `--vram-headroom-mib 152` keeps the KV pool equal, so this VRAM comes from the free margin. Physical free VRAM: `113 MiB` in the worst state of the 30-minute stress (54 CUDA graph captures), `160.5 MiB` on the production server after the deploy check (RAM tier full, 63 graph captures); both were measured with `INK4060_ATTN_TC_DECODE` off. With the switch on: `436.6 MiB` lowest under load in the perf gate check (the worst state was not measured). One measurement saw the first WDDM demotion when free VRAM would fall below about 90 MiB. If a demotion occurs (process shared memory rises while dedicated memory falls), remove `INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` together ([`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md), "Back to today").
+- **The Default Kernels Are Not Bit-Identical to the Reference Kernels (measured, no capability test)**: since 2026-12-09 `INK4060_ATTN_TC_DECODE=7` (tensor-core decode global attention; in production since 2026-12-08 01:21 UTC) and `INK4060_ROWCLASS16` (one arithmetic class for decode launches of 1..16 rows) are the code defaults (see [`docs/PERF_SWITCHES.md`](docs/PERF_SWITCHES.md), "Paths that change output bits against the reference kernels"). Measured difference against `INK4060_REFERENCE_KERNELS=1`, teacher-forced on the full corpus (11,861 tokens, one run): NLL `0.78695` against `0.78536` (`+0.0016`; gate limit `0.015`), KLD mean `0.0239`, top-1 token equal in `96.05 %`, top-5 `99.92 %` (section 2.0.1). The capability A/B (task suite) is paused and has no verdict, so there is no claim on task quality; output texts differ from those of the reference kernels for the same prompts. `INK4060_ROWCLASS16=0` and `INK4060_ATTN_TC_DECODE=0` give the paths of before. Speed only: HTTP perf gate (ssh tunnel client), one run each, `4 x 72K` fused-4 round `93.82 -> 63.10 ms`, decode `137.9 -> 203.3 tok/s` (section 2.0.1); the CLI numbers are in the last section (History: CLI measure). All numbers of section 2.4 were measured with the switch off. To turn the tensor-core attention off, set `INK4060_ATTN_TC_DECODE=0` in the start command (the variable must be set: no variable now means `7`) and use the `long72` gate limits of commit `fe713ae`.
+- **Small Physical VRAM Margin in the Production Configuration**: the MoE pair prefill (`INK4060_MOE_PF_BATCH=1`) holds 63 MiB more scratch; `--vram-headroom-mib 152` keeps the KV pool equal, so this VRAM comes from the free margin. Physical free VRAM: `113 MiB` in the worst state of the 30-minute stress (54 CUDA graph captures), `160.5 MiB` on the production server after the deploy check (RAM tier full, 63 graph captures); both were measured with `INK4060_ATTN_TC_DECODE` off. With the switch on: `436.6 MiB` lowest under load in the perf gate check (the worst state was not measured). With the final exe of 2026-12-10 (draft rules on, graph budget 120 MiB): lowest free VRAM `437..469 MiB` in the pi sessions and `491 MiB` in the capacity cell (section 2.0). One measurement saw the first WDDM demotion when free VRAM would fall below about 90 MiB. If a demotion occurs (process shared memory rises while dedicated memory falls), remove `INK4060_MOE_PF_BATCH=1` and `--vram-headroom-mib 152` together ([`docs/PROD_CANDIDATE_CONFIG.md`](docs/PROD_CANDIDATE_CONFIG.md), "Back to today").
 - **`INK4060_ADMIT_WARMUP` Code Default Differs from Production**: the code default is on; the production start command sets `INK4060_ADMIT_WARMUP=0` (section 2.4). A server started without the variable runs the warm-up.
 - **HTTP Multi-Stream Output and Arrival Timing (changed 2026-12-09)**: up to 2026-12-09 the per-stream output of multi-stream HTTP runs could differ between runs, because the composition of the fused rounds depends on when the requests arrive and the bits of a decode token depended on the row count of its launch. With the defaults of 2026-12-09 (row class on, tensor-core decode attention `7`) a greedy decode token has the same bits in each launch shape: two runs of the pi session `sub` (67 requests, up to 4 streams) gave the same text in 67 of 67 turns (before: 17..24 turns different). Not covered: the first token of a request follows the chunk split of its prefill (cache state, pair prefill), and requests with a temperature above 0 depend on the round structure through the draft acceptance test. With `INK4060_ROWCLASS16=0` the behaviour of before returns. Since the 2026-12-07 batch a burst of cache-hit requests is admitted in one pass, so the output of such a burst can differ from that of the server before.
 - **200K Needle-in-Haystack Retrieval Failure (2026-12-05, Old Binary, Not Re-Tested)**: in the 2026-12-05 stress test (`208,062`-token prompt run concurrently with 3-way short requests on the pre-integ production binary), 200K needle retrieval **failed** (`ok=false`, empty answer after 64 completion tokens, `278.3 s` wall time). The test was not run again on the current production binary.
@@ -493,10 +538,12 @@ set INK4060_ADMIT_WARMUP=0
 set INK4060_ATTN_TC_DECODE=7
 set INK4060_GRAPH_CACHE_MIB=120
 set INK4060_ROWCLASS16=1
+set INK4060_SPEC_SMALL=1
+set INK4060_DRAFT_CONF_RULE=3
 ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
 ```
 
-`set INK4060_ATTN_TC_DECODE=7` is in production since 2026-12-08 01:21 UTC and `set INK4060_ROWCLASS16=1` since the deploy of 2026-12-09; both are also the code defaults since 2026-12-09 and are kept explicit in the start command (not bit-identical to the reference kernels; see Known Issues). Without this line and with `--dspark-kv-window 8192` the command is that of the 2026-12-07 batch.
+`set INK4060_ATTN_TC_DECODE=7` is in production since 2026-12-08 01:21 UTC and `set INK4060_ROWCLASS16=1` since the deploy of 2026-12-09; both are also the code defaults since 2026-12-09 and are kept explicit in the start command (not bit-identical to the reference kernels; see Known Issues). `set INK4060_SPEC_SMALL=1` and `set INK4060_DRAFT_CONF_RULE=3` are in production since the integ9 deploy of 2026-12-10 (start command SHA-256 `1D3C3C17...43B8`); with the row class in force they are also the code defaults (`INK4060_SPEC_SMALL` not set = `16`; `1` has the shapes of `16` there) and are kept explicit. They do not change the output tokens. Back to the draft rules of before on this exe: set both to `0` (with no line, the code defaults `16` and `3` are in force). Rollback target of the deploy: server exe `48CF926F`, CLI `A734ACFF`, start command `1EE3E7FE`. Without this line and with `--dspark-kv-window 8192` the command is that of the 2026-12-07 batch.
 
 | Option / variable | Default | Description |
 | :--- | :--- | :--- |
@@ -504,9 +551,106 @@ ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-w
 | `INK4060_MOE_PF_BATCH=1` | off | One MoE call for the prefill chunks of two prefilling streams; bit-identical; adds 63 MiB of scratch VRAM, which the sizing takes from the KV pool unless the headroom is lowered. Ignored under `INK4060_REFERENCE_KERNELS` and with a non-zero `INK4060_MOE_PF_TR`. Counters: `/api/status` `sched.prefill_pair_steps`, `sched.prefill_pair_fallbacks`. |
 | `INK4060_ADMIT_WARMUP=0` | on | `0` turns off the GPU clock warm-up at admission (no effect on output bits). Production sets `0`. |
 | `INK4060_ROWCLASS16=0\|1` | on (since 2026-12-09) | One arithmetic class (the kernels of the 16-row round) for every decode launch of 1..16 rows. **Changes output bits against the reference kernels.** With `INK4060_ATTN_TC_DECODE=7`: speculative output = plain greedy output. `0`: the row rules of before. Counter: `rowclass16`. |
+| `INK4060_SPEC_SMALL`, `INK4060_DRAFT_CONF_RULE` | `16`, `3` with the row class guard (since 2026-12-10); else off | The two draft rules: verify rows of rounds of 2 and 3 streams inside the 16-row budget, and verify rows from the confidence of the drafter. Same output tokens as plain greedy decode while one row class for decode launches of 1..16 rows is in force. Cost: about 3.9 MiB of row buffers = 624 KV pool tokens. `0` = off. Production sets `1` and `3`. Counters: `ink4060_spec_small_mode`, `ink4060_draft_conf_rule`. |
 | `INK4060_ATTN_TC_DECODE=0\|1\|3\|5\|7` | `7` (since 2026-12-09; off before) | Tensor-core global verify attention for decode rounds of 1..8 rows and the single-token decode step. **Changes output bits against the reference kernels.** `0` = off. Bit 0 = on, bit 1 = Q as a BF16 pair, bit 2 = P as a BF16 pair (`1` fastest, `7` smallest deviation). Counter: `attn_tc_decode`. |
 | `INK4060_MULTI_FUSE=<mask>` | `31` | Fused launches of a multi-stream round; production sets `31`. |
 | `INK4060_RESTORE_ASYNC=0` | on | `0`: synchronous SSD restore on the scheduler thread (A/B only). |
+
+---
+
+## History: CLI measure (before 2026-12-10), not comparable with the HTTP measure
+
+All numbers of this section were measured before 2026-12-10 with the CLI (`ink4060_cli`), or with an HTTP client through an ssh tunnel. They are not comparable with the HTTP measure of section 2.0. No CLI speed number was measured on the final exe `737E4EB3` / CLI `F7C9E3B9`. The numbers are kept here only as history.
+
+### Build of 2026-12-09 (integ8): CLI and ssh tunnel cells
+
+Exe `48CF926F` / CLI `A734ACFF` (build `nl-integ8` of `0721365`), integ8 window w3.
+
+**Method.** Copies of the binaries of the build `nl-integ8` (same SHA-256 as the production binaries; measured before the deploy), live server stopped, one stream or one test server at a time, test port `18081`, a new SSD cache directory for each server, temperature 0, greedy. Two configurations: **production** = the environment of the start command (`INK4060_MULTI_FUSE=31 INK4060_MOE_PF_BATCH=1 INK4060_ADMIT_WARMUP=0 INK4060_ATTN_TC_DECODE=7 INK4060_GRAPH_CACHE_MIB=120 INK4060_ROWCLASS16=1`), and **defaults** = no `INK4060_*` variable (the configuration of the quality gate; the row class and the tensor-core decode attention are on by default). Neither configuration is bit-identical to the reference kernels (`INK4060_REFERENCE_KERNELS=1`); the measured difference is in the quality gate table of section 2.0.1. Server options of the start command: `--kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152`. One window of 877 s on 2026-12-09 19:28..19:43 UTC. Every cell is 1 run, but the `pp512` and public HTTP cells (5 runs). Machine-readable record: `history_cli_measure` of [`scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json`](../../../scorecards/nvidia-rtx4060ti-win-cuda/inkling2-mini/latest.json), and the integ8 line of `history.jsonl`.
+
+**Common public conventions** (defaults; the production configuration gave the same server-side values, see below). Decode tok/s excludes the time to first token (TTFT): `(output tokens - 1) / (last token - first token)` (vLLM `1/TPOT`, AIPerf per-user, llama.cpp `predicted_per_second`). End-to-end tok/s includes it: `output tokens / (last token - request sent)` (Artificial Analysis v3, OpenRouter). System tok/s = output tokens of all requests / wall time of the level. Every HTTP request has a new prefix at token 0 (cold, `cached_tokens` 0); the prompt is book text with the instruction to continue it.
+
+| Convention | Value | Form |
+|---|---|---|
+| `pp512` (llama-bench form) | **`2,557 +/- 5 tok/s`** | CLI, 1 stream, 512 synthetic tokens from position 0, 5 runs after 1 warm-up run |
+| `tg128` (llama-bench form, plain decode) | **`59.6 +/- 0.2 tok/s`** | same runs: 128 plain greedy steps at depth 512 (depth 0 is not supported by the CLI). Before the row class: `66.4 +/- 0.3` (a 1-row launch is slower on the kernels of the 16-row class) |
+| Decode, 1 stream, speculative decoding on (server default) | **`73.8 +/- 6.1 tok/s`** (client `75.4 +/- 6.3`) | HTTP, `425..564` prompt tokens, 128 output tokens, 5 runs after 1 warm-up; server `timings.predicted_per_second`. Before the row class: `72.1 +/- 3.6` |
+| Decode, 1 stream, plain (`"draft": false`) | **`58.2 +/- 0.5 tok/s`** (client `59.2 +/- 0.5`) | HTTP, `595..736` prompt tokens of the next part of the book, 5 runs, same form. Before the row class: `65.8 +/- 0.3` |
+| TTFT, 1 stream, cold | **`273 +/- 15 ms`** server; `752 +/- 14 ms` client | the speculative requests above; server = `timings.prompt_ms` (prefill to first token, no network); client = request sent to first token, with about `0.45 s` of network (see below) |
+| End-to-end output speed, 1 stream | `52.5 +/- 3.0 tok/s` | client, the same requests (128 output tokens, so TTFT with the network time is a large part) |
+| Prompt rate, server side | `1,795 +/- 156 tok/s` | llama.cpp-style `timings.prompt_per_second`, the same requests (about 490 prompt tokens; `2,217 +/- 50 tok/s` at about 690 tokens) |
+| System throughput, 4 streams | **`101.1 tok/s`** | HTTP, 4 streams closed loop, 12 requests of about 1,050 prompt tokens and 128 output tokens, client through the tunnel; decode per stream `42.0` (client) / `39.3 tok/s` (server); TTFT p50 `2,004 ms` client, server prompt time mean `1,131 ms` (prefill waits for decode rounds of the other streams) |
+| System throughput, 2 / 1 streams | `73.1` / `50.8 tok/s` | same, 8 and 4 requests |
+
+The HTTP client ran on another machine through an ssh tunnel: each request has about `0.45 s` of network time (`/health` round trip p50 `444 ms`). This time is in each client TTFT and end-to-end value and lowers the system values of short requests; the server-side values (`timings` of the last SSE event) do not have it. The same cells with the production environment, server side: decode `73.9 +/- 6.2` (speculative) and `58.5 +/- 0.4 tok/s` (plain), prompt time `268 +/- 15 ms`. The client side of the production run had network stalls in several requests (one client TTFT of `4,263 ms` with a server prompt time of `544 ms`), so its client values are not valid as engine numbers: system throughput `94.4` / `68.3` / `30.6 tok/s` at 4 / 2 / 1 streams. The cells were not run again.
+
+**Protocol A** (CLI `--ctx-only`, 1 stream, synthetic context, prefill from position 0 with no cache, then 128 plain greedy decode steps at that depth, 1 run):
+
+| Length | Prefill tok/s, defaults | Prefill tok/s, production | `tg128` tok/s, defaults | `tg128` tok/s, production |
+|---|---|---|---|---|
+| 512 | `2,511.2` (first prefill after load; repeats `2,557 +/- 5`) | `2,523.4` (repeats `2,546 +/- 8`) | `59.93` | `60.06` |
+| 2K | `3,012.2` | `3,003.8` | `55.95` | `56.05` |
+| 4K | `2,968.9` | `2,956.4` | `55.78` | `55.38` |
+| 8K | `2,909.5` | `2,900.5` | `54.97` | `55.45` |
+| 16K | `2,813.2` | `2,809.1` | `54.71` | `54.40` |
+| 32K | `2,655.9` | `2,651.0` | `53.11` | `53.18` |
+| 64K | `2,389.7` | `2,380.8` | `51.39` | `51.47` |
+
+Plain 1-row decode is slower than with the row class off: the build of before gave `66.29` (512) and `58.79 tok/s` (64K, production) in the same cells, so the cost is `9.6 %` to `12.5 %`. It is the price of one arithmetic class: a 1-row launch now runs on the kernels of the 16-row round. Speculative decoding, which the server uses by default, is not slower (tables above and below). Not run: max-context prefill; not supported: `tg` at depth 0. Harness roofline: `3.23 GB x 59.93 / 255 GB/s` = `75.9 %` of the measured memory bandwidth; `active_weight_gb` of `engine.json` is now derived from the tensor table of the weights file (the bytes that one plain decode step of one row reads: experts 8 of 128 `1.600`, Q6 attention linears `1.047`, unembed `0.375`, small tensors `0.212 GB`; KV reads are not in it).
+
+**Protocol B** (CLI `--test-dspark`, built-in prompts `code` and `math`, 256 tokens, 1 run). Speculative output is equal to plain greedy output in 4 of 4 cases (it was 0 of 4 before the row class).
+
+| Cell | Defaults | Production |
+|---|---|---|
+| 1 stream, plain (code / math) | `64.01` / `64.42 tok/s` | `63.88` / `64.17 tok/s` |
+| 1 stream, Adapt-K (code / math) | `77.92` / `92.62 tok/s` (`1.22x` / `1.44x`) | `78.01` / `92.66 tok/s` |
+| 1 stream, Fixed-8 (code / math) | `65.88` / `83.75 tok/s` | `65.95` / `84.42 tok/s` |
+| Fused 2 / 3 / 4 streams, sum of all streams (mixed; code) | `124.5`; `138.5` / `165.0`; `178.5` / `193.6`; `208.1 tok/s` | `124.9`; `138.8` / `164.6`; `178.9` / `193.5`; `208.2 tok/s` |
+
+**Protocol C** (harness, HTTP SSE, `max_tokens` 128, short prompts of 65 tokens for each stream, cold pass then warm pass, 1 run; client through the ssh tunnel, so each TTFT holds about `0.45 s` of network time):
+
+| Level | Sum of all streams (TTFT included), defaults / production | Decode per stream | TTFT p50 cold / warm |
+|---|---|---|---|
+| C = 1 | `53.61` / `57.44 tok/s` | `75.72` / `82.35 tok/s` | `689` / `497 ms`; `682` / `501 ms` |
+| C = 4 | `113.32` / `116.50 tok/s` | `42.19` / `41.25 tok/s` | `1,242` / `658 ms`; `1,059` / `661 ms` |
+| C = 6 (2 requests wait: 4 streams) | `112.27` / `114.17 tok/s` | `45.12` / `42.71 tok/s` | `1,238` / `656 ms`; `1,076` / `671 ms` |
+| Prefix cache, 15,139-token prompt | TTFT cold `6,546` / `6,564 ms`, warm `1,032` / `1,020 ms` (15,136 tokens from the cache) | | |
+
+### Tensor-core decode attention (2026-12-08): CLI numbers
+
+Earlier CLI numbers of the switch (full model, fixed schedule, `4 x 72K`, 4 streams, one run each): fused-4 round `99.65 -> 70.90 ms`, decode `146.75 -> 194.20 tok/s` (sum of all streams).
+
+### Section 2.1 (2026-12-05): CLI rows
+
+| Benchmark | Branch / Harness | Before (Ref / Baseline) | After (Optimized) | Speedup / Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **End-to-End Prefill (`75K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 75000`) | `60.35 s` (`1,242.7 tok/s`) | **`51.53 s`** (`1,455.5 tok/s`) | **`1.17×`**, bit-identical logit FNV (`integ3` verify: `60.47s → 51.72s`) |
+| **End-to-End Prefill (`299K` tokens)** | `perf/prefill2` / `perf/integ` (`--profile-at 299000`) | `403.20 s` (`741.6 tok/s`) | **`310.78 s`** (`962.1 tok/s`) | **`1.30×`**, bit-identical logit FNV |
+| **CLI Fused 4-Way × `74K`, All Kernels** (`--multi-ctx 74000`) | `perf/final` / `main` (all fast vs `INK4060_REFERENCE_KERNELS=1`) | `85.2 tok/s` (`174.69 ms/round`) | **`136.7 tok/s`** (`108.91 ms/round`) | Prefill `241.2 → 206.6 s`, bit-identical 4-stream token hashes |
+| **CLI Fused 4-Way × `74K`, Global Verify Rows Kernel** (`--multi-ctx 74000`) | `perf/attn2` / `perf/integ` (same exe, `INK4060_ATTN_FAST=0` vs default) | `85.20 tok/s` (`174.67 ms/round`; `105.0 tok/s`, `141.8 ms/round` before `perf/attn2`) | **`117.04 tok/s`** (`127.16 ms/round`) | `14.88 tok/round`, bit-identical 4-stream token hashes |
+| **CLI Fused 4-Way × `74K` (`--multi-ctx 74000`)** | `perf/decfix` p3 (`--test-dspark --multi-ctx 74000`) | `105.00 tok/s` (`decfix` p1 CLI; `~75 tok/s` pre-integ server S4) | Prefill **`204.80 s`** (`1,445.3 tok/s`) · Decode **`115.40 tok/s`** | `128.96 ms/round`, `14.88 tok/round`, bit-identical |
+| **CLI Fused 4-Way × `2K` (`--multi-ctx 2000`)** | `perf/decfix` p3 (`INK4060_DECFIX=0` vs all) | `149.13 tok/s` (`87.99 ms/round`) | **`175.83 tok/s`** (`74.62 ms/round`) | **`1.18×`** (`177.04 tok/s` local-attn-only), bit-identical |
+
+### Section 2.4 (batch of 2026-12-07): CLI table
+
+**CLI, full model, fixed schedule (one run each; the CLI prefills one stream after the other, or two pairs).**
+
+| Measurement | `fe4eb9b` (before the batch) | This batch | With `INK4060_MOE_PF_BATCH=1` |
+|---|---|---|---|
+| Prefill of `4 x 72K` | `173.40 s` (1,660.9 tok/s) | `131.35 s` (2,192.6 tok/s) | `124.86 s` (2,306.6 tok/s) |
+| Fused-4 decode round, `4 x 72K` / `4 x 1.2K` | `106.43` / `68.19 ms` | `99.53` / `62.59 ms` | `99.82` / `62.00 ms` |
+| One 1024-row prefill chunk, 1 stream, at position 0 / 36K / 72K (component profile) | `458.8` / `605.2` / `723.1 ms` | `349.3` / `460.2` / `559.5 ms` | not applicable (one stream) |
+| Reference kernels in the same build (`INK4060_REFERENCE_KERNELS=1`) | | prefill `201.09 s`, round `171.37 ms` | |
+
+### Section 2.5 (batch of 2026-12-08): drafter window, CLI numbers
+
+- **Drafter window.** A stream whose text repeats a passage that lies more than 8,192 tokens back had a low draft
+  acceptance. CLI, 4 equal prompts of 20,005 tokens (the copy source about 9,930 tokens back): accepted drafts for each
+  round `1.463` of 3 (window 8192), `2.874` (12288), `2.869` (16384), `2.869` (24576); `245.1` -> `377.0 tok/s`. CLI,
+  `4 x 72K` code: stream 3 `1.270` -> `2.714` of 3, all streams `186.6` -> `205.4 tok/s` (12288: `206.7`; 24576:
+  `204.2`). Drafter time for each round `5.08` (8192), `5.44`, `5.74`, `6.51 ms`. Prefill time does not change
+  (`118.44` -> `118.24 s`). The tokens are the same for all windows over the common length of each stream (577..890
+  tokens, fixed 4-stream schedule).
 
 ---
 

@@ -4,7 +4,54 @@ This file is the one place for the start configuration that the end-to-end A/B o
 configuration of before ("today" below = before that batch). Code defaults are not changed: the candidate is two start
 settings, and production adds `INK4060_ADMIT_WARMUP=0` (see "Result of the end-to-end A/B"). Since 2026-12-08 01:21 UTC
 production also sets `INK4060_ATTN_TC_DECODE=7` (owner decision, output bits change; see
-"Tensor-core decode attention in production").
+"Tensor-core decode attention in production"). The current production state is the first section below (after the
+integ9 deploy of 2026-12-10).
+
+## Production state after the integ9 deploy of 2026-12-10
+
+| Item | Value |
+|---|---|
+| Commit / build | `c9485b7380f1726da26ff8ed0b9f64500432c1ac` / `nl-integ9-h2` |
+| Server exe SHA-256 | `737E4EB38CBDDECE77FA3CD79193602685E8EAE5F3018DAC5C271BDB7D74F0DB` |
+| CLI exe SHA-256 | `F7C9E3B93B793D40C6CF9079A746855F61C3F875C4064D237452C14BC0DB0A09` |
+| Start command SHA-256 (`D:\ink4060\run-18080.cmd`) | `1D3C3C1779F435BEDDCD7C9D885BA652C3737821A4C0F51DBC856A16419B43B8` |
+| Rollback target | server exe `48CF926FBEF750B3B09E277B51E5A2D1F6B1DD9FAD8A93106B4D76AF2EA38D46`, CLI `A734ACFFF7E690D44382C80C15A4882BAB716EA68513ED9149E529D426D94638`, start command `1EE3E7FEA3491F1565366F67E8EC5202B06B05AC0AFF1127C0B763444CD3ADF4` (build `nl-integ8` of `0721365`) |
+
+Start command: the command of 2026-12-09 (`1EE3E7FE...ADF4`) with two more `set` lines after `set INK4060_ROWCLASS16=1`
+and their two `[ENV]` log lines. The lines that the generator adds:
+
+```
+rem INTEG9 2026-12-10: draft counts of 1-stream steps and of rounds of 2 and 3 streams from the drafter confidence, deep rounds inside the 16-row budget (also the code defaults of this exe with the row class; kept explicit). Same output tokens; costs about 3.9 MiB = 624 tokens of the KV pool. Back to the rules of before: set both to 0
+set INK4060_SPEC_SMALL=1
+set INK4060_DRAFT_CONF_RULE=3
+...
+(echo [ENV] INK4060_SPEC_SMALL=%INK4060_SPEC_SMALL%)>> D:\ink4060\logs\server-18080.log
+(echo [ENV] INK4060_DRAFT_CONF_RULE=%INK4060_DRAFT_CONF_RULE%)>> D:\ink4060\logs\server-18080.log
+```
+
+Environment of the start command:
+
+```
+set INK4060_MULTI_FUSE=31
+set INK4060_MOE_PF_BATCH=1
+set INK4060_ADMIT_WARMUP=0
+set INK4060_ATTN_TC_DECODE=7
+set INK4060_GRAPH_CACHE_MIB=120
+set INK4060_ROWCLASS16=1
+set INK4060_SPEC_SMALL=1
+set INK4060_DRAFT_CONF_RULE=3
+ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-window 16384 --vram-headroom-mib 152 --port 18080 --no-open --log-dir off --log-max-mb 0
+```
+
+- With the row class in force, the two new variables are also the code defaults of this exe (`INK4060_SPEC_SMALL` not
+  set = `16`; `1` has the shapes of `16` there). The start command keeps them explicit. They do not change the output
+  tokens (README section 2.0: 0 of 67 turns differ in pi `sub` and `sub-long`).
+- Back to the draft rules of before on this exe: set both to `0` (with no line, the code defaults `16` and `3` are in
+  force). Back to the exe of before: the rollback target above.
+- Measured numbers (HTTP measure, A = exe `48CF926F` with the command of before, B = this exe with this command):
+  README section 2.0. pi `sub` wall `281.73` -> `266.33` / `266.45 s` (`-5.4 %`), pi `sub-long` `448.39` ->
+  `432.76` / `433.16 s` (`-3.4 %`); capacity cell `4 x 72K` cold + `4 x 1,024` output tokens on B: 4 of 4 complete,
+  KV pool `303,616` tokens, lowest free VRAM `491 MiB`.
 
 ## Today (`D:\ink4060\run-18080.cmd`)
 
@@ -179,8 +226,8 @@ long72 gate limits of commit `fe713ae` (decode `92 tok/s`, round `107 ms`).
   class for decode launches of 1..16 rows is in force (the guard; the start line `[SCHED] draft rules in force: ...`
   shows the values). Cost: 3.86 MiB of row buffers from the KV pool (about 624 pool tokens at `--chunk 1024`) and
   about 3 times the graph captures of a pi session. Off values: `INK4060_SPEC_SMALL=0`, `INK4060_DRAFT_CONF_RULE=0`.
-  The production start command of today sets neither variable (`docs/PERF_SWITCHES.md`, "The two rules as
-  defaults").
+  Since the integ9 deploy of 2026-12-10 the production start command sets `INK4060_SPEC_SMALL=1` and
+  `INK4060_DRAFT_CONF_RULE=3` (first section of this file; `docs/PERF_SWITCHES.md`, "The two rules as defaults").
 - `INK4060_GRAPH_CACHE_MIB` (code default since 2026-12-10: `120` while one of the two draft rules is in force;
   none before at depth 3): production sets `120` by name since the second batch of 2026-12-08 (section below). So the code default is the production value. `0` = no budget.
 - TCP keepalive on client connections and the `[CONN]` log line: always on.
