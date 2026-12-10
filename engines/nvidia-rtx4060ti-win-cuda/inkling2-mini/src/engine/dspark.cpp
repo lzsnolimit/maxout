@@ -66,10 +66,8 @@ void DSparkDrafter::shutdown() {
     }
     draft_graphs_.clear();
     draft_multi_graphs_.clear();
-    ssd_writer_.stop();  // a checkpoint file in work reads an entry of prefix_cache_lru_
-    prefix_cache_map_.clear();
-    prefix_cache_lru_.clear();
-    prefix_cache_bytes_ = 0;
+    ssd_writer_.stop();  // a checkpoint file in work reads an entry of prefix_cache_
+    prefix_cache_.clear();
     ssd_store_.reset();
     last_f_rnn_owner_ = nullptr;
     if (cuda_backend_) {
@@ -87,7 +85,7 @@ void DSparkDrafter::shutdown() {
         cuda_backend_->free_pinned_ram(h_draft_ids_stage_);
         cuda_backend_->free_pinned_ram(h_meta_stage_);
         cuda_backend_->free_pinned_ram(h_block_table_stage_);
-        ckpt_stage_.release(*cuda_backend_);
+        ckpt_copier_.release(*cuda_backend_);
         if (h_conf_vals_) cuda_backend_->free_pinned_ram(h_conf_vals_);
     }
     d_fuse_alpha_ = nullptr;
@@ -670,16 +668,16 @@ uint64_t DSparkDrafter::hash_prefix_tokens(const int32_t* tokens, size_t count) 
 
 DSparkTurnStats DSparkDrafter::turn_stats() const {
     DSparkTurnStats t;
-    t.save_stage = ts_save_stage_.load();
-    t.save_plain = ts_save_plain_.load();
-    t.upload_stage = ts_upload_stage_.load();
-    t.upload_plain = ts_upload_plain_.load();
+    t.save_stage = ckpt_copier_.save_stage();
+    t.save_plain = ckpt_copier_.save_plain();
+    t.upload_stage = ckpt_copier_.upload_stage();
+    t.upload_plain = ckpt_copier_.upload_plain();
     t.ssd_async = ts_ssd_async_.load();
     t.ssd_sync = ts_ssd_sync_.load();
-    t.ssd_async_failed = ts_ssd_async_failed_.load();
+    t.ssd_async_failed = ts_ssd_async_failed_.load() + ssd_writer_.failed();
     t.ssd_waits = ssd_writer_.waits();
-    t.stage_allocs = ckpt_stage_.allocs();
-    t.stage_bytes = ts_stage_bytes_.load();
+    t.stage_allocs = ckpt_copier_.stage_allocs();
+    t.stage_bytes = ckpt_copier_.stage_bytes();
     return t;
 }
 
@@ -715,12 +713,11 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
     ssd_writer_.drain();
 
     // If already present in RAM, move to front (LRU) and ensure persisted on SSD if attached
-    auto it = prefix_cache_map_.find(prefix_hash);
-    if (it != prefix_cache_map_.end()) {
-        prefix_cache_lru_.splice(prefix_cache_lru_.begin(), prefix_cache_lru_, it->second);
+    if (const PrefixCheckpoint* hit = prefix_cache_.find(prefix_hash)) {
+        prefix_cache_.touch(prefix_hash);
         if (ssd_ready && !ssd_store_->has_dspark_checkpoint(prefix_hash)) {
             ts_ssd_sync_.fetch_add(1);
-            (void)write_checkpoint_file(*ssd_store_, *it->second, protected_pack_ids, protected_ckpt_hash);
+            (void)write_checkpoint_file(*ssd_store_, *hit, protected_pack_ids, protected_ckpt_hash);
         }
         return true;
     }
@@ -750,44 +747,13 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
     const bool ring_resident = dseq.resident_local_slot >= 0 &&
                                static_cast<size_t>(dseq.resident_local_slot) < resident_local_rings_.size() &&
                                resident_owners_[static_cast<size_t>(dseq.resident_local_slot)] == &dseq;
-    if (!ring_resident && !dseq.ram_local_rings) return false;
-
-    // INK4060_TURN_FAST bit 2: the ring and the blocks go to one pinned stage buffer with one synchronisation;
-    // the vectors of the entry are made from it. Else (or with no pinned memory) the copies of before.
-    bool staged = false;
-    if ((turn_fast & kTurnFastSaveStage) != 0 && ckpt_stage_.ensure(*cuda_backend_, local_ring_bytes_ + gbytes) != nullptr) {
-        ts_stage_bytes_.store(ckpt_stage_.capacity());
-        const void* d_ring = ring_resident ? resident_local_rings_[static_cast<size_t>(dseq.resident_local_slot)] : nullptr;
-        if (!ckpt_stage_.snapshot(*cuda_backend_, stream_, d_ring, local_ring_bytes_, d_global_kv_slab_,
-                                  global_block_bytes_, dseq.global_blocks.data(), need_blocks)) {
-            return false;
-        }
-        const uint8_t* ring_src = ring_resident ? ckpt_stage_.ring() : static_cast<const uint8_t*>(dseq.ram_local_rings);
-        ckpt.local_rings.assign(ring_src, ring_src + local_ring_bytes_);
-        const uint8_t* blk_src = ckpt_stage_.blocks(local_ring_bytes_);
-        ckpt.global_blocks_data.assign(blk_src, blk_src + gbytes);
-        staged = true;
-        ts_save_stage_.fetch_add(1);
-    }
-    if (!staged) {
-        ts_save_plain_.fetch_add(1);
-        ckpt.local_rings.resize(local_ring_bytes_);
-        if (ring_resident) {
-            cuda_backend_->copy_d2h(ckpt.local_rings.data(),
-                                    resident_local_rings_[static_cast<size_t>(dseq.resident_local_slot)],
-                                    local_ring_bytes_);
-        } else {
-            std::memcpy(ckpt.local_rings.data(), dseq.ram_local_rings, local_ring_bytes_);
-        }
-
-        ckpt.global_blocks_data.resize(gbytes);
-        for (size_t i = 0; i < need_blocks; ++i) {
-            const int32_t b = dseq.global_blocks[i];
-            cudaMemcpyAsync(ckpt.global_blocks_data.data() + i * global_block_bytes_,
-                            d_global_kv_slab_ + static_cast<size_t>(b) * global_block_bytes_,
-                            global_block_bytes_, cudaMemcpyDeviceToHost, stream_);
-        }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    // The ring and the blocks (INK4060_TURN_FAST bit 2: through the pinned stage buffer; else, or with no pinned
+    // memory, the copies of before). false: no ring source, or a CUDA error.
+    const void* d_ring = ring_resident ? resident_local_rings_[static_cast<size_t>(dseq.resident_local_slot)] : nullptr;
+    if (!ckpt_copier_.save(*cuda_backend_, stream_, turn_fast, ring_resident, d_ring, dseq.ram_local_rings,
+                           local_ring_bytes_, d_global_kv_slab_, global_block_bytes_, dseq.global_blocks.data(),
+                           need_blocks, ckpt.local_rings, ckpt.global_blocks_data)) {
+        return false;
     }
 
     // Persist to Tier-2 NVMe SSD so DSpark stays ON across RAM eviction and full server restarts!
@@ -801,19 +767,10 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
 
     if (fits_ram) {
         // Evict LRU RAM entries until within RAM budget (evicted entries remain safely on SSD!)
-        while (!prefix_cache_lru_.empty() && (prefix_cache_bytes_ + entry_bytes > max_cache_bytes)) {
-            const auto& tail = prefix_cache_lru_.back();
-            prefix_cache_bytes_ -= tail.total_bytes;
-            prefix_cache_map_.erase(tail.hash);
-            prefix_cache_lru_.pop_back();
-        }
-        prefix_cache_lru_.push_front(std::move(ckpt));
-        prefix_cache_map_[prefix_hash] = prefix_cache_lru_.begin();
-        prefix_cache_bytes_ += entry_bytes;
+        const PrefixCheckpoint* entry = prefix_cache_.insert(std::move(ckpt), max_cache_bytes);
         if (ssd_async) {
             // The job reads the new entry (a list node does not move); each call that erases an entry or reads
             // the SSD index waits for the job first.
-            const PrefixCheckpoint* entry = &prefix_cache_lru_.front();
             const bool has_prot = (protected_pack_ids != nullptr);
             std::unordered_set<uint64_t> prot = has_prot ? *protected_pack_ids : std::unordered_set<uint64_t>{};
             auto job = [this, store = ssd_store_, entry, has_prot, prot = std::move(prot), protected_ckpt_hash]() {
@@ -834,60 +791,29 @@ bool DSparkDrafter::save_prefix_checkpoint(uint64_t prefix_hash, const DSparkSeq
 }
 
 bool DSparkDrafter::upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSparkSeqState& dseq) {
-    const size_t all_blocks = ckpt.global_blocks_data.size() / global_block_bytes_;
     // With a layer-1 window, upload only the newest blocks that the window can still read.
-    size_t skip = 0;
-    if (global_window_ > 0) {
-        const size_t keep = static_cast<size_t>((global_window_ + kDsparkBlockTokens - 1) / kDsparkBlockTokens + 1);
-        if (all_blocks > keep) skip = all_blocks - keep;
-    }
-    const size_t n_blocks = all_blocks - skip;
+    const DSparkCkptWindow w = dspark_ckpt_window(ckpt.global_blocks_data.size(), global_block_bytes_, kDsparkBlockTokens,
+                                                  global_window_, ckpt.ctx_start, ckpt.ctx_len);
     release_seq(dseq);
-    if (free_global_blocks_.size() < n_blocks) return false;
+    if (free_global_blocks_.size() < w.n_blocks) return false;
 
     dseq.ctx_origin = 0;
-    dseq.ctx_start = ckpt.ctx_start + static_cast<int>(skip) * kDsparkBlockTokens;
-    dseq.ctx_len = ckpt.ctx_len - static_cast<int>(skip) * kDsparkBlockTokens;
+    dseq.ctx_start = w.ctx_start;
+    dseq.ctx_len = w.ctx_len;
     dseq.f_rnn_bf16 = ckpt.f_rnn_bf16;
     dseq.has_f_rnn = !ckpt.f_rnn_bf16.empty();
     dseq.adaptive_draft_steps = 4;
     dseq.ema_accepted = 2.0f;
 
-    // INK4060_TURN_FAST bit 4: the ring and the blocks go through the pinned stage buffer (queued copies; the
-    // synchronisation below completes them). Else (or with no pinned memory) the copies of before.
-    const bool staged = (turn_fast_env() & kTurnFastUploadStage) != 0 &&
-                        ckpt.local_rings.size() == local_ring_bytes_ &&
-                        ckpt_stage_.ensure(*cuda_backend_, local_ring_bytes_ + n_blocks * global_block_bytes_) != nullptr;
-    dseq.global_blocks.reserve(n_blocks);
-    for (size_t i = 0; i < n_blocks; ++i) {
-        const int32_t b = free_global_blocks_.back();
-        free_global_blocks_.pop_back();
-        dseq.global_blocks.push_back(b);
-        if (!staged) {
-            cudaMemcpyAsync(d_global_kv_slab_ + static_cast<size_t>(b) * global_block_bytes_,
-                            ckpt.global_blocks_data.data() + (skip + i) * global_block_bytes_,
-                            global_block_bytes_, cudaMemcpyHostToDevice, stream_);
-        }
-    }
-    __nv_bfloat16* local_ring = pin_local_ring(dseq);
-    bool copies_ok = true;
-    if (staged) {
-        ts_stage_bytes_.store(ckpt_stage_.capacity());
-        ts_upload_stage_.fetch_add(1);
-        copies_ok = ckpt_stage_.upload(*cuda_backend_, stream_, local_ring, ckpt.local_rings.data(), local_ring_bytes_,
-                                       d_global_kv_slab_, global_block_bytes_, dseq.global_blocks.data(), n_blocks,
-                                       ckpt.global_blocks_data.data() + skip * global_block_bytes_);
-    } else {
-        ts_upload_plain_.fetch_add(1);
-        cudaMemcpyAsync(local_ring, ckpt.local_rings.data(), local_ring_bytes_,
-                        cudaMemcpyHostToDevice, stream_);
-    }
-    if (dseq.has_f_rnn) {
-        cudaMemcpyAsync(d_f_rnn_, dseq.f_rnn_bf16.data(),
-                        dseq.f_rnn_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
-        last_f_rnn_owner_ = &dseq;
-    }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess || !copies_ok) {
+    // The blocks, the ring and the recurrent context, then one synchronisation (INK4060_TURN_FAST bit 4: the ring
+    // and the blocks through the pinned stage buffer; else, or with no pinned memory, the copies of before).
+    const bool ok = ckpt_copier_.upload(
+        *cuda_backend_, stream_, turn_fast_env(), ckpt.local_rings, local_ring_bytes_, ckpt.global_blocks_data.data(),
+        w.skip, w.n_blocks, global_block_bytes_, d_global_kv_slab_, free_global_blocks_, dseq.global_blocks,
+        [&]() -> void* { return pin_local_ring(dseq); }, d_f_rnn_, dseq.f_rnn_bf16.data(),
+        dseq.has_f_rnn ? dseq.f_rnn_bf16.size() : 0);
+    if (dseq.has_f_rnn) last_f_rnn_owner_ = &dseq;
+    if (!ok) {
         release_seq(dseq);
         return false;
     }
@@ -896,11 +822,10 @@ bool DSparkDrafter::upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSpar
 
 bool DSparkDrafter::restore_prefix_checkpoint(uint64_t prefix_hash, DSparkSeqState& dseq, int expected_ctx_len) {
     if (!ready_) return false;
-    auto it = prefix_cache_map_.find(prefix_hash);
-    if (it != prefix_cache_map_.end()) {
-        const PrefixCheckpoint& ckpt = *it->second;
+    if (const PrefixCheckpoint* hit = prefix_cache_.find(prefix_hash)) {
+        const PrefixCheckpoint& ckpt = *hit;
         if (expected_ctx_len > 0 && ckpt.ctx_start + ckpt.ctx_len != expected_ctx_len) return false;
-        prefix_cache_lru_.splice(prefix_cache_lru_.begin(), prefix_cache_lru_, it->second);
+        prefix_cache_.touch(prefix_hash);
         return upload_prefix_checkpoint(ckpt, dseq);
     }
 
@@ -922,15 +847,7 @@ bool DSparkDrafter::restore_prefix_checkpoint(uint64_t prefix_hash, DSparkSeqSta
         // Warm RAM LRU with the restored checkpoint if it fits within default 512 MiB RAM budget
         constexpr size_t kDefaultDsparkRamBudget = 512ULL * 1024 * 1024;
         if (ckpt.total_bytes <= kDefaultDsparkRamBudget) {
-            while (!prefix_cache_lru_.empty() && (prefix_cache_bytes_ + ckpt.total_bytes > kDefaultDsparkRamBudget)) {
-                const auto& tail = prefix_cache_lru_.back();
-                prefix_cache_bytes_ -= tail.total_bytes;
-                prefix_cache_map_.erase(tail.hash);
-                prefix_cache_lru_.pop_back();
-            }
-            prefix_cache_bytes_ += ckpt.total_bytes;
-            prefix_cache_lru_.push_front(std::move(ckpt));
-            prefix_cache_map_[prefix_hash] = prefix_cache_lru_.begin();
+            prefix_cache_.insert(std::move(ckpt), kDefaultDsparkRamBudget);
         }
         return true;
     }
@@ -2420,14 +2337,7 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     }
     std::vector<int32_t> drafts[4];
     std::vector<std::vector<float>> probs[4];
-    // INK4060_DRAFT_CONF_RULE bit 1, greedy rounds of 2 and 3 streams with the draft counts of the rules above (no
-    // fixed count, no lookup source): the verify gets, for each stream, the first drafts that pay for their rows
-    // (conf_trim_round). A measurement phase "o" or "r" keeps all drafts; a phase "c" uses the rule.
     float conf[4][kSpecMaxDrafts] = {};
-    const bool conf_ready = (conf_cfg_.flags & 2) != 0 && all_greedy && (num_streams == 2 || num_streams == 3) && !spec_round &&
-                            fixed_ns == 0 && !s_adapt_rows && !s_ngram && !lookup_round;
-    const bool conf_trim = conf_ready && (small_override_ < 0 || small_override_ == 3);
-    const bool conf_read = conf_trim || (conf_ready && spec_trace_ != nullptr);
     if (all_greedy) {
         if (!draft_block_multi(dseqs, anchors, pos0s, drafts, ns_arr, num_streams, err, conf_read ? conf : nullptr)) {
             return false;

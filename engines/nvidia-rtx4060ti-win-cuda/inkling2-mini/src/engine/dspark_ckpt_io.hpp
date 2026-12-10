@@ -18,6 +18,16 @@
 
 namespace ink4060 {
 
+// The CUDA calls of the checkpoint copies. The default is the CUDA runtime; a test gives functions that fail.
+struct DSparkCkptOps {
+    static cudaError_t cuda_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
+        return cudaMemcpyAsync(dst, src, bytes, kind, stream);
+    }
+    static cudaError_t cuda_sync(cudaStream_t stream) { return cudaStreamSynchronize(stream); }
+    cudaError_t (*copy)(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t) = &cuda_copy;   // queued copy
+    cudaError_t (*sync)(cudaStream_t) = &cuda_sync;
+};
+
 class DSparkCkptStage {
 public:
     DSparkCkptStage() = default;
@@ -62,39 +72,39 @@ public:
     // Device -> stage buffer: the ring (d_ring == nullptr: no ring copy; its place in the buffer stays) and the
     // blocks `ids` of the slab, one synchronisation. false: no buffer or a CUDA error.
     bool snapshot(MemoryBackend& be, cudaStream_t stream, const void* d_ring, size_t ring_bytes,
-                  const uint8_t* d_slab, size_t block_bytes, const int32_t* ids, size_t n) {
+                  const uint8_t* d_slab, size_t block_bytes, const int32_t* ids, size_t n,
+                  const DSparkCkptOps& ops = DSparkCkptOps{}) {
         uint8_t* s = ensure(be, ring_bytes + n * block_bytes);
         if (!s) return false;
         bool ok = true;
         if (d_ring && ring_bytes > 0) {
-            ok = cudaMemcpyAsync(s, d_ring, ring_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+            ok = ops.copy(s, d_ring, ring_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
         }
         for (size_t i = 0; ok && i < n; ++i) {
-            ok = cudaMemcpyAsync(s + ring_bytes + i * block_bytes,
-                                 d_slab + static_cast<size_t>(ids[i]) * block_bytes, block_bytes,
-                                 cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+            ok = ops.copy(s + ring_bytes + i * block_bytes, d_slab + static_cast<size_t>(ids[i]) * block_bytes,
+                          block_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
         }
         // The synchronisation also when a copy call failed: no queued copy may write the buffer after the return.
-        return (cudaStreamSynchronize(stream) == cudaSuccess) && ok;
+        return (ops.sync(stream) == cudaSuccess) && ok;
     }
 
     // Host -> stage buffer -> device: the ring and the blocks `ids` of the slab (h_blocks holds them in the order
     // of `ids`). The copies are queued; the caller must synchronise the stream before the next use of this
     // object. false: no buffer or a CUDA error (the caller synchronises as after a good call).
     bool upload(MemoryBackend& be, cudaStream_t stream, void* d_ring, const uint8_t* h_ring, size_t ring_bytes,
-                uint8_t* d_slab, size_t block_bytes, const int32_t* ids, size_t n, const uint8_t* h_blocks) {
+                uint8_t* d_slab, size_t block_bytes, const int32_t* ids, size_t n, const uint8_t* h_blocks,
+                const DSparkCkptOps& ops = DSparkCkptOps{}) {
         uint8_t* s = ensure(be, ring_bytes + n * block_bytes);
         if (!s) return false;
         if (ring_bytes > 0) std::memcpy(s, h_ring, ring_bytes);
         if (n > 0) std::memcpy(s + ring_bytes, h_blocks, n * block_bytes);
         bool ok = true;
         for (size_t i = 0; ok && i < n; ++i) {
-            ok = cudaMemcpyAsync(d_slab + static_cast<size_t>(ids[i]) * block_bytes,
-                                 s + ring_bytes + i * block_bytes, block_bytes,
-                                 cudaMemcpyHostToDevice, stream) == cudaSuccess;
+            ok = ops.copy(d_slab + static_cast<size_t>(ids[i]) * block_bytes, s + ring_bytes + i * block_bytes,
+                          block_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
         }
         if (ok && ring_bytes > 0) {
-            ok = cudaMemcpyAsync(d_ring, s, ring_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+            ok = ops.copy(d_ring, s, ring_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
         }
         return ok;
     }

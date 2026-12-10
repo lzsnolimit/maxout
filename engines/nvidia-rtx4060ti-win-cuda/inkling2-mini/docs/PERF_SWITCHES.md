@@ -99,7 +99,9 @@ write found the error at the insert and kept the RAM copy).
 A turn with a cached prefix has host work while the GPU is idle: the restore of the drafter checkpoint at the
 admission, and two checkpoint saves before the tail chunk. The paths below change only that host time. Each one
 stores and restores the same bytes as its off value (`tests/test_turn_fast.cu`, `tests/test_host_path.cpp`
-`test_stage_keep`), so the output tokens do not change. The mask is read one time. `0` gives the paths of before.
+`test_stage_keep`), so the output tokens do not change. The checkpoint code that the drafter calls (RAM entry list, layer-1
+window of a restore, the copies of a save and of a restore) is `src/engine/dspark_ckpt_glue.hpp`; it needs no model, and
+`tests/test_turn_fast.cu` compares mask 0 with mask 6 on it. The mask is read one time. `0` gives the paths of before.
 A text that is not a number of 0 or more gives the default; a number above 15 also gives the default (so a bad value never turns bit 8 on).
 Unlike the switches above, the master switch `INK4060_REFERENCE_KERNELS=1` sets the mask to 0. A mask other than the
 default is printed at the start (`[SCHED] INK4060_TURN_FAST mask in force`). The mask in force is
@@ -124,7 +126,8 @@ reserve step on the scheduler thread and a write step on the writer thread, as t
 (`reserve_block_pack` / `write_reserved_block_pack`). If the process is stopped without its normal shutdown while a
 file is in work, the drafter checkpoint of the last turn is not on SSD (a temporary file at most); the next turn on
 that prefix then starts the drafter without its context, which changes the draft acceptance and not the output. A
-file write that fails is counted (`dspark_ssd_async_failed`); the RAM entry stays. The CLI test lines that print
+file write that fails, or that ends with an exception, is counted (`dspark_ssd_async_failed`); the RAM entry stays
+and the writer thread continues. The CLI test lines that print
 the bytes of a drafter checkpoint write read the counters before the file is complete when bit 8 is on.
 
 Other fields of `sched.host` (no switch): `prepare_ms_sum`, `run_ms_sum`, `tap_ms_sum`, `commit_ms_sum`, `ckpt_ms_sum`,

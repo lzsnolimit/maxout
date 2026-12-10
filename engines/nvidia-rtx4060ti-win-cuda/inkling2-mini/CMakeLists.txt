@@ -126,7 +126,8 @@ add_executable(ink4060_test_cuda_cache tests/test_cuda_cache_sm89.cu)
 target_link_libraries(ink4060_test_cuda_cache PRIVATE ink4060_cuda)
 
 # Step 1c: INK4060_TURN_FAST (turn-start host paths): switch, writer thread, pinned stage buffer of the drafter
-# checkpoint against the block-by-block copies; about 1 MiB of VRAM
+# checkpoint against the block-by-block copies, and the checkpoint code that the drafter calls (dspark_ckpt_glue.hpp);
+# about 10 MiB of VRAM
 add_executable(ink4060_test_turn_fast tests/test_turn_fast.cu)
 target_link_libraries(ink4060_test_turn_fast PRIVATE ink4060_cuda)
 

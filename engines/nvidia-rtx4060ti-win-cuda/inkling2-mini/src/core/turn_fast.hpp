@@ -140,6 +140,11 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return waits_;
     }
+    // Jobs that ended with an exception (the thread continues with the next job).
+    uint64_t failed() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return failed_;
+    }
 
 private:
     void wait_idle_locked(std::unique_lock<std::mutex>& lk) {
@@ -158,10 +163,16 @@ private:
                 job = std::move(job_);
                 job_ = nullptr;
             }
-            job();
+            bool threw = false;
+            try {
+                job();
+            } catch (...) {
+                threw = true;
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 busy_ = false;
+                if (threw) ++failed_;
             }
             cv_owner_.notify_all();
         }
@@ -176,6 +187,7 @@ private:
     bool stop_ = false;
     uint64_t submitted_ = 0;
     uint64_t waits_ = 0;
+    uint64_t failed_ = 0;
 };
 
 }  // namespace ink4060

@@ -5,7 +5,7 @@
 #include "core/config.hpp"
 #include "core/turn_fast.hpp"
 #include "engine/cuda_graph.hpp"
-#include "engine/dspark_ckpt_io.hpp"
+#include "engine/dspark_ckpt_glue.hpp"
 #include "engine/model_runner.hpp"
 #include "format/ik4060_loader.hpp"
 
@@ -215,7 +215,7 @@ public:
                                 uint64_t protected_ckpt_hash = 0);
     bool restore_prefix_checkpoint(uint64_t prefix_hash, DSparkSeqState& dseq,
                                    int expected_ctx_len = -1);
-    size_t prefix_cache_entries() const { return prefix_cache_map_.size(); }
+    size_t prefix_cache_entries() const { return prefix_cache_.entries(); }
     // Counters of the INK4060_TURN_FAST paths of the checkpoint save and restore (any thread).
     DSparkTurnStats turn_stats() const;
     // Returns when the writer thread has no checkpoint file in work (INK4060_TURN_FAST bit 8).
@@ -477,29 +477,19 @@ private:
     RoundProfiler* rprof_ = nullptr;
     MultiProf* mprof_ = nullptr;
 
-    // Lightweight host RAM LRU cache for warm cached-prefix DSpark restoration
-    struct PrefixCheckpoint {
-        uint64_t hash = 0;
-        int ctx_start = 0;
-        int ctx_len = 0;
-        size_t total_bytes = 0;
-        std::vector<uint16_t> f_rnn_bf16;
-        std::vector<uint8_t> local_rings;
-        std::vector<uint8_t> global_blocks_data;
-    };
-    std::list<PrefixCheckpoint> prefix_cache_lru_;
-    std::unordered_map<uint64_t, std::list<PrefixCheckpoint>::iterator> prefix_cache_map_;
-    size_t prefix_cache_bytes_ = 0;
+    // Lightweight host RAM LRU cache for warm cached-prefix DSpark restoration (engine/dspark_ckpt_glue.hpp)
+    using PrefixCheckpoint = DSparkPrefixCheckpoint;
+    DSparkCkptRamList prefix_cache_;
     std::shared_ptr<SsdCacheStore> ssd_store_;
     bool upload_prefix_checkpoint(const PrefixCheckpoint& ckpt, DSparkSeqState& dseq);
-    // INK4060_TURN_FAST: pinned stage buffer of the checkpoint copies, writer thread of the checkpoint file
-    // (its job reads one entry of prefix_cache_lru_: no entry is erased while a job is in work) and counters.
+    // INK4060_TURN_FAST: the checkpoint copies with their pinned stage buffer and counters (ckpt_copier_), writer
+    // thread of the checkpoint file (its job reads one entry of prefix_cache_: no entry is erased while a job is
+    // in work) and its counters.
     bool write_checkpoint_file(SsdCacheStore& store, const PrefixCheckpoint& ckpt,
                                const std::unordered_set<uint64_t>* protected_pack_ids, uint64_t protected_ckpt_hash) const;
-    DSparkCkptStage ckpt_stage_;
+    DSparkCkptCopier ckpt_copier_;
     SingleSlotWriter ssd_writer_;
-    std::atomic<uint64_t> ts_save_stage_{0}, ts_save_plain_{0}, ts_upload_stage_{0}, ts_upload_plain_{0};
-    std::atomic<uint64_t> ts_ssd_async_{0}, ts_ssd_sync_{0}, ts_ssd_async_failed_{0}, ts_stage_bytes_{0};
+    std::atomic<uint64_t> ts_ssd_async_{0}, ts_ssd_sync_{0}, ts_ssd_async_failed_{0};
 };
 
 }  // namespace ink4060
