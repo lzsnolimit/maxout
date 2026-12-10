@@ -69,6 +69,18 @@ int test_switch() {
     CHECK(turn_fast_in_force(nullptr, "2") == 0);
     const int env = turn_fast_env();
     CHECK(env >= 0 && env <= kTurnFastAll && env == turn_fast_env());
+    // test hook: a mask in place of the environment (the low 4 bits), a negative value = the environment again
+    for (int m : {0, 6, 7, 8, 15}) {
+        set_turn_fast_override(m);
+        CHECK(turn_fast_env() == m);
+    }
+    set_turn_fast_override(16 + 5);
+    CHECK(turn_fast_env() == 5);
+    set_turn_fast_override(-1);
+    CHECK(turn_fast_env() == env);
+    set_turn_fast_override(-7);
+    CHECK(turn_fast_env() == env);
+    set_turn_fast_override(-1);
     CHECK((kTurnFastStageKeep | kTurnFastSaveStage | kTurnFastUploadStage | kTurnFastSsdAsync) == kTurnFastAll);
 
     DSparkTurnStats t;

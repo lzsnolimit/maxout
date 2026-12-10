@@ -44,10 +44,20 @@ inline int turn_fast_in_force(const char* text, const char* reference_text) {
     return parse_turn_fast(text);
 }
 
-// The mask of the process (read one time).
+// Test hook (tests/test_turn_fast.cu, tests/test_drafter_mini.cu): a mask for turn_fast_env() in place of the
+// environment. A negative value = the environment; else the low 4 bits are the mask (the master switch does not
+// change a mask given here).
+inline std::atomic<int>& turn_fast_override_value() {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline void set_turn_fast_override(int mask) { turn_fast_override_value().store(mask, std::memory_order_relaxed); }
+
+// The mask of the process (the environment is read one time).
 inline int turn_fast_env() {
     static const int v = turn_fast_in_force(std::getenv("INK4060_TURN_FAST"), std::getenv("INK4060_REFERENCE_KERNELS"));
-    return v;
+    const int ov = turn_fast_override_value().load(std::memory_order_relaxed);
+    return ov < 0 ? v : (ov & kTurnFastAll);
 }
 
 // Counters of the drafter checkpoint paths (DSparkDrafter::turn_stats).

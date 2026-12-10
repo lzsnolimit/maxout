@@ -496,6 +496,12 @@ rules: a verify block of 1 row runs eagerly and uses the FP32 global attention k
 make no such block: each step has at least 1 draft); (3) a test that changes an override after the start must give
 the drafter its rule values itself (`set_spec_small`, `set_conf_rule`: no guard).
 
+Test of the drafter glue: `tests/test_drafter_mini.cu` (ctest `drafter_mini`) builds a `DSparkDrafter` on the
+miniature model of `tests/mini_model.hpp` and compares the tokens of the rules 0..3, of the deep rounds and of the
+defaults with plain greedy decode for 1..4 streams (one drafter there knows the first greedy tokens, so drafts are
+accepted and rejected). It also compares the bytes and the drafts of the prefix checkpoints of the drafter for the
+`INK4060_TURN_FAST` masks 0, 7 and 15.
+
 ## Older switches (not changed by the integrations)
 
 These are tuning, diagnostic and fallback switches of the code before the node work. The master switch does not

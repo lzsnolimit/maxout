@@ -183,6 +183,10 @@ target_link_libraries(ink4060_test_tokenizer PRIVATE ink4060_core)
 add_executable(ink4060_test_e2e_mini tests/test_e2e_mini.cu)
 target_link_libraries(ink4060_test_e2e_mini PRIVATE ink4060_cuda)
 
+# Step 4b2: DSparkDrafter on the miniature model (draft rules against plain greedy decode, prefix checkpoints)
+add_executable(ink4060_test_drafter_mini tests/test_drafter_mini.cu)
+target_link_libraries(ink4060_test_drafter_mini PRIVATE ink4060_cuda)
+
 # Step 4c: Standalone full-model CLI inference, Phase 4 & DSpark benchmark runner
 add_executable(ink4060_cli tools/ink4060_cli.cpp)
 target_link_libraries(ink4060_cli PRIVATE ink4060_cuda)
@@ -227,4 +231,5 @@ add_test(NAME dspark_kernels COMMAND ink4060_test_dspark)
 add_test(NAME d10_chain COMMAND ink4060_test_d10)
 add_test(NAME speck_rows COMMAND ink4060_test_speck)
 add_test(NAME e2e_mini COMMAND ink4060_test_e2e_mini)
+add_test(NAME drafter_mini COMMAND ink4060_test_drafter_mini)
 add_test(NAME gpu_warmup COMMAND ink4060_test_gpu_warmup)
