@@ -241,8 +241,12 @@ int main(int argc, char** argv) {
         }
         auto tp1 = std::chrono::steady_clock::now();
         double ps = std::chrono::duration<double>(tp1 - tp0).count();
-        std::printf("[PREFILL pp%d] %d tok in %.3f s -> %.2f tok/s (next_tok=%d, Host RSS=%.1f MiB)\n",
-                    prefill_tokens, prefill_tokens, ps, prefill_tokens / std::max(ps, 1e-6), ptok, get_process_rss_mib());
+        const auto& ps_ple = runner.ple_reader().stats();
+        std::printf("[PREFILL pp%d] %d tok in %.3f s -> %.2f tok/s (next_tok=%d, Host RSS=%.1f MiB | PLE-RAM=%.0f MiB hits=%llu nvme=%llu)\n",
+                    prefill_tokens, prefill_tokens, ps, prefill_tokens / std::max(ps, 1e-6), ptok, get_process_rss_mib(),
+                    runner.ple_reader().ram_cache_bytes() / (1024.0 * 1024.0),
+                    static_cast<unsigned long long>(ps_ple.total_cache_hits),
+                    static_cast<unsigned long long>(ps_ple.total_nvme_reads));
 
         if (profile) {
             runner.reset_sequence();
@@ -400,9 +404,11 @@ int main(int argc, char** argv) {
                         W, total_toks, sec, agg_tps, agg_tps / W, 1000.0 * sec / gen_tokens, all_eq, all_tot);
         }
 
-        // 3. W-way Fused Lossless 1207 MTP K=3 (W = 1, 2, 3, 4)
+        // 3. W-way Fused Lossless Dynamic 1207 MTP + Suffix (W*(K+1)<=16: W=1->K4, W=2->K5, W=3->K4, W=4->K3)
+        static constexpr int kDynK[5] = {0, 4, 5, 4, 3};
         for (int W : {1, 2, 3, 4}) {
             if (W > runner.max_slots()) continue;
+            const int k_for_w = kDynK[W];
             const int sids[4] = {0, 1, 2, 3};
             // Warmup capture (2 rounds)
             {
@@ -450,7 +456,7 @@ int main(int argc, char** argv) {
                     cur[w] = out[w].back();
                     tot_emitted += static_cast<int>(em[w].size());
                     tot_acc += acc[w];
-                    tot_prop += 3;
+                    tot_prop += k_for_w;
                 }
                 ++rounds;
             }
@@ -468,8 +474,8 @@ int main(int argc, char** argv) {
                 all_eq += eq;
                 all_tot += cmp;
             }
-            std::printf("[MTP-K3 W=%d] %d tok in %.3f s -> %.2f agg tok/s (%.2f/stream) | acc=%.1f%% | %.2f tok/rd/stream | exact=%d/%d\n",
-                        W, tot_emitted, sec, agg_tps, agg_tps / W,
+            std::printf("[MTP-DYN W=%d K=%d] %d tok in %.3f s -> %.2f agg tok/s (%.2f/stream) | acc=%.1f%% | %.2f tok/rd/stream | exact=%d/%d\n",
+                        W, k_for_w, tot_emitted, sec, agg_tps, agg_tps / W,
                         100.0 * tot_acc / std::max(tot_prop, 1),
                         static_cast<double>(tot_emitted) / std::max(rounds * W, 1),
                         all_eq, all_tot);
@@ -501,11 +507,11 @@ int main(int argc, char** argv) {
                 cold_seq.push_back(nxt);
             }
 
-            // Export prefix on slot 0 -> restore on slot 1 -> decode suffix
+            // Export warm-MTP prefix on slot 0 -> restore on slot 1 -> decode suffix with warm MTP!
             runner.reset_slot(0);
             runner.bind_slot(0);
             int32_t dummy = 0;
-            runner.forward_tokens(pref_ids.data(), static_cast<int>(pref_ids.size()), dummy, nullptr, false, &err);
+            runner.forward_tokens(pref_ids.data(), static_cast<int>(pref_ids.size()), dummy, nullptr, false, &err, true);
             qwen4::Qwen4CudaRunner::SlotCheckpoint ckpt;
             auto te0 = std::chrono::steady_clock::now();
             if (!runner.export_slot_checkpoint(0, ckpt, &err)) {
@@ -521,18 +527,24 @@ int main(int argc, char** argv) {
                 return 1;
             }
             auto tr1 = std::chrono::steady_clock::now();
+            const int restored_mtp_pos = runner.slot_mtp_seq_pos(1);
+            runner.seed_slot_suffix(1, pref_ids.data(), static_cast<int>(pref_ids.size()));
             runner.bind_slot(1);
             int32_t warm_t = 0;
-            runner.forward_tokens(suf_ids.data(), static_cast<int>(suf_ids.size()), warm_t, nullptr, false, &err);
+            runner.forward_tokens(suf_ids.data(), static_cast<int>(suf_ids.size()), warm_t, nullptr, false, &err, true);
             std::vector<int32_t> warm_seq = {warm_t};
-            for (int t = 0; t < 48; ++t) {
-                int32_t nxt = 0;
-                runner.forward_tokens(&warm_seq.back(), 1, nxt, nullptr, false, &err);
-                warm_seq.push_back(nxt);
+            while (static_cast<int>(warm_seq.size()) < static_cast<int>(cold_seq.size())) {
+                std::vector<int32_t> em;
+                int acc = 0;
+                if (!runner.decode_mtp_adapt_tree_round(warm_seq.back(), em, acc, &err)) {
+                    std::cerr << "[FAIL] warm-ckpt adapt decode: " << err << "\n";
+                    return 1;
+                }
+                for (int32_t t : em) warm_seq.push_back(t);
             }
             int ceq = 0;
             for (size_t i = 0; i < cold_seq.size(); ++i) {
-                if (cold_seq[i] == warm_seq[i]) ++ceq;
+                if (warm_seq[i] == cold_seq[i]) ++ceq;
                 else break;
             }
             const double ckpt_mib = ckpt.host_bytes() / (1024.0 * 1024.0);
@@ -540,8 +552,8 @@ int main(int argc, char** argv) {
             for (int s = 0; s < runner.max_slots(); ++s) runner.reset_slot(s);
             size_t vf_end = 0, vt_end = 0;
             cudaMemGetInfo(&vf_end, &vt_end);
-            std::printf("[PREFIX-CKPT] prefix=%zu tok | ckpt=%.1f MiB | export=%.2f ms | restore=%.2f ms | exact=%d/%zu | free_pages=%d/%d | VRAM=%.1f MiB | RSS=%.1f MiB\n",
-                        pref_ids.size(), ckpt_mib,
+            std::printf("[PREFIX-CKPT WARM-MTP] prefix=%zu tok | mtp_pos=%d | ckpt=%.2f MiB | export=%.2f ms | restore=%.2f ms | exact=%d/%zu | free_pages=%d/%d | VRAM=%.1f MiB | RSS=%.1f MiB\n",
+                        pref_ids.size(), restored_mtp_pos, ckpt_mib,
                         std::chrono::duration<double, std::milli>(te1 - te0).count(),
                         std::chrono::duration<double, std::milli>(tr1 - tr0).count(),
                         ceq, cold_seq.size(),

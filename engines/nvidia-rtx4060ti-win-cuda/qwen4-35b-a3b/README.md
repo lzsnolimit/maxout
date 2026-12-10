@@ -6,19 +6,20 @@ Dedicated C++20 / CUDA `sm_89` (Ada Lovelace) inference engine for **Qwen4-35B-A
 
 On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExLlamaV3 v1.7.1 tops out at `65,536` (`64K`) `k4v4` KV tokens (`14,753 MiB [M]` VRAM; `300K` projects to `~17,550 MiB [C]` and cannot fit without OOM or WDDM host paging).
 
-`maxout` runs **100% of Transformer + `1207` MTP weights (`12,369.6 MiB [M]`) AND a `300,032`-token full-VRAM Paged KV pool (`+4,096` MTP ring buffer = `1,833.8 MiB [M]`) inside `15,502 MiB [M]` VRAM** with **`0 MiB` host-RAM weight offload**, **`0 MiB` PLE RAM/VRAM cache**, and **`0/0` register spills**, beating ExLlamaV3 v1.7.1 across prefill, plain decode, and lossless speculative decode simultaneously:
+`maxout` runs **100% of Transformer + `1207` MTP weights (`12,369.6 MiB [M]`) AND a `300,032`-token full-VRAM Paged KV pool (`+4,096` MTP ring buffer = `1,833.8 MiB [M]`) inside `15,502 MiB [M]` VRAM** with **`0 MiB` host-RAM weight offload**, bounded `544 MiB` direct-mapped Hot-PLE RAM cache (`QWEN4_PLE_RAM_MIB=0` disables to `0 MiB`), and **`0/0` register spills**, beating ExLlamaV3 v1.7.1 across prefill, plain decode, and lossless speculative decode simultaneously:
 
-| Benchmark (strict interleaved `A B B A A B` on RTX 4060 Ti 16 GB) | ExLlamaV3 v1.7.1 (`65,536` KV max) | **maxout `sm_89` (`300,032` KV)** | **Advantage** |
+| Benchmark (RTX 4060 Ti 16 GB Windows WDDM) | ExLlamaV3 v1.7.1 (`65,536` KV max) | **maxout `sm_89` (`300,032` 1W / `267,776` 4W KV)** | **Advantage** |
 |---|---:|---:|---:|
 | **Full-VRAM KV Pool (`0 MiB` offload)** | `65,536` tokens `[M]` | **`300,032` + `4,096` MTP `[M]`** | **`4.58x` capacity** |
-| **Prefill `pp2048` (ABBAAB mean / median)** | `2,643.58` / `2,662.16 tok/s [M]` (`wall 2,454`) | **`3,492.55` / `3,512.96 tok/s [M]`** (profile `3,578.9`, pure GPU `4,575.5`) | **`+32.1%` faster** (`1.42x` wall) |
-| **Prefill `pp16384` (ABBAAB mean / median)** | `3,131.74` / `3,130.24 tok/s [M]` | **`3,417.25` / `3,417.92 tok/s [M]`** | **`+9.1%` faster** |
+| **Prefill `pp2048` Cold (`0 MiB` PLE RAM, ABBAAB)** | `2,643.58` / `2,662.16 tok/s [M]` (`wall 2,454`) | **`3,492.55` / `3,512.96 tok/s [M]`** (`3,481.5` wall / `3,616.2` prof) | **`+32.1%` faster** (`1.42x` wall) |
+| **Prefill `pp2048` Hot-PLE (`544 MiB` RAM, `0` VRAM)** | `2,643.58` / `2,662.16 tok/s [M]` | **`3,957.77` first / `4,553.44 tok/s` warm `[M]`** (`ple_nvme = 0.01 ms`) | **`1.50x - 1.72x` faster** (`99.5%` GPU peak) |
+| **Prefill `pp16384` Cold / Hot-PLE** | `3,131.74` / `3,130.24 tok/s [M]` | **`3,417.25` cold / `3,472.64 -> 3,527.17 tok/s` Hot-PLE `[M]`** | **`+9.1% - +12.6%` faster** |
 | **Plain 1-way Decode (`tg128` ABBAAB mean / median)** | `77.80` / `77.69 tok/s [M]` | **`86.30` / `86.36 tok/s [M]`** | **`+10.9%` faster** |
 | **`1207` MTP `K=4` Decode (`tg128` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` | **`182.52` / `182.49 tok/s [M]`** (`exact=129/129`) | **`+46.6%` faster** |
 | **Lossless `ADAPT-TREE` (`T in {5,7,9}` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` (ExL3 MTP4) | **`192.62` / `192.48 tok/s [M]`** (`229.2` JSON peak, `exact=129/129`) | **`+54.8%` faster** (`2.48x` vs ExL3 Plain) |
-| **4-Way Concurrent Decode (`W=4`, `268K` KV, `0` offload)** | Single-stream (`77.8` / `124.5 tok/s [M]`) | **`342.53 tok/s [M]`** CLI (`85.6/stream`, `exact=516/516`) / **`282.82`** HTTP SSE decode (`253.53` e2e, `34 ms` warm TTFT) | **`2.75x - 4.40x` aggregate throughput** |
-| **40L Quality Parity vs ExLlamaV3** | Reference (`CacheLayer_quant k4v4`) | **`top1 MATCH`, `cos_sim=0.9827`, `KL=0.0374`, `greedy32=32/32`, 4-way `exact=516/516`, prefix `exact=49/49` `[M]`** | **Zero quality loss** |
-| **VRAM Used / Host RSS (load)** | `14,753 MiB` (`64K`) `[M]` | **`15,502 MiB` (`300K` 1-slot) / `15,492 MiB` (`268K` 4-slot) / `258 - 290 MiB` RSS `[M]`** | **Zero spill (`< 15,639 MiB` cliff)** |
+| **4-Way Concurrent Decode (`W=2..4`, `268K` KV, `0` offload)** | Single-stream (`77.8` / `124.5 tok/s [M]`) | **`296.8` (`W=2`) / `340.5` (`W=3`) / `357.56 tok/s` (`W=4`, `exact=516/516`)** / **`309.36`** HTTP SSE (`168.54` `C=1`, `33.1 ms` warm TTFT) | **`2.87x - 4.60x` aggregate throughput** |
+| **40L Quality Parity vs ExLlamaV3** | Reference (`CacheLayer_quant k4v4`) | **`top1 MATCH`, `cos_sim=0.9827`, `KL=0.0374`, `greedy32=32/32`, 4-way `exact=516/516`, warm-MTP ckpt `exact=49/49` `[M]`** | **Zero quality loss** |
+| **VRAM Used / Host RSS (load)** | `14,753 MiB` (`64K`) `[M]` | **`15,502 MiB` (`300K` 1W) / `15,492 MiB` (`268K` 4W) / `258 MiB` (`PLE=0`) or `802 MiB` (`544 MiB` Hot-PLE) `[M]`** | **Zero spill (`< 15,639 MiB` cliff)** |
 
 > Evidence tags: `[M]` = measured on real target RTX 4060 Ti 16 GB; `[C]` = computed from hardware specs or layout; `[E]` = estimated.
 
@@ -26,7 +27,7 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
 
 1. **Zero-Offload, Zero-Spill 16 GB WDDM Budget (`15,502.4 / 16,379.4 MiB [M]`)**:
    - Single flat CUDA weight slab (`12,369.6 MiB [M]`); unused Vision encoder (`533.6 MiB [M]`) skipped at load (`0 MiB` permanent VRAM, text-only mode).
-   - PLE `19.37 GiB` NG8 N-gram table streamed directly from NVMe SSD via Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` + IOCP (`0 MiB` VRAM, `0 MiB` OS RAM cache), overlapped asynchronously across prefill chunks and behind Layer 0 during decode/verify.
+   - PLE `19.37 GiB` NG8 N-gram table streamed directly from NVMe SSD via Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` + IOCP (`0 MiB` VRAM), accelerated by a bounded `544 MiB` direct-mapped Hot-PLE host-RAM cache (`4,194,304` hot 130-byte rows, `QWEN4_PLE_RAM_MIB=0` to disable to `0 MiB` RAM) that slashes warm `pp2048` NVMe wait from `124.6 ms` to `0.01 ms [M]` (`4,553.44 tok/s [M]`, `93.9%` NVMe reads eliminated on `pp16384`).
    - Zero historical `raw_k` pool: only a `1 KiB`/layer 4-token raw tail is kept; completed 4-token blocks pool into lossless BF16 `PK_pool` (`18.3 MiB/100K`).
    - Exact H32-rotated 16-level midpoint `k4v4` group-32 Paged KV (`144 B/head/token`), matching ExLlamaV3 `CacheLayer_quant(4,4)` math.
    - Disjoint phase-aliased prefill/scratch slabs (`d_pf_union_`, `d_spec_gdn_qkv/conv_` aliased into `d_pf_streams_`) and dedicated `2 MiB` cuBLAS workspace stay `~136 MiB` safely below the `15,639 MiB [C]` WDDM eviction cliff.
@@ -38,10 +39,10 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
    - Unique-expert deduplicated `4x4` coalesced burst MoE (`M <= 16`) + unified `m16` TC HC/Router inside static 2-Graph WDDM CUDA Graphs -> Verify hits `~99%` of RTX 4060 Ti's sustained `250 GB/s` GDDR6 bandwidth with `exact = 129/129 [M]` across all prompts.
    - Full `QWEN4_CUDA_REF=1` fallback switch, zero register spills (`0/0`), and live kernel launch counters (`gemv_fast`, `moe_fused`, `ref_fallbacks`).
 
-4. **4-Way Fused Concurrent Serving (`max_slots=4`) + Win32 OpenAI HTTP SSE Server + CoW Hybrid Prefix Cache**:
+4. **4-Way Fused Concurrent Serving (`max_slots=4`) + Win32 OpenAI HTTP SSE Server + Warm-MTP CoW Prefix Cache (Wave S1 + S2)**:
    - Auto-sizes trunk KV pool to `267,776` tokens (`+4,096` MTP partitioned into `4 x 1,024` isolated rings, `0 MiB` extra MTP VRAM) so 4 full GDN/PLE recurrent slots stay at `15,492.4 MiB [M]` (`0 MiB` offload, `0 MiB` WDDM spill; single-slot still keeps `300,032` tokens).
-   - 9 fused multi-slot CUDA kernels (`0/0` register spills) drive `W`-way Plain (`233.26 agg tok/s [M]`, `exact=516/516`) and `W x 4 <= 16` CUDA-Graphed lossless `1207` MTP `K=3` (`342.53 agg tok/s [M]`, `85.63/stream`, `exact=516/516`), while `C=1` keeps full `ADAPT-TREE` speed.
-   - Native Win32 Winsock2 OpenAI HTTP SSE server (`qwen4_cuda_server.exe`: `/health`, `/api/status`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, Qwen4 `<think>` + XML `<tool_call>` parsing) with bounded-RAM CoW Hybrid Prefix Cache (`--prefix-ram-mib 1536`, `61.6 MiB/ckpt`, `13.31 ms [M]` restore, `34.0 ms [M]` warm `C=1` TTFT, `282.82 tok/s [M]` live `C=4` SSE decode, `exact=49/49` & `stream0_exact_vs_c1=True`).
+   - 9 fused multi-slot CUDA kernels (`0/0` register spills) drive `W`-way Plain (`246.58 agg tok/s [M]`, `exact=516/516`) and dynamic `W x (K+1) <= 16` (`W=1->K4, W=2->K5, W=3->K4, W=4->K3`) + per-stream `SuffixDraftIndex` CUDA-Graphed lossless `1207` MTP (`296.82` `W=2`, `340.45` `W=3`, `357.56 agg tok/s [M]` `W=4`, `exact=516/516`), while `C=1` keeps full `ADAPT-TREE` speed.
+   - Native Win32 Winsock2 OpenAI HTTP SSE server (`qwen4_cuda_server.exe`: `/health`, `/api/status`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, Qwen4 `<think>` + XML `<tool_call>` parsing) with dedicated async `StreamOutbox` thread and Warm-MTP CoW Hybrid Prefix Cache (`--prefix-ram-mib 1536`, `61.62 MiB/ckpt` incl. warm `k4v4` MTP ring, `13.36 ms [M]` restore, `33.1 ms [M]` warm `C=1` TTFT, `168.54 tok/s [M]` `C=1` SSE decode, `309.36 tok/s [M]` live `C=4` SSE decode, `exact=49/49` & `stream0_exact_vs_c1=True`, `Host RSS = 1,565 MiB`).
 
 ## Build & Run (Windows, CUDA 13.x + VS2022 + Ninja)
 

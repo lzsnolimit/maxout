@@ -72,12 +72,16 @@ public:
         std::vector<uint16_t> ple_conv;      // [9 * 8192] FP16
         std::vector<uint16_t> qsa_tail;      // [11 * 4 * 128] FP16
         std::vector<float> mtp_prev_streams; // [8192] FP32
+        std::vector<uint8_t> mtp_kv_k;       // Warm MTP K ring slice (<= 288 KiB)
+        std::vector<uint8_t> mtp_kv_v;       // Warm MTP V ring slice (<= 288 KiB)
         size_t host_bytes() const {
             return gdn_ssm.size() * sizeof(float) +
                    gdn_conv.size() * sizeof(uint16_t) +
                    ple_conv.size() * sizeof(uint16_t) +
                    qsa_tail.size() * sizeof(uint16_t) +
-                   mtp_prev_streams.size() * sizeof(float);
+                   mtp_prev_streams.size() * sizeof(float) +
+                   mtp_kv_k.size() +
+                   mtp_kv_v.size();
         }
     };
 
@@ -104,6 +108,8 @@ public:
     int active_slot() const { return active_slot_; }
     int max_slots() const { return max_slots_; }
     int slot_seq_pos(int slot_id) const;
+    int slot_mtp_seq_pos(int slot_id) const;
+    void seed_slot_suffix(int slot_id, const int32_t* tokens, int count);
 
     // Exact bit-identical CoW prefix checkpoint export & restore (QSA pages retained CoW, GDN/PLE states exact FP32/FP16).
     bool export_slot_checkpoint(int slot_id, SlotCheckpoint& out, std::string* err = nullptr);
@@ -120,14 +126,15 @@ public:
         std::string* err = nullptr
     );
 
-    // Wave S1: Fused W-way 100% Lossless 1207 MTP K=3 Speculative Decode (W in 1..4, M=W*4 <= 16, CUDA-Graphed!)
+    // Wave S1/S2: Fused W-way 100% Lossless 1207 MTP Speculative Decode (dynamic W*(K+1)<=16 + Suffix!)
     bool decode_mtp_batch_w_round(
         const int* slot_ids,
         const int32_t* current_tokens,
         int W,
         std::vector<int32_t>* out_emitted_per_stream,
         int* out_accepted_per_stream,
-        std::string* err = nullptr
+        std::string* err = nullptr,
+        int k_draft_override = 0
     );
 
     // Forward `tokens[0..T-1]` at sequence position `pos_offset`, updating KV/GDN/PLE states.
@@ -177,6 +184,8 @@ public:
     const Qwen4Config& config() const { return cfg_; }
     const Qwen4Exl3Weights& weights() const { return weights_; }
     const Qwen4CudaKvPool& kv_pool() const { return kv_pool_; }
+    const PleNvmeReader& ple_reader() const { return ple_reader_; }
+    PleNvmeReader& ple_reader_mut() { return ple_reader_; }
     const NodeTimingMs& node_timing() const { return timing_; }
     void reset_node_timing() { timing_ = NodeTimingMs{}; }
     void set_profile_mtp(bool enable) { profile_mtp_ = enable; }
@@ -288,6 +297,7 @@ private:
     ink4060::DecodeCudaGraph multi_mtp_draft_[4];      // index W-1, K=3 batched M=W MTP draft
     ink4060::DecodeCudaGraph multi_verify_a_[4];       // index W-1, T_w=4 (M = W*4 <= 16)
     ink4060::DecodeCudaGraph multi_verify_b_[4];
+    int captured_multi_k_[4] = {0, 0, 0, 0};
     int captured_mtp_k_ = 0;
     int captured_tree_t_ = 0;
     int captured_single_slot_ = -1;

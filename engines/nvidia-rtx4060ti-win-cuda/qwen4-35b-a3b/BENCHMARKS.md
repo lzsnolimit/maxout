@@ -127,3 +127,38 @@ Measured on the exact same fixed hardware (`RTX 4060 Ti 16 GB`, `15.9 GB` RAM, `
 - **`C=1` Streaming SSE (`ADAPT-TREE` + Warm CoW Prefix Hit `125/130`)**: **`TTFT = 34.0 ms [M]`**, `decode = 145.95 tok/s [M]`, `e2e = 140.51 tok/s [M]`, `finish = length`.
 - **`C=4` Concurrent Streaming SSE (Fused `4x4` MTP `K=3` + Warm Prefix Hits `[125, 125, 131, 121]`)**: **`agg_decode = 282.82 tok/s [M]`**, **`agg_e2e = 253.53 tok/s [M]`** (`512` tok in `2.019 s`), **`avg_ttft = 132.3 ms [M]`**, **`stream0_exact_vs_c1 = True`** (bit-exact parity between `C=1` ADAPT-TREE and `C=4` Fused MTP `K=3`).
 - **`C=4` Concurrent Sampled SSE (`temperature = 0.7`, `32` tok x 4)**: **`agg_e2e = 158.06 tok/s [M]`** (`128` tok in `0.810 s`, `14/14` completed, `0` failed).
+
+---
+
+## 6. Wave S2: Hot-PLE RAM Cache, Dynamic `W*(K+1)<=16` + Per-Stream Suffix, Warm-MTP Checkpoints & Async `StreamOutbox` (`[M]`)
+
+Measured on the exact same fixed hardware (`RTX 4060 Ti 16 GB`, `15.9 GB` RAM, `C:` GALAX 250 GB NVMe, `0 MiB` weight offload, `0 MiB` extra VRAM, `0/0` register spills):
+
+### 6.1 Cold vs Bounded-RAM Hot-PLE Prefill (`300,032 + 4,096` KV, `15,502.4 MiB [M]` VRAM, `[M]`)
+
+| Prefill Workload (`1024`-tok chunks) | Mode (`QWEN4_PLE_RAM_MIB`) | First-Pass Wall (`tok/s`) | Warm Profiled (`tok/s`) | `ple_nvme` Wait | PLE Cache Hits / NVMe Reads | Host RSS (`MiB`) |
+|---|---|---:|---:|---:|---|---:|
+| **`pp2048`** | Cold (`=0`, `0 MiB` RAM) | `3,481.49` (`0.588 s`) | `3,616.23` (`566.33 ms`) | `124.19 ms` | `0 / 20,117` | `258.6` -> `589.1` |
+| **`pp2048`** | **Hot-PLE (default `544 MiB` RAM)** | **`3,957.77`** (`0.517 s`) | **`4,553.44`** (`449.77 ms`) | **`0.01 ms`** | **`12,089 / 8,028`** (`60.1%` 1st pass) | `802.4` -> `1,132.5` |
+| **`pp16384`** | **Hot-PLE (default `544 MiB` RAM)** | **`3,472.64`** (`4.718 s`) | **`3,527.17`** (`4,645.08 ms`) | **`0.06 ms`** | **`124,019 / 8,084`** (`93.9%` hits!) | `802.8` -> `1,132.6` |
+
+*Transparency note*: Warm `pp2048` (`4,553.44 tok/s [M]`) reaches **`99.5%`** of the `4,575.5 tok/s [M]` pure-GPU roofline (`1.72x` ExLlamaV3 `2,643.6 tok/s [M]`). Setting `QWEN4_PLE_RAM_MIB=0` disables the `544 MiB` direct-mapped cache and reproduces the `0 MiB`-PLE cold baseline (`3,481.49 tok/s [M]`).
+
+### 6.2 Dynamic `W*(K+1)<=16` + Per-Stream Suffix CLI (`qwen4_cuda_bench.exe --bench-4way --gen 128`, `[M]`)
+
+| Mode (`max_slots=4`, `267,776 + 4,096` KV) | Wave S1 (`tok/s`) | **Wave S2 (`tok/s`)** | Per-Stream (`tok/s`) | Avg `tok/rd/stream` | Exact Parity vs 1W Ref | Delta vs S1 |
+|---|---:|---:|---:|---:|---|---:|
+| **Fused Plain `W=2` (`M=2`)** | `147.84` | **`152.67`** | `76.34` | `1.00` | **`258/258` (`100%`)** | `+3.3%` |
+| **Fused Plain `W=4` (`M=4`)** | `233.26` | **`246.58`** | `61.64` | `1.00` | **`516/516` (`100%`)** | `+5.7%` |
+| **Dynamic `MTP W=1 K=4` (+Suffix, `M=5`)** | `176.72` (`K=3`) | **`181.32`** | `181.32` | `3.15` (`53.7%`) | **`129/129` (`100%`)** | `+2.6%` |
+| **Dynamic `MTP W=2 K=5` (+Suffix, `M=12`)** | `286.60` (`K=3`) | **`296.82`** | **`148.41`** | `3.82` (`56.3%`) | **`258/258` (`100%`)** | **`+3.6%`** (`+19.6%` vs `1207` S1 `K=3` `tok/rd`) |
+| **Dynamic `MTP W=3 K=4` (+Suffix, `M=15`)** | `328.24` (`K=3`) | **`340.45`** | `113.48` | `3.36` (`58.9%`) | **`387/387` (`100%`)** | **`+3.7%`** |
+| **Dynamic `MTP W=4 K=3` (+Suffix, `M=16`)** | `342.53` (`K=3`) | **`357.56`** | **`89.39`** | `2.73` (`57.8%`) | **`516/516` (`100%`)** | **`+4.4%` (`4.14x` Plain 1W)** |
+| **Warm-MTP CoW Prefix Ckpt (`59` tok)** | `61.60 MiB`, `mtp_pos=0` | **`61.62 MiB`, `mtp_pos=58`** | `restore 13.36 ms` | `export 22.16 ms` | **`49/49` (`100%` via ADAPT-TREE)** | `free_pages = 16,736/16,736` (`0` leak) |
+
+### 6.3 Live Win32 OpenAI HTTP SSE Server (`Warm-MTP Checkpoints + Async StreamOutbox`, `[M]`)
+
+- **Memory Footprint**: Ready `VRAM = 15,492.4 / 16,379.4 MiB`, `Host RSS = 834.1 MiB` (incl. `544 MiB` Hot-PLE cache); after 14 requests & 5 warm-MTP checkpoints (`308.3 MiB` prefix RAM, `11,718` PLE RAM hits vs `14,618` NVMe reads), steady `VRAM = 15,578.4 MiB` (`< 15,639 MiB` WDDM cliff), `Host RSS = 1,565.0 MiB` (`< 1.53 GiB` on `15.9 GB` host).
+- **`C=1` Streaming SSE (`ADAPT-TREE` + Warm-MTP Prefix Hit `125/130`)**: **`TTFT = 33.1 ms [M]`**, **`decode = 168.54 tok/s [M]`** (`+15.5%` vs Wave S1 `145.95`), **`e2e = 161.50 tok/s [M]`**, `finish = length`.
+- **`C=4` Concurrent Streaming SSE (`Fused 4x4 MTP + Async StreamOutbox + Warm-MTP Prefix Hits [125, 125, 131, 121]`)**: **`agg_decode = 309.36 tok/s [M]`** (`+9.4%` vs Wave S1 `282.82`), **`agg_e2e = 274.99 tok/s [M]`** (`512` tok in `1.862 s`, `+8.5%` vs `253.53`), **`avg_ttft = 129.6 ms [M]`**, **`stream0_exact_vs_c1 = True`**.
+- **`C=4` Concurrent Sampled SSE (`temperature = 0.7`, `32` tok x 4)**: **`agg_e2e = 164.44 tok/s [M]`** (`128` tok in `0.778 s`, `14/14` completed, `0` failed).

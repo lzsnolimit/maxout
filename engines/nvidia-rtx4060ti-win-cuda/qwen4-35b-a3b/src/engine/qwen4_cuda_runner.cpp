@@ -84,6 +84,7 @@ void Qwen4CudaRunner::shutdown() {
         multi_mtp_draft_[w].reset();
         multi_verify_a_[w].reset();
         multi_verify_b_[w].reset();
+        captured_multi_k_[w] = 0;
     }
     if (stream_) {
         cudaStreamSynchronize(stream_);
@@ -652,6 +653,22 @@ int Qwen4CudaRunner::slot_seq_pos(int slot_id) const {
     return slots_[slot_id].seq_pos;
 }
 
+int Qwen4CudaRunner::slot_mtp_seq_pos(int slot_id) const {
+    if (slot_id < 0 || slot_id >= max_slots_) return 0;
+    if (slot_id == active_slot_) return mtp_seq_pos_;
+    return slots_[slot_id].mtp_seq_pos;
+}
+
+void Qwen4CudaRunner::seed_slot_suffix(int slot_id, const int32_t* tokens, int count) {
+    if (slot_id < 0 || slot_id >= max_slots_ || !tokens || count <= 0) return;
+    if (slot_id == active_slot_) {
+        suffix_idx_.append_tokens(tokens, count);
+        slots_[slot_id].suffix_idx = suffix_idx_;
+    } else {
+        slots_[slot_id].suffix_idx.append_tokens(tokens, count);
+    }
+}
+
 void Qwen4CudaRunner::reset_sequence() {
     if (!host_pages_.empty()) {
         kv_pool_.release_pages(host_pages_);
@@ -914,7 +931,8 @@ bool Qwen4CudaRunner::forward_tokens(
             });
         };
 
-        // Wave P16: 1024+1024 maximizes MoE & EXL3 128x128 tile reuse; overrideable via env vars!
+        // Full 1024-token chunks avoid extra EXL3 weight reads (with 544 MiB Hot-PLE cache, ple_nvme wait is 0.01 ms);
+        // optional chunk-0/1 micro-split remains overrideable via QWEN4_PREFILL_FIRST_CHUNK / QWEN4_PREFILL_SECOND_CHUNK.
         int first_cap = chunk_cap;
         if (const char* env_f = std::getenv("QWEN4_PREFILL_FIRST_CHUNK")) {
             int v = std::atoi(env_f);
@@ -1296,13 +1314,18 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
 
     seq_pos_ += T;
 
-    // Optional: populate 1207 MTP KV cache across prompt pairs (uses scratch_slab_, disjoint from d_pf_streams_!)
+    // Optional: populate 1207 MTP KV cache across prompt pairs in batched M<=16 slices (disjoint scratch_slab_!)
     if (fill_mtp_kv && weights_.mtp().loaded) {
         if (has_mtp_prev_streams_) {
             fill_mtp_kv_token(d_pf_token_ids_, mtp_seq_pos_++, d_mtp_prev_streams_);
         }
-        for (int i = 0; i + 1 < T; ++i) {
-            fill_mtp_kv_token(d_pf_token_ids_ + (i + 1), mtp_seq_pos_++, d_pf_streams_ + static_cast<size_t>(i) * 8192ULL);
+        int i = 0;
+        while (i + 1 < T) {
+            const int b = std::min(kMaxSpecT, (T - 1) - i);
+            fill_mtp_kv_batch(d_pf_token_ids_ + (i + 1), mtp_seq_pos_,
+                              d_pf_streams_ + static_cast<size_t>(i) * 8192ULL, b);
+            mtp_seq_pos_ += b;
+            i += b;
         }
         cudaMemcpyAsync(d_mtp_prev_streams_,
                         d_pf_streams_ + static_cast<size_t>(T - 1) * 8192ULL,
@@ -3592,6 +3615,20 @@ bool Qwen4CudaRunner::export_slot_checkpoint(int slot_id, SlotCheckpoint& out, s
     cudaMemcpyAsync(out.ple_conv.data(), ple_conv_pool_ + s * ple_n, ple_n * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(out.qsa_tail.data(), qsa_tail_pool_ + s * qtail_n, qtail_n * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(out.mtp_prev_streams.data(), d_mtp_prev_streams_pool_ + s * 8192ULL, 8192ULL * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+
+    // Wave S2: Persist slot's warm MTP k4v4 KV ring (<= 576 KiB total!) so prefix-cache hits keep full MTP acceptance!
+    if (weights_.mtp().loaded && st.mtp_seq_pos > 0 && mtp_ring_stride_ >= Qwen4CudaKvPool::kPageTokens) {
+        const int mtp_qsa_idx = kv_pool_.mtp_layer_index();
+        const int ring_pages = mtp_ring_stride_ / Qwen4CudaKvPool::kPageTokens;
+        const int used_pages = std::min(
+            ring_pages, (st.mtp_seq_pos + Qwen4CudaKvPool::kPageTokens - 1) / Qwen4CudaKvPool::kPageTokens);
+        const size_t base_off = s * static_cast<size_t>(ring_pages) * kv_pool_.kv_page_bytes();
+        const size_t copy_bytes = static_cast<size_t>(used_pages) * kv_pool_.kv_page_bytes();
+        out.mtp_kv_k.resize(copy_bytes);
+        out.mtp_kv_v.resize(copy_bytes);
+        cudaMemcpyAsync(out.mtp_kv_k.data(), kv_pool_.k_layer_ptr(mtp_qsa_idx) + base_off, copy_bytes, cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(out.mtp_kv_v.data(), kv_pool_.v_layer_ptr(mtp_qsa_idx) + base_off, copy_bytes, cudaMemcpyDeviceToHost, stream_);
+    }
     cudaStreamSynchronize(stream_);
     return true;
 }
@@ -3608,7 +3645,6 @@ bool Qwen4CudaRunner::restore_slot_checkpoint(int slot_id, const SlotCheckpoint&
         st.host_pages.clear();
     }
     st.seq_pos = ckpt.seq_pos;
-    // Note: MTP KV ring is slot-local ephemeral; reset mtp_seq_pos to 0 on restore (re-warms cleanly in 1 step!)
     st.mtp_seq_pos = 0;
     st.has_mtp_prev_streams = ckpt.has_mtp_prev_streams;
     st.ple_token_hist[0] = ckpt.ple_token_hist[0];
@@ -3644,6 +3680,18 @@ bool Qwen4CudaRunner::restore_slot_checkpoint(int slot_id, const SlotCheckpoint&
     if (ckpt.mtp_prev_streams.size() == 8192) {
         cudaMemcpyAsync(d_mtp_prev_streams_pool_ + s * 8192ULL, ckpt.mtp_prev_streams.data(), 8192ULL * sizeof(float), cudaMemcpyHostToDevice, stream_);
     }
+    if (weights_.mtp().loaded && ckpt.mtp_seq_pos > 0 && !ckpt.mtp_kv_k.empty() &&
+        ckpt.mtp_kv_k.size() == ckpt.mtp_kv_v.size()) {
+        const int mtp_qsa_idx = kv_pool_.mtp_layer_index();
+        const int ring_pages = mtp_ring_stride_ / Qwen4CudaKvPool::kPageTokens;
+        const size_t max_ring_bytes = static_cast<size_t>(ring_pages) * kv_pool_.kv_page_bytes();
+        if (ckpt.mtp_kv_k.size() <= max_ring_bytes) {
+            const size_t base_off = s * max_ring_bytes;
+            cudaMemcpyAsync(kv_pool_.k_layer_ptr(mtp_qsa_idx) + base_off, ckpt.mtp_kv_k.data(), ckpt.mtp_kv_k.size(), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(kv_pool_.v_layer_ptr(mtp_qsa_idx) + base_off, ckpt.mtp_kv_v.data(), ckpt.mtp_kv_v.size(), cudaMemcpyHostToDevice, stream_);
+            st.mtp_seq_pos = ckpt.mtp_seq_pos;
+        }
+    }
     if (slot_id == active_slot_) sync_table_to_active_slot();
     cudaStreamSynchronize(stream_);
     return true;
@@ -3659,7 +3707,10 @@ void Qwen4CudaRunner::release_checkpoint(SlotCheckpoint& ckpt) {
     ckpt.ple_conv.clear();
     ckpt.qsa_tail.clear();
     ckpt.mtp_prev_streams.clear();
+    ckpt.mtp_kv_k.clear();
+    ckpt.mtp_kv_v.clear();
     ckpt.seq_pos = 0;
+    ckpt.mtp_seq_pos = 0;
 }
 
 // =============================================================================
@@ -4026,7 +4077,8 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
     int W,
     std::vector<int32_t>* out_emitted_per_stream,
     int* out_accepted_per_stream,
-    std::string* err
+    std::string* err,
+    int k_draft_override
 ) {
     if (W < 1 || W > max_slots_) {
         if (err) *err = "decode_mtp_batch_w_round: invalid W";
@@ -4055,9 +4107,24 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
         return true;
     }
 
-    constexpr int K = 3;
-    constexpr int T_w = K + 1;  // 4 tokens per stream -> M = W * 4 <= 16!
+    // Wave S2: Dynamic W * (K + 1) <= 16 draft depth (fills Ada m16 Tensor Core tiles at every width W!):
+    //   W=1 -> K=4 (M=5), W=2 -> K=5 (M=12), W=3 -> K=4 (M=15), W=4 -> K=3 (M=16).
+    const int max_k = std::max(1, kMaxSpecT / W - 1);
+    int K = k_draft_override;
+    if (K <= 0) {
+        static constexpr int kDefaultK[5] = {0, 4, 5, 4, 3};
+        K = kDefaultK[std::min(W, 4)];
+    }
+    K = std::max(1, std::min(K, max_k));
+    const int T_w = K + 1;
     const int M = W * T_w;
+
+    if (captured_multi_k_[W - 1] != K) {
+        multi_mtp_draft_[W - 1].reset();
+        multi_verify_a_[W - 1].reset();
+        multi_verify_b_[W - 1].reset();
+        captured_multi_k_[W - 1] = K;
+    }
 
     MultiSlotBatchMeta meta{};
     meta.num_streams = W;
@@ -4066,6 +4133,10 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
     meta.mtp_ring_stride = mtp_ring_stride_;
 
     bool any_long_ctx = false;
+    bool all_suffix_hit = use_suffix_draft_;
+    bool suf_hit[kMaxSlots] = {};
+    int suf_matched_ng[kMaxSlots] = {};
+    std::vector<int32_t> suf_drafts[kMaxSlots];
     uint64_t union_mask[maxout::SuffixDraftIndex::kVocabBlockWords] = {};
     for (int w = 0; w < W; ++w) {
         const int s = slot_ids[w];
@@ -4076,34 +4147,41 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
         meta.n_acc[w] = 0;
         if (meta.seq_pos[w] + T_w > cfg_.indexer_budget) any_long_ctx = true;
         slots_[s].suffix_idx.mark_vocab_token(current_tokens[w]);
+        if (use_suffix_draft_) {
+            const int ns = slots_[s].suffix_idx.draft(current_tokens[w], K, 4, suf_drafts[w], false, &suf_matched_ng[w]);
+            suf_hit[w] = (ns >= K && suf_matched_ng[w] >= 4);
+        }
+        if (!suf_hit[w]) all_suffix_hit = false;
         const uint64_t* sm = slots_[s].suffix_idx.active_vocab_blocks();
         for (int b = 0; b < maxout::SuffixDraftIndex::kVocabBlockWords; ++b) union_mask[b] |= sm[b];
     }
     const bool use_verify_graph = use_cuda_graph_ && !any_long_ctx;
 
-    // 1. Phase 1: Batched M=W 3-step 1207 MTP Draft Graph (overlapped with root-token PLE fetch!)
+    // 1. Phase 1: Skip MTP draft entirely if all W streams hit >=4-gram Suffix match; else run batched M=W K-step MTP!
     cudaMemcpyAsync(d_multi_meta_, &meta, sizeof(MultiSlotBatchMeta), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(d_active_vocab_mask_, union_mask, sizeof(union_mask), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(d_mtp_draft_tokens_, current_tokens, static_cast<size_t>(W) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    for (int w = 0; w < W; ++w) {
-        const int s = slot_ids[w];
-        cudaMemcpyAsync(d_mtp_streams_ + static_cast<size_t>(w) * 8192ULL,
-                        d_mtp_prev_streams_pool_ + static_cast<size_t>(s) * 8192ULL,
-                        8192ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
-    }
-
-    auto& gd = multi_mtp_draft_[W - 1];
-    if (use_cuda_graph_) {
-        if (!gd.is_captured()) {
-            cudaStreamSynchronize(stream_);
-            if (!gd.begin_capture(stream_, err)) return false;
-            emit_multi_w_mtp_draft_chain(W, K);
-            if (!gd.end_capture(stream_, 60 + W, err)) return false;
+    if (!all_suffix_hit) {
+        cudaMemcpyAsync(d_active_vocab_mask_, union_mask, sizeof(union_mask), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_mtp_draft_tokens_, current_tokens, static_cast<size_t>(W) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        for (int w = 0; w < W; ++w) {
+            const int s = slot_ids[w];
+            cudaMemcpyAsync(d_mtp_streams_ + static_cast<size_t>(w) * 8192ULL,
+                            d_mtp_prev_streams_pool_ + static_cast<size_t>(s) * 8192ULL,
+                            8192ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
         }
-        if (!gd.launch(stream_, err)) return false;
-        (void)cudaStreamQuery(stream_);
-    } else {
-        emit_multi_w_mtp_draft_chain(W, K);
+
+        auto& gd = multi_mtp_draft_[W - 1];
+        if (use_cuda_graph_) {
+            if (!gd.is_captured()) {
+                cudaStreamSynchronize(stream_);
+                if (!gd.begin_capture(stream_, err)) return false;
+                emit_multi_w_mtp_draft_chain(W, K);
+                if (!gd.end_capture(stream_, 60 + W, err)) return false;
+            }
+            if (!gd.launch(stream_, err)) return false;
+            (void)cudaStreamQuery(stream_);
+        } else {
+            emit_multi_w_mtp_draft_chain(W, K);
+        }
     }
 
     // OVERLAP 1: Fetch root tokens' PLE rows (W tokens) while batched M=W MTP draft runs!
@@ -4124,19 +4202,21 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
     if (!ple_reader_.gather_unique_rows(root_rids, root_hids, comb_packed, comb_uheads, root_inv, 64, err)) return false;
 
     int32_t draft_h[kMaxSpecT] = {};
-    cudaMemcpyAsync(draft_h, d_mtp_draft_tokens_, static_cast<size_t>((K + 1) * W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-    cudaStreamSynchronize(stream_);
+    if (!all_suffix_hit) {
+        cudaMemcpyAsync(draft_h, d_mtp_draft_tokens_, static_cast<size_t>((K + 1) * W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+    }
 
-    // Build flat Verify batch [W * 4]: row (w * 4 + k) = token k of stream w
+    // Build flat Verify batch [W * (K+1)]: row (w * T_w + k) = token k of stream w
     int32_t batch_tokens[kMaxSpecT] = {};
     for (int w = 0; w < W; ++w) {
         batch_tokens[w * T_w + 0] = current_tokens[w];
         for (int k = 1; k <= K; ++k) {
-            batch_tokens[w * T_w + k] = draft_h[k * W + w];
+            batch_tokens[w * T_w + k] = suf_hit[w] ? suf_drafts[w][static_cast<size_t>(k - 1)] : draft_h[k * W + w];
         }
     }
 
-    // 2. Phase 2: Fused M = W * 4 <= 16 Trunk Verify 2-Graph (overlapping draft PLE fetch behind Layer 0!)
+    // 2. Phase 2: Fused M = W * (K+1) <= 16 Trunk Verify 2-Graph (overlapping draft PLE fetch behind Layer 0!)
     cudaMemcpyAsync(d_token_ids_, batch_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     auto& va = multi_verify_a_[W - 1];
     auto& vb = multi_verify_b_[W - 1];
@@ -4160,12 +4240,12 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
     dr_hids.reserve(static_cast<size_t>(W * K) * 16ULL);
     for (int w = 0; w < W; ++w) {
         const int s = slot_ids[w];
-        const int32_t hseq[5] = {
-            slots_[s].ple_token_hist[0], slots_[s].ple_token_hist[1],
-            batch_tokens[w * T_w + 0], batch_tokens[w * T_w + 1], batch_tokens[w * T_w + 2]
-        };
+        int32_t hseq[kMaxSpecT + 2];
+        hseq[0] = slots_[s].ple_token_hist[0];
+        hseq[1] = slots_[s].ple_token_hist[1];
+        for (int k = 0; k <= K; ++k) hseq[k + 2] = batch_tokens[w * T_w + k];
         for (int k = 1; k <= K; ++k) {
-            const int32_t tri[3] = {hseq[k], hseq[k + 1], batch_tokens[w * T_w + k]};
+            const int32_t tri[3] = {hseq[k], hseq[k + 1], hseq[k + 2]};
             ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
             dr_rids.insert(dr_rids.end(), r16.begin(), r16.end());
             dr_hids.insert(dr_hids.end(), h16.begin(), h16.end());

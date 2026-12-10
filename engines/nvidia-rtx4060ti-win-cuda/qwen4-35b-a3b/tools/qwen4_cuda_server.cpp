@@ -3,11 +3,12 @@
 //   - GET  /health, /api/status, /v1/models
 //   - POST /v1/chat/completions (streaming SSE & non-streaming JSON, Qwen4 <think> & XML <tool_call>)
 //   - POST /v1/completions      (streaming SSE & non-streaming JSON)
-//   - Continuous 4-way batching:
+//   - Continuous 4-way batching (Wave S2):
 //       * C=1 greedy (<= 2048 ctx): 100% lossless ADAPT-TREE (~192.6 tok/s)
-//       * C=2..4 greedy:            100% lossless fused Wx4 1207 MTP K=3 CUDA Graphs
+//       * C=2..4 greedy:            100% lossless fused dynamic W*(K+1)<=16 1207 MTP + Suffix CUDA Graphs
 //       * Non-greedy (temp > 0):    fused W-way Plain CUDA Graphs + host sampling
-//   - Bounded-RAM CoW Hybrid Prefix Cache (retains CoW QSA k4v4 VRAM pages + host recurrent checkpoints)
+//   - Bounded-RAM CoW Hybrid Prefix Cache (retains CoW QSA k4v4 VRAM pages + host recurrent + warm MTP KV ring)
+//   - Dedicated async StreamOutbox thread (decouples Winsock2 send() from GPU scheduler loop)
 
 #include "engine/qwen4_cuda_runner.hpp"
 #include "maxout/json_lite.hpp"
@@ -266,7 +267,7 @@ bool send_str(SocketFd fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-void send_http_json(SocketFd fd, int status, const char* reason, const std::string& body) {
+std::string format_http_json(int status, const char* reason, const std::string& body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
         << "Content-Type: application/json\r\n"
@@ -276,7 +277,11 @@ void send_http_json(SocketFd fd, int status, const char* reason, const std::stri
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << body;
-    (void)send_str(fd, oss.str());
+    return oss.str();
+}
+
+void send_http_json(SocketFd fd, int status, const char* reason, const std::string& body) {
+    (void)send_str(fd, format_http_json(status, reason, body));
 }
 
 void send_http_no_content(SocketFd fd) {
@@ -290,15 +295,13 @@ void send_http_no_content(SocketFd fd) {
     (void)send_str(fd, resp);
 }
 
-bool send_sse_headers(SocketFd fd) {
-    const std::string hdr =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n"
-        "X-Accel-Buffering: no\r\n\r\n";
-    return send_str(fd, hdr);
+std::string format_sse_headers() {
+    return "HTTP/1.1 200 OK\r\n"
+           "Content-Type: text/event-stream\r\n"
+           "Cache-Control: no-cache\r\n"
+           "Access-Control-Allow-Origin: *\r\n"
+           "Connection: close\r\n"
+           "X-Accel-Buffering: no\r\n\r\n";
 }
 
 struct HttpRequest {
@@ -972,6 +975,15 @@ struct ServerStats {
     int kv_mtp_capacity_tokens = 0;
     int kv_free_pages = 0;
     int kv_num_pages = 0;
+    double ple_cache_ram_mib = 0.0;
+    uint64_t ple_cache_hits = 0;
+    uint64_t ple_nvme_reads = 0;
+};
+
+struct OutboxItem {
+    std::shared_ptr<PendingRequest> req;
+    std::string payload;
+    bool mark_done = false;
 };
 
 struct ServerContext {
@@ -988,22 +1000,62 @@ struct ServerContext {
     std::condition_variable queue_cv;
     std::deque<std::shared_ptr<PendingRequest>> queue;
     bool accepting_requests = true;  // guarded by queue_mu
+    std::mutex outbox_mu;
+    std::condition_variable outbox_cv;
+    std::deque<OutboxItem> outbox;
+    bool outbox_stop = false;        // guarded by outbox_mu
     std::mutex clients_mu;
     std::condition_variable clients_cv;
     size_t active_client_threads = 0;
     std::unordered_set<SocketFd> active_client_fds;
     ServerStats stats;
+
+    void enqueue_outbox(const std::shared_ptr<PendingRequest>& req, std::string payload, bool mark_done = false) {
+        {
+            std::lock_guard<std::mutex> lk(outbox_mu);
+            outbox.push_back(OutboxItem{req, std::move(payload), mark_done});
+        }
+        outbox_cv.notify_one();
+    }
 };
 
-// Emit one OpenAI chat/completion SSE chunk; returns false if socket disconnected.
+void outbox_loop(ServerContext* ctx) {
+    while (true) {
+        OutboxItem item;
+        {
+            std::unique_lock<std::mutex> lk(ctx->outbox_mu);
+            ctx->outbox_cv.wait(lk, [&]() { return !ctx->outbox.empty() || ctx->outbox_stop; });
+            if (ctx->outbox.empty() && ctx->outbox_stop) break;
+            item = std::move(ctx->outbox.front());
+            ctx->outbox.pop_front();
+        }
+        if (!item.req) continue;
+        if (!item.payload.empty() && !item.req->cancelled.load() && item.req->client_fd != kInvalidSocket) {
+            if (!send_str(item.req->client_fd, item.payload)) {
+                item.req->cancelled.store(true);
+            }
+        }
+        if (item.mark_done) {
+            {
+                std::lock_guard<std::mutex> dlk(item.req->done_mu);
+                item.req->ok = item.req->ok && !item.req->cancelled.load();
+                item.req->done = true;
+            }
+            item.req->done_cv.notify_all();
+        }
+    }
+}
+
+// Enqueue one OpenAI chat/completion SSE chunk onto async StreamOutbox; returns false if disconnected.
 bool emit_sse_delta(
+    ServerContext& ctx,
     const ActiveSlot& sl,
     const std::string& content_delta,
     const std::string& reasoning_delta,
     const char* finish_reason_opt
 ) {
     const auto& req = *sl.req;
-    if (req.client_fd == kInvalidSocket) return false;
+    if (req.client_fd == kInvalidSocket || req.cancelled.load()) return false;
     std::ostringstream oss;
     if (req.is_chat) {
         oss << "data: {\"id\":\"chatcmpl-" << req.req_id
@@ -1034,12 +1086,13 @@ bool emit_sse_delta(
         else oss << "null";
         oss << "}]}\n\n";
     }
-    return send_str(req.client_fd, oss.str());
+    ctx.enqueue_outbox(sl.req, oss.str(), false);
+    return true;
 }
 
-bool emit_sse_tool_calls(const ActiveSlot& sl, const std::vector<ParsedToolCall>& tcs) {
+bool emit_sse_tool_calls(ServerContext& ctx, const ActiveSlot& sl, const std::vector<ParsedToolCall>& tcs) {
     const auto& req = *sl.req;
-    if (req.client_fd == kInvalidSocket || tcs.empty()) return true;
+    if (req.client_fd == kInvalidSocket || req.cancelled.load() || tcs.empty()) return !req.cancelled.load();
     std::ostringstream oss;
     oss << "data: {\"id\":\"chatcmpl-" << req.req_id
         << "\",\"object\":\"chat.completion.chunk\",\"created\":" << unix_sec()
@@ -1053,12 +1106,14 @@ bool emit_sse_tool_calls(const ActiveSlot& sl, const std::vector<ParsedToolCall>
             << "\",\"arguments\":\"" << json_escape(tcs[i].arguments_json) << "\"}}";
     }
     oss << "]},\"finish_reason\":null}]}\n\n";
-    return send_str(req.client_fd, oss.str());
+    ctx.enqueue_outbox(sl.req, oss.str(), false);
+    return true;
 }
 
-bool emit_sse_usage_and_done(const ActiveSlot& sl) {
+bool emit_sse_usage_and_done(ServerContext& ctx, const ActiveSlot& sl) {
     const auto& req = *sl.req;
-    if (req.client_fd == kInvalidSocket) return false;
+    if (req.client_fd == kInvalidSocket || req.cancelled.load()) return false;
+    std::string tail;
     if (req.include_usage) {
         std::ostringstream oss;
         oss << "data: {\"id\":\"" << (req.is_chat ? "chatcmpl-" : "cmpl-") << req.req_id
@@ -1069,24 +1124,24 @@ bool emit_sse_usage_and_done(const ActiveSlot& sl) {
             << ",\"completion_tokens\":" << sl.generated_tokens
             << ",\"total_tokens\":" << (req.prompt_tokens + sl.generated_tokens)
             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << req.cached_tokens << "}}}\n\n";
-        if (!send_str(req.client_fd, oss.str())) return false;
+        tail = oss.str();
     }
-    return send_str(req.client_fd, "data: [DONE]\n\n");
+    tail += "data: [DONE]\n\n";
+    ctx.enqueue_outbox(sl.req, std::move(tail), false);
+    return true;
 }
 
-// Feed decoded text piece through streaming <think> / <tool_call> splitter and send SSE.
-bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
+// Feed decoded text piece through streaming <think> / <tool_call> splitter and enqueue SSE.
+bool stream_piece(ServerContext& ctx, ActiveSlot& sl, const std::string& piece, bool flush_all) {
     if (!sl.req->stream) return true;
+    if (sl.req->cancelled.load()) return false;
     if (!sl.sse_started) {
-        if (!send_sse_headers(sl.req->client_fd)) {
-            sl.req->cancelled.store(true);
-            return false;
-        }
+        ctx.enqueue_outbox(sl.req, format_sse_headers(), false);
         sl.sse_started = true;
     }
     if (!sl.req->is_chat) {
         if (piece.empty()) return true;
-        if (!emit_sse_delta(sl, piece, "", nullptr)) {
+        if (!emit_sse_delta(ctx, sl, piece, "", nullptr)) {
             sl.req->cancelled.store(true);
             return false;
         }
@@ -1102,7 +1157,7 @@ bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
                 std::string r = sl.tag_buf.substr(0, p);
                 sl.tag_buf.erase(0, p + 8);
                 sl.in_thinking = false;
-                if (!r.empty() && !emit_sse_delta(sl, "", r, nullptr)) {
+                if (!r.empty() && !emit_sse_delta(ctx, sl, "", r, nullptr)) {
                     sl.req->cancelled.store(true);
                     return false;
                 }
@@ -1117,7 +1172,7 @@ bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
                 if (emit_n == 0) break;
                 std::string r = sl.tag_buf.substr(0, emit_n);
                 sl.tag_buf.erase(0, emit_n);
-                if (!emit_sse_delta(sl, "", r, nullptr)) {
+                if (!emit_sse_delta(ctx, sl, "", r, nullptr)) {
                     sl.req->cancelled.store(true);
                     return false;
                 }
@@ -1125,7 +1180,7 @@ bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
             } else {
                 std::string r = std::move(sl.tag_buf);
                 sl.tag_buf.clear();
-                if (!r.empty() && !emit_sse_delta(sl, "", r, nullptr)) {
+                if (!r.empty() && !emit_sse_delta(ctx, sl, "", r, nullptr)) {
                     sl.req->cancelled.store(true);
                     return false;
                 }
@@ -1147,7 +1202,7 @@ bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
                 std::string c = sl.tag_buf.substr(0, ptc);
                 sl.tag_buf.erase(0, ptc + 11);
                 sl.in_tool_call = true;
-                if (!c.empty() && !emit_sse_delta(sl, c, "", nullptr)) {
+                if (!c.empty() && !emit_sse_delta(ctx, sl, c, "", nullptr)) {
                     sl.req->cancelled.store(true);
                     return false;
                 }
@@ -1160,7 +1215,7 @@ bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
                 if (emit_n == 0) break;
                 std::string c = sl.tag_buf.substr(0, emit_n);
                 sl.tag_buf.erase(0, emit_n);
-                if (!emit_sse_delta(sl, c, "", nullptr)) {
+                if (!emit_sse_delta(ctx, sl, c, "", nullptr)) {
                     sl.req->cancelled.store(true);
                     return false;
                 }
@@ -1168,7 +1223,7 @@ bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
             } else {
                 std::string c = std::move(sl.tag_buf);
                 sl.tag_buf.clear();
-                if (!c.empty() && !emit_sse_delta(sl, c, "", nullptr)) {
+                if (!c.empty() && !emit_sse_delta(ctx, sl, c, "", nullptr)) {
                     sl.req->cancelled.store(true);
                     return false;
                 }
@@ -1214,7 +1269,7 @@ bool ingest_generated_token(ServerContext& ctx, ActiveSlot& sl, int32_t tok_id) 
                 std::string emit_before = sl.stop_hold_buf.substr(0, earliest);
                 sl.stop_hold_buf.clear();
                 sl.full_text += emit_before;
-                (void)stream_piece(sl, emit_before, false);
+                (void)stream_piece(ctx, sl, emit_before, false);
                 sl.finish_reason = "stop";
                 return true;
             }
@@ -1224,14 +1279,14 @@ bool ingest_generated_token(ServerContext& ctx, ActiveSlot& sl, int32_t tok_id) 
                     std::string out_s = sl.stop_hold_buf.substr(0, safe);
                     sl.stop_hold_buf.erase(0, safe);
                     sl.full_text += out_s;
-                    if (!stream_piece(sl, out_s, false)) return true;
+                    if (!stream_piece(ctx, sl, out_s, false)) return true;
                 }
             }
         } else {
             std::string out_s = std::move(sl.stop_hold_buf);
             sl.stop_hold_buf.clear();
             sl.full_text += out_s;
-            if (!stream_piece(sl, out_s, false)) return true;
+            if (!stream_piece(ctx, sl, out_s, false)) return true;
         }
     }
 
@@ -1257,9 +1312,9 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
         sl.utf8_buf.clear();
         if (!tail.empty()) {
             sl.full_text += tail;
-            (void)stream_piece(sl, tail, false);
+            (void)stream_piece(ctx, sl, tail, false);
         }
-        (void)stream_piece(sl, "", true);
+        (void)stream_piece(ctx, sl, "", true);
     }
 
     std::string final_reason = sl.finish_reason;
@@ -1267,7 +1322,7 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
         ParsedAssistantOutput parsed = parse_assistant_output(
             sl.full_text, req->enable_thinking, req->req_id, req->tool_param_types);
         if (!parsed.tool_calls.empty()) {
-            (void)emit_sse_tool_calls(sl, parsed.tool_calls);
+            (void)emit_sse_tool_calls(ctx, sl, parsed.tool_calls);
             final_reason = "tool_calls";
         }
     }
@@ -1275,14 +1330,17 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
     if (req->stream && !req->cancelled.load()) {
         if (ok) {
             if (!sl.sse_started) {
-                (void)send_sse_headers(req->client_fd);
+                ctx.enqueue_outbox(req, format_sse_headers(), false);
                 sl.sse_started = true;
             }
-            (void)emit_sse_delta(sl, "", "", final_reason.c_str());
-            (void)emit_sse_usage_and_done(sl);
+            (void)emit_sse_delta(ctx, sl, "", "", final_reason.c_str());
+            (void)emit_sse_usage_and_done(ctx, sl);
         } else if (!sl.sse_started) {
-            send_http_json(req->client_fd, 500, "Internal Server Error",
-                           "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}");
+            ctx.enqueue_outbox(
+                req,
+                format_http_json(500, "Internal Server Error",
+                                 "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}"),
+                false);
         }
     }
 
@@ -1296,9 +1354,14 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
         req->completion_tokens = sl.generated_tokens;
         req->ttft_ms = sl.got_first_tok ? (sl.first_tok_ms - req->enqueue_ms) : (end_ms - req->enqueue_ms);
         req->total_ms = end_ms - req->enqueue_ms;
-        req->done = true;
+        if (!req->stream) req->done = true;
     }
-    req->done_cv.notify_all();
+    if (req->stream) {
+        // Hand completion sentinel to outbox_loop so socket closes ONLY after final [DONE] bytes finish sending!
+        ctx.enqueue_outbox(req, "", true);
+    } else {
+        req->done_cv.notify_all();
+    }
 
     {
         std::lock_guard<std::mutex> lk(ctx.stats.mu);
@@ -1352,6 +1415,9 @@ void scheduler_loop(ServerContext* ctx) {
         ctx->stats.kv_mtp_capacity_tokens = ctx->runner.kv_pool().mtp_capacity_tokens();
         ctx->stats.kv_free_pages = ctx->runner.kv_pool().free_page_count();
         ctx->stats.kv_num_pages = ctx->runner.kv_pool().num_pages();
+        ctx->stats.ple_cache_ram_mib = ctx->runner.ple_reader().ram_cache_bytes() / (1024.0 * 1024.0);
+        ctx->stats.ple_cache_hits = ctx->runner.ple_reader().stats().total_cache_hits;
+        ctx->stats.ple_nvme_reads = ctx->runner.ple_reader().stats().total_nvme_reads;
     };
 
     while (!g_stop.load()) {
@@ -1411,6 +1477,7 @@ void scheduler_loop(ServerContext* ctx) {
                 if (hit && ctx->runner.restore_slot_checkpoint(sl.slot_id, hit->ckpt, &rerr)) {
                     sl.prefill_cursor = static_cast<int>(hit->tokens.size());
                     req->cached_tokens = sl.prefill_cursor;
+                    ctx->runner.seed_slot_suffix(sl.slot_id, hit->tokens.data(), static_cast<int>(hit->tokens.size()));
                 } else {
                     ctx->runner.reset_slot(sl.slot_id);
                     sl.prefill_cursor = 0;
@@ -1470,7 +1537,7 @@ void scheduler_loop(ServerContext* ctx) {
                 logits_ptr,
                 false,
                 &perr,
-                is_final_chunk && ctx->runner.weights().mtp().loaded
+                ctx->runner.weights().mtp().loaded
             );
             auto tp1 = std::chrono::steady_clock::now();
             if (!ok) {
@@ -1659,17 +1726,21 @@ void scheduler_loop(ServerContext* ctx) {
         leftover.swap(ctx->queue);
     }
     for (auto& req : leftover) {
-        if (req->stream && !req->cancelled.load()) {
-            send_http_json(req->client_fd, 503, "Service Unavailable",
-                           "{\"error\":{\"message\":\"server shutting down\",\"type\":\"server_error\"}}");
-        }
         {
             std::lock_guard<std::mutex> dlk(req->done_mu);
             req->ok = false;
             req->err_msg = "server shutting down";
-            req->done = true;
+            if (!req->stream) req->done = true;
         }
-        req->done_cv.notify_all();
+        if (req->stream) {
+            std::string body = (!req->cancelled.load())
+                ? format_http_json(503, "Service Unavailable",
+                                   "{\"error\":{\"message\":\"server shutting down\",\"type\":\"server_error\"}}")
+                : std::string{};
+            ctx->enqueue_outbox(req, std::move(body), true);
+        } else {
+            req->done_cv.notify_all();
+        }
     }
     prefix_cache.shutdown(ctx->runner);
 }
@@ -1709,6 +1780,11 @@ std::string build_status_json(ServerContext& ctx) {
         << "\"hits\":" << ctx.stats.prefix_hits << ","
         << "\"misses\":" << ctx.stats.prefix_misses << ","
         << "\"reused_tokens\":" << ctx.stats.prefix_reused_tokens
+        << "},"
+        << "\"ple_cache\":{"
+        << "\"ram_mib\":" << ctx.stats.ple_cache_ram_mib << ","
+        << "\"hits\":" << ctx.stats.ple_cache_hits << ","
+        << "\"nvme_reads\":" << ctx.stats.ple_nvme_reads
         << "},"
         << "\"perf\":{"
         << "\"last_prefill_tps\":" << ctx.stats.last_prefill_tps << ","
@@ -2135,6 +2211,7 @@ int main(int argc, char** argv) {
     }
     g_listen_fd.store(listen_fd);
 
+    std::thread outbox_thread(outbox_loop, &ctx);
     std::thread sched_thread(scheduler_loop, &ctx);
 
     while (!g_stop.load()) {
@@ -2160,6 +2237,12 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> clk(ctx.clients_mu);
         for (SocketFd cfd : ctx.active_client_fds) shutdown_socket_rw(cfd);
     }
+    {
+        std::lock_guard<std::mutex> olk(ctx.outbox_mu);
+        ctx.outbox_stop = true;
+    }
+    ctx.outbox_cv.notify_all();
+    if (outbox_thread.joinable()) outbox_thread.join();
     {
         std::unique_lock<std::mutex> clk(ctx.clients_mu);
         ctx.clients_cv.wait(clk, [&]() { return ctx.active_client_threads == 0; });

@@ -152,7 +152,14 @@ void PleNvmeReader::close() {
         aligned_bufs_[w] = nullptr;
     }
     aligned_buf_bytes_ = 0;
+    hot_cache_.clear();
+    hot_cache_.shrink_to_fit();
+    hot_cache_mask_ = 0;
     opened_ = false;
+}
+
+void PleNvmeReader::clear_ram_cache() {
+    for (auto& e : hot_cache_) e.row_id = -1;
 }
 
 bool PleNvmeReader::open(const std::string& ngram_safetensors_path, int64_t eos_token_id, std::string* err) {
@@ -278,6 +285,25 @@ bool PleNvmeReader::open(const std::string& ngram_safetensors_path, int64_t eos_
         for (const auto& [idx, sp] : shard_list) {
             shards_.push_back(sp);
             total_rows_ += sp.rows;
+        }
+    }
+
+    // Allocate bounded direct-mapped RAM hot-row cache (0 VRAM; default <= 1024 MiB -> 4M slots = 544 MiB).
+    // Set QWEN4_PLE_RAM_MIB=0 to force 100% unbuffered Direct-NVMe reads.
+    size_t ram_mib = 1024;
+    if (const char* env_ram = std::getenv("QWEN4_PLE_RAM_MIB")) {
+        int v = std::atoi(env_ram);
+        ram_mib = (v > 0) ? static_cast<size_t>(v) : 0;
+    }
+    hot_cache_.clear();
+    hot_cache_mask_ = 0;
+    if (ram_mib > 0 && total_rows_ <= INT32_MAX) {
+        const size_t max_bytes = ram_mib << 20;
+        size_t slots = 1ULL << 16;
+        while ((slots << 1) * sizeof(HotPleEntry) <= max_bytes) slots <<= 1;
+        if (slots * sizeof(HotPleEntry) <= max_bytes) {
+            hot_cache_.resize(slots);
+            hot_cache_mask_ = slots - 1;
         }
     }
 
@@ -455,12 +481,44 @@ bool PleNvmeReader::gather_unique_rows(
 
     const int qd_per_worker = std::clamp(max_queue_depth, 1, kSlotsPerWorker);
 
-    // Sort issue order by ascending NVMe file offset (LBA) & coalesce rows sharing the same 4KB sector!
-    std::vector<std::pair<uint64_t, size_t>> issue_order(U);
-    for (size_t u = 0; u < U; ++u) {
-        issue_order[u] = {row_file_offset(unique_rows[u]), u};
+    // Check bounded direct-mapped RAM hot-row cache first; dispatch ONLY misses to NVMe!
+    std::vector<std::pair<uint64_t, size_t>> issue_order;
+    issue_order.reserve(U);
+    uint64_t cache_hits = 0;
+    if (!hot_cache_.empty()) {
+        const size_t cmask = hot_cache_mask_;
+        for (size_t u = 0; u < U; ++u) {
+            const int64_t rid64 = unique_rows[u];
+            if (rid64 >= 0 && rid64 <= INT32_MAX) {
+                const int32_t rid32 = static_cast<int32_t>(rid64);
+                const size_t cslot = (static_cast<uint64_t>(rid64) * 11400714819323198485ULL) & cmask;
+                const HotPleEntry& ce = hot_cache_[cslot];
+                if (ce.row_id == rid32) {
+                    std::memcpy(out_packed_rows.data() + u * kPackedWordsPerRow, ce.words, kPackedRowBytes);
+                    ++cache_hits;
+                    continue;
+                }
+            }
+            issue_order.emplace_back(row_file_offset(rid64), u);
+        }
+    } else {
+        for (size_t u = 0; u < U; ++u) {
+            issue_order.emplace_back(row_file_offset(unique_rows[u]), u);
+        }
     }
-    if (U > 16) {
+
+    const size_t M_miss = issue_order.size();
+    if (M_miss == 0) {
+        const auto t1 = std::chrono::steady_clock::now();
+        stats_.total_batches += 1;
+        stats_.total_unique_rows += U;
+        stats_.total_cache_hits += cache_hits;
+        stats_.total_io_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return true;
+    }
+
+    // Sort miss issue order by ascending NVMe file offset (LBA) & coalesce rows sharing the same 4KB sector!
+    if (M_miss > 1) {
         std::sort(issue_order.begin(), issue_order.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
     }
@@ -472,17 +530,17 @@ bool PleNvmeReader::gather_unique_rows(
         uint32_t row_count;
     };
     std::vector<SectorJob> jobs;
-    jobs.reserve(U);
-    for (size_t i = 0; i < U; ) {
+    jobs.reserve(M_miss);
+    for (size_t i = 0; i < M_miss; ) {
         const uint64_t foff0 = issue_order[i].first;
         const uint64_t aoff = foff0 & ~(static_cast<uint64_t>(kSectorBytes) - 1ULL);
         uint32_t rlen = ((foff0 - aoff) + kPackedRowBytes > kSectorBytes)
                             ? static_cast<uint32_t>(2 * kSectorBytes)
                             : static_cast<uint32_t>(kSectorBytes);
         size_t j = i + 1;
-        while (j < U) {
+        while (j < M_miss) {
             const uint64_t foff_j = issue_order[j].first;
-            if (foff_j >= aoff + rlen) break;
+            if (foff_j < aoff || foff_j >= aoff + rlen) break;
             if (foff_j + kPackedRowBytes <= aoff + rlen) {
                 ++j;
             } else if (rlen == kSectorBytes && foff_j + kPackedRowBytes <= aoff + 2 * kSectorBytes) {
@@ -606,8 +664,9 @@ bool PleNvmeReader::gather_unique_rows(
         }
     }
 #else
-    for (size_t u = 0; u < U; ++u) {
-        const uint64_t foff = row_file_offset(unique_rows[u]);
+    for (size_t i = 0; i < M_miss; ++i) {
+        const uint64_t foff = issue_order[i].first;
+        const size_t u = issue_order[i].second;
         ssize_t got = ::pread(
             posix_fd_,
             out_packed_rows.data() + u * kPackedWordsPerRow,
@@ -621,10 +680,26 @@ bool PleNvmeReader::gather_unique_rows(
     }
 #endif
 
+    // Insert newly fetched NVMe rows into direct-mapped RAM hot cache (single-threaded, zero contention!)
+    if (!hot_cache_.empty()) {
+        const size_t cmask = hot_cache_mask_;
+        for (size_t i = 0; i < M_miss; ++i) {
+            const size_t u = issue_order[i].second;
+            const int64_t rid64 = unique_rows[u];
+            if (rid64 >= 0 && rid64 <= INT32_MAX) {
+                const size_t cslot = (static_cast<uint64_t>(rid64) * 11400714819323198485ULL) & cmask;
+                HotPleEntry& ce = hot_cache_[cslot];
+                ce.row_id = static_cast<int32_t>(rid64);
+                std::memcpy(ce.words, out_packed_rows.data() + u * kPackedWordsPerRow, kPackedRowBytes);
+            }
+        }
+    }
+
     const auto t1 = std::chrono::steady_clock::now();
     stats_.total_batches += 1;
     stats_.total_unique_rows += U;
-    stats_.total_nvme_reads += U;
+    stats_.total_nvme_reads += M_miss;
+    stats_.total_cache_hits += cache_hits;
     stats_.total_io_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return true;
 }

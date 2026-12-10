@@ -78,10 +78,13 @@ public:
         uint64_t total_batches = 0;
         uint64_t total_unique_rows = 0;
         uint64_t total_nvme_reads = 0;
+        uint64_t total_cache_hits = 0;
         double total_io_ms = 0.0;
     };
     Stats stats() const { return stats_; }
     void reset_stats() { stats_ = Stats{}; }
+    size_t ram_cache_bytes() const { return hot_cache_.size() * sizeof(HotPleEntry); }
+    void clear_ram_cache();
 
 private:
     struct ShardSpan {
@@ -113,6 +116,14 @@ private:
     // Reusable 4KB-aligned bounce buffers (8 workers x 32 slots x 8192 bytes = 2 MiB host RAM, 0 VRAM)
     void* aligned_bufs_[kNumIoWorkers] = {};
     size_t aligned_buf_bytes_ = 0;
+
+    // Direct-mapped bounded-RAM hot PLE cache (0 VRAM, configurable via QWEN4_PLE_RAM_MIB, default 544 MiB).
+    struct HotPleEntry {
+        int32_t row_id = -1;
+        uint16_t words[kPackedWordsPerRow];
+    };
+    std::vector<HotPleEntry> hot_cache_;
+    size_t hot_cache_mask_ = 0;
 
     // Persistent background I/O worker pool (zero per-call thread creation overhead!)
     struct WorkerPool;
