@@ -622,7 +622,9 @@ struct BatchCore {
             core.n1.taps = taps;
             core.n1.d_rowj = d_rowj;
         }
-        graphs.resize(static_cast<size_t>(opt.max_round_rows) + 1);
+        // Plain rounds: one set of graphs per attention form of the global layers (short or long context, node D3).
+        // A recorded graph holds the kernels of the form of its recording, so the form is part of the index.
+        graphs.resize(2 * (static_cast<size_t>(opt.max_round_rows) + 1));
         spec_graphs.resize(static_cast<size_t>(opt.max_round_rows) + 1);
         {
             const char* e = std::getenv("MX_SPEC_GRAPH");   // 0: no launch graphs for verify rounds
@@ -856,7 +858,8 @@ struct BatchCore {
             core.d_src2dst = keep[2];
         };
         const float* lg = nullptr;
-        RoundGraphs* rg = (graph_on && greedy_out && !host_logits && !core.prof.enabled) ? &graphs[static_cast<size_t>(R)] : nullptr;
+        const size_t long_set = (core.d3.sw.on && core.n1.max_pos + 1 >= core.d3.sw.min_keys) ? static_cast<size_t>(opt.max_round_rows) + 1 : 0;
+        RoundGraphs* rg = (graph_on && greedy_out && !host_logits && !core.prof.enabled) ? &graphs[long_set + static_cast<size_t>(R)] : nullptr;
         try {
             if (rg && rg->ready) {
                 core.n1.play = &rg->seg;

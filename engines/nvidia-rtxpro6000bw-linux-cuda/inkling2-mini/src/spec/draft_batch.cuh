@@ -17,6 +17,7 @@
 #include "engine/draft_ref.hpp"
 #include "kernels/draft_batch.cuh"
 #include "kernels/spec_sample.cuh"   // node S1: sampled drafts
+#include "spec/draft_batch_long.cuh"   // node D6: the global layer at long context
 #include "spec/draft_math.hpp"
 
 namespace mx {
@@ -52,6 +53,13 @@ struct DraftBatchT {
     // Measured: form 1 is 0.15 ms faster per draft step at 16 streams x 0.65K and 1.07 ms slower at 4 streams x 19K.
     int attn_per_stream = 2;
     static constexpr int64_t kShortCtx = 2048;
+    // Node D6: the global layer at long context (one stream or more at kShortCtx positions or more) runs on the
+    // two launches of kernels/draft_batch_long.cuh, which read the context of a stream one time per draft step.
+    // MX_DRAFT_LONG=0: the present kernel. The output bits are the same.
+    DraftLongSwitches long_sw;
+    DraftLongCounters long_cnt;
+    DraftProf prof;   // MX_DRAFT_PROF=1
+    float* segmax = nullptr;   // stripe maxima [max_streams * 8 * heads, kDraftLongMaxNs]
     // Node S1: sampled drafts. The weights and the descriptor of the draft distribution of each step and stream,
     // [step * max_streams + stream] (the accept kernel reads them). Allocated at the first sampled draft step:
     // 7 x max_streams x 200,058 x 4 B (89.6 MB for 16 streams).
@@ -109,6 +117,8 @@ struct DraftBatchT {
         raw = core.template alloc<float>(S * Dr::kRnnOut);
         bias_sum = core.template alloc<float>(S * V);
         d_info = core.template alloc<mxd::DraftStreamInfo>(3 * S);
+        long_sw = read_draft_long_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); });
+        segmax = core.template alloc<float>(R8 * Dr::kHeads * kDraftLongMaxNs);
         const size_t C = static_cast<size_t>(max_commit);
         d_crow = core.template alloc<mxd::DraftCommitRow>(C);
         d_fsrc = core.template alloc<int32_t>(static_cast<size_t>(slots));
@@ -124,12 +134,20 @@ struct DraftBatchT {
             const char* e = std::getenv("MX_DRAFT_ATTN");
             if (e && !((e[0] >= '0' && e[0] <= '2') && e[1] == 0)) throw std::runtime_error("MX_DRAFT_ATTN must be 0, 1 or 2");
             attn_per_stream = e ? e[0] - '0' : 2;
+            if (e) long_sw.mode = 0;   // node D6: an explicit kernel choice keeps the present kernels
         }
         const int half = Dr::kHeadDim / 2;
         inv_freq.resize(static_cast<size_t>(half));
         for (int i = 0; i < half; ++i)   // the statements of spec::rope_row
             inv_freq[static_cast<size_t>(i)] = 1.0f / powf(static_cast<float>(Dr::kRopeTheta), static_cast<float>(2 * i) / static_cast<float>(Dr::kHeadDim));
     }
+
+    ~DraftBatchT() {
+        if (long_sw.stats) std::fprintf(stderr, "%s\n", draft_long_counters_json(long_sw, long_cnt).c_str());
+        if (long_sw.stats && long_sw.prof) std::fprintf(stderr, "%s\n", draft_prof_json(prof).c_str());
+    }
+    DraftBatchT(const DraftBatchT&) = delete;
+    DraftBatchT& operator=(const DraftBatchT&) = delete;
 
     void rope(int64_t position, float* cs) const {
         const int half = Dr::kHeadDim / 2;
@@ -200,8 +218,21 @@ struct DraftBatchT {
         if (S < 1 || S > max_streams) throw std::runtime_error("draft step: stream count out of range");
         const auto t0 = std::chrono::steady_clock::now();
         const int R8 = S * B, R7 = S * ST, V = Model::kVocab;
+        // MX_DRAFT_PROF=1 (node D6): the time of each part, with a device synchronisation at its end.
+        auto t_part = t0;
+        auto part = [&](DraftPart k) {
+            if (!long_sw.prof) return;
+            cu(cudaDeviceSynchronize(), "draft part");
+            const auto t1 = std::chrono::steady_clock::now();
+            prof.ms[k] += std::chrono::duration<double, std::milli>(t1 - t_part).count();
+            t_part = t1;
+        };
         bool short_ctx = true;
         for (int i = 0; i < S; ++i) short_ctx = short_ctx && len[i] < kShortCtx;
+        // Node D6: the two launches of kernels/draft_batch_long.cuh for the global layer at long context (use_long)
+        // and, with MX_DRAFT_LONG_LOCAL=1, in place of k_draft_attn_s (use_long_local).
+        const bool use_long = draft_long_use(long_sw, !short_ctx, Dr::kHeads, Dr::kKvHeads, long_cnt.steps[0] + long_cnt.steps[1]);
+        const bool use_long_local = draft_long_use_local(long_sw, !short_ctx, Dr::kHeads, Dr::kKvHeads, long_cnt.steps[0] + long_cnt.steps[1]);
         for (int i = 0; i < S; ++i) {
             if (slot[i] < 0 || slot[i] >= slots || len[i] < 1 || len[i] + B > max_ctx) throw std::runtime_error("draft step: slot or context length out of range");
             if (anchor[i] < 0 || anchor[i] >= Model::kVocabPadded) throw std::runtime_error("draft step: anchor token out of range");
@@ -218,6 +249,7 @@ struct DraftBatchT {
         mxk::k_embed_norm<<<S, 256>>>(d_anchor, core.embed, core.embed_norm, anc, DD, Model::kRmsEps);
         mxd::k_draft_block_in<<<blocks_of(static_cast<int64_t>(R8) * DD, 256), 256>>>(anc, w.mask_embed, x, S, DD);
         const float scaling = 1.0f / std::sqrt(static_cast<float>(Dr::kHeadDim));
+        part(kDpSetup);
         for (int l = 0; l < Dr::kLayers; ++l) {
             const DraftView::Layer& lw = w.layer[l];
             if (l == 0) {
@@ -234,9 +266,12 @@ struct DraftBatchT {
             mxd::DraftAttnBArgs a{q, kb, vb, cache0(l, 0), cache0(l, 1), d_info + static_cast<size_t>(l) * max_streams, scratch, attn, cap_of(l), maxkeys,
                                   Dr::kHeads, Dr::kKvHeads, scaling};
             const bool per_stream = attn_per_stream == 1 || (attn_per_stream == 2 && (spec::draft_layer_is_local(l) || short_ctx));
-            if (per_stream) mxd::k_draft_attn_s<3><<<dim3(static_cast<unsigned>(Dr::kKvHeads), static_cast<unsigned>(S)), 128>>>(a);   // idea F6
+            part(kDpDense);
+            if (per_stream ? use_long_local : use_long) draft_long_attn(a, S, segmax, draft_long_plan(S, Dr::kKvHeads, !per_stream, long_sw));   // node D6
+            else if (per_stream) mxd::k_draft_attn_s<3><<<dim3(static_cast<unsigned>(Dr::kKvHeads), static_cast<unsigned>(S)), 128>>>(a);   // idea F6
             else
             mxd::k_draft_attn_b<3><<<dim3(static_cast<unsigned>(Dr::kKvHeads), static_cast<unsigned>(R8)), 128>>>(a);
+            part(spec::draft_layer_is_local(l) ? kDpAttnLocal : kDpAttnGlobal);
             gemm(attn, Dr::kQDim, lw.o_proj, R8, DD, Dr::kQDim, o, DD, true);
             mxd::k_add_norm<<<R8, 256>>>(o, residual, lw.post_norm, xn, DD, Dr::kRmsEps);
             gemm(xn, DD, lw.gate_proj, R8, Dr::kInter, DD, g, Dr::kInter, true);
@@ -245,6 +280,7 @@ struct DraftBatchT {
             gemm(act, Dr::kInter, lw.down_proj, R8, DD, Dr::kInter, mlp, DD, true);
         }
         mxd::k_add_norm<<<R8, 256>>>(mlp, residual, w.final_norm, xn, DD, Dr::kRmsEps);
+        part(kDpDense);
         // Recurrent head: the 7 mask rows of each stream.
         mxd::k_draft_cat_b<<<blocks_of(static_cast<int64_t>(R7) * 2 * DD, 256), 256>>>(xn, frnn, d_frow, cat, S, DD);
         gemm(cat, 2 * DD, core.unembed, R7, Model::kVocabPadded, DD, base, Model::kVocabPadded, true);   // base logits: the first D columns of cat
@@ -255,6 +291,7 @@ struct DraftBatchT {
             sample_buffers();
             cu(cudaMemcpy(d_job, jobs, static_cast<size_t>(ST) * max_streams * sizeof(spec::SsRowJob), cudaMemcpyHostToDevice), "draft sample jobs");
         }
+        part(kDpHead);
         const int32_t* prev = d_anchor;
         for (int i = 0; i < ST; ++i) {
             mxd::k_draft_cat_prev_b<<<blocks_of(static_cast<int64_t>(S) * 2 * RK, 256), 256>>>(state, w.markov_w1, prev, sp_in, S, RK);
@@ -269,11 +306,16 @@ struct DraftBatchT {
             mxd::k_draft_pick_b<<<S, 1024>>>(base, Model::kVocabPadded, bias_sum, w.fold_b, tok, V, Dr::kLogitCap, i);
             prev = tok;
         }
+        part(kDpSteps);
         cu(cudaMemcpy(h_tok.data(), d_tok, static_cast<size_t>(ST) * max_streams * 4, cudaMemcpyDeviceToHost), "draft tokens");
+        part(kDpOut);
+        if (long_sw.prof) ++prof.steps;
         cu(cudaGetLastError(), "draft kernels");
         for (int i = 0; i < S; ++i)
             for (int k = 0; k < ST; ++k) out[i * ST + k] = h_tok[static_cast<size_t>(k) * max_streams + i];
-        draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        draft_ms += step_ms;
+        if (!short_ctx) long_cnt.add(use_long, step_ms);   // node D6
     }
 };
 
