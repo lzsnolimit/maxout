@@ -31,6 +31,9 @@
 #include "kernels/ref_kernels.cuh"
 #include "kernels/fast_kernels.cuh"
 #include "kernels/fast_gemm_v2.cuh"
+#include "kernels/fast_gemm_rows16.cuh"
+#include "kernels/fast_gemm_rowsn.cuh"
+#include "kernels/fast_gemm_cw.cuh"
 #undef volatile
 #undef asm
 
@@ -65,7 +68,96 @@ void launch_fast(int shape_id, dim3 grid, const mxf::FastGemmArgs& a, const Gemm
     else mx_emu::launch(grid, 32 * kFastWarps, [&] { mxf::k_fast_gemm<FMT, 2, 4, 2, 2, 64>(a, tiles); });
 }
 
-int g_v2_dense_runs = 0, g_v2_expert_runs = 0;
+int g_v2_dense_runs = 0, g_v2_expert_runs = 0, g_v2_scaled_runs = 0, g_nv16_runs = 0;
+
+// The 16-row NVFP4 kernel, the variants of mx::kNv16 (launch_nv16 of src/engine/fast_path.cuh).
+template <int WC, int CT, int KC, int OPT = 0>
+bool run_nv16(dim3 grid, const mxf::Nv16Args& a, const GemmTile* tiles) {
+    if (a.g.K % KC != 0) return false;
+    mx_emu::launch(grid, 32 * WC, [&] { mxf::k_nv16<WC, CT, KC, OPT>(a, tiles); });
+    return true;
+}
+bool launch_nv16_emu(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile* tiles) {
+    switch (v) {
+        case 0: return run_nv16<8, 2, 128>(grid, a, tiles);
+        case 1: return run_nv16<4, 2, 128>(grid, a, tiles);
+        case 2: return run_nv16<8, 4, 128>(grid, a, tiles);
+        case 3: return run_nv16<4, 4, 128>(grid, a, tiles);
+        case 4: return run_nv16<2, 4, 128>(grid, a, tiles);
+        case 5: return run_nv16<8, 2, 64>(grid, a, tiles);
+        case 6: return run_nv16<1, 4, 128>(grid, a, tiles);
+        case 7: return run_nv16<8, 1, 128>(grid, a, tiles);
+        case 8: return run_nv16<8, 2, 128, 1>(grid, a, tiles);
+        case 9: return run_nv16<8, 2, 128, 2>(grid, a, tiles);
+        case 10: return run_nv16<8, 2, 128, 3>(grid, a, tiles);
+        case 11: return run_nv16<8, 4, 128, 3>(grid, a, tiles);
+        case 12: return run_nv16<4, 2, 128, 3>(grid, a, tiles);
+        case 13: return run_nv16<8, 1, 128, 3>(grid, a, tiles);
+        case 14: return run_nv16<8, 2, 128, 4>(grid, a, tiles);
+        case 15: return run_nv16<8, 2, 128, 5>(grid, a, tiles);
+        case 16: return run_nv16<4, 2, 128, 4>(grid, a, tiles);
+        case 17: return run_nv16<8, 4, 128, 4>(grid, a, tiles);
+        case 18: return run_nv16<4, 4, 128, 4>(grid, a, tiles);
+        case 19: return run_nv16<8, 1, 128, 4>(grid, a, tiles);
+        case 20: return run_nv16<8, 1, 128, 5>(grid, a, tiles);
+        case 21: return run_nv16<8, 4, 128, 5>(grid, a, tiles);
+        default: return false;
+    }
+}
+
+// Node N5: the NVFP4 kernel with row tiles of 16 RT rows, the variants of mx::kNvr (launch_nvr of
+// src/engine/fast_path.cuh), and the dense kernel with copy warps, the variants of mx::kDenseCw (launch_cw).
+int g_nvr_runs = 0, g_cw_runs = 0;
+template <int RT, int WC, int CT, int KC, int OPT = 0>
+bool run_nvr(dim3 grid, const mxf::Nv16Args& a, const GemmTile* tiles) {
+    if (a.g.K % KC != 0) return false;
+    mx_emu::launch(grid, 32 * WC, [&] { mxf::k_nvr<RT, WC, CT, KC, OPT>(a, tiles); });
+    return true;
+}
+bool launch_nvr_emu(int v, dim3 grid, const mxf::Nv16Args& a, const GemmTile* tiles) {
+    switch (v) {
+        case 0: return run_nvr<1, 8, 2, 128, 0>(grid, a, tiles);
+        case 1: return run_nvr<1, 8, 2, 128, 1>(grid, a, tiles);
+        case 2: return run_nvr<1, 8, 2, 128, 2>(grid, a, tiles);
+        case 3: return run_nvr<1, 8, 2, 128, 3>(grid, a, tiles);
+        case 4: return run_nvr<2, 8, 2, 128, 0>(grid, a, tiles);
+        case 5: return run_nvr<4, 8, 2, 128, 0>(grid, a, tiles);
+        case 6: return run_nvr<4, 8, 1, 128, 0>(grid, a, tiles);
+        case 7: return run_nvr<8, 8, 1, 128, 0>(grid, a, tiles);
+        case 8: return run_nvr<4, 8, 2, 64, 0>(grid, a, tiles);
+        case 9: return run_nvr<8, 8, 2, 64, 0>(grid, a, tiles);
+        case 10: return run_nvr<2, 8, 2, 128, 1>(grid, a, tiles);
+        case 11: return run_nvr<4, 8, 2, 128, 1>(grid, a, tiles);
+        case 12: return run_nvr<2, 4, 2, 128, 0>(grid, a, tiles);
+        case 13: return run_nvr<4, 4, 2, 128, 0>(grid, a, tiles);
+        case 14: return run_nvr<8, 8, 2, 128, 0>(grid, a, tiles);
+        case 15: return run_nvr<2, 8, 2, 128, 2>(grid, a, tiles);
+        case 16: return run_nvr<8, 8, 1, 64, 0>(grid, a, tiles);
+        case 17: return run_nvr<4, 8, 1, 64, 0>(grid, a, tiles);
+        case 18: return run_nvr<4, 8, 2, 128, 4>(grid, a, tiles);
+        case 19: return run_nvr<8, 8, 2, 128, 4>(grid, a, tiles);
+        case 20: return run_nvr<8, 8, 2, 64, 4>(grid, a, tiles);
+        case 21: return run_nvr<2, 8, 2, 128, 4>(grid, a, tiles);
+        default: return false;
+    }
+}
+template <int WR, int WC, int RT, int CT, int KC, int ST, int CW>
+bool run_cw(dim3 grid, const mxf::Gemm2Args& a) {
+    if (a.g.K % KC != 0) return false;
+    mx_emu::launch(grid, 32 * (WR * WC + CW), [&] { mxf::k_gemm2cw<WR, WC, RT, CT, KC, ST, CW>(a); });
+    return true;
+}
+bool launch_cw_emu(int v, dim3 grid, const mxf::Gemm2Args& a) {
+    switch (v) {
+        case 0: return run_cw<2, 3, 4, 4, 32, 2, 2>(grid, a);
+        case 1: return run_cw<2, 4, 4, 4, 32, 2, 2>(grid, a);
+        case 2: return run_cw<2, 4, 4, 4, 32, 2, 1>(grid, a);
+        case 3: return run_cw<2, 3, 4, 4, 32, 2, 1>(grid, a);
+        case 4: return run_cw<2, 4, 4, 4, 32, 2, 4>(grid, a);
+        case 5: return run_cw<2, 2, 4, 4, 32, 2, 2>(grid, a);
+        default: return false;
+    }
+}
 
 // Version 2 kernel, run one CTA after the other. Template arguments as in src/engine/fast_path.cuh.
 template <int FMT, int WR, int WC, int RT, int CT, int KC, int ST, int OPT>
@@ -115,6 +207,18 @@ bool launch_expert2_emu(int v, dim3 grid, const mxf::Gemm2Args& a, const GemmTil
         case 22: if (a.g.K % 128 != 0) return false; run_k2<F, 2, 4, 2, 2, 128, 1, 15>(grid, a, tiles); return true;
         case 23: if (a.g.K % 128 != 0) return false; run_k2<F, 2, 4, 4, 4, 128, 1, 15>(grid, a, tiles); return true;
         case 24: run_k2<F, 2, 4, 2, 2, 64, 2, 7 | (4 << 4)>(grid, a, tiles); return true;
+        case 25: run_k2<F, 1, 8, 1, 2, 64, 2, 7 | (4 << 4)>(grid, a, tiles); return true;
+        case 26: if (a.g.K % 128 != 0) return false; run_k2<F, 1, 8, 1, 2, 128, 1, 15>(grid, a, tiles); return true;
+        case 27: if (a.g.K % 128 != 0) return false; run_k2<F, 1, 4, 1, 2, 128, 1, 15>(grid, a, tiles); return true;
+        case 28: if (a.g.K % 128 != 0) return false; run_k2<F, 2, 4, 1, 2, 128, 1, 15>(grid, a, tiles); return true;
+        case 29: run_k2<F, 2, 4, 4, 4, 32, 2, 5>(grid, a, tiles); return true;
+        case 30: run_k2<F, 2, 4, 2, 2, 64, 2, 5 | (4 << 4)>(grid, a, tiles); return true;
+        case 31: if (a.g.K % 128 != 0) return false; run_k2<F, 2, 4, 2, 2, 128, 1, 13>(grid, a, tiles); return true;
+        case 32: if (a.g.K % 128 != 0) return false; run_k2<F, 2, 4, 4, 4, 128, 1, 13>(grid, a, tiles); return true;
+        case 33: run_k2<F, 2, 4, 4, 4, 32, 2, 5 | 256>(grid, a, tiles); return true;
+        case 34: run_k2<F, 2, 4, 2, 2, 64, 2, 5 | (4 << 4) | 256>(grid, a, tiles); return true;
+        case 35: run_k2<F, 2, 4, 4, 4, 32, 2, 7 | 256>(grid, a, tiles); return true;
+        case 36: if (a.g.K % 128 != 0) return false; run_k2<F, 2, 4, 2, 2, 128, 1, 15 | 256>(grid, a, tiles); return true;
         default: return false;
     }
 }
@@ -177,6 +281,17 @@ void dense_case(int M, int N, int K, int a_stride, bool with_rowidx, int shape_i
             if (!launch_dense2_emu(v2, grid, mxf::Gemm2Args{a2, nullptr, nullptr, nullptr})) continue;
             CHECK(c_v2 == c_ref);
             ++g_v2_dense_runs;
+        }
+        // Node N5: the kernel with copy warps, each variant of mx::kDenseCw (FastPath::dense with force_cw).
+        for (int v = 0; v < kDenseCwCount; ++v) {
+            std::vector<uint8_t> c_cw(elems * esize, 0xAB);
+            mxf::FastGemmArgs a2 = a;
+            a2.C = c_cw.data();
+            const dim3 grid(static_cast<unsigned>((N + cw_cols(kDenseCw[v]) - 1) / cw_cols(kDenseCw[v])),
+                            static_cast<unsigned>((M + cw_rows(kDenseCw[v]) - 1) / cw_rows(kDenseCw[v])));
+            CHECK(launch_cw_emu(v, grid, mxf::Gemm2Args{a2, nullptr, nullptr, nullptr}));
+            CHECK(c_cw == c_ref);
+            ++g_cw_runs;
         }
     }
 }
@@ -308,6 +423,117 @@ void expert_case(bool mxfp8, const std::vector<int>& counts, int topk, int N, in
             CHECK(c_v2 == c_ref);
             ++g_v2_expert_runs;
         }
+        // NVFP4 with the outer scale inside the weight (FastPath::expert with scale_in_weight): the reference is
+        // k_dequant_nvfp4_scaled and k_gemm_group without the output scale (RefEngine::Impl::plan_tiles, dequant
+        // and gemm_group for the definitions hf and bf16); the model rounds inner value * scale to BF16.
+        if (!mxfp8) {
+            std::vector<float> slot_scale(static_cast<size_t>(slots));
+            for (int s = 0; s < slots; ++s) slot_scale[static_cast<size_t>(s)] = outer[static_cast<size_t>(slot_expert[static_cast<size_t>(s)])];
+            const int64_t per = static_cast<int64_t>(N) * (K / 2);
+            mx_emu::launch_serial(dim3(static_cast<unsigned>((per + 255) / 256), static_cast<unsigned>(slots)), 256, [&] {
+                mxk::k_dequant_nvfp4_scaled(w.data(), sc.data(), slot_expert.data(), slot_scale.data(), wscratch.data(), N, K);
+            });
+            std::vector<uint16_t> c_ref_s(static_cast<size_t>(R) * c_stride, 0xABCD), c_model_s(c_ref_s);
+            const mxk::GemmArgs p{A.data(), a_stride, rowidx, wscratch.data(), 0, N, K, c_ref_s.data(), c_stride, 1, 0, 1.0f};
+            const int warps = 4, cols = MXK_GEMM_COLS * warps;
+            mx_emu::launch(dim3(static_cast<unsigned>((N + cols - 1) / cols), static_cast<unsigned>(tiles.size())), 32 * warps,
+                           [&] { mxk::k_gemm_group(p, tiles.data()); });
+            for (int e = 0; e < E; ++e) {
+                for (int n = 0; n < N; ++n) {
+                    const size_t wr = static_cast<size_t>(e) * N + n;
+                    for (int k = 0; k < K; ++k)
+                        wrow[static_cast<size_t>(k)] = f32_to_bf16(
+                            nvfp4_inner(w[wr * row_bytes + k / 2], static_cast<uint32_t>(k & 1), sc[wr * scale_per_row + k / 16]) * outer[static_cast<size_t>(e)]);
+                    for (int r = rows.offs[static_cast<size_t>(e)]; r < rows.offs[static_cast<size_t>(e) + 1]; ++r) {
+                        const uint16_t* arow = A.data() + static_cast<size_t>(rowidx ? rowidx[r] : r) * a_stride;
+                        c_model_s[static_cast<size_t>(r) * c_stride + n] = f32_to_bf16(model_dot(arow, wrow.data(), K));
+                    }
+                }
+            }
+            CHECK(c_ref_s == c_model_s);
+            CHECK(c_ref_s != c_ref);   // the two definitions give different bits in these cases
+            std::vector<uint16_t> dec_nvs(static_cast<size_t>(E) * mxf::kDecNibbleEntries, 0xdeadu);
+            mx_emu::launch_serial(dim3(mxf::kDecNibbleEntries / 256, static_cast<unsigned>(E)), 256,
+                                  [&] { mxf::k_make_scaled_nv4(outer.data(), dec_nvs.data()); });
+            for (int e = 0; e < E; ++e)
+                for (int i = 0; i < mxf::kDecNibbleEntries; i += 37)
+                    CHECK(dec_nvs[static_cast<size_t>(e) * mxf::kDecNibbleEntries + i] ==
+                          f32_to_bf16(nvfp4_inner(static_cast<uint8_t>((i & 15) << 4), 1, static_cast<uint8_t>(i >> 4)) * outer[static_cast<size_t>(e)]));
+            // The 16-row kernel (FastPath::expert, 16-row tiles): definition `exact` with the pair table of
+            // k_make_dec_tables, and the outer scale inside the weight with the pair tables of the experts
+            // (FastPath::scaled_pairs: code range of each expert, k_make_scaled_pairs).
+            const size_t per_e = static_cast<size_t>(N) * scale_per_row;
+            std::vector<int32_t> lo_off(2 * static_cast<size_t>(E)), codes(static_cast<size_t>(E)), bias(static_cast<size_t>(E));
+            int32_t total = 0, max_codes = 1;
+            for (int e = 0; e < E; ++e) {
+                int lo = 255, hi = 0;
+                for (size_t i = 0; i < per_e; ++i) {
+                    lo = std::min<int>(lo, sc[static_cast<size_t>(e) * per_e + i]);
+                    hi = std::max<int>(hi, sc[static_cast<size_t>(e) * per_e + i]);
+                }
+                codes[static_cast<size_t>(e)] = hi - lo + 1;
+                lo_off[2 * static_cast<size_t>(e)] = lo;
+                lo_off[2 * static_cast<size_t>(e) + 1] = total;
+                bias[static_cast<size_t>(e)] = total - (lo << 8);
+                total += codes[static_cast<size_t>(e)] * 256;
+                max_codes = std::max(max_codes, codes[static_cast<size_t>(e)]);
+            }
+            std::vector<uint32_t> pairs(static_cast<size_t>(total), 0xdeadbeefu);
+            mx_emu::launch_serial(dim3(static_cast<unsigned>(max_codes), static_cast<unsigned>(E)), 256,
+                                  [&] { mxf::k_make_scaled_pairs(outer.data(), lo_off.data(), codes.data(), pairs.data()); });
+            for (uint32_t x : pairs) CHECK(x != 0xdeadbeefu || total == 0);
+            for (int v2 = 0; v2 < kExpert2Count; ++v2) {
+                if (!expert2_scaled_ok(v2)) continue;
+                std::vector<GemmTile> t2;
+                make_row_tiles(rows.offs, nullptr, kExpert2[v2].rows, t2);
+                std::vector<uint16_t> c_v2(static_cast<size_t>(R) * c_stride, 0xABCD);
+                mxf::FastGemmArgs a2 = a;
+                a2.C = c_v2.data();
+                a2.use_scale = 0;
+                const bool up = expert2_uses_pairs(v2);
+                const mxf::Gemm2Args g2{a2, up ? pairs.data() : dec_nv.data(), dec_m8.data(), dec_nv4.data(), up ? nullptr : dec_nvs.data(), up ? bias.data() : nullptr};
+                if (!launch_expert2_emu<mxf::kFmtNvfp4>(v2, fast2_grid(kExpert2[v2], N, static_cast<int>(t2.size())), g2, t2.data())) continue;
+                CHECK(c_v2 == c_ref_s);
+                ++g_v2_scaled_runs;
+            }
+            std::vector<GemmTile> t16, t16s;
+            make_row_tiles(rows.offs, scale, 16, t16);
+            make_row_tiles(rows.offs, nullptr, 16, t16s);
+            CHECK(static_cast<int64_t>(t16.size()) == count_row_tiles(rows.offs, 16));
+            for (int v = 0; v < kNv16Count; ++v) {
+                const dim3 grid(static_cast<unsigned>((N + nv16_cols(kNv16[v]) - 1) / nv16_cols(kNv16[v])), static_cast<unsigned>(t16.size()));
+                for (int inw = 0; inw < 2; ++inw) {
+                    std::vector<uint16_t> c16(static_cast<size_t>(R) * c_stride, 0xABCD);
+                    mxf::FastGemmArgs a2 = a;
+                    a2.C = c16.data();
+                    a2.use_scale = inw ? 0 : 1;
+                    const mxf::Nv16Args q{a2, inw ? pairs.data() : dec_nv.data(), inw ? bias.data() : nullptr, dec_nv4.data(), inw ? dec_nvs.data() : nullptr};
+                    if (!launch_nv16_emu(v, grid, q, inw ? t16s.data() : t16.data())) continue;
+                    CHECK(c16 == (inw ? c_ref_s : c_ref));
+                    ++g_nv16_runs;
+                }
+            }
+            // Node N5: the kernel with row tiles of 16 RT rows (FastPath::expert with the map of MX_FAST_NVR or
+            // force_nvr), each variant of mx::kNvr, both weight definitions, tiles of up to 16 RT rows.
+            for (int v = 0; v < kNvrCount; ++v) {
+                std::vector<GemmTile> tr, trs;
+                make_row_tiles(rows.offs, scale, nvr_rows(kNvr[v]), tr);
+                make_row_tiles(rows.offs, nullptr, nvr_rows(kNvr[v]), trs);
+                CHECK(static_cast<int64_t>(tr.size()) == count_row_tiles(rows.offs, nvr_rows(kNvr[v])));
+                CHECK(static_cast<int64_t>(tr.size()) <= max_row_tiles(R, E, kExpert2MinTileRows));
+                const dim3 grid(static_cast<unsigned>((N + nvr_cols(kNvr[v]) - 1) / nvr_cols(kNvr[v])), static_cast<unsigned>(tr.size()));
+                for (int inw = 0; inw < 2; ++inw) {
+                    std::vector<uint16_t> cr(static_cast<size_t>(R) * c_stride, 0xABCD);
+                    mxf::FastGemmArgs a2 = a;
+                    a2.C = cr.data();
+                    a2.use_scale = inw ? 0 : 1;
+                    const mxf::Nv16Args q{a2, nullptr, nullptr, dec_nv4.data(), inw ? dec_nvs.data() : nullptr};
+                    if (!launch_nvr_emu(v, grid, q, inw ? trs.data() : tr.data())) continue;
+                    CHECK(cr == (inw ? c_ref_s : c_ref));
+                    ++g_nvr_runs;
+                }
+            }
+        }
     }
     // The plan used both shapes when the counts ask for it.
     bool want_square = false, want_wide = false;
@@ -340,12 +566,33 @@ int main(int, char**) {
         expert_case(mxfp8 != 0, {33, 47}, 8, 16, 64, false);       // square tiles only
         expert_case(mxfp8 != 0, {140, 3, 0, 129}, 4, 136, 256, true);   // version 2: more than one tile of 128 rows
         expert_case(mxfp8 != 0, {130, 30}, 8, 24, 128, false);
+        expert_case(mxfp8 != 0, {300, 4, 0, 16}, 4, 40, 128, true);   // one expert with 300 rows: 19 tiles of 16 rows
     }
     // Version 2: 18 dense variants in each of the 9 dense cases and both output types; 12 expert variants for NVFP4
     // (all 6 cases) and for MXFP8 (the 3 cases where one scale row has a multiple of 4 bytes: K = 128 and 256);
     // one more variant in the same cases; 2 variants with a K step of 128 in the 3 cases with K = 128 and 256.
     CHECK(g_v2_dense_runs == 18 * 9 * 2);
-    CHECK(g_v2_expert_runs == 13 * (6 + 3) + 2 * (3 + 3));
+    // Node N3: one more variant in all cases (25) and 3 more with a K step of 128 (26..28). With the outer scale
+    // inside the weight (NVFP4 only): each of these variants.
+    // Idea F: 5 more variants in all cases (29, 30, 33, 34, 35) and 3 more with a K step of 128 (31, 32, 36).
+    CHECK(g_v2_expert_runs == 19 * (7 + 4) + 8 * (4 + 4));
+    CHECK(g_v2_scaled_runs == 19 * 7 + 8 * 4);
+    // The 16-row kernel: 21 variants with a K step of 128 in the 4 NVFP4 cases with K = 128 and 256, one variant
+    // with a K step of 64 in all 7 cases; both weight definitions.
+    CHECK(g_nv16_runs == 2 * (21 * 4 + 7));
+    // Node N5. k_nvr: 17 variants with a K step of 128 in the 4 NVFP4 cases with K = 128 and 256, 5 variants with a
+    // K step of 64 in all 7 cases; both weight definitions. k_gemm2cw: each of the 6 variants in the 9 dense cases
+    // and both output types.
+    CHECK(g_nvr_runs == 2 * (17 * 4 + 5 * 7));
+    CHECK(g_cw_runs == 6 * 9 * 2);
+    // Review R1, finding N1: the copy ring of k_gemm2 holds 4 block scales for each K step. NVFP4 with a K step
+    // of 128 in the ring is refused (static_assert with this function); the variants with plain loads are not.
+    CHECK(mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 32, 7) && mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 64, 7));
+    CHECK(!mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 128, 7) && !mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 128, 3 | (4 << 4)));
+    CHECK(mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 128, 15) && mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 128, 13));
+    CHECK(mxf::gemm2_ring_scales_ok(mxf::kFmtMxfp8, 128, 7) && mxf::gemm2_ring_scales_ok(mxf::kFmtMxfp8, 64, 7));
+    CHECK(mxf::gemm2_ring_scales_ok(mxf::kFmtBf16, 128, 5));
+    static_assert(!mxf::gemm2_ring_scales_ok(mxf::kFmtNvfp4, 128, 7), "the ring refuses NVFP4 with a K step of 128");
     std::printf("emulated warp instructions: %llu\n", static_cast<unsigned long long>(mx_emu::g_instructions));
     return test_result("test_fast_kernels_emu");
 }

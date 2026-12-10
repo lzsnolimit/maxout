@@ -36,6 +36,13 @@ tstep() {
   return "$rc"
 }
 
+# card_probe CMD ARGS...: a short GPU command of a setup (device list, torch probe). When CARD_LOCK is set (a
+# card shared with timed jobs that take the same lock), it runs under a shared flock on that file (wait at most
+# 3600 s), so that it never overlaps an exclusive timing. CMD must be a program, not a shell function.
+card_probe() {
+  if [ -n "${CARD_LOCK:-}" ]; then flock -s -w 3600 "$CARD_LOCK" "$@"; else "$@"; fi
+}
+
 # ensure_uv: uv on PATH (the VM has it; else one pip install with a hard timeout).
 ensure_uv() {
   command -v uv >/dev/null 2>&1 && return 0
@@ -62,6 +69,10 @@ hf_get() {
 }
 
 pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+
+# pid_start PID: start time of the process (field 22 of /proc/PID/stat, clock ticks since boot); empty without /proc.
+# A PID with the same start time is the same process, also when it changed its title (TokenSpeed: "ts-serve").
+pid_start() { [ -r "/proc/$1/stat" ] && sed 's/.*) //' "/proc/$1/stat" | awk '{print $20}'; }
 
 # start_detached NAME DIR PORT MATCH CMD...: start CMD in a new session (setsid), log to DIR/NAME.log,
 # PID in DIR/NAME.pid. MATCH: a string that the command line of the process must contain (stop checks it).
@@ -99,6 +110,7 @@ start_detached() {
     sleep 0.1
   done
   [ -s "$pidf" ] || die "$name did not write its PID file"
+  pid_start "$(cat "$pidf")" > "$dir/$name.start" || true
   # The queue runner kills the process groups listed in MX_PIDS_FILE when an item ends (tools/queue/lib.sh).
   [ -n "${MX_PIDS_FILE:-}" ] && cat "$pidf" >> "$MX_PIDS_FILE"
   log "$name pid $(cat "$pidf"), log $logf"
@@ -149,8 +161,11 @@ stop_by_pidfile() {
     rm -f "$pidf"
     return 0
   fi
-  local match=""
+  local match="" startf="$dir/$name.start"
   [ -f "$matchf" ] && match=$(cat "$matchf")
+  if [ -s "$startf" ] && [ "$(pid_start "$pid")" = "$(cat "$startf")" ]; then
+    match=""   # the same process as at the start (start time); its title can differ from the command line
+  fi
   if [ -n "$match" ] && [ -r "/proc/$pid/cmdline" ] && ! tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "$match"; then
     log "ERROR: pid $pid does not run '$match' (the PID was reused?); not killed" >&2
     return 1

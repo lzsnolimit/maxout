@@ -56,6 +56,9 @@ struct EngineOptions {
     // Definition of the NVFP4 expert weight (docs/ARCHITECTURE.md section 5). The MXFP8 weight is exact in BF16.
     ExpertWeightDef expert_weights = ExpertWeightDef::kHfLoader;
     double mem_limit_gib = 30.0;  // the constructor stops when the plan needs more device memory
+    // N4 hook: definition of the attention numerics (docs/ARCHITECTURE.md section 4.1). 1: FP32 fused multiply-add
+    // chains (k_attn). 2: tensor-core products with the rounding points of the Hugging Face implementation (k_attn_v2).
+    int attn_def = 1;
 };
 
 struct ChecksumReport {
@@ -109,6 +112,7 @@ public:
     int padded_vocab_nonzero_rows() const;
 
 private:
+    friend struct BatchCore;   // N1 hook: the multi-stream engine core uses the same forward code (src/engine/batch_engine.cuh)
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

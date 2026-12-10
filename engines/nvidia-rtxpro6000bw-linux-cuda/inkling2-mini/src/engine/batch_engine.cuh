@@ -1,0 +1,724 @@
+// Multi-stream engine core (node N1). See batch_engine.hpp and docs/DECODE_PATH.md.
+// This file is included at the end of src/engine/ref_engine.cu: it uses the forward code and the buffers of
+// RefEngine::Impl and adds the stream slots, the page mapping of the global KV pool and the decode round.
+#pragma once
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "cache/kv_pool.hpp"
+#include "engine/batch_engine.hpp"
+#include "engine/stream_layout.hpp"
+#include "engine/stream_vmm.hpp"
+#include "kernels/decode_round.cuh"
+
+namespace mx {
+
+// ---------------------------------------------------------------------------------------------------------------
+// The round kernels at the hooks of the forward code ("N1 hook" in ref_engine.cu).
+void RefEngine::Impl::n1_sconv(const mxk::ConvArgs& a, uint16_t* state) {
+    const int64_t total = static_cast<int64_t>(a.T) * a.C;
+    // The convolution after the experts: with fused launches its input (the sum of the expert rows) is made here.
+    if (n1.fuse && a.x == moe_out && !a.dyn && a.C == D)
+        mxd::k_dec_combine_sconv<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_down, d_src2dst, a, state, n1.d_slab_off);
+    else mxd::k_dec_sconv<<<static_cast<unsigned>((total + 255) / 256), 256>>>(a, state, n1.d_slab_off);
+    count();
+}
+// K and V of a round in one launch: the two convolutions with their state update, the finish and the cache write.
+void RefEngine::Impl::n1_kv(VisitState& vs, const LayerW& lw, int T) {
+    mxd::DecKvArgs a{};
+    a.x[0] = b_k;
+    a.x[1] = b_v;
+    a.state[0] = vs.st_k;
+    a.state[1] = vs.st_v;
+    a.taps[0] = lw.k_conv;
+    a.taps[1] = lw.v_conv;
+    a.dyn[0] = lw.global ? b_dynk : nullptr;
+    a.dyn[1] = lw.global ? b_dynv : nullptr;
+    a.out[0] = b_kc;
+    a.out[1] = b_vc;
+    a.cache[0] = vs.kcache;
+    a.cache[1] = vs.vcache;
+    a.row_pos = n1.d_pos;
+    a.state_off = n1.d_slab_off;
+    a.cache_off = lw.global ? n1.d_glob_off : n1.d_slab_off;
+    a.write = nullptr;
+    a.cap = vs.cap;
+    a.KH = Model::kKvHeads;
+    a.threshold = Model::kQkClip;
+    a.eps = Model::kRmsEps;
+    mxd::k_dec_kv<<<dim3(static_cast<unsigned>(2 * Model::kKvHeads), static_cast<unsigned>(T)), 128>>>(a);
+    count();
+}
+void RefEngine::Impl::n1_attn(const mxk::AttnArgs& a, int T, bool global) {
+    if (n1.scratch_rows > 0 && T > n1.scratch_rows) throw std::runtime_error("decode round: more rows than the key scratch holds");
+    const int64_t* off = global ? n1.d_glob_off : n1.d_slab_off;
+    const bool grp_ok = mxd::dec_attn_grp_ok(a.H, a.KH, a.window, a.cap, n1.max_pos);
+    const bool al16 = ((reinterpret_cast<uintptr_t>(a.kc) | reinterpret_cast<uintptr_t>(a.vc) | reinterpret_cast<uintptr_t>(a.kcache) |
+                        reinterpret_cast<uintptr_t>(a.vcache)) & 15u) == 0;
+    if (n1.attn_kind == 2 && grp_ok && al16)
+        mxd::k_dec_attn_blk<mxd::kDecGroup><<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(T)), 128>>>(a, n1.d_pos, off);
+    else if (n1.attn_kind >= 1 && grp_ok)
+        mxd::k_dec_attn_grp<mxd::kDecGroup><<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(T)), 128>>>(a, n1.d_pos, off);
+    else mxd::k_dec_attn<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(a, n1.d_pos, off);
+    count();
+}
+void RefEngine::Impl::n1_kv_write(VisitState& vs, int T, bool global) {
+    const int64_t n = static_cast<int64_t>(T) * Model::kKvDim;
+    mxd::k_dec_kv_write<<<static_cast<unsigned>((n + 255) / 256), 256>>>(b_kc, b_vc, vs.kcache, vs.vcache, n1.d_pos,
+                                                                         global ? n1.d_glob_off : n1.d_slab_off, nullptr, T, vs.cap, Model::kKvDim);
+    count();
+}
+// The attention projections of one layer application for a round: 6 jobs (local layer) or 8 jobs (global layer)
+// in one launch of k_dec_mgemm. The outputs are those of the gemm() calls of attention().
+void RefEngine::Impl::n1_attn_proj(const LayerW& lw, const uint16_t* xq, const uint16_t* xk, const uint16_t* xv, int T) {
+    const int H = Model::kHeads, KH = Model::kKvHeads, DR = Model::kDRel;
+    mxd::MGemmArgs q{};
+    int tiles = 0;
+    auto add = [&](const uint16_t* A, const uint16_t* W, int N, uint16_t* C) {
+        mxd::MGemmJob& b = q.job[q.jobs++];
+        b = mxd::MGemmJob{A, W, C, D, N, N, D, 1, tiles};
+        tiles += mxd::mgemm_tiles(N);
+    };
+    add(xq, lw.wq, Model::kQDim, b_q);
+    add(xq, lw.wgate, Model::kQDim, b_gate);
+    add(xk, lw.wk, Model::kKvDim, b_k);
+    add(xv, lw.wv, Model::kKvDim, b_v);
+    add(xq, lw.wr, H * DR, b_r);
+    add(xq, lw.wsink, H, b_sink);
+    if (lw.global) {
+        add(xk, lw.k_dynw, KH * 4, b_dynk);
+        add(xv, lw.v_dynw, KH * 4, b_dynv);
+    }
+    q.M = T;
+    const int warps = 4;
+    mxd::k_dec_mgemm<<<static_cast<unsigned>((tiles + warps - 1) / warps), 32 * warps>>>(q);
+    count();
+}
+
+// The controllers of the 3 attention inputs (q, k, v) of a looped layer application for a round. blend() runs
+// 5 launches per input in sequence (pair norm, 3 GEMMs, blend with norm). Here each input has its own buffers,
+// so the 3 down GEMMs are one launch and the 6 gain and forget GEMMs are one launch (k_dec_mgemm): 8 launches
+// in place of 15. The statements of each output value are those of blend().
+void RefEngine::Impl::n1_blend3(const LayerW& lw, const float* const* dests, int T) {
+    const int G = Model::kGateRank;
+    const int64_t R3 = n1.rows3;
+    if (T > R3) throw std::runtime_error("decode round: more rows than the controller buffers hold");
+    if (n1.fuse) {
+        mxd::Pair3Args p{};
+        for (int st = 0; st < 3; ++st) {
+            p.dest[st] = dests[lw.global ? st : 0];
+            p.msg[st] = msg[st];
+            p.out[st] = n1.pair3 + st * R3 * 2 * D;
+        }
+        p.D = D;
+        p.eps = 1e-6f;
+        mxd::k_dec_pair3<<<dim3(static_cast<unsigned>(T), 3), 256>>>(p);
+        count();
+    } else
+    for (int st = 0; st < 3; ++st) {
+        const float* dest = dests[lw.global ? st : 0];
+        uint16_t* pr = n1.pair3 + st * R3 * 2 * D;
+        if (nodes.pair(dest, msg[st], pr, D, 1e-6f, T) > 0) {
+            count();
+        } else {
+            mxk::k_pair_rms<<<T, 256>>>(dest, msg[st], pr, D, 1e-6f);
+            count();
+        }
+    }
+    const int warps = 4;
+    {
+        mxd::MGemmArgs q{};
+        int tiles = 0;
+        for (int st = 0; st < 3; ++st) {
+            q.job[q.jobs++] = mxd::MGemmJob{n1.pair3 + st * R3 * 2 * D, lw.c_down[st], n1.chid3 + st * R3 * G, 2 * D, G, G, 2 * D, 1, tiles};
+            tiles += mxd::mgemm_tiles(G);
+        }
+        q.M = T;
+        mxd::k_dec_mgemm<<<static_cast<unsigned>((tiles + warps - 1) / warps), 32 * warps>>>(q);
+        count();
+    }
+    {
+        mxd::MGemmArgs q{};
+        int tiles = 0;
+        for (int st = 0; st < 3; ++st) {
+            q.job[q.jobs++] = mxd::MGemmJob{n1.chid3 + st * R3 * G, lw.c_gain[st], n1.cgain3 + st * R3 * D, G, D, D, G, 0, tiles};
+            tiles += mxd::mgemm_tiles(D);
+            q.job[q.jobs++] = mxd::MGemmJob{n1.chid3 + st * R3 * G, lw.c_forget[st], n1.cforget3 + st * R3 * D, G, D, D, G, 0, tiles};
+            tiles += mxd::mgemm_tiles(D);
+        }
+        q.M = T;
+        mxd::k_dec_mgemm<<<static_cast<unsigned>((tiles + warps - 1) / warps), 32 * warps>>>(q);
+        count();
+    }
+    if (n1.fuse) {
+        mxd::Blend3Args p{};
+        for (int st = 0; st < 3; ++st) {
+            p.dest[st] = dests[lw.global ? st : 0];
+            p.msg[st] = msg[st];
+            p.gain[st] = n1.cgain3 + st * R3 * D;
+            p.forget[st] = n1.cforget3 + st * R3 * D;
+            p.w[st] = lw.attn_norm[st];
+            p.out[st] = xin[st];
+        }
+        p.D = D;
+        p.eps = Model::kRmsEps;
+        mxd::k_dec_blend3<<<dim3(static_cast<unsigned>(T), 3), 256>>>(p);
+        count();
+        return;
+    }
+    for (int st = 0; st < 3; ++st) {
+        const float* dest = dests[lw.global ? st : 0];
+        const float* cg = n1.cgain3 + st * R3 * D;
+        const float* cf = n1.cforget3 + st * R3 * D;
+        if (nodes.blend(dest, msg[st], cg, cf, lw.attn_norm[st], xin[st], D, Model::kRmsEps, T) > 0) {
+            count();
+        } else {
+            mxk::k_blend_norm<<<T, 256>>>(dest, msg[st], cg, cf, lw.attn_norm[st], xin[st], D, Model::kRmsEps);
+            count();
+        }
+    }
+}
+
+void RefEngine::Impl::n1_greedy(int rows) {
+    mxd::k_dec_argmax<<<static_cast<unsigned>(rows), 1024>>>(d_logits, Model::kVocabPadded, Model::kVocab, n1.d_greedy);
+    count();
+    n1_cap(false);   // the last recorded segment of a round ends before the host reads the tokens
+    cu(cudaMemcpy(n1.h_greedy, n1.d_greedy, static_cast<size_t>(rows) * 4, cudaMemcpyDeviceToHost), "copy greedy tokens");
+    prof.host_syncs++;
+}
+
+// The routed expert ids of a round come to a page-locked host buffer; the host sorts the rows by expert (the
+// function of the reference path) and one copy takes the three row maps to the device. In a round the three
+// device pointers d_rowtok, d_rowflat and d_src2dst point into one buffer (BatchCore::decode_round).
+void RefEngine::Impl::n1_route_plan(int T) {
+    const size_t R = static_cast<size_t>(T) * 8;
+    cu(cudaMemcpy(n1.pin_ids, d_ids, R * 4, cudaMemcpyDeviceToHost), "copy ids");
+    prof.host_syncs++;
+    sort_rows_by_expert(n1.pin_ids, T, 8, Model::kExperts, h_rows);
+    memcpy(n1.pin_plan, h_rows.rowtok.data(), R * 4);
+    memcpy(n1.pin_plan + R, h_rows.rowflat.data(), R * 4);
+    memcpy(n1.pin_plan + 2 * R, h_rows.src2dst.data(), R * 4);
+    cu(cudaMemcpy(d_rowtok, n1.pin_plan, 3 * R * 4, cudaMemcpyHostToDevice), "copy the row maps");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Launch graphs of a round (idea L1, docs/DECODE_PATH.md). Only in a build of this file with the per-thread
+// default stream (cmake/n1.cmake, library mx_n1_engine: CUDA_API_PER_THREAD_DEFAULT_STREAM and MX_N1_PT_STREAM):
+// a launch on the legacy default stream can not be recorded.
+// A round of R rows has 49 host steps that need the device result (48 x the expert ids of the router, then
+// the greedy tokens). Between two host steps all launches have fixed arguments for a fixed R: they are recorded
+// one time as a graph (a segment) and started with one call in later rounds. The grouped expert GEMMs are not
+// recorded (their tile lists and grids change with the routing); they are launched as before.
+#ifdef MX_N1_PT_STREAM
+#define MX_N1_GRAPH 1
+#endif
+void RefEngine::Impl::n1_cap(bool begin) {
+#ifdef MX_N1_GRAPH
+    if (!n1.recording) return;
+    if (begin) {
+        if (n1.in_segment) throw std::runtime_error("launch graph: a segment is open");
+        cu(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+        n1.in_segment = true;
+        return;
+    }
+    if (!n1.in_segment) throw std::runtime_error("launch graph: no segment is open");
+    cudaGraph_t g = nullptr;
+    n1.in_segment = false;
+    cu(cudaStreamEndCapture(cudaStreamPerThread, &g), "cudaStreamEndCapture");
+    size_t nodes_n = 0;
+    cu(cudaGraphGetNodes(g, nullptr, &nodes_n), "cudaGraphGetNodes");
+    if (nodes_n == 0) throw std::runtime_error("launch graph: a segment recorded no launch (the launches did not go to the per-thread stream)");
+    cudaGraphExec_t ex = nullptr;
+    cu(cudaGraphInstantiate(&ex, g, 0), "cudaGraphInstantiate");
+    cu(cudaGraphDestroy(g), "cudaGraphDestroy");
+    static_cast<std::vector<cudaGraphExec_t>*>(n1.rec_out)->push_back(ex);
+    cu(cudaGraphLaunch(ex, cudaStreamPerThread), "cudaGraphLaunch");
+#else
+    (void)begin;
+#endif
+}
+
+// One round from the recorded segments: the host steps of forward() for a round (tokens and tau to the device,
+// the routing of each layer application, the greedy tokens), the segments in place of all other launches.
+void RefEngine::Impl::n1_replay(const int32_t* tokens, int T) {
+#ifdef MX_N1_GRAPH
+    const std::vector<cudaGraphExec_t>& seg = *static_cast<const std::vector<cudaGraphExec_t>*>(n1.play);
+    for (int t = 0; t < T; ++t)
+        if (tokens[t] < 0 || tokens[t] >= Model::kVocabPadded) throw std::runtime_error("forward: token id out of range");
+    cu(cudaMemcpy(d_tok, tokens, static_cast<size_t>(T) * 4, cudaMemcpyHostToDevice), "copy tokens");
+    for (int t = 0; t < T; ++t) h_tau[t] = log_scale_tau(n1.h_pos[t]);
+    cu(cudaMemcpy(d_tau, h_tau.data(), static_cast<size_t>(T) * 4, cudaMemcpyHostToDevice), "copy tau");
+    for (int v = 0; v < Model::kVisits; ++v) {
+        cur_visit = v;
+        cu(cudaGraphLaunch(seg[static_cast<size_t>(v)], cudaStreamPerThread), "cudaGraphLaunch");
+        moe_route_host(T);
+        moe_experts(L[kVisits[static_cast<size_t>(v)].layer], mlp_in, T);
+    }
+    cur_visit = Model::kVisits;
+    cu(cudaGraphLaunch(seg[Model::kVisits], cudaStreamPerThread), "cudaGraphLaunch");
+    cu(cudaMemcpy(n1.h_greedy, n1.d_greedy, static_cast<size_t>(T) * 4, cudaMemcpyDeviceToHost), "copy greedy tokens");
+    prof.host_syncs++;
+    cu(cudaDeviceSynchronize(), "round");
+    cu(cudaGetLastError(), "round kernels");
+#else
+    (void)tokens;
+    (void)T;
+    throw std::runtime_error("launch graph: not in this build");
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+struct BatchCore {
+    using Clock = std::chrono::steady_clock;
+    struct Slot {
+        bool open = false;
+        int stream = -1;        // stream number in the page pool
+        int64_t pos = 0;
+        int64_t mapped = 0;     // pages of the page table that are mapped (mapped backend)
+    };
+
+    BatchOptions opt;
+    RefEngine::Impl core;
+    StreamLayout lay;
+    KvVmm vmm;
+    bool mapped = false;
+    std::string backend_note;
+    char* slab = nullptr;       // slab region (one allocation)
+    char* glob = nullptr;       // global region: reserved addresses (mapped) or one allocation (fixed)
+    std::vector<CUmemGenericAllocationHandle> handles;
+    std::unique_ptr<KvPool> pool;
+    BatchMemPlan plan;
+    std::vector<Slot> slots;
+    int64_t* d_rowinfo = nullptr;          // [3, max_round_rows]: position, slab offset, global offset
+    std::vector<int64_t> h_rowinfo;
+    int32_t* d_greedy = nullptr;
+    int32_t* d_rplan = nullptr;            // [3, max_round_rows x 8]: the row maps of a round
+    int32_t* pin = nullptr;                // page-locked host memory: [4, max_round_rows x 8]
+    std::vector<int32_t> h_greedy, h_tokens;
+    int max_rows = 0;
+    uint64_t map_calls = 0;
+    double map_ms = 0;
+    // Launch graphs per row count R: round 1 runs direct (first use of each kernel), round 2 is recorded, later
+    // rounds are replayed. Only rounds that give greedy tokens and no host logits, with the profiler off.
+    struct RoundGraphs {
+        int rounds = 0;
+        bool ready = false;
+        std::vector<cudaGraphExec_t> seg;
+    };
+    std::vector<RoundGraphs> graphs;
+    bool graph_on = false;
+    uint64_t replayed = 0, recorded = 0;
+    void drop_graphs() {
+        for (RoundGraphs& g : graphs) {
+            for (cudaGraphExec_t e : g.seg) cudaGraphExecDestroy(e);
+            g = RoundGraphs{};
+        }
+    }
+
+    explicit BatchCore(const BatchOptions& o) : opt(o) {
+        if (opt.streams < 1 || opt.max_chunk < 1 || opt.stream_ctx < 1) throw std::runtime_error("BatchEngine: streams, max_chunk and stream_ctx must be positive");
+        if (opt.max_round_rows <= 0) opt.max_round_rows = opt.streams;
+        lay = StreamLayout::make(opt.streams, opt.stream_ctx, opt.page_tokens);
+        max_rows = std::max(opt.max_chunk, opt.max_round_rows);
+        const int64_t limit = static_cast<int64_t>(opt.mem_limit_gib * 1073741824.0);
+
+        EngineOptions& eo = core.opt;
+        eo.model_dir = opt.model_dir;
+        eo.scalar_gemm = opt.scalar_gemm;
+        eo.expert_weights = opt.expert_weights;
+        eo.mem_limit_gib = opt.mem_limit_gib;
+        // The plan check of load() is that of the single-stream engine (its caches grow with max_ctx): give it
+        // the smallest sizes here; the plan of this engine is checked below with the measured allocations.
+        eo.max_ctx = 1;
+        eo.max_chunk = 1;
+        core.nodes.sw.logit_rows = 1;
+        core.load();
+        eo.max_ctx = lay.stream_ctx;
+        eo.max_chunk = max_rows;
+        // The logits of a prefill chunk are those of its last row; a round needs one row per stream.
+        core.nodes.sw.logit_rows = opt.max_round_rows;
+        core.n1.batch = true;
+        // MX_DEC_V2="c:v,c:v,...": kernel variants of a round per class (BatchEngine::set_round_variant).
+        if (const char* e = std::getenv("MX_DEC_V2")) {
+            int c = 0, v = 0, used = 0;
+            for (const char* p = e; *p;) {
+                if (std::sscanf(p, "%d:%d%n", &c, &v, &used) != 2 || c < 0 || c > 5 || v < -1 || v >= (c < 4 ? kDense2Count : kExpert2Count))
+                    throw std::runtime_error("MX_DEC_V2 must be a list class:variant,...");
+                if (c < 4) core.n1.dense2[c] = v;
+                else core.n1.expert2[c - 4] = v;
+                p += used;
+                if (*p == ',') ++p;
+            }
+        }
+        // MX_DEC_MGEMM=0: one launch per attention projection (the fast dense kernel) in a round.
+        {
+            const char* e = std::getenv("MX_DEC_MGEMM");
+            if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_DEC_MGEMM must be 0 or 1");
+            core.n1.mgemm = !core.nodes.sw.ref && !(e && e[0] == '0');
+        }
+        // MX_DEC_FUSE=0: no fused launches in a round (K/V, combine + convolution, controller norms).
+        {
+            const char* e = std::getenv("MX_DEC_FUSE");
+            if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_DEC_FUSE must be 0 or 1");
+            core.n1.fuse = !core.nodes.sw.ref && !(e && e[0] == '0');
+        }
+        // Attention kernel of a round. MX_REF=1: the structure of the reference kernel. MX_DEC_ATTN=0: the same;
+        // 1: one CTA per (row, key group) (k_dec_attn_grp); 2 (default): the same with staged blocks (k_dec_attn_blk).
+        {
+            const char* e = std::getenv("MX_DEC_ATTN");
+            if (e && !((e[0] >= '0' && e[0] <= '2') && e[1] == 0)) throw std::runtime_error("MX_DEC_ATTN must be 0, 1 or 2");
+            core.n1.attn_kind = core.nodes.sw.ref ? 0 : (e ? e[0] - '0' : 2);
+        }
+        // The key scratch has one row of heads x keys floats per chunk row: the reference attention kernel and
+        // the fast attention kernel of the prefill both keep the key weights of each row there.
+        core.n1.scratch_rows = max_rows;
+        // The reference expert path needs a scratch of 128 dequantised experts (1.36 GB). The fast expert kernels
+        // decode the stored weights; they compute the kExact definition. When they are on, one slot is enough
+        // (a layer application that still takes the reference path with more slots stops with an error).
+        core.n1.one_wslot = !opt.scalar_gemm && opt.expert_weights == ExpertWeightDef::kExact && core.fast.sw.on[kFastExpertNvfp4] &&
+                            core.fast.sw.on[kFastExpertMxfp8];
+        core.alloc_buffers();
+
+        d_rowinfo = core.alloc<int64_t>(3 * static_cast<size_t>(opt.max_round_rows));
+        h_rowinfo.resize(3 * static_cast<size_t>(opt.max_round_rows));
+        d_greedy = core.alloc<int32_t>(static_cast<size_t>(opt.max_round_rows));
+        h_greedy.resize(static_cast<size_t>(opt.max_round_rows));
+        h_tokens.resize(static_cast<size_t>(opt.max_round_rows));
+        d_rplan = core.alloc<int32_t>(3 * 8 * static_cast<size_t>(opt.max_round_rows));
+        {
+            const size_t R3 = static_cast<size_t>(std::min(opt.max_round_rows, 16));
+            core.n1.rows3 = static_cast<int64_t>(R3);
+            core.n1.pair3 = core.alloc<uint16_t>(3 * R3 * 2 * D);
+            core.n1.chid3 = core.alloc<uint16_t>(3 * R3 * Model::kGateRank);
+            core.n1.cgain3 = core.alloc<float>(3 * R3 * D);
+            core.n1.cforget3 = core.alloc<float>(3 * R3 * D);
+        }
+        {
+            const char* e = std::getenv("MX_DEC_PIN");   // 0: the copies of the reference path (pageable host buffers, 3 copies)
+            if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_DEC_PIN must be 0 or 1");
+            if (!core.nodes.sw.ref && !(e && e[0] == '0')) {
+                void* hp = nullptr;
+                cu(cudaMallocHost(&hp, 4 * 8 * static_cast<size_t>(opt.max_round_rows) * 4), "cudaMallocHost");
+                pin = static_cast<int32_t*>(hp);
+            }
+        }
+        graphs.resize(static_cast<size_t>(opt.max_round_rows) + 1);
+#ifdef MX_N1_GRAPH
+        {
+            const char* e = std::getenv("MX_DEC_GRAPH");   // 0: no launch graphs
+            if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_DEC_GRAPH must be 0 or 1");
+            graph_on = pin != nullptr && !(e && e[0] == '0');
+        }
+#endif
+        slab = reinterpret_cast<char*>(core.alloc<uint8_t>(static_cast<size_t>(lay.slab_bytes())));
+        const int64_t used = static_cast<int64_t>(core.alloc_bytes) - lay.slab_bytes();
+
+        plan = plan_batch_memory(lay, limit, used, static_cast<int64_t>(opt.reserve_gib * 1073741824.0), opt.pool_tokens);
+        if (!plan.ok) throw std::runtime_error("BatchEngine: the KV pool does not fit below the memory limit");
+        if (opt.kv_backend != 2) {
+            mapped = vmm.init() && vmm.granularity() > 0 && lay.block_bytes() % vmm.granularity() == 0 && vmm.reserve(lay.glob_bytes(), &glob);
+            if (mapped) {
+                handles.reserve(static_cast<size_t>(plan.pages) * StreamLayout::kBlocksPerPage);
+                for (int64_t i = 0; mapped && i < plan.pages * StreamLayout::kBlocksPerPage; ++i) {
+                    CUmemGenericAllocationHandle h = 0;
+                    if (vmm.create(lay.block_bytes(), &h)) handles.push_back(h);
+                    else mapped = false;
+                }
+                if (!mapped) free_mapped();
+            }
+            if (!mapped) {
+                backend_note = "mapped pages not possible: " + vmm.why();
+                if (opt.kv_backend == 1) throw std::runtime_error("BatchEngine: " + backend_note);
+            }
+        }
+        if (!mapped) {
+            // Fixed backend: one region per slot, all of it allocated. The pool is streams x stream_ctx.
+            const int64_t pages = static_cast<int64_t>(lay.streams) * lay.pages_per_stream();
+            if (pages > plan.pages && opt.pool_tokens == 0) {
+                // Make the regions smaller until they fit.
+                const int64_t per = plan.pages / lay.streams;
+                if (per < 1) throw std::runtime_error("BatchEngine: the fixed KV regions do not fit below the memory limit");
+                lay = StreamLayout::make(opt.streams, per * lay.page_tokens, lay.page_tokens);
+                core.opt.max_ctx = lay.stream_ctx;
+            } else if (pages > plan.pages) {
+                throw std::runtime_error("BatchEngine: the fixed KV regions do not fit below the memory limit");
+            }
+            plan.pages = static_cast<int64_t>(lay.streams) * lay.pages_per_stream();
+            plan.pool_bytes = plan.pages * page_bytes(lay.page_tokens);
+            plan.pool_tokens = plan.pages * lay.page_tokens;
+            glob = reinterpret_cast<char*>(core.alloc<uint8_t>(static_cast<size_t>(lay.glob_bytes())));
+            if (backend_note.empty()) backend_note = "fixed regions (requested)";
+        }
+        pool = std::make_unique<KvPool>(plan.pages, lay.page_tokens, lay.streams);
+        slots.resize(static_cast<size_t>(lay.streams));
+        cu(cudaDeviceSynchronize(), "BatchEngine init");
+    }
+
+    ~BatchCore() {
+        cudaDeviceSynchronize();
+        drop_graphs();
+        if (mapped) {
+            for (size_t s = 0; s < slots.size(); ++s)
+                if (slots[s].open) unmap_slot(static_cast<int>(s));
+            free_mapped();
+        }
+        for (void* p : core.allocs) cudaFree(p);
+        if (pin) cudaFreeHost(pin);
+    }
+    void free_mapped() {
+        for (CUmemGenericAllocationHandle h : handles) vmm.release(h);
+        handles.clear();
+        if (glob) vmm.free_range(glob, lay.glob_bytes());
+        glob = nullptr;
+    }
+
+    Slot& slot(int s) {
+        if (s < 0 || s >= lay.streams) throw std::runtime_error("BatchEngine: bad slot");
+        return slots[static_cast<size_t>(s)];
+    }
+    Slot& open_slot(int s) {
+        Slot& sl = slot(s);
+        if (!sl.open) throw std::runtime_error("BatchEngine: the slot is not open");
+        return sl;
+    }
+
+    bool open(int s, int64_t reserve_tokens) {
+        Slot& sl = slot(s);
+        if (sl.open) throw std::runtime_error("BatchEngine: the slot is open");
+        if (reserve_tokens > lay.stream_ctx) return false;
+        const int st = pool->open_stream(reserve_tokens);
+        if (st < 0) return false;
+        sl = Slot{};
+        sl.open = true;
+        sl.stream = st;
+        cu(cudaMemset(slab + lay.slab_off(s) + conv_offset(0), 0, static_cast<size_t>(KvGeometry::kConvBytes)), "clear the convolution state");
+        cu(cudaDeviceSynchronize(), "open");   // the caller can be another thread than the one that runs the rounds
+        return true;
+    }
+
+    void unmap_slot(int s) {
+        Slot& sl = slots[static_cast<size_t>(s)];
+        for (int64_t i = 0; i < sl.mapped; ++i)
+            for (int b = 0; b < StreamLayout::kBlocksPerPage; ++b)
+                if (!vmm.unmap(glob + lay.glob_off(s) + lay.block_off(b / 2, b % 2, i), lay.block_bytes())) throw std::runtime_error("BatchEngine: " + vmm.why());
+        sl.mapped = 0;
+    }
+
+    void release(int s) {
+        Slot& sl = slot(s);
+        if (!sl.open) return;
+        cu(cudaDeviceSynchronize(), "release");
+        if (mapped) unmap_slot(s);
+        pool->close_stream(sl.stream);
+        sl = Slot{};
+    }
+
+    // Commits `count` more positions of slot s in the pool and maps the new pages.
+    void grow(int s, int64_t count) {
+        Slot& sl = open_slot(s);
+        if (sl.pos + count > lay.stream_ctx) throw std::runtime_error("BatchEngine: the stream is above stream_ctx");
+        if (!pool->append(sl.stream, count)) throw std::runtime_error("BatchEngine: the KV pool is full");
+        if (!mapped) return;
+        const std::vector<int32_t>& table = pool->page_table(sl.stream);
+        if (static_cast<int64_t>(table.size()) == sl.mapped) return;
+        const auto t0 = Clock::now();
+        for (int64_t i = sl.mapped; i < static_cast<int64_t>(table.size()); ++i)
+            for (int b = 0; b < StreamLayout::kBlocksPerPage; ++b) {
+                const CUmemGenericAllocationHandle h = handles[static_cast<size_t>(StreamLayout::handle_index(table[static_cast<size_t>(i)], b / 2, b % 2))];
+                if (!vmm.map(glob + lay.glob_off(s) + lay.block_off(b / 2, b % 2, i), lay.block_bytes(), h)) throw std::runtime_error("BatchEngine: " + vmm.why());
+                ++map_calls;
+            }
+        sl.mapped = static_cast<int64_t>(table.size());
+        map_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+
+    // Points the per-application state of the forward code at slot s.
+    void bind(int s) {
+        char* sb = slab + lay.slab_off(s);
+        char* gb = glob + lay.glob_off(s);
+        for (int v = 0; v < Model::kVisits; ++v) {
+            VisitState& vs = core.V[v];
+            char* cb = visit_is_global(v) ? gb : sb;
+            vs.kcache = reinterpret_cast<uint16_t*>(cb + lay.cache_off(v, 0));
+            vs.vcache = reinterpret_cast<uint16_t*>(cb + lay.cache_off(v, 1));
+            vs.cap = lay.cache_cap(v);
+            vs.st_k = reinterpret_cast<uint16_t*>(sb + lay.conv_off(v, 0));
+            vs.st_v = reinterpret_cast<uint16_t*>(sb + lay.conv_off(v, 1));
+            vs.st_attn = reinterpret_cast<uint16_t*>(sb + lay.conv_off(v, 2));
+            vs.st_mlp = reinterpret_cast<uint16_t*>(sb + lay.conv_off(v, 3));
+        }
+    }
+
+    const float* prefill_chunk(int s, const int32_t* ids, int n, bool want_logits) {
+        Slot& sl = open_slot(s);
+        if (n < 1 || n > opt.max_chunk) throw std::runtime_error("BatchEngine: prefill rows out of range");
+        grow(s, n);
+        bind(s);
+        core.pos = sl.pos;
+        core.n1.round_rows = 0;
+        core.n1.skip_host_logits = false;
+        core.n1.d_greedy = nullptr;
+        const float* lg = core.forward(ids, n, want_logits ? RefEngine::kLastRow : RefEngine::kNoLogits);
+        sl.pos += n;
+        return lg;
+    }
+
+    const float* decode_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits) {
+        if (R < 1 || R > opt.max_round_rows) throw std::runtime_error("BatchEngine: round rows out of range");
+        std::vector<char> seen(static_cast<size_t>(lay.streams), 0);
+        for (int r = 0; r < R; ++r) {
+            open_slot(rows[r].slot);
+            if (seen[static_cast<size_t>(rows[r].slot)]) throw std::runtime_error("BatchEngine: two rows of one slot in a plain round");
+            seen[static_cast<size_t>(rows[r].slot)] = 1;
+        }
+        const size_t M = static_cast<size_t>(opt.max_round_rows);
+        core.n1.max_pos = 0;
+        for (int r = 0; r < R; ++r) {
+            const int s = rows[r].slot;
+            grow(s, 1);
+            core.n1.max_pos = std::max(core.n1.max_pos, slots[static_cast<size_t>(s)].pos);
+            h_rowinfo[static_cast<size_t>(r)] = slots[static_cast<size_t>(s)].pos;
+            h_rowinfo[M + static_cast<size_t>(r)] = lay.slab_off(s);
+            h_rowinfo[2 * M + static_cast<size_t>(r)] = lay.glob_off(s);
+            h_tokens[static_cast<size_t>(r)] = rows[r].token;
+        }
+        cu(cudaMemcpy(d_rowinfo, h_rowinfo.data(), h_rowinfo.size() * 8, cudaMemcpyHostToDevice), "copy round rows");
+        bind(0);   // the base stream of the row offsets
+        core.pos = 0;
+        core.n1.round_rows = R;
+        core.n1.h_pos = h_rowinfo.data();
+        core.n1.d_pos = d_rowinfo;
+        core.n1.d_slab_off = d_rowinfo + M;
+        core.n1.d_glob_off = d_rowinfo + 2 * M;
+        core.n1.skip_host_logits = !host_logits;
+        core.n1.d_greedy = greedy_out ? d_greedy : nullptr;
+        core.n1.h_greedy = h_greedy.data();
+        // The row maps of the round: one device buffer, packed for R rows.
+        int32_t* const keep[3] = {core.d_rowtok, core.d_rowflat, core.d_src2dst};
+        if (pin) {
+            core.n1.pin_ids = pin;
+            core.n1.pin_plan = pin + 8 * static_cast<size_t>(opt.max_round_rows);
+            core.d_rowtok = d_rplan;
+            core.d_rowflat = d_rplan + 8 * static_cast<size_t>(R);
+            core.d_src2dst = d_rplan + 16 * static_cast<size_t>(R);
+        }
+        auto restore = [&]() {
+            core.n1.round_rows = 0;
+            core.d_rowtok = keep[0];
+            core.d_rowflat = keep[1];
+            core.d_src2dst = keep[2];
+        };
+        const float* lg = nullptr;
+        RoundGraphs* rg = (graph_on && greedy_out && !host_logits && !core.prof.enabled) ? &graphs[static_cast<size_t>(R)] : nullptr;
+        try {
+            if (rg && rg->ready) {
+                core.n1.play = &rg->seg;
+                core.n1_replay(h_tokens.data(), R);
+                ++replayed;
+            } else {
+                if (rg && rg->rounds >= 1) {
+                    rg->seg.clear();
+                    core.n1.rec_out = &rg->seg;
+                    core.n1.recording = true;
+                }
+                lg = core.forward(h_tokens.data(), R, RefEngine::kAllRows);
+                if (core.n1.recording) {
+                    core.n1.recording = false;
+                    if (core.n1.in_segment || static_cast<int>(rg->seg.size()) != Model::kVisits + 1) throw std::runtime_error("launch graph: unexpected number of segments");
+                    rg->ready = true;
+                    ++recorded;
+                }
+                if (rg) rg->rounds++;
+            }
+        } catch (...) {
+            if (core.n1.in_segment) {
+                cudaGraph_t g = nullptr;
+                cudaStreamEndCapture(cudaStreamPerThread, &g);
+                if (g) cudaGraphDestroy(g);
+                core.n1.in_segment = false;
+            }
+            core.n1.recording = false;
+            restore();
+            throw;
+        }
+        restore();
+        for (int r = 0; r < R; ++r) slots[static_cast<size_t>(rows[r].slot)].pos += 1;
+        if (greedy_out) memcpy(greedy_out, h_greedy.data(), static_cast<size_t>(R) * 4);
+        return host_logits ? lg : nullptr;
+    }
+
+    BatchMemReport memory() const {
+        const double G = 1073741824.0;
+        BatchMemReport m;
+        const KvPoolCounters& c = pool->counters();
+        const int64_t fixed_glob = mapped ? 0 : lay.glob_bytes();
+        m.weights_gib = static_cast<double>(core.weight_bytes) / G;
+        m.slabs_gib = static_cast<double>(lay.slab_bytes()) / G;
+        m.work_gib = (static_cast<double>(core.alloc_bytes) - static_cast<double>(core.weight_bytes) - static_cast<double>(lay.slab_bytes()) - static_cast<double>(fixed_glob)) / G;
+        m.pool_gib = static_cast<double>(plan.pool_bytes) / G;
+        m.total_gib = m.weights_gib + m.slabs_gib + m.work_gib + m.pool_gib;
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        m.card_used_gib = static_cast<double>(total_b - free_b) / G;
+        m.pool_tokens = plan.pool_tokens;
+        m.pool_pages = plan.pages;
+        m.page_tokens = lay.page_tokens;
+        m.stream_ctx = lay.stream_ctx;
+        m.pages_free = c.pages_free;
+        m.pages_promised = c.pages_promised;
+        m.pages_peak = c.pages_used_peak;
+        m.mapped_pages = mapped;
+        m.backend_note = backend_note;
+        m.map_calls = map_calls;
+        m.map_ms = map_ms;
+        return m;
+    }
+};
+
+struct BatchEngine::Impl {
+    BatchCore core;
+    explicit Impl(const BatchOptions& o) : core(o) {}
+};
+
+BatchEngine::BatchEngine(const BatchOptions& opt) : impl_(std::make_unique<Impl>(opt)) {}
+BatchEngine::~BatchEngine() = default;
+int BatchEngine::streams() const { return impl_->core.lay.streams; }
+bool BatchEngine::open(int slot, int64_t reserve_tokens) { return impl_->core.open(slot, reserve_tokens); }
+bool BatchEngine::is_open(int slot) const { return impl_->core.slot(slot).open; }
+void BatchEngine::release(int slot) { impl_->core.release(slot); }
+int64_t BatchEngine::position(int slot) const { return impl_->core.open_slot(slot).pos; }
+int64_t BatchEngine::pool_tokens_total() const { return impl_->core.plan.pool_tokens; }
+int64_t BatchEngine::pool_tokens_free() const { return impl_->core.pool->pages_admissible() * impl_->core.lay.page_tokens; }
+const float* BatchEngine::prefill_chunk(int slot, const int32_t* ids, int n, bool want_logits) {
+    return impl_->core.prefill_chunk(slot, ids, n, want_logits);
+}
+const float* BatchEngine::decode_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits) {
+    return impl_->core.decode_round(rows, R, greedy_out, host_logits);
+}
+bool BatchEngine::set_round_variant(int cls, int variant) {
+    auto& n = impl_->core.core.n1;
+    if (cls < 0 || cls > 5 || variant < -1 || variant >= round_variant_count(cls)) return false;
+    if (cls < 4) n.dense2[cls] = variant;
+    else n.expert2[cls - 4] = variant;
+    impl_->core.drop_graphs();   // a recorded segment holds the kernels of the old variant
+    return true;
+}
+int BatchEngine::round_variant_count(int cls) { return cls >= 0 && cls < 4 ? kDense2Count : (cls == 4 || cls == 5 ? kExpert2Count : 0); }
+double BatchEngine::take_mean_experts() {
+    auto& n = impl_->core.core.n1;
+    const double m = n.moe_calls ? static_cast<double>(n.moe_experts) / static_cast<double>(n.moe_calls) : 0.0;
+    n.moe_calls = n.moe_experts = 0;
+    return m;
+}
+uint64_t BatchEngine::replayed_rounds() const { return impl_->core.replayed; }
+Profile& BatchEngine::profile() { return impl_->core.core.prof; }
+BatchMemReport BatchEngine::memory() const { return impl_->core.memory(); }
+uint64_t BatchEngine::weight_bytes() const { return impl_->core.core.weight_bytes; }
+
+}  // namespace mx

@@ -387,6 +387,20 @@ def test_hf_engine_no_eos(monkeypatch):
     assert e.eos_ids == set() and e.pad_id == 0
 
 
+def test_hf_engine_memory_fraction_caps_the_allocator(monkeypatch, capsys):
+    fake_modules(monkeypatch)
+    torch = sys.modules["torch"]
+    caps = []
+    torch.device = lambda name: "dev:" + name
+    torch.cuda = types.SimpleNamespace(set_per_process_memory_fraction=lambda f, d: caps.append((f, d)))
+    oa.HFEngine("/snap", "m/id")  # default 0: no cap
+    assert caps == []
+    rc = oa.main(["--model-path", "/snap", "--port", "0", "--memory-fraction", "0.41"],
+                 ready=lambda srv: threading.Thread(target=srv.shutdown, daemon=True).start())
+    assert rc == 0 and caps == [(0.41, "dev:cuda:0")]
+    assert "class Model" in capsys.readouterr().out
+
+
 def test_main_serves_until_shutdown(monkeypatch, capsys):
     holder = {}
 

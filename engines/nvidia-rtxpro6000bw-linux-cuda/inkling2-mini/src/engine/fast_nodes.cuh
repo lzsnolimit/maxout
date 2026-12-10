@@ -16,6 +16,8 @@
 #include "core/config.hpp"
 #include "engine/fast_nodes.hpp"
 #include "kernels/fast_nodes_attn.cuh"
+#include "kernels/fast_nodes_attn2.cuh"
+#include "kernels/fast_nodes_attn3.cuh"
 #include "kernels/fast_nodes_elem.cuh"
 #include "kernels/ref_kernels.cuh"
 
@@ -69,7 +71,7 @@ public:
     }
 
     // Attention of one chunk (replaces k_attn). a: the arguments of the reference call; T: rows of the chunk.
-    // Two launches (logits, values).
+    // One launch (fused kernel) or two launches (logits, values).
     int attn(const mxk::AttnArgs& a, int T) {
         const int k = kNkAttn;
         if (!sw.on[k]) return fallback(k, kNfSwitch);
@@ -79,17 +81,49 @@ public:
             !d_rowmax_ || T > max_rows_ || T < kAttnMinRows)
             return fallback(k, kNfShape);
         if (!aligned16(a.q) || !aligned16(a.kc) || !aligned8(a.vc) || !aligned16(a.kcache) || !aligned8(a.vcache)) return fallback(k, kNfAlign);
-        const mxn::FastAttnArgs p{a, d_rowmax_, T};
-        mxn::k_fast_attn_logits<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>((T + mxn::kAttnThreads - 1) / mxn::kAttnThreads)),
-                                  static_cast<unsigned>(mxn::kAttnThreads * sw.attn_warps)>>>(p);
-        mxn::k_fast_attn_values<<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(T)), mxn::kAttnThreads>>>(p);
+        // The fused kernel (1 launch) also loads the values with 16-byte loads, and its logit regions (one per CTA)
+        // must fit in the scratch of the reference path; else the two kernels of the first round run.
+        const int rc = mxn::kA2Warps * static_cast<int>(sw.attn_rw);   // rows of one CTA
+        const bool fused = sw.attn_fused && aligned16(a.vc) && aligned16(a.vcache) && attn2_scratch_fits(a.pos0, T, a.window, rc, a.H, a.maxkeys);
+        const mxn::FastAttnArgs p{a, d_rowmax_, T, static_cast<int>(attn2_scratch_keys(a.pos0, T, a.window, rc)), static_cast<int>(sw.attn_abl)};
+        if (fused) {
+            const dim3 grid(static_cast<unsigned>(a.KH), static_cast<unsigned>((T + rc - 1) / rc));
+            if (sw.attn_rw == 2) mxn::k_fast_attn2<2><<<grid, mxn::kA2Threads>>>(p);
+            else if (sw.attn_rw == 1) mxn::k_fast_attn2<1><<<grid, mxn::kA2Threads>>>(p);
+            else mxn::k_fast_attn2<4><<<grid, mxn::kA2Threads>>>(p);
+        } else {
+            mxn::k_fast_attn_logits<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>((T + mxn::kAttnThreads - 1) / mxn::kAttnThreads)),
+                                      static_cast<unsigned>(mxn::kAttnThreads * sw.attn_warps)>>>(p);
+            mxn::k_fast_attn_values<<<dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(T)), mxn::kAttnThreads>>>(p);
+        }
         if (check_on(static_cast<int64_t>(T) * a.H * 128)) {
             mxk::AttnArgs b = a;
             b.out = chk_;
             mxk::k_attn<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(b);
             compare(k, a.out, static_cast<int64_t>(T) * a.H * 128);
         }
-        return ran(k, 2);
+        return ran(k, fused ? 1 : 2);
+    }
+
+    // Attention of one chunk with version 2 of the numerics (replaces k_attn_v2). Same arguments as attn().
+    int attn_v2(const mxk::AttnArgs& a, int T) {
+        const int k = kNkAttn;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        // A chunk below kAttnMinRows rows (a decode round) stays on the reference kernel.
+        if (a.H != mxn::kAttnGroupHeads * a.KH || a.H != Model::kHeads || !key_runs_ok(a.pos0, T, a.window, a.cap) ||
+            !attn3_scratch_ok(a.pos0, T, a.window, a.maxkeys) || T < kAttnMinRows)
+            return fallback(k, kNfShape);
+        if (!aligned16(a.kc) || !aligned16(a.vc) || !aligned16(a.kcache) || !aligned16(a.vcache) || !aligned16(a.scratch)) return fallback(k, kNfAlign);
+        const mxn::FastAttnArgs p{a, nullptr, T, 0, static_cast<int>(sw.attn_abl)};
+        const dim3 grid(static_cast<unsigned>(a.KH), static_cast<unsigned>(attn3_blocks(a.pos0, T)));
+        mxn::k_fast_attn3<<<grid, kA3Threads>>>(p);
+        if (check_on(static_cast<int64_t>(T) * a.H * 128)) {
+            mxk::AttnArgs b = a;
+            b.out = chk_;
+            mxk::k_attn_v2<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(b);
+            compare(k, a.out, static_cast<int64_t>(T) * a.H * 128);
+        }
+        return ran(k, 1);
     }
 
     // q clip, r clip and relative logits of one chunk (replaces 2 x k_l2_clip and k_rel_logits). Arguments of
@@ -161,10 +195,74 @@ public:
         return ran(k, 1);
     }
 
+    // K/V finish (replaces k_kv_finish). Arguments of the reference call. 1 launch.
+    int kvfin(const uint16_t* yk, const uint16_t* yv, uint16_t* kc, uint16_t* vc, int T, int H, int W, float threshold, float eps) {
+        const int k = kNkKv;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        if (T < 1 || H < 1 || W < 8 || W % 8 != 0) return fallback(k, kNfShape);
+        if (!aligned16(yk) || !aligned16(yv) || !aligned16(kc) || !aligned16(vc)) return fallback(k, kNfAlign);
+        const int64_t rows = static_cast<int64_t>(T) * H;
+        const unsigned blocks = static_cast<unsigned>((2 * rows + 127) / 128);
+        mxn::k_fast_kv_finish<<<blocks, 128>>>(yk, yv, kc, vc, T, H, W, threshold, eps);
+        if (check_on(2 * rows * W)) {
+            mxk::k_kv_finish<<<blocks, 128>>>(yk, yv, chk_, chk_ + rows * W, T, H, W, threshold, eps);
+            compare(k, kc, rows * W);
+            compare(k, vc, rows * W, chk_ + rows * W);
+        }
+        return ran(k, 1);
+    }
+
+    // Block attention residual mix (replaces k_mix). a: the arguments of the reference call; grid (T, Q). 1 launch.
+    int mix(const mxk::MixArgs& a, int T, int Q) {
+        const int k = kNkMix;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        if (T < 1 || Q < 1 || Q > 4 || a.n < 1 || a.n > 6 || a.D < 1) return fallback(k, kNfShape);
+        const int64_t n = static_cast<int64_t>(T) * a.D;
+        const bool chk = check_on(2 * n * Q);
+        if (chk) {
+            // The reference kernel first, into the compare buffer (2 BF16 places per value: an output is BF16 or FP32).
+            mxk::MixArgs b = a;
+            for (int q = 0; q < Q; ++q) b.out[q] = chk_ + 2 * n * q;
+            mxk::k_mix<<<dim3(static_cast<unsigned>(T), static_cast<unsigned>(Q)), 256>>>(b);
+        }
+        mxn::k_fast_mix<<<dim3(static_cast<unsigned>(T), static_cast<unsigned>(Q)), mxn::kMixThreads>>>(a);
+        if (chk)
+            for (int q = 0; q < Q; ++q)
+                compare(k, static_cast<const uint16_t*>(a.out[q]), a.normw[q] ? n : 2 * n, chk_ + 2 * n * q);
+        return ran(k, 1);
+    }
+
+    // Pair norm of the loop controller (replaces k_pair_rms). Arguments of the reference call; T rows. 1 launch.
+    int pair(const float* dest, const float* msg, uint16_t* out, int D, float eps, int T) {
+        const int k = kNkCtrl;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        if (T < 1 || D < 1) return fallback(k, kNfShape);
+        mxn::k_fast_pair_rms<<<static_cast<unsigned>(T), mxn::kMixThreads>>>(dest, msg, out, D, eps);
+        if (check_on(2 * static_cast<int64_t>(T) * D)) {
+            mxk::k_pair_rms<<<static_cast<unsigned>(T), 256>>>(dest, msg, chk_, D, eps);
+            compare(k, out, 2 * static_cast<int64_t>(T) * D);
+        }
+        return ran(k, 1);
+    }
+
+    // Blend and norm of the loop controller (replaces k_blend_norm). Arguments of the reference call; T rows. 1 launch.
+    int blend(const float* dest, const float* msg, const float* gain, const float* forget, const uint16_t* w, uint16_t* out, int D, float eps, int T) {
+        const int k = kNkCtrl;
+        if (!sw.on[k]) return fallback(k, kNfSwitch);
+        if (T < 1 || D < 1 || D > mxn::kCtrlPer * mxn::kMixThreads) return fallback(k, kNfShape);
+        mxn::k_fast_blend_norm<<<static_cast<unsigned>(T), mxn::kMixThreads>>>(dest, msg, gain, forget, w, out, D, eps);
+        if (check_on(static_cast<int64_t>(T) * D)) {
+            mxk::k_blend_norm<<<static_cast<unsigned>(T), 256>>>(dest, msg, gain, forget, w, chk_, D, eps);
+            compare(k, out, static_cast<int64_t>(T) * D);
+        }
+        return ran(k, 1);
+    }
+
 private:
     // Largest output of one compared kernel, in BF16 values per chunk row: the relative logits (heads x extent).
     static constexpr int64_t kChkElemsPerRow = static_cast<int64_t>(Model::kHeads) * Model::kRelExtent;
     static_assert(kChkElemsPerRow >= Model::kQDim && kChkElemsPerRow >= Model::kHidden && kChkElemsPerRow >= 8 * Model::kInter, "compare buffer size");
+    static_assert(kChkElemsPerRow >= 2 * Model::kKvDim && kChkElemsPerRow >= 2 * 4 * Model::kHidden, "compare buffer size (K/V finish, mix)");
 
     static bool aligned8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0; }
     static bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }

@@ -167,3 +167,223 @@ After the timeline there were 2 edits with no effect on the device code: one com
 5. For a kernel that streams rows from the L2 cache, more warps of one CTA on the same stream were faster than more CTAs on different streams (idea 6) [H for the cause: shared lines in the first-level cache].
 6. A 64-bit modulo by a variable inside an inner loop is a function call in the machine code. Compute ring positions as contiguous runs outside the loop.
 7. In a clean run the reference kernels with one thread per output value (convolution, SwiGLU, combine, cache write) are within 7 to 16 % of their byte floor at 8,192 rows; a loop kernel does not help there.
+
+---
+
+# Part 2 (node N2, 2026-12-09 21:34 UTC to 2026-12-10 00:23 UTC): second round
+
+Part 1 above is not changed. Labels and words as in part 1. All timings of part 2: in situ, the real engine, real token ids, `--expert-weights exact`, one chunk, wall time without profiler unless a line says another thing. Each timing ran under the exclusive card lock. "Clean" in part 2: exclusive lock, the repeats agree, and no other compute process was in the process list (the final batch). "Lock only": exclusive lock and the repeats agree, but another engine held device memory (it did not compute). "Before" is the state of part 1 on the same tree and in the same batch (`MX_FAST_ATTN_FUSED=0 MX_FAST_KV=0 MX_FAST_MIX=0 MX_FAST_CTRL=0`); "now" is the default.
+
+Tree of the measurements: the repository snapshot of 21:47 UTC with the files of this node and a private copy of `src/engine/ref_engine.cu` that has 4 more hooks (section 20). The GEMM kernels of that tree are faster than the ones of part 1 (143.9 ms against 223.4 ms per chunk at 2,048 rows), so the shares of part 2 are not comparable with the shares of part 1.
+
+## 11. State and limiting factor (part 2)
+
+- Targets of the task: the attention at or below 200 % of its FMA floor at 2,048 and 8,192 rows; the time outside the GEMM kernels below 20 % of the chunk at 2,048 rows. **Both are not reached.** Attention: 360 % of the floor at 2,048 rows and 303 % at 8,192 rows (before: 653 % and 615 %). Outside the GEMM kernels at 2,048 rows: 32.0 % (before: 41.0 %) [M, clean, time mode].
+- The chunk is 1.16 times faster at 2,048 rows (236.15 -> 204.22 ms, 10,028 tokens/s), 1.31 times at 8,192 rows (980.64 -> 749.66 ms, 10,928 tokens/s), 1.06 times at 256 rows (63.17 -> 59.85 ms) and 2.12 times at 2,048 rows at position 16,384 (650.42 -> 306.80 ms) [M, clean].
+- Limiting factor before: the two attention kernels of part 1. Now: still the attention, one fused kernel: 33.06 of 204.2 ms at 2,048 rows. Its dot products run at 41 % of the FP32 FMA peak [C from M, ablation]; the rest of its time is the fill of the shared-memory tiles and the weights (`expf` and the read of the logit scratch). The kernel is limited by the number of warps per SM: with 128 registers per thread 2 CTAs (16 warps) run on one SM; each variant with more registers (1 CTA per SM) was slower (ideas 15, 21). [H] for what limits one warp: the shared-memory load path (16 B loads). The machine code of the inner loops was not read in this round (only instruction counts): a gap.
+- With the attention at its floor and nothing else changed, the time outside the GEMM kernels at 2,048 rows would be 43.7 ms = 23.3 % [C]: the 20 % target now needs more than the attention, because the GEMM kernels are faster than in part 1.
+
+## 12. Timeline of one chunk, before and after (one clean batch, 23:57 to 00:14 UTC, final source)
+
+Wall: minimum of 4 to 10 repeats in 2 cycles before, now; the repeats agree within 0.3 % (256 rows: within 2 %). Kernels: time mode of the shim (a synchronisation before and after each launch).
+
+| Rows, position | Wall before, ms | Wall now, ms | Ratio | Tokens/s now | GEMM kernels before / now, ms | Other kernels before | Other kernels now |
+|---|---|---|---|---|---|---|---|
+| 256, 0 | 63.17 | 59.85 | 1.06 | 4,277 | 51.03 / 50.26 | 23.02 ms (31.1 %) | 18.88 ms (27.3 %) |
+| 2,048, 0 | 236.15 | 204.22 | 1.16 | 10,028 | 143.91 / 143.92 | 99.81 ms (41.0 %) | 67.63 ms (32.0 %) |
+| 8,192, 0 | 980.64 | 749.66 | 1.31 | 10,928 | 410.22 / 410.29 | 572.02 ms (58.2 %) | 341.05 ms (45.4 %) |
+| 2,048, 16,384 | 650.42 | 306.80 | 2.12 | 6,675 | 143.39 / 143.37 | 515.64 ms (78.2 %) | 170.56 ms (54.3 %) |
+
+All [M, clean]. The share is other / (GEMM + other) of the same run. The token ids of the chunk at position 16,384 are the start of the id file again (the file has 16,384 ids); the 8 chunks before it fill the caches and are not timed.
+
+Kernels outside the GEMM families, ms per chunk, before -> now [M, clean, time mode, same batch]:
+
+| Kernel | 256 rows | 2,048 rows | 8,192 rows | 2,048 rows at 16,384 |
+|---|---|---|---|---|
+| attention (96 -> 48 launches) | 4.17 -> 2.73 | 59.85 -> 33.06 | 412.69 -> 202.97 | 475.76 -> 136.09 |
+| block mix (119) | 3.33 -> 2.65 | 9.28 -> 8.47 | 36.35 -> 30.96 | 9.21 -> 8.43 |
+| K/V finish (48) | 2.10 -> 0.59 | 4.37 -> 0.82 | 17.39 -> 2.37 | 4.37 -> 0.81 |
+| pair norm (96) | 1.24 -> 1.04 | 3.58 -> 3.35 | 14.92 -> 14.38 | 3.57 -> 3.33 |
+| blend + norm (96) | 1.45 -> 1.34 | 3.08 -> 2.38 | 25.02 -> 24.83 | 3.06 -> 2.37 |
+| relative logits (48), not changed | 1.22 -> 1.20 | 3.46 -> 3.46 | 17.89 -> 17.89 | 3.47 -> 3.46 |
+| q and r clip (96), not changed | 1.25 -> 1.21 | 1.84 -> 1.86 | 6.00 -> 6.02 | 1.86 -> 1.85 |
+| short convolution (192), not changed | 3.38 -> 3.33 | 4.75 -> 4.75 | 10.01 -> 9.98 | 4.72 -> 4.74 |
+| SwiGLU (48), not changed | 1.05 -> 1.03 | 3.82 -> 3.82 | 15.92 -> 15.92 | 3.82 -> 3.81 |
+| expert combine (48), not changed | 0.58 -> 0.58 | 2.31 -> 2.30 | 12.15 -> 12.14 | 2.32 -> 2.31 |
+| router top-8 (48), not changed | 2.77 -> 2.71 | 2.70 -> 2.71 | 2.71 -> 2.71 | 2.71 -> 2.71 |
+| cache write (48), not changed | 0.45 -> 0.45 | 0.73 -> 0.60 | 0.88 -> 0.78 | 0.72 -> 0.60 |
+
+Attention against its FMA floor (256 `fmaf` per (row, head, key) at 53.4e12 FMA/s) [floor C, time M]:
+
+| Rows, position | (row, head, key) triples | Floor, ms | Before: ms (% of floor) | Now: ms (% of floor) |
+|---|---|---|---|---|
+| 256, 0 | 3.79e7 | 0.18 | 4.17 (2,290 %) | 2.73 (1,500 %) |
+| 2,048, 0 | 1.913e9 | 9.17 | 59.85 (653 %) | 33.06 (360 %) |
+| 8,192, 0 | 1.399e10 | 67.08 | 412.69 (615 %) | 202.97 (303 %) |
+| 2,048, 16,384 | 8.859e9 | 42.47 | 475.76 (1,120 %) | 136.09 (320 %) |
+
+Launches and copies per chunk [M, shim, count mode, this tree]: 1,769 launches before, 1,721 now (-48: one attention launch in place of two); 242 copies host to device, 48 device to host, 7 device to device (the same before and now). Host time inside all launch calls: 3.3 ms.
+
+## 13. Tensor cores and the floor of the attention
+
+Reference lines (`kernels/ref_kernels.cuh`, `k_attn`):
+
+- Score: `for (int dd = 0; dd < 128; ++dd) dot = fmaf(qs[dd], bf16_to_f32(k[dd]), dot);` then `float l = dot * a.scaling;` and `l = l + bf16_to_f32(rel[dist]);`. One score is a chain of 128 `fmaf` in ascending dimension, with one FP32 rounding after each step.
+- Value sum: `acc = fmaf(w, bf16_to_f32(v[d]), acc);` in ascending key, with the FP32 weight `w = expf(L[jj] - m)`, and `s += w` in ascending key.
+
+Tensor cores: not possible under the quality rule, for both sums.
+
+1. Score. The operands are BF16, so each product is exact in FP32 (16 significant bits). But the reference rounds after each of the 128 adds, in a fixed order. The BF16 tensor-core instruction (`m16n8k16`, FP32 accumulate) adds 16 products and the accumulator inside one instruction; the order and the rounding inside it are not specified (the host emulation of this repository says so in `tests/cpp/cuda_emu.hpp`, and the GEMM self test of the engine reports a difference between the tensor-core GEMM and the scalar GEMM). The two results are equal for all inputs only when no partial sum is rounded. That needs all 128 products of one score inside one 24-bit window; the model does not guarantee it (a clipped key can hold values of very different size). No proof exists, so no intermediate of the score is provably bit-equal.
+2. Value sum. The weight is a full FP32 value (24 significant bits). The tensor-core instruction takes BF16 or narrower operands, so it cannot hold the weight.
+
+So the floor of the attention is the FP32 FMA floor: 256 `fmaf` per (row, head, key) at 53.4e12 FMA/s, plus one `expf` per (row, head, key), which the FMA floor does not count.
+
+## 14. Design of the fused attention kernel (`kernels/fast_nodes_attn2.cuh`)
+
+The two sums are FP32 matrix products with a fixed order of the adds. The kernel is a register-blocked FMA product with tiles in shared memory, as a classic SGEMM kernel:
+
+- One CTA = (KV group, 8 x RW chunk rows), 8 warps, one launch per layer application. A warp owns QW = 3 x RW queries: RW rows x the 3 heads of the KV group (the 3 heads read the same keys and values).
+- Pass 1, scores. A lane holds 4 keys; a thread holds 4 x QW chains in registers. The key tile (128 keys; 160 in the shifted mode) and the queries of the CTA go to shared memory as FP32, 32 dimensions at a time: a BF16 value is unpacked one time per tile, not one time per use. Per 4 dimensions a thread makes 4 key loads (16 B each, a different address in each lane) and QW query loads (16 B, the same address in all lanes) for 16 x QW `fmaf`.
+- Shifted mode (local layer, each row of the CTA has a full window): row r of a thread reads the keys base + r + n. Each row then reads exactly its own window, and no dot product is thrown away.
+- Pass 2, weights and values, 32 keys at a time. The values go to shared memory as FP32. The weights `expf(l - m)` of all queries of the CTA go to shared memory (each thread makes QW of them: the `expf` work is spread over all lanes). Threads 0 .. 8 x QW - 1 add the weights of their query to its sum. A lane holds 4 value dimensions; a thread holds 4 x QW chains. Per 4 keys a thread makes 4 value loads and QW weight loads (same address in all lanes) for 16 x QW `fmaf`.
+- The logit scratch is written one time and read one time (8 B per (row, head, key)); the first round wrote it two times and read it two times (16 B). Each CTA has one contiguous region of the scratch: [32 keys][query of the CTA][key]. Pass 2 reads one slice of 32 keys as one block. The reference layout ([row x head][key]) spreads the rows of one CTA over the whole buffer.
+
+## 15. Bit identity of the new kernels
+
+Fused attention kernel, against the statements of `k_attn`:
+
+- Score: the same `fmaf` chain in ascending dimension, start 0 (the chain of one (query, key) pair stays in one register over the 4 tile slices). Then `acc * scaling` and `+ rel[dist]` when `dist < extent`, as the reference.
+- Maximum: a maximum does not depend on the order; the sign of a zero maximum does not change `expf(l - m)` or `m + logf(s)` (argument of section 7).
+- Weight: `expf(l - m)`, the same call on the same operands.
+- Sum of the weights: adds in ascending key, start 0. A weight outside the key range of a query is stored as +0; `s + 0` is `s` for each `s >= +0` (and for NaN), so the sum has the bits of the reference sum.
+- Value sum: `fmaf(w, v, acc)` in ascending key, start 0. A key outside the key range of a row makes no `fmaf` (a test per (row, key) in the groups of 4 keys at the ends of the range). A multiplication by a zero weight is not used for this: `fmaf(0, v, acc)` can change the sign of a zero `acc` and gives NaN for an infinite `v`.
+- Output: `(acc / s) * sigmoid(gate)`, then `* sigmoid((m + logf(s)) - sink)`, then `f32_to_bf16`, as the reference.
+- A row after the last row of the chunk (a partial CTA) is a copy of the last row and stores nothing.
+
+K/V finish: one thread per (row, head, key or value) as the reference; the sum of squares is the same serial sum `ss += v * v`; the same factor expression; only the loads and stores are 16 B wide.
+
+Block mix, pair norm, blend + norm: each per-thread partial sum is the reference chain. The block sum of 256 partial sums has the tree order of `mxk::block_sum` (levels 128, 64, 32, 16, 8, 4, 2, 1): `mix_tree_a` makes the levels 128, 64 and 32 for 32 threads, `mix_tree_b` makes the other levels in one thread. The host test compares the tree with the reference loop on values where the order changes the result. The blend kernel makes the blend value of an element one time and keeps it in a register; the reference kernel makes it two times with the same statements (the translation unit has `-fmad=false`, so both are the same multiply, multiply, add).
+
+## 16. Idea table (part 2)
+
+Before -> after: in situ, same batch, ms. "Lock only" and "clean" as defined at the top of part 2. Output identical "yes": device compare mode, 0 different values.
+
+| # | Idea | Before -> after | Output identical | Resource cost | Verdict and reason |
+|---|---|---|---|---|---|
+| 15 | Fused attention kernel with 4 rows per warp (48 chains per thread) | attention node at 2,048 rows 59.67 -> 54.04; chunk 235.60 -> 229.89 [M, lock only, 6 repeats] | yes | 168 registers per thread: 1 CTA (8 warps) per SM | kept as the switch value `MX_FAST_ATTN_RW=4`, not the default: too few warps per SM |
+| 16 | The same kernel with 2 rows per warp (24 chains per thread) | attention 59.67 -> 37.67 (2,048 rows), 409.80 -> 234.84 (8,192), 3.71 -> 3.06 (256) [M, lock only] | yes | 128 registers: 2 CTAs (16 warps) per SM | adopted (default) |
+| 17 | 1 row per warp (12 chains, 78 to 86 registers, 2 to 3 CTAs per SM) | chunk at 2,048 rows: 208.69 (2 rows) against 211.20 (1 row); final batch 204.22 against 213.06 [M, clean] | yes | - | killed as the default (switch value 1 stays): more key loads per `fmaf` cost more than the warps give |
+| 18 | K/V finish with 16 B loads and stores | 4.37 -> 0.82 (2,048), 17.39 -> 2.37 (8,192), 2.10 -> 0.59 (256) [M, clean, time mode] | yes | 0 | adopted; at 8,192 rows 113 % of its byte floor of 2.1 ms |
+| 19 | Block mix: partial sums of all sources in shared memory, 3 barriers for all sums (tree order of `block_sum`) | 9.28 -> 8.47 (2,048), 36.35 -> 30.96 (8,192), 3.33 -> 2.65 (256) [M, clean, time mode] | yes | 13.9 KB of shared memory per CTA | adopted. The gain is small: the barriers were not the main cost of this kernel (part 1 had this as [H]) |
+| 20 | Pair norm and blend + norm: 3 barriers per block sum; the blend value is made one time | pair + blend 6.66 -> 5.73 (2,048), 39.94 -> 39.21 (8,192), 2.69 -> 2.38 (256) [M, clean, time mode] | yes | 0 | adopted at 0.4 % of the chunk at 2,048 rows; at 8,192 rows the gain (0.1 %) is at the noise: memory bound there |
+| 21 | All loads from device memory of one fill in one group before the stores (a load after a store waits for the loads before it) | 4 rows per warp, same occupancy: chunk 224.90 -> 214.09. 2 rows per warp: 208.69 -> 214.17 [M, lock only] | yes | 2 rows per warp: 158 registers (1 CTA per SM) | killed in this form: the register cost removes one CTA per SM |
+| 22 | Fill loads in two groups, weights in groups of 3, and the logit scratch as one contiguous region per CTA (2 rows per warp stay at 128 registers) | attention 37.98 -> 33.06; chunk 208.69 -> 204.27 (2,048 rows) [M, lock only]; final batch [M, clean]: section 12 | yes | no more memory: the regions are in the scratch of the reference path | adopted. Two changes in one test (load groups, scratch layout): their parts are not separated |
+| 23 | Touch loads: read one word of each line of the next fill before the arithmetic of the current slice | chunk 204.14 (off) -> 206.80 (on), 2 runs each, agree within 0.1 % [M, lock only] | yes (host test) | 0 | killed, removed: the fills do not wait for the cache miss time of their loads |
+| 24 | Key positions as 32-bit values relative to the chunk position | no change of the register count (168 and 128) [M, assembler report]; not timed alone | yes | 0 | kept (simpler index code); no measured gain |
+| 25 | Tensor cores for the score or the value sum | - | no (section 13) | - | not built: not bit-equal |
+| 26 | Remove launches and host-to-device copies at 256 rows (recorded graph, expert plan on the device) | cost on the critical path about 0.8 ms = 1.3 % of the chunk [C from M, section 18] | - | - | not built: below the 3 % rule of the task |
+
+Stop reason: the deadline of the task. The next ideas are in section 19.
+
+Ideas outside the quality rule: none was built in this round.
+
+## 17. Limiting-factor work on the fused kernel (2,048 rows, 2 rows per warp)
+
+Ablation with the measurement switch `MX_FAST_ATTN_ABL` (parts of the kernel are left out; the output is wrong; chunk wall time against the full kernel in the same batch) [M, lock only, 3 repeats each, repeats agree within 0.2 %]:
+
+| Part left out | Chunk, ms (full kernel: 204.27) | Time of the part, ms |
+|---|---|---|
+| pass 2 (weights, sums, values) | 189.36 | 14.9 |
+| pass 1: the dot products (fills and barriers stay) | 193.00 | 11.3 |
+| pass 1: the tile fills after the first one | 197.97 | 6.3 |
+| pass 2: `expf` and the read of the logit scratch (weight = 1) | 193.55 | 10.7 |
+| pass 2: the value sums | 195.64 | 8.6 |
+| pass 2: the fills after the first one (values, weights) | 196.25 | 8.0 |
+
+The parts of one pass overlap (their sum is larger than the pass), so each number is an upper value for its part. Pass 1 is about 18.2 ms (attention with pass 1 only: 18.2 to 18.9 ms).
+
+- Dot products: 2.45e11 `fmaf` in 11.3 ms = 21.7e12 FMA/s = 41 % of the FMA peak [C from M]. Value sums: 2.45e11 `fmaf` in 8.6 ms = 53 % of the peak.
+- Instruction counts of the compiled kernel [M, machine code of the card compiler]: 2 rows per warp: 4,881 instructions, of these 2,035 `FFMA` and 228 shared-memory loads. PTX: all tile loads are 16 B loads (`ld.shared.v4.f32`).
+- Occupancy [M]: 4 rows per warp, 168 registers, 8 warps per SM: 40.2 ms. 2 rows per warp, 128 registers, 16 warps per SM: 33.1 ms. 1 row per warp, 2 to 3 CTAs per SM: 41.9 ms. So more warps help only when the chains per thread stay.
+- The time per (row, head, key) is nearly the same at all sizes: 17.3 ps at 2,048 rows, 14.5 ps at 8,192 rows, 15.4 ps at position 16,384 [C from M]. The floor is 4.79 ps.
+
+## 18. The cases that part 1 did not cover
+
+(a) A chunk that is not at position 0 (2,048 rows at position 16,384; the 8 global applications read 16,385 to 18,432 keys per row):
+
+- Chunk 650.42 -> 306.80 ms; attention 475.76 -> 136.09 ms = 320 % of its FMA floor of 42.47 ms [M, clean; floor C].
+- What bounds it: the FMA work and the path of the kernel around it, as at position 0. Evidence [C from M]: the time per (row, head, key) at position 16,384 (15.4 ps) is the same as at position 0 (14.5 to 17.3 ps); a bound by the KV read at the memory rate would make it larger at a long context.
+- Floors [C]: FMA 42.47 ms. KV bytes: each key and value row is 256 B per KV group; read one time per layer application they are 18,432 x 4,096 B x 8 global applications + 40 local applications x 3,071 x 4,096 B = 1.1 GB = 0.7 ms at 1,536 GB/s. The fused kernel reads each key and value one time per CTA (48 queries): 10.7 B per (row, head, key) = 95 GB per chunk; the keys and values of one application (75.5 MB) are in the L2 cache (128 MiB), read rate 6,000 GB/s and more [M, hardware README]: 16 ms or less [C]. Logit scratch: 8 B per (row, head, key) = 70.9 GB = 46 ms at the device-memory rate [C], or less when the region of a CTA stays in the L2 cache (6.7 MB per CTA at this position: it does not stay). So at a long context the logit scratch is a second bound of about the size of the FMA floor. It is not the limit now (same time per triple as at position 0), but it will be one when the kernel is near 200 % of the FMA floor.
+- The first-round kernels were much slower here (1,120 % of the floor): one CTA of the old logit kernel read the keys for one head and 32 rows.
+
+(b) Launches and host-to-device copies at 256 rows (this tree: 1,721 launches, 242 copies host to device, 48 device to host; chunk 59.85 ms):
+
+- Method: the shim adds a busy wait inside each launch call or each copy call; the change of the chunk time per added time says how much of the host time of these calls is on the critical path [M, clean, 12 repeats, 2 runs each].
+
+| Added wait | Chunk, ms (minimum; second run) | Added host time, ms | On the critical path |
+|---|---|---|---|
+| none (shim on) | 59.83; 59.89 | 0 | - |
+| none (shim off) | 59.89; 60.00 | 0 | - |
+| 2 us per launch | 60.15; 60.16 | 3.44 | 0.09 |
+| 5 us per launch | 60.36; 60.46 | 8.61 | 0.07 |
+| 20 us per launch | 66.31; 66.27 | 34.42 | 0.19 |
+| 5 us per copy | 60.56; 60.50 | 1.49 | 0.46 |
+| 20 us per copy | 63.48; 63.50 | 5.94 | 0.61 |
+
+- Cost [C from M]: launch calls 3.26 ms of host time x 0.07 to 0.09 = 0.23 to 0.29 ms. Copies: 0.88 ms with an idle device x 0.46 to 0.61 = 0.40 to 0.54 ms. Together 0.6 to 0.8 ms = 1.1 to 1.4 % of the chunk of 59.85 ms. This is below the 3 % rule of the task, so they were not removed. One attention launch per layer application was removed with the fused kernel (-48).
+- Not in this number: the time that the device needs between two kernels (start and end of a kernel on the device). It was not measured.
+
+## 19. What remains, ranked, with floors (now, ms per chunk)
+
+| Rank | Part | 2,048 rows: now / floor | 8,192 rows: now / floor | Limit now | Next step |
+|---|---|---|---|---|---|
+| 1 | Attention (fused kernel) | 33.06 / 9.17 [C] (360 %) | 202.97 / 67.08 [C] (303 %) | 16 warps per SM at 128 registers; tile fills 6.3 ms and weights 10.7 ms of 33 ms (upper values) | read the machine code of the two inner loops; 4 rows per warp at 128 registers or less (it has half the key loads per `fmaf`; now 168 registers: find what holds them); the queries of the CTA for all 128 dimensions in shared memory one time (no query fill per slice); tile slices of 64 dimensions (half the fills and barriers) |
+| 2 | Block mix | 8.47 / - | 30.96 / about 13 [E] | loads: each source value is read 2 or 3 times | keep the 9 values per source of one thread in registers between the passes |
+| 3 | Short convolutions, SwiGLU, combine | 10.87 / - | 38.04 / 34.0 [C] (112 %) | memory at 8,192 rows | at the floor at 8,192 rows |
+| 4 | Pair norm, blend + norm | 5.73 / - | 39.21 / 35.3 [C] (111 %) | memory at 8,192 rows | join the pair norm with the mix that makes its input |
+| 5 | Relative logits + clip | 5.32 / - | 23.91 / 15.7 [C] (152 %) | memory: 49 KB per row written, then read by the attention | relative logit inside the attention kernel (16 `fmaf` per key more, no buffer) |
+| 6 | Router top-8, cache write, K/V finish | 4.13 | 5.86 | fixed time per launch (router 57 us) | counts for small chunks and decode |
+| 7 | Launches and copies of the host | about 0.8 [C] | - | section 18 | recorded graph and expert plan on the device: needed for decode rounds, not for prefill |
+
+Floors of rows 2 to 5: part 1, section 5. With all parts of rows 2 to 7 as they are (34.6 ms at 2,048 rows), the 20 % target at 2,048 rows needs the attention at 1.4 ms: not possible. The target needs rows 2 to 5 lower too, or it must be set against a fixed GEMM time.
+
+## 20. Switches, files, hooks (part 2)
+
+| Variable | Meaning |
+|---|---|
+| `MX_FAST_ATTN_FUSED=0` | attention on the two kernels of part 1 (default 1: the fused kernel `k_fast_attn2`) |
+| `MX_FAST_ATTN_RW=N` | rows of one warp of the fused kernel: 1, 2 (default) or 4; the output is the same for each value |
+| `MX_FAST_KV=0` | K/V finish on `k_kv_finish` |
+| `MX_FAST_MIX=0` | block mix on `k_mix` |
+| `MX_FAST_CTRL=0` | pair norm and blend + norm on `k_pair_rms` and `k_blend_norm` |
+| `MX_FAST_ATTN_ABL=N` | measurement only (section 17): N > 0 leaves parts of the fused kernel out and the output is wrong. Default 0. Remove it when the tuning of this kernel ends |
+
+`MX_REF=1` turns all of them off. The counter line (`MX_FAST_STATS=1`) has the new kernels `KV`, `MIX`, `CTRL`. The fused kernel runs when the conditions of part 1 hold, the value buffers have 16-byte addresses and the logit regions of all CTAs fit in the scratch of the reference path (`attn2_scratch_fits`); else the two kernels of part 1 run.
+
+Files: `kernels/fast_nodes_attn2.cuh` (new: the fused kernel), `kernels/fast_nodes_elem.cuh` (`k_fast_kv_finish`, `k_fast_mix`, `k_fast_pair_rms`, `k_fast_blend_norm`), `kernels/fast_nodes_attn.cuh` (2 fields in `FastAttnArgs`), `src/engine/fast_nodes.hpp` (switches, kernel names, scratch rule), `src/engine/fast_nodes.cuh` (launch code), `tests/cpp/test_fast_nodes_emu.cpp`, `tools/card_stage3.sh` (names of the new switches).
+
+Hooks: the fused attention kernel needs no new hook. The K/V finish, the block mix and the two controller kernels need 4 new hook groups in `src/engine/ref_engine.cu` (another node owns that file now). This node did not edit that file: it wrote the diff into the task folder (`hook-request-n2.diff`) and measured with a private copy that has the 4 hook groups. At 00:19 UTC the repository file has the 4 hook groups (`nodes.mix`, `nodes.pair`, `nodes.blend`, `nodes.kvfin`; the owner of the file put them in). The repository tree of 00:20 UTC with the final files compiles with the card compiler (compile check only; no run on the card).
+
+## 21. Checks of part 2 [M]
+
+| Check | Cases | Result |
+|---|---|---|
+| Device compare mode (`MX_FAST_CHECK=1`), final source | chunks of 256, 2,048 and 8,192 rows at position 0: per size 144 attention (fused), 2,304 convolution, 288 SwiGLU, 864 clip and relative-logit, 576 K/V finish, 1,242 block mix, 1,152 controller compare runs | 0 different values |
+| The same for 4 rows and 1 row per warp | 256 and 2,048 rows (builds before the final one; the kernel body of these variants did not change after it except the fill groups and the scratch layout, which the final check at 256 rows covers for 1 row per warp) | 0 different values |
+| Compare mode on prefills with many chunks, final source | chunk 256 x 16 (4,096 tokens); chunk 1,000 (3,500 tokens); chunk 40 (600 tokens); chunk 2,048 x 4 (8,192 tokens): 768 / 192 / 720 / 192 attention runs, all on the fused kernel (0 fallbacks) | 0 different values |
+| End-to-end dumps against `MX_REF=1` (top-64 logits of each position, log-sum-exp, last logits, hidden state of the last row after each layer application, sublayer dump), final source | 768 tokens in chunks of 256; 2,304 tokens in chunks of 2,048; one prompt of 16,384 tokens in 8 chunks of 2,048 | all arrays byte-equal |
+| Host test `fast_nodes_emu` | 18,136 checks: the fused kernel for 1, 2 and 4 rows per warp in all attention cases of part 1 and 6 new ones (shifted mode with and without ring wrap, a window that is not a multiple of the tile, the change to full windows inside one CTA, partial CTAs); K/V finish; block mix with 1 to 6 sources, addend, norm, widths 2,304, 700 and 100; the tree order; controllers; switches; scratch rule | 0 failed (Mac, card host) |
+| All host tests (ctest), final source, Mac | 22 tests | 22 passed |
+| Compile check with the card compiler | the measured tree, and the repository tree of 00:20 UTC with the final files | section 22 |
+
+Not covered: a context above 18,432 positions; a chunk at a position other than 0 in the compare mode with one chunk of 8,192 rows; non-finite values; the fallback to the two kernels when the scratch is too small (host rule tested, not run on the card).
+
+## 22. Not verified, limits (part 2)
+
+- No independent review was done. The code with the highest risk: `kernels/fast_nodes_attn2.cuh` (key index maps, shifted mode, the test per (row, key) at the ends of a key range) and the scratch rule in `src/engine/fast_nodes.hpp`.
+- The machine code of the inner loops of the fused kernel was not read (instruction counts and the PTX load types only). The statement about what limits one warp is [H].
+- The ablation numbers are upper values (the parts overlap), from a "lock only" batch.
+- The timings and the card checks are from the snapshot tree of 21:47 UTC with a private `ref_engine.cu`. Other nodes changed the repository after that time. The repository tree of 00:20 UTC was compiled only, not run.
+- `MX_FAST_ATTN_ABL` is still in the source (default 0).
+- The device time between two kernels at 256 rows was not measured (section 18).
+- 8 to 16 streams: not tested (one stream).

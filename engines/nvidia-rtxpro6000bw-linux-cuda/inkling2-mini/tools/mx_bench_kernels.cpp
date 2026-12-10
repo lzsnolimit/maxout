@@ -5,6 +5,28 @@
 //
 // Usage: mx_bench_kernels [--quick] [--tokens T1,T2,...] [--reps N] [--only dense|nvfp4|mxfp8] [--no-unembed]
 //                         [--impl 1,2] [--v2 I1,I2,...|all] [--e2 I1,...|all] [--abl A1,A2,...] [--case TEXT]
+//                         [--wdef exact,hf] [--decode] [--n16 I1,...|all] [--nv-codes wide|real]
+//                         [--nvr I1,...|all] [--cw I1,...|all] [--nvr-map TEXT] [--cw-rule V]
+//   --nvr      NVFP4: also run these variants of the kernel with row tiles of 16 RT rows (indexes of mx::kNvr)
+//   --cw       dense: also run these variants of the kernel with copy warps (indexes of mx::kDenseCw)
+//   --nvr-map  the value of MX_FAST_NVR for the rule of the engine in this run (default: mx::kNvrMapDefault)
+//   --cw-rule  the value of MX_FAST_CW for the rule of the engine in this run (default: mx::kDenseCwDefault)
+//   --n16      NVFP4: also run these variants of the 16-row kernel (indexes of mx::kNv16)
+//   --cold     before each timed round, a kernel reads 192 MiB of other device memory (not timed), so that the
+//              weights of the round do not come from the L2 cache (128 MiB). This is the state of a layer
+//              application in the engine: each application reads other weights. Without it, a repeated call
+//              whose weights fit in L2 (decode rounds: 37 to 55 experts) is faster than the byte floor. Sets --reps 1
+//   --nv-codes NVFP4 block scale codes of the synthetic weights. wide (default of --quick): 104 codes with equal
+//              weight (0x08..0x6f). real (default of the other modes): codes 79..126 with the statistics of one expert matrix of the checkpoint
+//              (measured 2026-12-09: 25 to 43 codes for each expert, the 16 most frequent cover 99.5 %): each expert
+//              has a bell of codes with its own centre. The tables of the decode then have the cache behaviour of the model
+//   --wdef     NVFP4 weight definitions to run (default exact,hf). exact: weight = bf16(inner value), the outer
+//              scale multiplies the sum. hf: weight = bf16(inner value * outer scale) (the definitions `hf` and
+//              `bf16` of mx_ref; the reference is k_dequant_nvfp4_scaled and no output scale). The JSON lines
+//              have "wdef"
+//   --decode   only the expert cases with the routing of decode rounds (docs/NODE_TABLE.md, sections 9 and 10):
+//              dec8 (8 tokens, 37 distinct experts), dec16 (16, 55), spec8 (64, 78), spec16 (128, 90); each used
+//              expert has 1 row or more, most have 1 to 3 rows in the plain rounds
 //   --impl     versions of the fast kernels to run for each case (default: the version of the engine). Each
 //              version is compared with the reference and timed in the same batch
 //   --v2       version 2, dense: also run these variants (indexes of mx::kDense2; "all" = each one)
@@ -26,6 +48,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -120,21 +143,39 @@ struct Options {
     std::string only, name_filter;
     std::vector<int> tokens = {16, 256, 2048, 8192};
     std::vector<int> impls = {mx::kFastImplDefault};
-    std::vector<int> abls, v2, e2;
+    std::vector<int> abls, v2, e2, n16, nvr, cw;
+    std::string nvr_map = mx::kNvrMapDefault;
+    int cw_rule = mx::kDenseCwDefault;
+    bool real_codes = false, cold = false;
+    int nv_codes = -1;   // --nv-codes: 0 wide, 1 real, -1 not given
+    std::vector<int> wdefs = {0, 1};   // 0 = exact, 1 = hf (outer scale inside the weight)
+    bool decode = false;
 };
 
 struct Totals {
     int cases = 0, bit_equal = 0, not_fast = 0;
 };
 
+const char* g_wdef = "exact";   // weight definition of the case in print_case
 int g_rounds = 1;          // --rounds
+// --cold: the buffer that k_flush reads before each timed round, or nullptr.
+uint32_t* g_flush = nullptr;
+constexpr int64_t kFlushWords = 192ll * 1024 * 1024 / 4;
+uint32_t* g_flush_out = nullptr;
 double g_last_med_ms = 0;  // median round of the last time_ms call
+
+// Reads one word of each 32 bytes of the flush buffer.
+__global__ void k_flush(const uint32_t* p, int64_t words, uint32_t* out) {
+    const int64_t i = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (i < words && p[i] == 0xdeadbeefu) out[0] = 1u;
+}
 
 // Least round mean of g_rounds rounds; one round is `reps` launches between two synchronisations.
 template <class F>
 double time_ms(int reps, F&& run) {
     std::vector<double> ms;
     for (int r = 0; r < g_rounds; ++r) {
+        if (g_flush) k_flush<<<static_cast<unsigned>((kFlushWords / 8 + 255) / 256), 256>>>(g_flush, kFlushWords, g_flush_out);
         cu(cudaDeviceSynchronize(), "sync");
         const auto t0 = Clock::now();
         for (int i = 0; i < reps; ++i) run();
@@ -165,19 +206,19 @@ void print_case(const char* kernel, const char* name, const char* shape, int M, 
                 int impl = 1, int abl = -1, double fast_med = 0) {
     const mx::GemmFloor f = mx::gemm_floor(flops, read_bytes);
     if (abl >= 0) {
-        std::printf("{\"bench\": \"mx_bench_kernels\", \"kernel\": \"%s\", \"abl_case\": \"%s\", \"impl\": %d, \"abl\": %d, \"shape\": \"%s\", "
+        std::printf("{\"bench\": \"mx_bench_kernels\", \"kernel\": \"%s\", \"abl_case\": \"%s\", \"impl\": %d, \"abl\": %d, \"shape\": \"%s\", \"wdef\": \"%s\", "
                     "\"tokens\": %d, \"rows\": %d, \"N\": %d, \"K\": %d, \"fast_ms\": %.5f, \"fast_med_ms\": %.5f, \"floor_ms\": %.5f, "
                     "\"pct_of_floor\": %.1f}\n",
-                    kernel, name, impl, abl, shape, M, rows, N, K, fast_ms, g_last_med_ms, f.floor_ms, 100.0 * fast_ms / f.floor_ms);
+                    kernel, name, impl, abl, shape, g_wdef, M, rows, N, K, fast_ms, g_last_med_ms, f.floor_ms, 100.0 * fast_ms / f.floor_ms);
         std::fflush(stdout);
         return;
     }
-    std::printf("{\"bench\": \"mx_bench_kernels\", \"kernel\": \"%s\", \"case\": \"%s\", \"impl\": %d, \"shape\": \"%s\", \"tokens\": %d, \"rows\": %d, "
+    std::printf("{\"bench\": \"mx_bench_kernels\", \"kernel\": \"%s\", \"case\": \"%s\", \"impl\": %d, \"shape\": \"%s\", \"wdef\": \"%s\", \"tokens\": %d, \"rows\": %d, "
                 "\"N\": %d, \"K\": %d, \"experts_used\": %d, \"bit_equal\": %s, \"diff_values\": %lld, \"first_diff\": %lld, "
                 "\"fast_launches\": %d, \"fast_ms\": %.5f, \"fast_med_ms\": %.5f, \"ref_ms\": %.5f, \"speedup\": %.2f, \"flops\": %.6e, \"read_bytes\": %.6e, "
                 "\"floor_compute_ms\": %.5f, \"floor_bytes_ms\": %.5f, \"floor_ms\": %.5f, \"limit\": \"%s\", \"pct_of_floor\": %.1f, "
                 "\"fast_tflops\": %.1f}\n",
-                kernel, name, impl, shape, M, rows, N, K, experts_used, diff == 0 ? "true" : "false", static_cast<long long>(diff),
+                kernel, name, impl, shape, g_wdef, M, rows, N, K, experts_used, diff == 0 ? "true" : "false", static_cast<long long>(diff),
                 static_cast<long long>(first_diff), fast_launches, fast_ms, fast_med, ref_ms, fast_ms > 0 ? ref_ms / fast_ms : 0.0, flops, read_bytes,
                 f.compute_ms, f.bytes_ms, f.floor_ms, f.compute_ms >= f.bytes_ms ? "tensor_core" : "memory_read",
                 fast_ms > 0 ? 100.0 * fast_ms / f.floor_ms : 0.0, fast_ms > 0 ? flops / (fast_ms * 1e-3) / 1e12 : 0.0);
@@ -212,18 +253,28 @@ void bench_dense(const char* name, int M, int N, int K, bool out_bf16, const Opt
     double ref_ms = -1;
     for (int impl : opt.impls) {
         // Variants of one version: the rule of the engine, then (--v2) the given variants of version 2.
-        const int variants = impl == 2 ? 1 + static_cast<int>(opt.v2.size()) : 1;
+        // Then (--cw) the given variants of the kernel with copy warps.
+        const int nv2 = static_cast<int>(opt.v2.size()), ncw = static_cast<int>(opt.cw.size());
+        const int variants = impl == 2 ? 1 + nv2 + ncw : 1;
         for (int v = 0; v < variants; ++v) {
             fp.sw.impl = impl;
             fp.abl = 0;
-            fp.force_dense2 = v > 0 ? opt.v2[static_cast<size_t>(v) - 1] : -1;
-            const int s2 = v > 0 ? fp.force_dense2 : mx::dense_shape2_id(M, N, K);
-            const char* shape = impl == 2 ? mx::kDense2[s2].name : (mx::dense_shape_id(M) == mx::kShapeWide ? "wide" : "square");
-            const bool has_abl = impl == 2 ? mx::dense2_has_abl(s2) : mx::dense_shape_id(M) == mx::kShapeSquare;
+            fp.force_dense2 = (v > 0 && v <= nv2) ? opt.v2[static_cast<size_t>(v) - 1] : -1;
+            fp.force_cw = v > nv2 ? opt.cw[static_cast<size_t>(v - nv2) - 1] : (v > 0 ? -2 : -1);
+            const int s2 = fp.force_dense2 >= 0 ? fp.force_dense2 : mx::dense_shape2_id(M, N, K);
+            const uint64_t to_v1 = fp.cnt.v2_to_v1[mx::kFastDense], cw_before = fp.cnt.cw_calls;
             c_fast.fill(0x5A);
             const int launches = fp.dense(pf);
             cu(cudaDeviceSynchronize(), "dense");
             cu(cudaGetLastError(), "dense kernels");
+            if (v > nv2 && fp.cnt.cw_calls == cw_before) continue;   // a forced copy-warp variant that cannot run this K
+            // The name of the kernel that ran: a call that version 2 gave to version 1 has the version 1 name.
+            const bool gave = fp.cnt.v2_to_v1[mx::kFastDense] != to_v1;
+            const bool is_cw = fp.cnt.cw_calls != cw_before;
+            const std::string shape_s = mx::fast_shape_label(impl, gave, fp.last_shape, mx::dense_shape_id(M) == mx::kShapeWide ? "wide" : "square");
+            const char* shape = shape_s.c_str();
+            const bool has_abl = is_cw ? mx::cw_has_abl(fp.force_cw >= 0 ? fp.force_cw : fp.sw.cw)
+                                       : ((impl == 2 && !gave) ? mx::dense2_has_abl(s2) : mx::dense_shape_id(M) == mx::kShapeSquare);
             int64_t first = -1;
             const int64_t diff = launches > 0 ? count_diff(h_ref, c_fast.download(), &first) : -1;
             double fast_ms = 0, fast_med = 0;
@@ -235,6 +286,7 @@ void bench_dense(const char* name, int M, int N, int K, bool out_bf16, const Opt
             print_case("DENSE", name, shape, M, M, N, K, 0, diff, first, fast_ms, ref_ms < 0 ? 0.0 : ref_ms, flops, bytes, launches, tot, impl, -1, fast_med);
             if (has_abl && launches > 0 && !opt.quick) {
                 for (int a : opt.abls) {
+                    if (is_cw && a != 2) continue;
                     fp.abl = a;
                     const double ms = time_ms(opt.reps, [&] { fp.dense(pf); });
                     print_case("DENSE", name, shape, M, M, N, K, 0, 0, -1, ms, 0.0, flops, bytes, 1, tot, impl, a);
@@ -244,6 +296,7 @@ void bench_dense(const char* name, int M, int N, int K, bool out_bf16, const Opt
         }
     }
     fp.force_dense2 = -1;
+    fp.force_cw = -1;
 }
 
 // Synthetic routing: 8 different experts per token, with a skew to the low expert ids (real routing is not uniform).
@@ -266,6 +319,30 @@ std::vector<int32_t> synthetic_ids(int tokens, int topk, int experts) {
     return ids;
 }
 
+// Routing of a decode round: exactly `distinct` experts of `experts` have rows (a random subset). Each token has
+// topk different experts. Each used expert gets one row first (in turn over the tokens); the other slots of a
+// token get experts of the subset with a skew, so that most experts have few rows and some have many.
+std::vector<int32_t> routed_ids(int tokens, int topk, int experts, int distinct) {
+    if (distinct < topk || distinct > experts || distinct > tokens * topk) throw std::runtime_error("routed_ids: distinct");
+    std::vector<int32_t> pool(static_cast<size_t>(experts));
+    for (int e = 0; e < experts; ++e) pool[static_cast<size_t>(e)] = e;
+    for (int i = experts - 1; i > 0; --i) std::swap(pool[static_cast<size_t>(i)], pool[rnd64() % static_cast<uint64_t>(i + 1)]);
+    pool.resize(static_cast<size_t>(distinct));
+    std::vector<std::vector<int32_t>> tok(static_cast<size_t>(tokens));
+    for (int i = 0; i < distinct; ++i) tok[static_cast<size_t>(i % tokens)].push_back(pool[static_cast<size_t>(i)]);
+    std::vector<int32_t> ids;
+    for (int t = 0; t < tokens; ++t) {
+        std::vector<int32_t>& v = tok[static_cast<size_t>(t)];
+        while (static_cast<int>(v.size()) < topk) {
+            const double u = static_cast<double>(rnd64() >> 11) / 9007199254740992.0;
+            const int32_t e = pool[std::min<size_t>(static_cast<size_t>(u * u * distinct), static_cast<size_t>(distinct) - 1)];
+            if (std::find(v.begin(), v.end(), e) == v.end()) v.push_back(e);
+        }
+        ids.insert(ids.end(), v.begin(), v.end());
+    }
+    return ids;
+}
+
 // One expert weight set on the device: stored weights and scales of all experts, and the scratch of the
 // reference path.
 struct ExpertWeights {
@@ -274,9 +351,10 @@ struct ExpertWeights {
     Dev<uint8_t> w, sc;
     Dev<uint16_t> wscratch;
     Dev<int32_t> d_slot_expert;
+    Dev<float> d_slot_scale;
     Dev<unsigned int> d_inexact;
     std::vector<float> outer;
-    void make(bool mx8, int experts, int n, int k) {
+    void make(bool mx8, int experts, int n, int k, bool real_codes = false) {
         mxfp8 = mx8;
         E = experts;
         N = n;
@@ -288,9 +366,36 @@ struct ExpertWeights {
         std::vector<uint8_t> hs(sc.n);
         // MXFP8: the scale bytes of the checkpoint are 113..117. NVFP4: positive E4M3 codes, no NaN code.
         for (auto& b : hs) b = mxfp8 ? static_cast<uint8_t>(113 + rnd64() % 5) : static_cast<uint8_t>(0x08 + rnd64() % 0x68);
+        if (!mxfp8 && real_codes) {
+            // Each expert has its own bell of codes: centre 100..114, standard deviation 3 codes, range 79..126.
+            // This gives the measured statistics of one expert matrix of the checkpoint: about 27 codes in use,
+            // the 8 most frequent codes cover about 86 % of the blocks and the 16 most frequent 99.5 %.
+            const size_t per = static_cast<size_t>(N) * static_cast<size_t>(K / 16);
+            for (int e = 0; e < E; ++e) {
+                const double centre = 100.0 + static_cast<double>(rnd64() % 1401) / 100.0;
+                double w[48], total = 0.0;
+                for (int i = 0; i < 48; ++i) {
+                    const double z = (79.0 + i - centre) / 3.0;
+                    total += w[i] = std::exp(-0.5 * z * z);
+                }
+                uint32_t cum[48];
+                double run = 0.0;
+                for (int i = 0; i < 48; ++i) {
+                    run += w[i];
+                    cum[i] = static_cast<uint32_t>(run / total * 4294967295.0);
+                }
+                cum[47] = 0xffffffffu;
+                uint8_t* b = hs.data() + static_cast<size_t>(e) * per;
+                for (size_t i = 0; i < per; ++i) {
+                    const uint32_t r = static_cast<uint32_t>(rnd64() >> 32);
+                    b[i] = static_cast<uint8_t>(79 + (std::lower_bound(cum, cum + 48, r) - cum));
+                }
+            }
+        }
         sc.upload(hs);
         wscratch.alloc(rows * K);
         d_slot_expert.alloc(static_cast<size_t>(E));
+        d_slot_scale.alloc(static_cast<size_t>(E));
         d_inexact.alloc(1);
         d_inexact.fill(0);
         outer.resize(static_cast<size_t>(E));
@@ -299,11 +404,17 @@ struct ExpertWeights {
     const float* scale() const { return mxfp8 ? nullptr : outer.data(); }
 };
 
-// The reference expert launches (RefEngine::Impl::plan_tiles, dequant, gemm_group).
+// The reference expert launches (RefEngine::Impl::plan_tiles, dequant, gemm_group). inw (NVFP4): the outer scale
+// is inside the weight (k_dequant_nvfp4_scaled, no output scale).
 void ref_expert(ExpertWeights& ew, const std::vector<int32_t>& offs, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, uint16_t* C,
-                mx::GemmTile* d_tiles, std::vector<mx::GemmTile>& h_tiles, std::vector<int32_t>& h_slot_expert) {
+                mx::GemmTile* d_tiles, std::vector<mx::GemmTile>& h_tiles, std::vector<int32_t>& h_slot_expert, bool inw = false) {
     const int slots = mx::make_tiles(offs, ew.scale(), h_tiles, h_slot_expert);
     cu(cudaMemcpy(ew.d_slot_expert.p, h_slot_expert.data(), static_cast<size_t>(slots) * 4, cudaMemcpyHostToDevice), "copy slots");
+    if (inw) {
+        std::vector<float> h_slot_scale(static_cast<size_t>(slots));
+        for (int s = 0; s < slots; ++s) h_slot_scale[static_cast<size_t>(s)] = ew.outer[static_cast<size_t>(h_slot_expert[static_cast<size_t>(s)])];
+        cu(cudaMemcpy(ew.d_slot_scale.p, h_slot_scale.data(), static_cast<size_t>(slots) * 4, cudaMemcpyHostToDevice), "copy slot scales");
+    }
     cu(cudaMemcpy(d_tiles, h_tiles.data(), h_tiles.size() * sizeof(mx::GemmTile), cudaMemcpyHostToDevice), "copy tiles");
     if (ew.mxfp8) {
         const int64_t per = static_cast<int64_t>(ew.N) * ew.K;
@@ -311,19 +422,22 @@ void ref_expert(ExpertWeights& ew, const std::vector<int32_t>& offs, const uint1
                                                                                                ew.N, ew.K, ew.d_inexact.p);
     } else {
         const int64_t per = static_cast<int64_t>(ew.N) * (ew.K / 2);
-        mxk::k_dequant_nvfp4<<<dim3(static_cast<unsigned>((per + 255) / 256), slots), 256>>>(ew.w.p, ew.sc.p, ew.d_slot_expert.p, ew.wscratch.p,
-                                                                                               ew.N, ew.K);
+        const dim3 grid(static_cast<unsigned>((per + 255) / 256), slots);
+        if (inw) mxk::k_dequant_nvfp4_scaled<<<grid, 256>>>(ew.w.p, ew.sc.p, ew.d_slot_expert.p, ew.d_slot_scale.p, ew.wscratch.p, ew.N, ew.K);
+        else mxk::k_dequant_nvfp4<<<grid, 256>>>(ew.w.p, ew.sc.p, ew.d_slot_expert.p, ew.wscratch.p, ew.N, ew.K);
     }
-    mxk::GemmArgs p{A, a_stride, rowidx, ew.wscratch.p, 0, ew.N, ew.K, C, ew.N, 1, ew.mxfp8 ? 0 : 1, 1.0f};
+    mxk::GemmArgs p{A, a_stride, rowidx, ew.wscratch.p, 0, ew.N, ew.K, C, ew.N, 1, (ew.mxfp8 || inw) ? 0 : 1, 1.0f};
     const int warps = 4, cols = MXK_GEMM_COLS * warps;
     dim3 grid(static_cast<unsigned>((ew.N + cols - 1) / cols), static_cast<unsigned>(h_tiles.size()));
     mxk::k_gemm_group<<<grid, 32 * warps>>>(p, d_tiles);
 }
 
 // gate_up: the sorted rows read the token rows through rowtok (K = hidden size). Else row r reads A row r.
-void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, bool gate_up, const Options& opt, mx::FastPath& fp, Totals& tot) {
+// distinct > 0: the routing of a decode round with this number of used experts (routed_ids).
+void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, bool gate_up, const Options& opt, mx::FastPath& fp, Totals& tot,
+                  int distinct = 0) {
     const int R = tokens * topk;
-    const std::vector<int32_t> ids = synthetic_ids(tokens, topk, ew.E);
+    const std::vector<int32_t> ids = distinct > 0 ? routed_ids(tokens, topk, ew.E, distinct) : synthetic_ids(tokens, topk, ew.E);
     mx::ExpertRows rows;
     mx::sort_rows_by_expert(ids.data(), tokens, topk, ew.E, rows);
     Dev<uint16_t> A(static_cast<size_t>(gate_up ? tokens : R) * ew.K);
@@ -338,43 +452,70 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
     std::vector<mx::GemmTile> h_tiles;
     std::vector<int32_t> h_slot_expert;
     fp.init(R, ew.E);
-    ref_expert(ew, rows.offs, A.p, ew.K, rowidx, c_ref.p, d_tiles.p, h_tiles, h_slot_expert);
-    cu(cudaDeviceSynchronize(), "expert ref");
-    const std::vector<uint16_t> h_ref = c_ref.download();
     int used = 0;
     for (int e = 0; e < ew.E; ++e) used += rows.offs[static_cast<size_t>(e) + 1] > rows.offs[static_cast<size_t>(e)] ? 1 : 0;
     const double wbytes = static_cast<double>(ew.mxfp8 ? mx::weight_bytes_mxfp8(ew.N, ew.K) : mx::weight_bytes_nvfp4(ew.N, ew.K));
     const double bytes = used * wbytes + static_cast<double>(gate_up ? tokens : R) * ew.K * 2.0;
     const double flops = mx::gemm_flops(R, ew.N, ew.K);
     const char* kernel = ew.mxfp8 ? "EXPERT_MXFP8" : "EXPERT_NVFP4";
-    auto run_fast = [&] { return fp.expert(ew.mxfp8, A.p, ew.K, rowidx, ew.w.p, ew.sc.p, rows.offs, ew.scale(), ew.N, ew.K, c_fast.p, ew.N); };
+  for (int wd : opt.wdefs) {
+    const bool inw = wd == 1;
+    if (ew.mxfp8 && wd != opt.wdefs[0]) continue;   // MXFP8 has one definition: run it one time
+    if (inw && ew.mxfp8) g_wdef = "exact";
+    else g_wdef = inw ? "hf" : "exact";
+    const bool inw_k = inw && !ew.mxfp8;
+    c_ref.fill(0xA5);
+    ref_expert(ew, rows.offs, A.p, ew.K, rowidx, c_ref.p, d_tiles.p, h_tiles, h_slot_expert, inw_k);
+    cu(cudaDeviceSynchronize(), "expert ref");
+    const std::vector<uint16_t> h_ref = c_ref.download();
+    auto run_fast = [&] { return fp.expert(ew.mxfp8, A.p, ew.K, rowidx, ew.w.p, ew.sc.p, rows.offs, ew.scale(), ew.N, ew.K, c_fast.p, ew.N, inw_k); };
     double ref_ms = -1;
     for (int impl : opt.impls) {
-        const int variants = impl == 2 ? 1 + static_cast<int>(opt.e2.size()) : 1;
+        if (inw_k && impl != 2) continue;   // version 1 has no kernel for this definition
+        const int ne2 = static_cast<int>(opt.e2.size()), nn16 = ew.mxfp8 ? 0 : static_cast<int>(opt.n16.size());
+        const int nnvr = ew.mxfp8 ? 0 : static_cast<int>(opt.nvr.size());
+        const int variants = impl == 2 ? 1 + ne2 + nn16 + nnvr : 1;
         for (int v = 0; v < variants; ++v) {
             fp.sw.impl = impl;
             fp.abl = 0;
-            fp.force_expert2 = v > 0 ? opt.e2[static_cast<size_t>(v) - 1] : -1;
-            const int e2 = v > 0 ? fp.force_expert2 : mx::expert_shape2_id(R, used, ew.mxfp8);
+            // v = 0: the rule of the engine. Then the forced k_gemm2 variants, then the forced 16-row variants.
+            fp.force_expert2 = (v > 0 && v <= ne2) ? opt.e2[static_cast<size_t>(v) - 1] : -1;
+            fp.force_nv16 = (v > ne2 && v <= ne2 + nn16) ? opt.n16[static_cast<size_t>(v - ne2) - 1] : (v > 0 ? -2 : -1);
+            // Then the forced variants of the kernel with row tiles of 16 RT rows.
+            fp.force_nvr = v > ne2 + nn16 ? opt.nvr[static_cast<size_t>(v - ne2 - nn16) - 1] : (v > 0 ? -2 : -1);
+            const int e2 = fp.force_expert2 >= 0 ? fp.force_expert2 : mx::expert_shape2_rule(R, used, mx::count_row_tiles(rows.offs, 16), ew.mxfp8);
+            if (inw_k && fp.force_expert2 >= 0 && !mx::expert2_scaled_ok(e2)) continue;
             const int kid = ew.mxfp8 ? mx::kFastExpertMxfp8 : mx::kFastExpertNvfp4;
             const uint64_t to_v1 = fp.cnt.v2_to_v1[kid];
             c_fast.fill(0x5A);
             const int launches = run_fast();
             cu(cudaDeviceSynchronize(), "expert");
             cu(cudaGetLastError(), "expert kernels");
+            if (inw_k && v > 0 && launches == 0) continue;   // a forced variant that cannot run this K
             const bool is_v2 = impl == 2 && fp.cnt.v2_to_v1[kid] == to_v1;
-            const char* shape = is_v2 ? mx::kExpert2[e2].name : "wide+square";
+            const std::string shape_s = mx::fast_shape_label(impl, !is_v2, fp.last_shape, "wide+square");
+            const char* shape = shape_s.c_str();
+            const bool is_n16 = is_v2 && shape_s.rfind("n16", 0) == 0;
+            bool is_nvr = false, nvr_abl = false;
+            for (int i = 0; is_v2 && i < mx::kNvrCount; ++i)
+                if (shape_s == mx::kNvr[i].name) {
+                    is_nvr = true;
+                    nvr_abl = mx::nvr_has_abl(i);
+                }
+            if (v > ne2 + nn16 && !is_nvr) continue;   // a forced variant that cannot run this K
             int64_t first = -1;
             const int64_t diff = launches > 0 ? count_diff(h_ref, c_fast.download(), &first) : -1;
             double fast_ms = 0, fast_med = 0;
             if (launches > 0 && !opt.quick) {
                 fast_ms = time_ms(opt.reps, [&] { run_fast(); });
                 fast_med = g_last_med_ms;
-                if (ref_ms < 0) ref_ms = time_ms(opt.reps, [&] { ref_expert(ew, rows.offs, A.p, ew.K, rowidx, c_ref.p, d_tiles.p, h_tiles, h_slot_expert); });
+                if (ref_ms < 0) ref_ms = time_ms(opt.reps, [&] { ref_expert(ew, rows.offs, A.p, ew.K, rowidx, c_ref.p, d_tiles.p, h_tiles, h_slot_expert, inw_k); });
             }
             print_case(kernel, name, shape, tokens, R, ew.N, ew.K, used, diff, first, fast_ms, ref_ms < 0 ? 0.0 : ref_ms, flops, bytes, launches, tot, impl, -1, fast_med);
-            if ((is_v2 ? mx::expert2_has_abl(e2) : impl == 1) && launches > 0 && !opt.quick) {
+            if ((is_n16 || (is_nvr ? nvr_abl : (is_v2 ? mx::expert2_has_abl(e2) : impl == 1))) && launches > 0 && !opt.quick) {
                 for (int a : opt.abls) {
+                    if (is_n16 && a != 1) continue;
+                    if (is_nvr && a != 1 && a != 2 && a != 4 && a != 5 && a != 8 && a != 16 && a != 17 && a != 21 && a != 29) continue;
                     fp.abl = a;
                     const double ms = time_ms(opt.reps, [&] { run_fast(); });
                     print_case(kernel, name, shape, tokens, R, ew.N, ew.K, used, 0, -1, ms, 0.0, flops, bytes, 1, tot, impl, a);
@@ -383,6 +524,10 @@ void bench_expert(const char* name, ExpertWeights& ew, int tokens, int topk, boo
             }
         }
     }
+  }
+    g_wdef = "exact";
+    fp.force_nv16 = -1;
+    fp.force_nvr = -1;
     fp.force_expert2 = -1;
 }
 
@@ -395,17 +540,34 @@ Options parse(int argc, char** argv) {
             return argv[++i];
         };
         if (k == "--quick") o.quick = true;
+        else if (k == "--decode") o.decode = true;
+        else if (k == "--cold") o.cold = true;
+        else if (k == "--nv-codes") {
+            const std::string v = val();
+            if (v != "wide" && v != "real") throw std::runtime_error("--nv-codes: wide or real");
+            o.nv_codes = v == "real" ? 1 : 0;
+        }
+        else if (k == "--wdef") {
+            const std::string v = val();
+            o.wdefs.clear();
+            if (v.find("exact") != std::string::npos) o.wdefs.push_back(0);
+            if (v.find("hf") != std::string::npos) o.wdefs.push_back(1);
+            if (o.wdefs.empty()) throw std::runtime_error("--wdef: exact, hf or exact,hf");
+        }
+        else if (k == "--nvr-map") o.nvr_map = val();
+        else if (k == "--cw-rule") o.cw_rule = std::atoi(val().c_str());
         else if (k == "--no-unembed") o.unembed = false;
         else if (k == "--reps") o.reps = std::max(1, std::atoi(val().c_str()));
         else if (k == "--rounds") g_rounds = std::max(1, std::atoi(val().c_str()));
         else if (k == "--only") o.only = val();
         else if (k == "--case") o.name_filter = val();
-        else if (k == "--impl" || k == "--abl" || k == "--v2" || k == "--e2") {
-            std::vector<int>& dst = k == "--impl" ? o.impls : k == "--abl" ? o.abls : k == "--v2" ? o.v2 : o.e2;
+        else if (k == "--impl" || k == "--abl" || k == "--v2" || k == "--e2" || k == "--n16" || k == "--nvr" || k == "--cw") {
+            std::vector<int>& dst = k == "--impl" ? o.impls : k == "--abl" ? o.abls : k == "--v2" ? o.v2 : k == "--e2" ? o.e2 : k == "--n16" ? o.n16 : k == "--nvr" ? o.nvr : o.cw;
             dst.clear();
             const std::string v = val();
-            if (v == "all" && (k == "--v2" || k == "--e2")) {
-                for (int i = 0; i < (k == "--v2" ? mx::kDense2Count : mx::kExpert2Count); ++i) dst.push_back(i);
+            const int count = k == "--v2" ? mx::kDense2Count : k == "--e2" ? mx::kExpert2Count : k == "--n16" ? mx::kNv16Count : k == "--nvr" ? mx::kNvrCount : k == "--cw" ? mx::kDenseCwCount : 0;
+            if (v == "all" && count > 0) {
+                for (int i = 0; i < count; ++i) dst.push_back(i);
                 continue;
             }
             size_t p = 0;
@@ -413,7 +575,7 @@ Options parse(int argc, char** argv) {
                 const size_t c = v.find(',', p);
                 const int x = std::atoi(v.substr(p, c == std::string::npos ? std::string::npos : c - p).c_str());
                 if (k == "--impl" && x != 1 && x != 2) throw std::runtime_error("--impl: each value must be 1 or 2");
-                if ((k == "--v2" && (x < 0 || x >= mx::kDense2Count)) || (k == "--e2" && (x < 0 || x >= mx::kExpert2Count)))
+                if (count > 0 && (x < 0 || x >= count))
                     throw std::runtime_error(k + ": no such variant");
                 dst.push_back(x);
                 if (c == std::string::npos) break;
@@ -435,6 +597,8 @@ Options parse(int argc, char** argv) {
             }
         } else throw std::runtime_error("unknown option " + k);
     }
+    if (o.cold) o.reps = 1;
+    o.real_codes = o.nv_codes < 0 ? !o.quick : o.nv_codes == 1;
     if (!o.only.empty() && o.only != "dense" && o.only != "nvfp4" && o.only != "mxfp8") throw std::runtime_error("--only: dense, nvfp4 or mxfp8");
     return o;
 }
@@ -443,16 +607,43 @@ int run(const Options& opt) {
     cudaDeviceProp prop;
     cu(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
     mx::FastSwitches sw;   // all fast kernels on: this tool compares the two paths itself
+    mx::parse_nvr_map(opt.nvr_map.c_str(), sw);
+    sw.cw = opt.cw_rule;
     mx::FastPath fp(sw);
     Totals tot;
-    std::printf("{\"bench\": \"mx_bench_kernels\", \"device\": \"%s\", \"sms\": %d, \"mode\": \"%s\", \"reps\": %d, "
+    Dev<uint32_t> flush_buf, flush_out;
+    if (opt.cold) {
+        flush_buf.alloc(static_cast<size_t>(kFlushWords));
+        flush_buf.fill(0);
+        flush_out.alloc(1);
+        g_flush = flush_buf.p;
+        g_flush_out = flush_out.p;
+    }
+    std::printf("{\"bench\": \"mx_bench_kernels\", \"cold\": %d, \"nv_codes\": \"%s\", \"device\": \"%s\", \"sms\": %d, \"mode\": \"%s\", \"reps\": %d, "
                 "\"peak_bf16_tflops\": %.1f, \"peak_read_gb_s\": %.0f, \"smem_per_block_optin\": %zu, \"smem_per_sm\": %zu, "
                 "\"regs_per_sm\": %d, \"l2_bytes\": %d}\n",
-                prop.name, prop.multiProcessorCount, opt.quick ? "quick" : "full", opt.reps, mx::kPeakBf16Flops / 1e12, mx::kPeakReadBytes / 1e9,
+                opt.cold ? 1 : 0, opt.real_codes ? "real" : "wide", prop.name, prop.multiProcessorCount, opt.quick ? "quick" : "full", opt.reps, mx::kPeakBf16Flops / 1e12, mx::kPeakReadBytes / 1e9,
                 prop.sharedMemPerBlockOptin, prop.sharedMemPerMultiprocessor, prop.regsPerMultiprocessor, prop.l2CacheSize);
     const int D = Model::kHidden, J = Model::kInter;
     auto want = [&](const char* name) { return opt.name_filter.empty() || std::string(name).find(opt.name_filter) != std::string::npos; };
-    if (opt.quick) {
+    if (opt.decode) {
+        struct DecodeCase {
+            const char* name;
+            int tokens, distinct;
+        };
+        const DecodeCase dc[] = {{"dec8", 8, 37}, {"dec16", 16, 55}, {"spec8", 64, 78}, {"spec16", 128, 90}};
+        for (int m = 0; m < 2; ++m) {
+            if (!opt.only.empty() && opt.only != (m ? "mxfp8" : "nvfp4")) continue;
+            ExpertWeights w13, w2;
+            w13.make(m != 0, Model::kExperts, 2 * J, D, opt.real_codes);
+            w2.make(m != 0, Model::kExperts, D, J, opt.real_codes);
+            for (const DecodeCase& c : dc) {
+                const std::string n13 = std::string(c.name) + "_gate_up_w13", n2 = std::string(c.name) + "_down_w2";
+                if (want(n13.c_str())) bench_expert(n13.c_str(), w13, c.tokens, Model::kTopK, true, opt, fp, tot, c.distinct);
+                if (want(n2.c_str())) bench_expert(n2.c_str(), w2, c.tokens, Model::kTopK, false, opt, fp, tot, c.distinct);
+            }
+        }
+    } else if (opt.quick) {
         // Small shapes: partial tiles in each direction, both CTA shapes, both output types.
         if (opt.only.empty() || opt.only == "dense") {
             bench_dense("q_1x24", 1, 24, 64, true, opt, fp, tot);
@@ -501,16 +692,17 @@ int run(const Options& opt) {
             if (!opt.only.empty() && opt.only != (m ? "mxfp8" : "nvfp4")) continue;
             if (want("gate_up_w13")) {
                 ExpertWeights w13;
-                w13.make(m != 0, Model::kExperts, 2 * J, D);
+                w13.make(m != 0, Model::kExperts, 2 * J, D, opt.real_codes);
                 for (int T : opt.tokens) bench_expert("gate_up_w13", w13, T, Model::kTopK, true, opt, fp, tot);
             }
             if (want("down_w2")) {
                 ExpertWeights w2;
-                w2.make(m != 0, Model::kExperts, D, J);
+                w2.make(m != 0, Model::kExperts, D, J, opt.real_codes);
                 for (int T : opt.tokens) bench_expert("down_w2", w2, T, Model::kTopK, false, opt, fp, tot);
             }
         }
     }
+    g_flush = nullptr;
     std::printf("{\"bench\": \"mx_bench_kernels\", \"summary\": 1, \"cases\": %d, \"bit_equal\": %d, \"not_on_fast_path\": %d, \"counters\": %s}\n",
                 tot.cases, tot.bit_equal, tot.not_fast, mx::fast_counters_json(fp.sw, fp.cnt).c_str());
     if (tot.bit_equal != tot.cases - tot.not_fast) return 1;

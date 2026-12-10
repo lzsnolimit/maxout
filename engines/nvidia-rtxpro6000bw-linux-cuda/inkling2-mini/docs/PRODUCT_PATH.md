@@ -178,10 +178,17 @@ First tuning steps after the first measurement, in this order [H]: a faster exac
 | `MX_FAST_EXPERT_NVFP4=0` | NVFP4 expert GEMM on the reference kernels |
 | `MX_FAST_EXPERT_MXFP8=0` | MXFP8 expert GEMM on the reference kernels |
 | `MX_FAST_STATS=1` | one JSON line with the counters on stderr when the engine is destroyed |
+| `MX_FAST_NV16=0` | no 16-row NVFP4 kernel (`kernels/fast_gemm_rows16.cuh`, node N3): NVFP4 expert calls with few rows for each expert then use the shared-memory kernel of version 2. Default 1 |
+| `MX_FAST_NV16_TILES=P` | limit of the 16-row NVFP4 kernel in percent (100..100000, default 250): the kernel does an expert call when the count of 16-row tiles (sum of ceil(rows / 16) over the experts with rows) is at most P / 100 times the count of experts with rows. A larger value gives the kernel to calls with more rows for each expert. The value is in the JSON line (`MX_FAST_NV16_TILES`) |
+| `MX_FAST_IMPL=1` or `2` | version of the fast GEMM kernels: 1 = `kernels/fast_kernels.cuh`, 2 = `kernels/fast_gemm_v2.cuh` (default 2, `kFastImplDefault`). Another value is an error. Version 1 has no NVFP4 kernel for the weight definitions `hf` and `bf16`: these calls then go to the reference kernels (counter `fallback_wdef`) |
 
 Default: all fast kernels on. A value other than 0 or 1 is an error. `--scalar-gemm` of `mx_ref` always uses the scalar check kernel.
 
 Counters (`mx::FastCounters`): per kernel the GEMM calls on the fast path, the launches per shape (wide, square), and the reference launches per reason. The profiler of the engine counts each fast launch in the node of the call.
+
+Counters of version 2 in the same JSON line (nodes P1 and N3): per kernel `launches_wide2`, `launches_mid2`, `launches_big2` (version 2 launches by the rows of the CTA tile: up to 16, up to 64, more), `v2_to_v1` (calls that version 2 could not do and gave to version 1; 0 in all runs), `fallback_wdef` (NVFP4 calls with the outer scale inside the weight that went to the reference kernels because the version or variant has no per-expert value table); at the top level `nv_scaled_tables` (sets of per-expert NVFP4 value tables that the path made: one set of 128 tables, 1 MiB, for each NVFP4 expert matrix set when the weight definition is `hf` or `bf16`; made at the first call for the weights, or at load time with `FastPath::scaled_tables`), `nv16_calls` (NVFP4 expert calls that the 16-row kernel did; they are also in `launches_wide2`), `nv_pair_table_bytes` (device bytes of per-expert pair tables; 0 in the engine: only benchmark variants make them) and the values of `MX_FAST_NV16` and `MX_FAST_NV16_TILES`.
+
+NVFP4 weight definition (node N3): `FastPath::expert` has the last argument `scale_in_weight`. `false`: definition `exact` (weight = bf16(inner value), FP32 outer scale on the sum). `true`: weight = bf16(inner value x scale of the expert), no output scale: the bits of `hf` (default of `mx_ref`) and of `bf16`. There is no environment switch for this: the caller gives the definition of `--expert-weights`.
 
 Hooks in `src/engine/ref_engine.cu` (the reference statements are not changed; with `MX_REF=1` the same statements run): one include; one member; one call of `fast.init` in `alloc_buffers`; a test at the top of `gemm`; an `if` around the three reference statements of each expert GEMM in `moe`; the new function `fast_expert`.
 

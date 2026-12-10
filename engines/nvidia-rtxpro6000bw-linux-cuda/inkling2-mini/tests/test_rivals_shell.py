@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 
 import pytest
 
@@ -198,6 +199,19 @@ def test_run_rival_end_to_end_with_fake_engine(fake_rivals):
     assert r.returncode == 0 and "skip" in (out / "bench.log").read_text().lower()
 
 
+def test_run_rival_skip_cells_are_recorded_not_run(fake_rivals):
+    rv, env, tmp = fake_rivals
+    r = run_rival(rv, dict(env, KV_FILL="0", SKIP_CELLS="chat:2 agent64k:16"), "fake", "good")
+    out = tmp / "results" / "fake-good"
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(p.name for p in out.glob("fake-good_rep0_*.json")) == ["fake-good_rep0_chat_c1_m4.json"]
+    cells = (out / "cells.log").read_text()
+    assert "chat c1 m4 ok" in cells
+    assert "chat c2 m4 NOT_RUN (memory limit of the shared card)" in cells
+    r = run_rival(rv, dict(env, KV_FILL="0", SKIP_CELLS="chat:1 chat:2", SKIP_REASON="test reason"), "fake", "good")
+    assert r.returncode == 0 and "chat c1 m4 NOT_RUN (test reason)" in (out / "cells.log").read_text()
+
+
 def test_run_rival_start_failure_captures_state(fake_rivals):
     rv, env, tmp = fake_rivals
     r = run_rival(rv, env, "fake", "bad")
@@ -226,3 +240,37 @@ def test_run_rival_usage_errors(fake_rivals):
     assert run_rival(rv, env, "fake").returncode == 1
     assert run_rival(rv, env, "nosuch", "good").returncode == 1
     assert run_rival(rv, env, "fake", "nosuch").returncode == 1
+
+
+SHIM_FLOCK = '''#!/usr/bin/env python3
+import os, sys, time
+open(os.environ["FLOCK_MARK"], "w").write("waiting")
+time.sleep(30)  # a lock held by another job
+os.execvp(sys.argv[2], sys.argv[2:])
+'''
+
+
+def test_run_rival_term_during_a_cell_stops_server_and_archives(fake_rivals):
+    """A queue runner's hard limit sends TERM while a cell waits (here: for the card lock)."""
+    rv, env, tmp = fake_rivals
+    shims = tmp / "flockshim"
+    shims.mkdir()
+    write_exec(shims / "flock", SHIM_FLOCK.replace("/usr/bin/env python3", sys.executable))
+    mark = tmp / "flock_mark"
+    env = dict(env, KV_FILL="0", CARD_LOCK=str(tmp / "card.lock"), FLOCK_MARK=str(mark),
+               PATH="%s:%s" % (shims, env["PATH"]))
+    p = subprocess.Popen(["bash", str(rv / "run_rival.sh"), "fake", "good"], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    t0 = time.time()
+    while not mark.exists() and time.time() - t0 < 60:
+        time.sleep(0.2)
+    assert mark.exists(), "the cell did not start"
+    assert (tmp / "rv" / "fake" / "fake.pid").exists()
+    t1 = time.time()
+    p.terminate()
+    out, _ = p.communicate(timeout=60)
+    assert p.returncode == 130, out
+    assert time.time() - t1 < 20, "the traps waited for the cell"
+    assert "stop the running step" in out, out
+    assert not (tmp / "rv" / "fake" / "fake.pid").exists()  # server stopped by its PID file
+    assert (tmp / "results" / "fake-good.tgz").is_file()

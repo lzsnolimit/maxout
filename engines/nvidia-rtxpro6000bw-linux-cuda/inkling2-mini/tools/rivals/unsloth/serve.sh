@@ -13,6 +13,5 @@ case "$VARIANT" in
   lossless) llama_cmd "$UNSLOTH_BIN" "$US_Q8XL" - 0 "$RV_PORT" ;;
   *) die "unknown variant '$VARIANT' (best | plain | lossless)" ;;
 esac
-# The prebuilt keeps its shared libraries next to the binary ("Keep llama-server and its bundled libraries together").
-export LD_LIBRARY_PATH="$(dirname "$(readlink -f "$UNSLOTH_BIN")")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unsloth_libpath
 serve_main "$RV_NAME" "$RV_PORT" "$RV_HEALTH" "llama-server" "$VARIANT" "${LCMD[@]}"

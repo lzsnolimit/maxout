@@ -4,8 +4,9 @@ Scripts that install, start, measure and stop each rival engine of `docs/PROTOCO
 RTX PRO 6000 Blackwell 96 GB, `sm_120`, driver 580.82.07 = CUDA 13.0 only, toolkit 13.0, no container runtime).
 vLLM and SGLang are in `../../baselines/` (not repeated here).
 
-Status of this file: written 2026-12-09 from public primary sources (read on 2026-12-09). NOTHING here has run on
-the card yet. Labels: [M] measured, [C] computed, [E] estimate, [H] hypothesis. "Runnable" below is a judgement
+Status of this file: written 2026-12-09 from public primary sources (read on 2026-12-09). First card runs on
+2026-12-09 (shared card, 40 GiB per server, one run per cell): results, start failures and the script fixes they
+needed are in `../../baselines/RIVALS.md`; the "Not verified" list below is from before those runs. Labels: [M] measured, [C] computed, [E] estimate, [H] hypothesis. "Runnable" below is a judgement
 from the sources, not a test result.
 
 ## Use
@@ -21,6 +22,8 @@ tools/rivals/ENGINE/stop.sh                  # stop by the PID file only
 - `lib.sh`: shared functions (hard timeout per step `timeout -k 10 S`, detached start, health loop with a hard
   limit, stop by PID file, versions file). Pattern: `baselines/serve_lib.sh`.
 - `llama_common.sh`: the llama-server command line of `llamacpp/` and `unsloth/` (16 slots).
+- `run_rival.sh`: `SKIP_CELLS` (WORKLOAD:STREAMS words) records cells as NOT_RUN with `SKIP_REASON`;
+  `CARD_LOCK` makes each cell hold an exclusive flock (setup GPU probes take it shared, `lib.sh card_probe`).
 - `run_rival.sh`: cells `chat agent16k agent64k` x `1 4 8 16` streams, `max_tokens 256`, `--ignore-eos`, cold
   then warm pass (`bench_http.py --warm`), hard timeout per cell (`CELL_TIMEOUT`, default 1800 s), state capture
   on a failure (`fail_*.txt`: last 100 server log lines, `nvidia-smi`, the process), one restart when the server

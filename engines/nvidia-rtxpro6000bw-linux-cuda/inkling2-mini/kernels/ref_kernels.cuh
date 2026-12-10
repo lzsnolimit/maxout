@@ -516,6 +516,140 @@ __global__ void k_attn(AttnArgs a) {
     a.out[row * 128 + d] = f32_to_bf16(res);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Attention, version 2 of the numerics (EngineOptions::attn_def = 2; docs/ARCHITECTURE.md section 4.1). The two
+// products are tensor-core products with BF16 operands, and the rounding points are those of the Hugging Face
+// implementation (modeling_inkling2_loop.py, eager_attention_forward). Same arguments and key range as k_attn.
+//   dot_j = sum over the 128 dimensions of q * k_j: the FP32 accumulator starts at 0 and passes through one
+//           m16n8k16 instruction per group of 16 dimensions, in ascending dimension (the order of the GEMM)
+//   l_j   = bf16(bf16(bf16(dot_j) * scaling) + rel[pos - j])     (no add at distances >= extent)
+//   m     = max(max_j l_j, sink);  e_j = expf(l_j - m)
+//   S     = (sum of the block sums in ascending block) + expf(sink - m). A block is the 16 key positions
+//           16 c .. 16 c + 15 (absolute positions); a key outside the key range gives +0; the sum of one block
+//           has the tree order of attn2_sum16
+//   p_j   = bf16(e_j / S)
+//   o_d   = sum over the keys of p_j * v_j[d]: the FP32 accumulator starts at 0 and passes through one m16n8k16
+//           instruction per block, in ascending block, from the block of the first key to the block of the
+//           query position. A key of a block outside the key range has p = +0 (its value operand is +0 here;
+//           hypothesis H2: the result does not depend on a finite value operand of such a key)
+//   out_d = bf16(bf16(o_d) * sigmoid(gate_d))
+// No value depends on the chunk size or on the row of the chunk: the grid of the blocks is on absolute positions.
+// The scratch row of the query holds BF16 values: slot = key position - 16 * floor(first key / 16).
+// Grid (H, T), 128 threads. The query is row 0 of the 16 x 16 A operand; the other rows are zero.
+__device__ inline uint16_t attn2_logit(float dot, float scaling, bool has_rel, uint16_t rel) {
+    float y = bf16_to_f32(f32_to_bf16(dot));
+    y = bf16_to_f32(f32_to_bf16(y * scaling));
+    if (has_rel) y = y + bf16_to_f32(rel);
+    return f32_to_bf16(y);
+}
+__device__ inline float attn2_sum16(const float* e) {
+    return (((e[0] + e[1]) + (e[2] + e[3])) + ((e[4] + e[5]) + (e[6] + e[7]))) +
+           (((e[8] + e[9]) + (e[10] + e[11])) + ((e[12] + e[13]) + (e[14] + e[15])));
+}
+__device__ inline uint16_t attn2_prob(uint16_t logit, float m, float S) { return f32_to_bf16(expf(bf16_to_f32(logit) - m) / S); }
+__device__ inline uint16_t attn2_out(float o, uint16_t gate) { return f32_to_bf16(bf16_to_f32(f32_to_bf16(o)) * sigmoidf(bf16_to_f32(gate))); }
+__global__ void k_attn_v2(AttnArgs a) {
+    __shared__ float sh[128];
+    const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const int warp = tid >> 5, lg = (tid & 31) >> 2, lt = tid & 3;
+    const int g = h / (a.H / a.KH);
+    const int64_t row = static_cast<int64_t>(t) * a.H + h;
+    const int64_t pos = a.pos0 + t;
+    const int64_t lo = mx::key_range(pos, a.window).lo;
+    const int64_t base = lo / 16 * 16;                 // first position of the block grid of this query
+    const int64_t nb = (pos - base) / 16 + 1;          // blocks
+    uint16_t* L = reinterpret_cast<uint16_t*>(a.scratch + row * a.maxkeys);
+    const uint16_t* q = a.q + row * 128;
+    const uint16_t* rel = a.rel + row * a.extent;
+    const float sink = bf16_to_f32(a.sink[row]);
+    // Logits. Warp w makes the key tiles w, w + 4, ... of 8 keys (key index from the first key).
+    float mx = tid == 0 ? sink : -INFINITY;
+    for (int64_t j0 = lo + 8 * warp; j0 <= pos; j0 += 32) {
+        const int64_t jk = j0 + lg;                    // key of the B column of this lane
+        const uint16_t* k = nullptr;
+        if (jk <= pos)
+            k = mx::key_in_chunk(jk, a.pos0) ? a.kc + ((jk - a.pos0) * a.KH + g) * 128 : a.kcache + (mx::cache_slot(jk, a.cap) * a.KH + g) * 128;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int s = 0; s < 8; ++s) {
+            const int ka = 16 * s + 2 * lt;
+            const uint32_t a0 = lg == 0 ? ld_pair(q + ka) : 0u;
+            const uint32_t a2 = lg == 0 ? ld_pair(q + ka + 8) : 0u;
+            const uint32_t b0 = k ? ld_pair(k + ka) : 0u;
+            const uint32_t b1 = k ? ld_pair(k + ka + 8) : 0u;
+            mma_bf16(acc, a0, 0u, a2, 0u, b0, b1);
+        }
+        if (lg != 0) continue;
+        for (int i = 0; i < 2; ++i) {
+            const int64_t j = j0 + 2 * lt + i;
+            if (j > pos) continue;
+            const int64_t dist = pos - j;
+            const uint16_t l = attn2_logit(acc[i], a.scaling, dist < a.extent, dist < a.extent ? rel[dist] : static_cast<uint16_t>(0));
+            L[j - base] = l;
+            mx = fmaxf(mx, bf16_to_f32(l));
+        }
+    }
+    const float m = block_max(mx, sh);
+    // The sum S: 128 blocks at a time; thread 0 adds the block sums in ascending block.
+    float S = 0.0f;
+    for (int64_t b0 = 0; b0 < nb; b0 += 128) {
+        const int64_t b = b0 + tid;
+        float bs = 0.0f;
+        if (b < nb) {
+            float e[16];
+            for (int i = 0; i < 16; ++i) {
+                const int64_t j = base + 16 * b + i;
+                e[i] = (j >= lo && j <= pos) ? expf(bf16_to_f32(L[j - base]) - m) : 0.0f;
+            }
+            bs = attn2_sum16(e);
+        }
+        sh[tid] = bs;
+        __syncthreads();
+        if (tid == 0) {
+            const int cnt = nb - b0 < 128 ? static_cast<int>(nb - b0) : 128;
+            for (int i = 0; i < cnt; ++i) S += sh[i];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) sh[0] = S + expf(sink - m);
+    __syncthreads();
+    S = sh[0];
+    __syncthreads();
+    // Probabilities, in place; +0 in the slots of the blocks that are outside the key range.
+    for (int64_t slot = tid; slot < 16 * nb; slot += 128) {
+        const int64_t j = base + slot;
+        L[slot] = (j >= lo && j <= pos) ? attn2_prob(L[slot], m, S) : static_cast<uint16_t>(0);
+    }
+    __syncthreads();
+    // Values. Warp w makes the value dimensions 32 w .. 32 w + 31 (4 column tiles of 8 dimensions).
+    float o[4][4];
+    for (int nt = 0; nt < 4; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint16_t* Lb = L + 16 * b;
+        const uint32_t a0 = lg == 0 ? ld_pair(Lb + 2 * lt) : 0u;
+        const uint32_t a2 = lg == 0 ? ld_pair(Lb + 2 * lt + 8) : 0u;
+        const uint16_t* v[4];
+        for (int i = 0; i < 4; ++i) {
+            const int64_t j = base + 16 * b + 2 * lt + (i & 1) + (i >> 1) * 8;
+            v[i] = nullptr;
+            if (j >= lo && j <= pos)
+                v[i] = mx::key_in_chunk(j, a.pos0) ? a.vc + ((j - a.pos0) * a.KH + g) * 128 : a.vcache + (mx::cache_slot(j, a.cap) * a.KH + g) * 128;
+        }
+        for (int nt = 0; nt < 4; ++nt) {
+            const int d = 32 * warp + 8 * nt + lg;
+            const uint32_t b0 = (v[0] ? static_cast<uint32_t>(v[0][d]) : 0u) | ((v[1] ? static_cast<uint32_t>(v[1][d]) : 0u) << 16);
+            const uint32_t b1 = (v[2] ? static_cast<uint32_t>(v[2][d]) : 0u) | ((v[3] ? static_cast<uint32_t>(v[3][d]) : 0u) << 16);
+            mma_bf16(o[nt], a0, 0u, a2, 0u, b0, b1);
+        }
+    }
+    if (lg != 0) return;
+    for (int nt = 0; nt < 4; ++nt) {
+        for (int i = 0; i < 2; ++i) {
+            const int d = 32 * warp + 8 * nt + 2 * lt + i;
+            a.out[row * 128 + d] = attn2_out(o[nt][i], a.gate[row * 128 + d]);
+        }
+    }
+}
+
 // Copy the keys and values of a chunk into the cache (slot = position mod cap). Rows before first_row are not
 // written (a later row of the same chunk has the same slot). One thread per BF16 pair of K and V.
 __global__ void k_kv_write(const uint16_t* kc, const uint16_t* vc, uint16_t* kcache, uint16_t* vcache, int64_t pos0, int first_row,

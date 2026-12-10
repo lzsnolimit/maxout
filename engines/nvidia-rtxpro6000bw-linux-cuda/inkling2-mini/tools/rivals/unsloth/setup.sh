@@ -25,10 +25,25 @@ fi
 ensure_uv
 [ -x "$W/venv/bin/hf" ] || { tstep 300 uv venv --python 3.12 "$W/venv" && tstep 600 uv pip install --python "$W/venv/bin/python" -U huggingface_hub; } || die "hf venv"
 export HF_CLI="$W/venv/bin/hf"
+# The portable bundles do not carry the CUDA runtime (BUILD_INFO.txt of the bundle: "cuda runtime: not bundled;
+# requires libcudart.so.12, libcublas.so.12, libcublasLt.so.12 (a CUDA 12.x toolkit, or NVIDIA's CUDA 12 runtime and
+# cuBLAS pip wheels as PyTorch installs them)"). The VM has only the CUDA 13.0 toolkit: install the wheels of the
+# bundle's toolkit line (12.8) into the venv. UNSLOTH_CUDA_WHEELS overrides the list (empty for a cuda13 asset).
+case "$UNSLOTH_ASSET" in
+  *cuda12*) UNSLOTH_CUDA_WHEELS=${UNSLOTH_CUDA_WHEELS-"nvidia-cuda-runtime-cu12==12.8.* nvidia-cublas-cu12==12.8.*"} ;;
+  *) UNSLOTH_CUDA_WHEELS=${UNSLOTH_CUDA_WHEELS-} ;;
+esac
+if [ -n "$UNSLOTH_CUDA_WHEELS" ]; then
+  read -r -a cw <<< "$UNSLOTH_CUDA_WHEELS"
+  tstep 900 uv pip install --python "$W/venv/bin/python" "${cw[@]}" || die "CUDA runtime wheels"
+  "$W/venv/bin/python" -c 'import glob, os, sys; print(":".join(sorted({os.path.dirname(p) for p in glob.glob(sys.argv[1] + "/lib/python3*/site-packages/nvidia/*/lib/*.so*")})))' "$W/venv" > "$W/cuda_libs.txt"
+  log "CUDA runtime libraries: $(cat "$W/cuda_libs.txt")"
+fi
+unsloth_libpath
 if [ "${SKIP_DOWNLOAD:-0}" != 1 ]; then
   for v in $US_VARIANTS; do
     case "$v" in
-      best) hf_get unsloth/Inkling-2-Mini-GGUF "$US_DIR" --include Inkling-2-Mini-UD-Q4_K_XL.gguf dspark-Inkling-2-Mini-Q8_0.gguf || die "download best" ;;
+      best) hf_get unsloth/Inkling-2-Mini-GGUF "$US_DIR" --include Inkling-2-Mini-UD-Q4_K_XL.gguf --include dspark-Inkling-2-Mini-Q8_0.gguf || die "download best" ;;
       plain) hf_get unsloth/Inkling-2-Mini-GGUF "$US_DIR" --include Inkling-2-Mini-UD-Q4_K_XL.gguf || die "download plain" ;;
       lossless) hf_get unsloth/Inkling-2-Mini-GGUF "$US_DIR" --include Inkling-2-Mini-UD-Q8_K_XL.gguf || die "download lossless" ;;
       *) die "unknown variant '$v' in US_VARIANTS" ;;
@@ -36,9 +51,10 @@ if [ "${SKIP_DOWNLOAD:-0}" != 1 ]; then
   done
 fi
 record_versions "$V" "engine=unsloth llama.cpp prebuilt" "tag=$UNSLOTH_TAG" "asset=$UNSLOTH_ASSET" "url=$url" \
+  "cuda_runtime_wheels=${UNSLOTH_CUDA_WHEELS:-none} ($(uv pip freeze --python "$W/venv/bin/python" 2>/dev/null | grep -E '^nvidia-' | tr '\n' ' '))" \
   "sha256=$(sha256sum "$W/llama.tar.gz" 2>/dev/null | cut -d' ' -f1)" \
-  "server_version=$(timeout -k 10 60 "$UNSLOTH_BIN" --version 2>&1 | tr '\n' ' ')" \
+  "server_version=$(card_probe timeout -k 10 60 "$UNSLOTH_BIN" --version 2>&1 | tr '\n' ' ')" \
   "gguf_unsloth_repo_sha=8078d149286eec7193795413b9e0643da6d11fa1 (2026-11-23, seen 2026-12-09)" \
   "nvidia_smi=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null)"
-timeout -k 10 120 "$UNSLOTH_BIN" --list-devices >> "$V" 2>&1 || log "WARNING: --list-devices failed (CUDA runtime of the bundle against driver 580.82?)"
+card_probe timeout -k 10 120 "$UNSLOTH_BIN" --list-devices >> "$V" 2>&1 || log "WARNING: --list-devices failed (CUDA runtime of the bundle against driver 580.82?)"
 log "Unsloth llama.cpp ready: $UNSLOTH_BIN (versions in $V)"

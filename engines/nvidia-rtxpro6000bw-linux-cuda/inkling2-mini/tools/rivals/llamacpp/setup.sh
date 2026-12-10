@@ -45,10 +45,10 @@ if [ "${SKIP_DOWNLOAD:-0}" != 1 ]; then
 fi
 record_versions "$V" "engine=llama.cpp mainline" "tag=$LLAMACPP_TAG" \
   "commit=$(git -C "$LLAMACPP_SRC" rev-parse HEAD 2>/dev/null || echo unknown)" "cuda_arch=$LLAMACPP_CUDA_ARCH" \
-  "nvcc=$(nvcc --version | tail -n 1)" "server_version=$(timeout -k 10 60 "$LLAMACPP_BIN" --version 2>&1 | tr '\n' ' ')" \
+  "nvcc=$(nvcc --version | tail -n 1)" "server_version=$(card_probe timeout -k 10 60 "$LLAMACPP_BIN" --version 2>&1 | tr '\n' ' ')" \
   "gguf_ggml_repo_sha=0bdc580634ceac4c4d921f452777bf44228de9af (2026-11-25, seen 2026-12-09)" \
   "gguf_unsloth_repo_sha=8078d149286eec7193795413b9e0643da6d11fa1 (2026-11-23, seen 2026-12-09)" \
   "files=$(ls -l "$GG_DIR"/*/ "$GG_DIR"/unsloth/Mainline_Support/ 2>/dev/null | grep -c gguf) gguf entries" \
   "nvidia_smi=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null)"
-timeout -k 10 120 "$LLAMACPP_BIN" --list-devices >> "$V" 2>&1 || log "WARNING: --list-devices failed"
+card_probe timeout -k 10 120 "$LLAMACPP_BIN" --list-devices >> "$V" 2>&1 || log "WARNING: --list-devices failed"
 log "llama.cpp ready: $LLAMACPP_BIN (versions in $V)"

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -25,13 +26,56 @@ inline const char* fast_kernel_name(int k) {
 
 // Version of the fast GEMM kernels that runs when MX_FAST_IMPL is not set.
 inline constexpr int kFastImplDefault = 2;
+// Limit of the 16-row NVFP4 kernel when MX_FAST_NV16_TILES is not set (see nv16_rule_id).
+inline constexpr int kNv16TilesPctDefault = 250;
+// MX_FAST_NVR and MX_FAST_CW when they are not set (see FastSwitches; measured: docs/idea-log-P1.md, part 3).
+inline constexpr int kNvrMapMax = 4;
+inline constexpr const char* kNvrMapDefault = "0";
+inline constexpr int kDenseCwDefault = -1;
 
 struct FastSwitches {
     bool on[kFastKernelCount] = {true, true, true};
     bool ref = false;     // MX_REF=1
     bool stats = false;   // MX_FAST_STATS=1: print the counters when the engine is destroyed
     int impl = kFastImplDefault;   // MX_FAST_IMPL: 1 = kernels/fast_kernels.cuh, 2 = kernels/fast_gemm_v2.cuh
+    bool nv16 = true;     // MX_FAST_NV16=0: no 16-row NVFP4 kernel (kernels/fast_gemm_rows16.cuh); the rule of
+                          // version 2 then uses k_gemm2 for all expert calls
+    int nv16_tiles_pct = kNv16TilesPctDefault;   // MX_FAST_NV16_TILES: the 16-row kernel runs a call when its 16-row
+                                                 // tiles are at most this percent of the experts with rows (100..100000)
+    // MX_FAST_NVR (node N5): the NVFP4 kernel with row tiles of 16 RT rows (kernels/fast_gemm_rowsn.cuh) for the
+    // expert calls that the 16-row kernel does not run. "0": off. Else a list "variant:mean,variant:mean,...": the
+    // first entry whose `mean` is at least the mean rows of the experts with rows gives the variant of kNvr; a
+    // call above each `mean` uses the rule of k_gemm2. Not set: kNvrMapDefault.
+    int nvr_n = 0;
+    int nvr_variant[kNvrMapMax] = {};
+    int nvr_mean[kNvrMapMax] = {};
+    // MX_FAST_CW (node N5): variant of the dense kernel with copy warps (kernels/fast_gemm_cw.cuh, kDenseCw) for
+    // the calls that the dense rule gives to the big tile; -1: off. Not set: kDenseCwDefault.
+    int cw = kDenseCwDefault;
 };
+
+// Reads the value of MX_FAST_NVR into s ("0" or "variant:mean,..."; up to kNvrMapMax entries, `mean` ascending).
+// The variant is checked against kNvr by the launch code (fast_nvr_map_ok).
+inline void parse_nvr_map(const char* v, FastSwitches& s) {
+    s.nvr_n = 0;
+    if (std::strcmp(v, "0") == 0) return;
+    const char* p = v;
+    while (*p) {
+        char* end = nullptr;
+        const long var = std::strtol(p, &end, 10);
+        if (end == p || *end != ':') throw std::invalid_argument("MX_FAST_NVR must be 0 or variant:mean,...");
+        p = end + 1;
+        const long mean = std::strtol(p, &end, 10);
+        if (end == p || (*end != ',' && *end != 0) || (*end == ',' && end[1] == 0) || var < 0 || var > 255 || mean < 1 || mean > 1000000 || s.nvr_n >= kNvrMapMax ||
+            (s.nvr_n > 0 && mean <= s.nvr_mean[s.nvr_n - 1]))
+            throw std::invalid_argument("MX_FAST_NVR must be 0 or variant:mean,... (up to 4 entries, mean ascending)");
+        s.nvr_variant[s.nvr_n] = static_cast<int>(var);
+        s.nvr_mean[s.nvr_n] = static_cast<int>(mean);
+        s.nvr_n++;
+        p = *end ? end + 1 : end;
+    }
+    if (s.nvr_n == 0) throw std::invalid_argument("MX_FAST_NVR must be 0 or variant:mean,...");
+}
 
 // get(name) returns the value of an environment variable or nullptr.
 template <class Getenv>
@@ -50,6 +94,23 @@ FastSwitches read_fast_switches(Getenv&& get) {
     for (int k = 0; k < kFastKernelCount; ++k) {
         const bool on = read_switch(get, std::string("MX_FAST_") + fast_kernel_name(k), true);
         s.on[k] = on && !s.ref;
+    }
+    s.nv16 = read_switch(get, "MX_FAST_NV16", true);
+    const char* pct = get("MX_FAST_NV16_TILES");
+    if (pct && *pct) {
+        char* end = nullptr;
+        const long v = std::strtol(pct, &end, 10);
+        if (*end != 0 || v < 100 || v > 100000) throw std::invalid_argument("MX_FAST_NV16_TILES must be 100..100000");
+        s.nv16_tiles_pct = static_cast<int>(v);
+    }
+    const char* nvr = get("MX_FAST_NVR");
+    parse_nvr_map((nvr && *nvr) ? nvr : kNvrMapDefault, s);
+    const char* cw = get("MX_FAST_CW");
+    if (cw && *cw) {
+        char* end = nullptr;
+        const long v = std::strtol(cw, &end, 10);
+        if (*end != 0 || v < -1 || v > 63) throw std::invalid_argument("MX_FAST_CW must be -1 or a variant of kDenseCw");
+        s.cw = static_cast<int>(v);
     }
     const char* impl = get("MX_FAST_IMPL");
     if (impl && *impl) {
@@ -76,9 +137,11 @@ inline constexpr FastShape fast_shape(int id) { return id == kShapeWide ? kFastW
 inline constexpr int dense_shape_id(int M) { return M <= kFastWide.rows ? kShapeWide : kShapeSquare; }
 
 // Reasons of a reference launch in place of a fast launch.
-enum FastFallback { kFallbackSwitch = 0, kFallbackShape, kFallbackAlign, kFallbackCount };
+// kFallbackWdef: NVFP4 with the outer scale inside the weight, and the kernel version or variant in use has no
+// per-expert value table (version 1).
+enum FastFallback { kFallbackSwitch = 0, kFallbackShape, kFallbackAlign, kFallbackWdef, kFallbackCount };
 inline const char* fast_fallback_name(int f) {
-    static const char* names[kFallbackCount] = {"switch", "shape", "align"};
+    static const char* names[kFallbackCount] = {"switch", "shape", "align", "wdef"};
     return (f >= 0 && f < kFallbackCount) ? names[f] : "?";
 }
 
@@ -204,9 +267,25 @@ inline constexpr Fast2Variant kExpert2[] = {
     {64, 64, "mid2yk128"},     // 22: as 20, K step 128 (K must be a multiple of 128)
     {128, 128, "big2yk128"},   // 23: as 18, K step 128 (K must be a multiple of 128)
     {64, 64, "mid2hk64"},      // 24: as 16, K step 64
+    {16, 128, "wide2hk64"},    // 25: 8 warps of 16 x 16, copy ring, K step 64 (node N3: decode-round shapes, 25..28)
+    {16, 128, "wide2yk128"},   // 26: 8 warps of 16 x 16, plain loads, K step 128
+    {16, 64, "w4yk128"},       // 27: 4 warps of 16 x 16, plain loads, K step 128
+    {32, 64, "low2yk128"},     // 28: 8 warps of 16 x 16 (2 x 4), plain loads, K step 128
+    {128, 128, "big2hp"},      // 29: as 13, NVFP4 table of byte pairs (one read for two values; 29..34: idea F of node N3)
+    {64, 64, "mid2hk64p"},     // 30: as 24, table of byte pairs
+    {64, 64, "mid2yk128p"},    // 31: as 22, table of byte pairs
+    {128, 128, "big2yk128p"},  // 32: as 23, table of byte pairs
+    {128, 128, "big2hps"},     // 33: as 29, 16-byte stores of the decoded blocks
+    {64, 64, "mid2hk64ps"},    // 34: as 30, 16-byte stores of the decoded blocks
+    {128, 128, "big2hs"},      // 35: as 13, 16-byte stores of the decoded blocks
+    {64, 64, "mid2yk128s"},    // 36: as 22, 16-byte stores of the decoded blocks
 };
 inline constexpr int kExpert2Count = static_cast<int>(sizeof(kExpert2) / sizeof(kExpert2[0]));
-inline constexpr int kExpert2MinTileRows = 64;   // smallest `rows` of kExpert2 (size of the tile list)
+inline constexpr int kExpert2MinTileRows = 16;   // smallest `rows` of kExpert2 (size of the tile list)
+// NVFP4 with the outer scale inside the weight: each variant has a per-expert table. The variants with the table
+// of byte pairs (expert2_uses_pairs) read the pair tables of the experts, the others the tables of single values.
+inline constexpr bool expert2_uses_pairs(int v) { return v == 0 || (v >= 29 && v <= 34); }
+inline constexpr bool expert2_scaled_ok(int v) { return v >= 0 && v < kExpert2Count; }
 inline constexpr int fast2_class(const Fast2Variant& v) { return v.rows <= 16 ? kS2Wide : (v.rows <= 64 ? kS2Mid : kS2Big); }
 inline constexpr int64_t fast2_ctas(const Fast2Variant& v, int64_t M, int64_t N) {
     return ((M + v.rows - 1) / v.rows) * ((N + v.cols - 1) / v.cols);
@@ -253,6 +332,159 @@ inline constexpr int expert_shape2_id(int64_t rows, int64_t experts_used, bool m
     if (mxfp8 && rows < kExpert2MidMeanRows * experts_used) return kExpert2MidMx;
     return kExpert2Large;
 }
+// ---------------------------------------------------------------------------------------------------------------
+// The 16-row NVFP4 kernel (kernels/fast_gemm_rows16.cuh, node N3): row tiles of 1..16 rows, the weights decoded
+// to the operand registers with a table of byte pairs. CTA tile: 16 rows x (8 * ct * warps) columns.
+struct Nv16Variant {
+    int warps, ct, kc;
+    const char* name;
+    int opt = 0;   // OPT of k_nv16: 1 = all table reads of a K step before its instructions, 2 = touch of the next
+                   // K step, 4 = tables of single values in place of the pair tables
+};
+inline constexpr Nv16Variant kNv16[] = {
+    {8, 2, 128, "n16w8c2"},      // 0: 16 x 128
+    {4, 2, 128, "n16w4c2"},      // 1: 16 x 64
+    {8, 4, 128, "n16w8c4"},      // 2: 16 x 256
+    {4, 4, 128, "n16w4c4"},      // 3: 16 x 128
+    {2, 4, 128, "n16w2c4"},      // 4: 16 x 64
+    {8, 2, 64, "n16w8c2k64"},    // 5: 16 x 128, K step 64
+    {1, 4, 128, "n16w1c4"},      // 6: 16 x 32, one warp
+    {8, 1, 128, "n16w8c1"},      // 7: 16 x 64
+    {8, 2, 128, "n16w8c2b", 1},  // 8: as 0, table reads before the instructions
+    {8, 2, 128, "n16w8c2t", 2},  // 9: as 0, touch of the next K step
+    {8, 2, 128, "n16w8c2bt", 3}, // 10: as 0, both
+    {8, 4, 128, "n16w8c4bt", 3}, // 11: as 2, both
+    {4, 2, 128, "n16w4c2bt", 3}, // 12: as 1, both
+    {8, 1, 128, "n16w8c1bt", 3}, // 13: as 7, both
+    {8, 2, 128, "n16w8c2n", 4},  // 14: as 0, tables of single values (14..19)
+    {8, 2, 128, "n16w8c2nb", 5}, // 15: as 14, table reads before the instructions
+    {4, 2, 128, "n16w4c2n", 4},  // 16: 16 x 64
+    {8, 4, 128, "n16w8c4n", 4},  // 17: 16 x 256
+    {4, 4, 128, "n16w4c4n", 4},  // 18: 16 x 128
+    {8, 1, 128, "n16w8c1n", 4},  // 19: 16 x 64
+    {8, 1, 128, "n16w8c1nb", 5}, // 20: as 19, table reads before the instructions
+    {8, 4, 128, "n16w8c4nb", 5}, // 21: as 17, table reads before the instructions
+};
+inline constexpr int kNv16Count = static_cast<int>(sizeof(kNv16) / sizeof(kNv16[0]));
+inline constexpr int nv16_cols(const Nv16Variant& v) { return 8 * v.ct * v.warps; }
+// Number of 16-row tiles of a grouped GEMM (each expert with rows has ceil(rows / 16) tiles).
+inline int64_t count_row_tiles(const std::vector<int32_t>& offs, int max_rows) {
+    int64_t n = 0;
+    for (size_t e = 0; e + 1 < offs.size(); ++e) n += (offs[e + 1] - offs[e] + max_rows - 1) / max_rows;
+    return n;
+}
+// Rule of the engine: the 16-row kernel runs an NVFP4 expert call when the 16-row tiles are at most tiles_pct
+// percent of the experts with rows (FastSwitches::nv16_tiles_pct; few experts have more than 16 rows: each
+// 16-row tile reads the stored weights of its expert again). Else the rule of k_gemm2 (expert_shape2_rule).
+// Returns the variant of kNv16, or -1. K must be a multiple of the K step of the variant.
+inline constexpr int kNv16Rule = 15;   // n16w8c2nb: 8 warps, 16 x 128, tables of single values, reads before the instructions
+inline constexpr int nv16_rule_id(int64_t tiles16, int64_t experts_used, int64_t K, int64_t tiles_pct = kNv16TilesPctDefault) {
+    if (experts_used < 1 || tiles16 * 100 > experts_used * tiles_pct) return -1;
+    return K % kNv16[kNv16Rule].kc == 0 ? kNv16Rule : -1;
+}
+
+// Rule of the engine for a grouped expert GEMM that the 16-row NVFP4 kernel does not run (node N3): MXFP8 with
+// few experts above 16 rows (16-row tiles at most kExpert2TinyTilesNum / kExpert2TinyTilesDen of the experts
+// with rows: the plain decode rounds and the speculative rounds of up to about 8 streams; measured: 3 to 9 %
+// faster there, 3 % slower at 16 streams x 8 rows): CTAs of 4 warps and 16 x 64 (more CTAs for each SM read
+// the stored bytes). Else expert_shape2_id.
+inline constexpr int kExpert2TinyMx = 27;    // w4yk128
+inline constexpr int64_t kExpert2TinyTilesNum = 9, kExpert2TinyTilesDen = 8;
+inline constexpr int expert_shape2_rule(int64_t rows, int64_t experts_used, int64_t tiles16, bool mxfp8) {
+    if (mxfp8 && experts_used >= 1 && tiles16 * kExpert2TinyTilesDen <= experts_used * kExpert2TinyTilesNum) return kExpert2TinyMx;
+    return expert_shape2_id(rows, experts_used, mxfp8);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The NVFP4 kernel with row tiles of 16 RT rows (kernels/fast_gemm_rowsn.cuh, node N5): the form of the 16-row
+// kernel with RT instruction tiles of 16 rows for each warp. CTA tile: 16 rt rows x (8 * ct * warps) columns.
+struct NvrVariant {
+    int rt, warps, ct, kc;
+    const char* name;
+    int opt = 0;   // OPT of k_nvr: 1 = stored bytes of the next K step loaded before the instructions, 2 = activation
+                   // operands by direct loads (no shared memory, no barrier in the K loop), 4 = the ldmatrix of a row
+                   // tile directly before its instructions
+};
+inline constexpr NvrVariant kNvr[] = {
+    {1, 8, 2, 128, "r1w8c2"},        // 0: 16 x 128 (the form of n16w8c2nb)
+    {1, 8, 2, 128, "r1w8c2p", 1},    // 1: as 0, stored bytes one K step ahead
+    {1, 8, 2, 128, "r1w8c2d", 2},    // 2: as 0, direct activation loads
+    {1, 8, 2, 128, "r1w8c2dp", 3},   // 3: as 0, both
+    {2, 8, 2, 128, "r2w8c2"},        // 4: 32 x 128
+    {4, 8, 2, 128, "r4w8c2"},        // 5: 64 x 128
+    {4, 8, 1, 128, "r4w8c1"},        // 6: 64 x 64
+    {8, 8, 1, 128, "r8w8c1"},        // 7: 128 x 64
+    {4, 8, 2, 64, "r4w8c2k64"},      // 8: 64 x 128, K step 64
+    {8, 8, 2, 64, "r8w8c2k64"},      // 9: 128 x 128, K step 64
+    {2, 8, 2, 128, "r2w8c2p", 1},    // 10: as 4, stored bytes one K step ahead
+    {4, 8, 2, 128, "r4w8c2p", 1},    // 11: as 5, stored bytes one K step ahead
+    {2, 4, 2, 128, "r2w4c2"},        // 12: 32 x 64, 4 warps
+    {4, 4, 2, 128, "r4w4c2"},        // 13: 64 x 64, 4 warps
+    {8, 8, 2, 128, "r8w8c2"},        // 14: 128 x 128
+    {2, 8, 2, 128, "r2w8c2d", 2},    // 15: as 4, direct activation loads
+    {8, 8, 1, 64, "r8w8c1k64"},      // 16: 128 x 64, K step 64
+    {4, 8, 1, 64, "r4w8c1k64"},      // 17: 64 x 64, K step 64
+    {4, 8, 2, 128, "r4w8c2s", 4},    // 18: as 5, ldmatrix of a row tile directly before its instructions (18..21)
+    {8, 8, 2, 128, "r8w8c2s", 4},    // 19: as 14
+    {8, 8, 2, 64, "r8w8c2k64s", 4},  // 20: as 9
+    {2, 8, 2, 128, "r2w8c2s", 4},    // 21: as 4
+};
+inline constexpr int kNvrCount = static_cast<int>(sizeof(kNvr) / sizeof(kNvr[0]));
+inline constexpr int nvr_cols(const NvrVariant& v) { return 8 * v.ct * v.warps; }
+inline constexpr int nvr_rows(const NvrVariant& v) { return 16 * v.rt; }
+inline constexpr bool nvr_has_abl(int v) { return v == 0 || v == 5; }   // variants with ablation builds (benchmark)
+// True when each variant of the map of MX_FAST_NVR is a variant of kNvr.
+inline constexpr bool fast_nvr_map_ok(const FastSwitches& s) {
+    for (int i = 0; i < s.nvr_n; ++i)
+        if (s.nvr_variant[i] < 0 || s.nvr_variant[i] >= kNvrCount) return false;
+    return true;
+}
+// Rule of the engine: the variant of kNvr for an NVFP4 expert call with `rows` sorted rows of `experts_used`
+// experts that the 16-row kernel does not run, or -1 (the rule of k_gemm2 then). The map is FastSwitches (MX_FAST_NVR):
+// the first entry whose mean is at least rows / experts_used. K must be a multiple of the K step of the variant.
+inline constexpr int nvr_rule_id(const FastSwitches& s, int64_t rows, int64_t experts_used, int64_t K) {
+    if (experts_used < 1) return -1;
+    for (int i = 0; i < s.nvr_n; ++i) {
+        if (rows <= static_cast<int64_t>(s.nvr_mean[i]) * experts_used) {
+            const int v = s.nvr_variant[i];
+            return (v >= 0 && v < kNvrCount && K % kNvr[v].kc == 0) ? v : -1;
+        }
+    }
+    return -1;
+}
+
+// The dense kernel with copy warps (kernels/fast_gemm_cw.cuh, node N5): wr x wc tensor-core warps of
+// (16 rt) x (8 ct), `cw` copy warps, the cp.async ring with `st` stages.
+struct CwVariant {
+    int wr, wc, rt, ct, kc, st, cw;
+    const char* name;
+};
+inline constexpr CwVariant kDenseCw[] = {
+    {2, 3, 4, 4, 32, 2, 2, "cw6c2"},   // 0: 6 tensor-core warps of 64 x 32 (tile 128 x 96), 2 copy warps
+    {2, 4, 4, 4, 32, 2, 2, "cw8c2"},   // 1: 8 tensor-core warps (tile 128 x 128), 2 copy warps
+    {2, 4, 4, 4, 32, 2, 1, "cw8c1"},   // 2: 8 tensor-core warps, 1 copy warp
+    {2, 3, 4, 4, 32, 2, 1, "cw6c1"},   // 3: 6 tensor-core warps, 1 copy warp
+    {2, 4, 4, 4, 32, 2, 4, "cw8c4"},   // 4: 8 tensor-core warps, 4 copy warps
+    {2, 2, 4, 4, 32, 2, 2, "cw4c2"},   // 5: 4 tensor-core warps (tile 128 x 64), 2 copy warps
+};
+inline constexpr int kDenseCwCount = static_cast<int>(sizeof(kDenseCw) / sizeof(kDenseCw[0]));
+inline constexpr int cw_rows(const CwVariant& v) { return 16 * v.rt * v.wr; }
+inline constexpr int cw_cols(const CwVariant& v) { return 8 * v.ct * v.wc; }
+inline constexpr bool cw_has_abl(int v) { return v == 0 || v == 1; }
+// Rule of the engine: the copy-warp variant `cw` (FastSwitches::cw) runs the dense calls that dense_shape2_id
+// gives to the big tile; else -1. K must be a multiple of the K step of the variant.
+inline constexpr int dense_cw_rule_id(int cw, int64_t M, int64_t N, int64_t K) {
+    if (cw < 0 || cw >= kDenseCwCount) return -1;
+    if (dense_shape2_id(M, N, K) != kDense2Big) return -1;
+    return K % kDenseCw[cw].kc == 0 ? cw : -1;
+}
+
+// Name of the kernel variant that did a call, for the benchmark lines: a call that version 2 gave to version 1
+// (counter v2_to_v1) has the name of the version 1 shapes, not the name of the version 2 variant that was asked.
+inline constexpr const char* fast_shape_label(int impl, bool v2_gave_to_v1, const char* v2_name, const char* v1_name) {
+    return (impl == 2 && !v2_gave_to_v1) ? v2_name : v1_name;
+}
+
 // More conditions of the version 2 kernel for NVFP4 and MXFP8 weights: it copies the block scales in 4-byte
 // words. s_addr: address of the scale array; scale_row_bytes: K / 16 (NVFP4) or K / 32 (MXFP8).
 inline constexpr bool fast2_scale_ok(uint64_t s_addr, int64_t scale_row_bytes) { return s_addr % 4 == 0 && scale_row_bytes % 4 == 0; }
@@ -288,6 +520,11 @@ struct FastCounters {
     uint64_t launches2[kFastKernelCount][kS2EngineCount] = {}; // kernel launches of the version 2 kernel (experts
                                                                // and other variants: counted as kS2Big)
     uint64_t v2_to_v1[kFastKernelCount] = {};                  // calls that the version 2 kernel gave to version 1
+    uint64_t scaled_tables = 0;                                // sets of per-expert NVFP4 value tables made (1 MiB for 128 experts)
+    uint64_t pair_table_bytes = 0;                             // device bytes of the per-expert NVFP4 pair tables (16-row kernel)
+    uint64_t nv16_calls = 0;                                   // NVFP4 expert calls that the 16-row kernel did
+    uint64_t nvr_calls = 0;                                    // NVFP4 expert calls that the kernel k_nvr did (node N5)
+    uint64_t cw_calls = 0;                                     // dense calls that the copy-warp kernel did (node N5)
     void clear() { *this = FastCounters{}; }
     uint64_t fast_launches() const {
         uint64_t s = 0;
@@ -304,21 +541,34 @@ struct FastCounters {
         return s;
     }
 };
+// The map of MX_FAST_NVR as text ("0" or "variant:mean,...").
+inline std::string fast_nvr_map_text(const FastSwitches& s) {
+    if (s.nvr_n == 0) return "0";
+    std::string t;
+    for (int i = 0; i < s.nvr_n; ++i) t += (i ? "," : "") + std::to_string(s.nvr_variant[i]) + ":" + std::to_string(s.nvr_mean[i]);
+    return t;
+}
 // One JSON object on one line.
 inline std::string fast_counters_json(const FastSwitches& sw, const FastCounters& c) {
-    std::string j = "{\"mx_fast_stats\": 1, \"MX_REF\": " + std::to_string(sw.ref ? 1 : 0) + ", \"MX_FAST_IMPL\": " + std::to_string(sw.impl);
+    std::string j = "{\"mx_fast_stats\": 1, \"MX_REF\": " + std::to_string(sw.ref ? 1 : 0) + ", \"MX_FAST_IMPL\": " + std::to_string(sw.impl) +
+                    ", \"nv_scaled_tables\": " + std::to_string(c.scaled_tables) +
+                    ", \"nv_pair_table_bytes\": " + std::to_string(c.pair_table_bytes) + ", \"nv16_calls\": " + std::to_string(c.nv16_calls) +
+                    ", \"MX_FAST_NV16\": " + std::to_string(sw.nv16 ? 1 : 0) +
+                    ", \"MX_FAST_NV16_TILES\": " + std::to_string(sw.nv16_tiles_pct) + ", \"nvr_calls\": " + std::to_string(c.nvr_calls) +
+                    ", \"cw_calls\": " + std::to_string(c.cw_calls) + ", \"MX_FAST_NVR\": \"" + fast_nvr_map_text(sw) + "\", \"MX_FAST_CW\": " +
+                    std::to_string(sw.cw);
     for (int k = 0; k < kFastKernelCount; ++k) {
-        char buf[480];
+        char buf[560];
         std::snprintf(buf, sizeof(buf),
                       ", \"%s\": {\"on\": %d, \"calls\": %llu, \"launches_wide\": %llu, \"launches_square\": %llu, "
                       "\"launches_wide2\": %llu, \"launches_mid2\": %llu, \"launches_big2\": %llu, \"v2_to_v1\": %llu, "
-                      "\"fallback_switch\": %llu, \"fallback_shape\": %llu, \"fallback_align\": %llu}",
+                      "\"fallback_switch\": %llu, \"fallback_shape\": %llu, \"fallback_align\": %llu, \"fallback_wdef\": %llu}",
                       fast_kernel_name(k), sw.on[k] ? 1 : 0, static_cast<unsigned long long>(c.calls[k]),
                       static_cast<unsigned long long>(c.launches[k][kShapeWide]), static_cast<unsigned long long>(c.launches[k][kShapeSquare]),
                       static_cast<unsigned long long>(c.launches2[k][kS2Wide]), static_cast<unsigned long long>(c.launches2[k][kS2Mid]),
                       static_cast<unsigned long long>(c.launches2[k][kS2Big]), static_cast<unsigned long long>(c.v2_to_v1[k]),
                       static_cast<unsigned long long>(c.fallback[k][kFallbackSwitch]), static_cast<unsigned long long>(c.fallback[k][kFallbackShape]),
-                      static_cast<unsigned long long>(c.fallback[k][kFallbackAlign]));
+                      static_cast<unsigned long long>(c.fallback[k][kFallbackAlign]), static_cast<unsigned long long>(c.fallback[k][kFallbackWdef]));
         j += buf;
     }
     j += "}";

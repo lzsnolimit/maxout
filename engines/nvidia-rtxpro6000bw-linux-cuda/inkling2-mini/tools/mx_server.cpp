@@ -7,8 +7,15 @@
 //             [--default-max-tokens 1024] [--model-id inkling-2-mini]
 //             [--fake-round-us 0] [--fake-row-us 0] [--fake-prefill-us-per-token 0] [--fake-eos-after 0]
 //             [--fake-max-new 1]
+//   mx_server --tokenizer PATH/tokenizer.json --real-engine --model DIR [--expert-weights hf|bf16|exact]
+//             [--stream-ctx 32768] [--mem-limit-gib 30] [--kv-backend auto|mapped|fixed] [the options above
+//             without the --fake ones]
+// --real-engine exists in a build with the CUDA engine (cmake/n1.cmake defines MX_HAVE_REAL_ENGINE): the
+// multi-stream engine core (src/sched/real_engine.hpp). Its KV pool is the largest pool below --mem-limit-gib
+// (--kv-tokens is not used); a stream can have --stream-ctx positions at most.
 // Port 0 lets the system choose a free port; the program prints "listening on HOST:PORT" and, with --port-file,
 // writes the port number to that file. SIGINT or SIGTERM ends it.
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +26,9 @@
 #include <thread>
 
 #include "sched/fake_engine.hpp"
+#ifdef MX_HAVE_REAL_ENGINE
+#include "sched/real_engine.hpp"
+#endif
 #include "sched/scheduler.hpp"
 #include "server/api.hpp"
 #include "server/http.hpp"
@@ -46,7 +56,10 @@ long long num(const char* flag, const char* v) {
 int main(int argc, char** argv) {
     std::string host = "127.0.0.1", tokenizer, port_file, model_id = "inkling-2-mini";
     int port = 0;
-    bool fake = false;
+    bool fake = false, real = false;
+    std::string model_dir, expert_weights = "hf", kv_backend = "auto";
+    int64_t stream_ctx = 32768;
+    double mem_limit_gib = 30.0;
     mx::SchedConfig sc;
     int64_t kv_tokens = 2000000;
     int default_max_tokens = 1024;
@@ -63,6 +76,12 @@ int main(int argc, char** argv) {
         else if (a == "--tokenizer") tokenizer = val();
         else if (a == "--model-id") model_id = val();
         else if (a == "--fake-engine") fake = true;
+        else if (a == "--real-engine") real = true;
+        else if (a == "--model") model_dir = val();
+        else if (a == "--expert-weights") expert_weights = val();
+        else if (a == "--kv-backend") kv_backend = val();
+        else if (a == "--stream-ctx") stream_ctx = num("--stream-ctx", val());
+        else if (a == "--mem-limit-gib") mem_limit_gib = std::atof(val());
         else if (a == "--streams") sc.max_streams = static_cast<int>(num("--streams", val()));
         else if (a == "--chunk") sc.chunk_tokens = static_cast<int>(num("--chunk", val()));
         else if (a == "--chunks-per-step") sc.chunks_per_step = static_cast<int>(num("--chunks-per-step", val()));
@@ -77,7 +96,13 @@ int main(int argc, char** argv) {
         else if (a == "--help" || a == "-h") usage("help");
         else usage(("unknown option " + a).c_str());
     }
-    if (!fake) usage("this build has no device engine yet; use --fake-engine");
+#ifndef MX_HAVE_REAL_ENGINE
+    if (real) usage("this build has no device engine; use --fake-engine");
+    (void)stream_ctx;
+    (void)mem_limit_gib;
+#endif
+    if (fake == real) usage("give --fake-engine or --real-engine");
+    if (real && model_dir.empty()) usage("--real-engine needs --model");
     if (tokenizer.empty()) usage("--tokenizer is required");
     try {
         sc.validate();
@@ -110,14 +135,42 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-    std::unique_ptr<mx::Engine> engine = std::make_unique<mx::FakeEngine>(fc);
-    mx::CountingKvPool pool(kv_tokens);
+    std::unique_ptr<mx::Engine> engine;
+    std::unique_ptr<mx::KvPool> counting_pool;
+    mx::KvPool* pool_ptr = nullptr;
+    if (real) {
+#ifdef MX_HAVE_REAL_ENGINE
+        try {
+            mx::BatchOptions bo;
+            bo.model_dir = model_dir;
+            bo.streams = sc.max_streams;
+            bo.max_chunk = sc.chunk_tokens;
+            bo.stream_ctx = stream_ctx;
+            bo.mem_limit_gib = mem_limit_gib;
+            bo.expert_weights = expert_weights == "exact" ? mx::ExpertWeightDef::kExact
+                                : expert_weights == "bf16" ? mx::ExpertWeightDef::kBf16 : mx::ExpertWeightDef::kHfLoader;
+            bo.kv_backend = kv_backend == "mapped" ? 1 : kv_backend == "fixed" ? 2 : 0;
+            auto re = std::make_unique<mx::RealEngine>(bo);
+            pool_ptr = &re->pool();
+            kv_tokens = pool_ptr->tokens_total();
+            engine = std::move(re);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "mx_server: %s\n", e.what());
+            return 1;
+        }
+#endif
+    } else {
+        engine = std::make_unique<mx::FakeEngine>(fc);
+        counting_pool = std::make_unique<mx::CountingKvPool>(kv_tokens);
+        pool_ptr = counting_pool.get();
+    }
+    mx::KvPool& pool = *pool_ptr;
     mx::Scheduler sched(sc, *engine, pool);
     mx::ApiConfig ac;
     ac.model_id = model_id;
-    ac.engine_name = "fake";
+    ac.engine_name = real ? "cuda" : "fake";
     ac.limits.default_max_tokens = default_max_tokens;
-    ac.max_context = kv_tokens;
+    ac.max_context = real ? std::min<int64_t>(stream_ctx, kv_tokens) : kv_tokens;
     mx::ApiServer api(ac, tok, sched);
     mx::HttpServer http([&](mx::HttpRequest& r, mx::HttpConn& c) { api.handle(r, c); });
 
@@ -138,7 +191,7 @@ int main(int argc, char** argv) {
         f.close();
         std::rename((port_file + ".tmp").c_str(), port_file.c_str());
     }
-    std::printf("listening on %s:%d (engine fake, streams %d, chunk %d, kv tokens %lld)\n", host.c_str(), http.port(),
+    std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld)\n", host.c_str(), http.port(), real ? "cuda" : "fake",
                 sc.max_streams, sc.chunk_tokens, static_cast<long long>(kv_tokens));
     std::fflush(stdout);
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));

@@ -308,10 +308,13 @@ class _RowStreamer:
 class HFEngine:
     """Hugging Face transformers: model.generate() on a left-padded batch, greedy (the model card example class)."""
 
-    def __init__(self, model_path, model_id, device="cuda:0", dtype="bfloat16", attn_implementation=""):
+    def __init__(self, model_path, model_id, device="cuda:0", dtype="bfloat16", attn_implementation="",
+                 memory_fraction=0.0):
         import torch
         import transformers
         self.torch = torch
+        if memory_fraction > 0:  # a cap of the caching allocator (a card shared with other jobs)
+            torch.cuda.set_per_process_memory_fraction(memory_fraction, torch.device(device))
         self.device = device
         self.model_id = model_id
         self.tok = transformers.AutoTokenizer.from_pretrained(model_path)
@@ -381,9 +384,11 @@ def main(argv=None, engine_factory=None, ready=None):
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--attn-implementation", default="", help="for example sdpa or flash_attention_2")
+    ap.add_argument("--memory-fraction", type=float, default=0.0,
+                    help="torch.cuda.set_per_process_memory_fraction of the device (0 = no cap)")
     args = ap.parse_args(argv)
     factory = engine_factory or (lambda a: HFEngine(a.model_path, a.model_id, a.device, a.dtype,
-                                                    a.attn_implementation))
+                                                    a.attn_implementation, a.memory_fraction))
     engine = factory(args)
     srv, sched = build_server(engine, args.host, args.port, args.max_batch, args.batch_window_ms / 1000.0,
                               args.request_timeout)

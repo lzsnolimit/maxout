@@ -19,7 +19,7 @@ if [ "${TF_USE_SYSTEM:-0}" != 1 ]; then
     > "$W/install.log" 2>&1 || { tail -n 30 "$W/install.log"; die "install failed (see $W/install.log)"; }
 fi
 [ -f "$SNAP/config.json" ] || die "no checkpoint at $SNAP (HF_HOME=$HF_HOME)"
-tstep 600 "$TF_PYTHON" - "$SNAP" > "$W/check.txt" 2>&1 <<'PY' || { cat "$W/check.txt"; die "transformers cannot build the model class"; }
+card_probe timeout -k 10 600 "$TF_PYTHON" - "$SNAP" > "$W/check.txt" 2>&1 <<'PY' || { cat "$W/check.txt"; die "transformers cannot build the model class"; }
 import sys, torch, transformers
 from transformers import AutoConfig
 cfg = AutoConfig.from_pretrained(sys.argv[1])

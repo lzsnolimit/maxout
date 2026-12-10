@@ -22,10 +22,10 @@ tstep 1800 uv pip install --python "$TS_VENV/bin/python" --upgrade "${pkgs[@]}" 
   --index-strategy unsafe-best-match > "$RV_ROOT/$RV_NAME/install.log" 2>&1 \
   || { tail -n 30 "$RV_ROOT/$RV_NAME/install.log"; die "install failed (see $RV_ROOT/$RV_NAME/install.log)"; }
 tstep 120 "$TS_VENV/bin/python" -m pip check || log "WARNING: pip check reports a problem"
-tstep 300 "$TS_VENV/bin/tokenspeed" env > "$RV_ROOT/$RV_NAME/tokenspeed_env.txt" 2>&1 || log "WARNING: tokenspeed env failed"
+card_probe timeout -k 10 300 "$TS_VENV/bin/tokenspeed" env > "$RV_ROOT/$RV_NAME/tokenspeed_env.txt" 2>&1 || log "WARNING: tokenspeed env failed"
 record_versions "$V" "engine=tokenspeed" "index=$TS_INDEX" "pin=${TS_PIN:-newest}" \
   "$(timeout -k 10 60 uv pip freeze --python "$TS_VENV/bin/python" 2>/dev/null | grep -iE '^(tokenspeed|torch|flashinfer|triton|transformers)' | tr '\n' ' ')" \
   "nvidia_smi=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null)"
-tstep 120 "$TS_VENV/bin/python" -c "import torch; print('torch', torch.__version__, torch.version.cuda, torch.cuda.get_device_capability(0))" >> "$V" 2>&1 \
+card_probe timeout -k 10 120 "$TS_VENV/bin/python" -c "import torch; print('torch', torch.__version__, torch.version.cuda, torch.cuda.get_device_capability(0))" >> "$V" 2>&1 \
   || log "WARNING: torch cannot see the card"
 log "TokenSpeed ready in $TS_VENV (versions in $V)"

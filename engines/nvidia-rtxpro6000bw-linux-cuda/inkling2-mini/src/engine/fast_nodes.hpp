@@ -19,10 +19,13 @@ enum NodeKernel {
     kNkConv,       // short convolutions with their state update (replaces k_sconv + k_state_update)
     kNkAct,        // SwiGLU (replaces k_swiglu)
     kNkQr,         // q and r clip and relative logits (replaces 2 x k_l2_clip, k_rel_logits)
+    kNkKv,         // K/V finish: key clip and value norm (replaces k_kv_finish)
+    kNkMix,        // block attention residual mix (replaces k_mix)
+    kNkCtrl,       // loop controllers: pair norm and blend + norm (replaces k_pair_rms, k_blend_norm)
     kNkCount
 };
 inline const char* node_kernel_name(int k) {
-    static const char* names[kNkCount] = {"ATTN", "CONV", "ACT", "QR"};
+    static const char* names[kNkCount] = {"ATTN", "CONV", "ACT", "QR", "KV", "MIX", "CTRL"};
     return (k >= 0 && k < kNkCount) ? names[k] : "?";
 }
 
@@ -30,11 +33,15 @@ enum NodeFallback { kNfSwitch = 0, kNfShape, kNfAlign, kNfCount };
 
 struct NodeSwitches {
     bool ref = false;     // MX_REF=1: all fast node kernels off
-    bool on[kNkCount] = {true, true, true, true};
+    bool on[kNkCount] = {true, true, true, true, true, true, true};
     bool stats = false;   // MX_FAST_STATS=1: one JSON line with the counters when the engine is destroyed
     bool check = false;   // MX_FAST_CHECK=1: each fast node kernel is followed by its reference kernel on the
                           // same input and a device compare of the two outputs (slow; counts different values)
     int64_t attn_warps = 16;      // MX_FAST_ATTN_WARPS: warps of one CTA of the attention logit kernel, 1..32 (same output)
+    int64_t attn_rw = 2;          // MX_FAST_ATTN_RW: rows of one warp of the fused attention kernel, 1, 2 or 4 (same output)
+    int64_t attn_abl = 0;         // MX_FAST_ATTN_ABL: measurement only, parts of the fused kernel are left out (wrong output)
+    bool attn_fused = true;       // MX_FAST_ATTN_FUSED: 1 = the fused attention kernel k_fast_attn2 (1 launch); 0 = the two
+                                  // kernels k_fast_attn_logits and k_fast_attn_values (same output)
     int64_t logit_rows = 0;   // MX_LOGIT_ROWS=N: the logit buffer holds N rows (0: one row per chunk row, the
                               // reference size). A prefill needs the logits of the last row only.
 };
@@ -61,6 +68,7 @@ NodeSwitches read_node_switches(Get get) {
     s.ref = flag("MX_REF", false);
     s.stats = flag("MX_FAST_STATS", false);
     s.check = flag("MX_FAST_CHECK", false);
+    s.attn_fused = flag("MX_FAST_ATTN_FUSED", true);
     // A decimal integer of an environment variable; -1 when the variable is not set.
     auto number = [&](const char* name) -> int64_t {
         const char* v = get(name);
@@ -76,6 +84,11 @@ NodeSwitches read_node_switches(Get get) {
         if (n < 1) throw std::runtime_error("MX_LOGIT_ROWS must be a positive integer");
         s.logit_rows = n;
     }
+    if (const int64_t n = number("MX_FAST_ATTN_RW"); n >= 0) {
+        if (n != 1 && n != 2 && n != 4) throw std::runtime_error("MX_FAST_ATTN_RW must be 1, 2 or 4");
+        s.attn_rw = n;
+    }
+    if (const int64_t n = number("MX_FAST_ATTN_ABL"); n >= 0) s.attn_abl = n;
     if (const int64_t n = number("MX_FAST_ATTN_WARPS"); n >= 0) {
         if (n < 1 || n > 32) throw std::runtime_error("MX_FAST_ATTN_WARPS must be 1..32");
         s.attn_warps = n;
@@ -149,6 +162,36 @@ MX_HD constexpr bool key_runs_ok(int64_t pos0, int64_t rows, int window, int64_t
     if (rows < 1 || cap < 1 || pos0 < 0) return false;
     if (window > 0) return ring_holds_window(cap, window);
     return pos0 <= cap;
+}
+
+// Fused attention kernel: keys of the logit scratch region of one CTA (rc rows per CTA), a multiple of 32: the most
+// keys that the rows of one CTA read together.
+MX_HD constexpr int64_t attn2_scratch_keys(int64_t pos0, int64_t rows, int window, int64_t rc) {
+    const int64_t all = pos0 + rows;
+    const int64_t n = (window > 0 && window - 1 + rc < all) ? window - 1 + rc : all;
+    return (n + 31) / 32 * 32;
+}
+// True when the scratch of the reference path ([rows * heads][maxkeys] floats) holds the regions of all CTAs.
+MX_HD constexpr bool attn2_scratch_fits(int64_t pos0, int64_t rows, int window, int64_t rc, int64_t heads, int64_t maxkeys) {
+    const int64_t blocks = (rows + rc - 1) / rc;
+    return blocks * rc * heads * attn2_scratch_keys(pos0, rows, window, rc) <= rows * heads * maxkeys;
+}
+
+// Fast attention kernel of version 2 of the attention numerics (kernels/fast_nodes_attn3.cuh). One CTA has the
+// chunk rows of one block of kA3Rows positions of the absolute position grid.
+inline constexpr int kA3Rows = 32;        // positions of one CTA (two operand tiles of 16 rows)
+inline constexpr int kA3Warps = 6;        // 3 heads of the KV group x 2 tiles
+inline constexpr int kA3Threads = 32 * kA3Warps;
+inline constexpr int kA3KeyStage = 32;    // keys of one stage of the logit pass in shared memory
+inline constexpr int kA3ValBlocks = 2;    // blocks of 16 keys of one stage of the value pass in shared memory
+// CTAs per KV group for a chunk of `rows` rows at pos0 (rows >= 1).
+MX_HD constexpr int64_t attn3_blocks(int64_t pos0, int64_t rows) { return (pos0 + rows - 1) / kA3Rows - pos0 / kA3Rows + 1; }
+// True when each scratch row of the reference path ([maxkeys] floats) holds the BF16 logits of one query of
+// version 2 (slot = key position - 16 * floor(first key / 16)) and starts at a 16-byte address.
+MX_HD constexpr bool attn3_scratch_ok(int64_t pos0, int64_t rows, int window, int64_t maxkeys) {
+    const int64_t pos = pos0 + rows - 1;
+    const int64_t keys = (window > 0 && pos >= window) ? window : pos + 1;
+    return maxkeys % 4 == 0 && keys + 30 <= 2 * maxkeys;
 }
 
 // Fewest rows of a chunk for the fast attention kernels.

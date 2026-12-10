@@ -23,6 +23,11 @@
 //      f32_to_bf16(mxfp8_value(byte, scale)), computed on the device with the functions of the reference
 //      dequantisation kernels, for all 65,536 pairs. A table read gives the value that the function gives.
 //   d. Scale statement and rounding of the output: the statements of the reference tile.
+//   e. NVFP4 with the outer scale inside the weight (weight definitions hf and bf16 of the reference path): the
+//      table of expert e holds f32_to_bf16(nvfp4_inner(nibble, 0, scale) * outer[e]) for each (scale, nibble),
+//      computed on the device with the expression of k_dequant_nvfp4_scaled. The value of a nibble does not
+//      depend on its place in the byte. The output scale statement does not run (use_scale = 0), as in the
+//      reference call for these definitions.
 // The translation unit is compiled with -fmad=false.
 #pragma once
 #include <cuda_runtime.h>
@@ -57,15 +62,44 @@ __global__ void k_make_dec_tables(uint32_t* nv, uint16_t* m8, uint16_t* nv4) {
         nv4[i] = mx::f32_to_bf16(mx::nvfp4_inner(static_cast<uint8_t>(i & 15u), 0, static_cast<uint8_t>(i >> 4)));
 }
 
+// Fills the NVFP4 value tables of one set of expert matrices for a weight definition that has the outer scale
+// inside the weight: out[e * 4096 + ((scale << 4) | nibble)] = bf16(inner value * outer[e]). The expression is
+// that of k_dequant_nvfp4_scaled (one FP32 product of the exact inner value and the scale, one rounding).
+// Grid: (4096 / 256, experts); 256 threads.
+__global__ void k_make_scaled_nv4(const float* outer, uint16_t* out) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= static_cast<uint32_t>(kDecNibbleEntries)) return;
+    const float os = outer[blockIdx.y];
+    out[static_cast<int64_t>(blockIdx.y) * kDecNibbleEntries + i] =
+        mx::f32_to_bf16(mx::nvfp4_inner(static_cast<uint8_t>(i & 15u), 0, static_cast<uint8_t>(i >> 4)) * os);
+}
+
 struct Gemm2Args {
     FastGemmArgs g;
     const uint32_t* dec_nv;    // [65536] or nullptr (dense)
     const uint16_t* dec_m8;    // [65536] or nullptr (dense)
     const uint16_t* dec_nv4;   // [4096] or nullptr (dense)
+    // NVFP4 with the outer scale inside the weight: [experts][4096] (k_make_scaled_nv4), the table of expert e
+    // is used for the tiles of expert e and g.use_scale is 0. nullptr: dec_nv4 for all experts. The variants
+    // without OPT bit 1 do not read it (the launch code does not start them with this table).
+    const uint16_t* dec_nvs = nullptr;
+    // NVFP4 variants with the table of byte pairs (no OPT bit 1) and the outer scale inside the weight: dec_nv is
+    // then the pair tables of the experts (k_make_scaled_pairs in kernels/fast_gemm_rows16.cuh) and nv_bias is
+    // [experts]: entry nv_bias[e] + ((scale << 8) | byte) is the pair. nullptr: dec_nv is one table [65536].
+    const int32_t* nv_bias = nullptr;
 };
 
 // Stages of the ring of the stored (NVFP4, MXFP8) weight bytes: bits 4..7 of OPT, or ST when they are 0.
-inline constexpr int gemm2_raw_stages(int ST, int OPT) { return (OPT >> 4) != 0 ? (OPT >> 4) : ST; }
+inline constexpr int gemm2_raw_stages(int ST, int OPT) { return ((OPT >> 4) & 15) != 0 ? ((OPT >> 4) & 15) : ST; }
+
+// The copy ring of k_gemm2 keeps ONE 4-byte word of block scales for each weight row and K step (the word at
+// scale index (k0 / SB) & ~3; the decode takes byte si & 3 of it). This is correct only when one K step has at
+// most 4 block scales: KC / SB <= 4 (SB = 16 values for NVFP4, 32 for MXFP8). NVFP4 with a K step of 128 has 8:
+// the ring would decode the second half of each step with the scales of the first half (review R1, finding N1).
+// The variants with plain loads (OPT bit 3) read each scale byte directly and have no such limit.
+__host__ __device__ inline constexpr bool gemm2_ring_scales_ok(int FMT, int KC, int OPT) {
+    return FMT == kFmtBf16 || (OPT & 8) != 0 || KC / (FMT == kFmtNvfp4 ? 16 : 32) <= 4;
+}
 
 // Shared-memory layout of k_gemm2 (one dynamic buffer; offsets and sizes in 32-bit words).
 // ST: stages of the activations (and of dense weights). STR: stages of the stored weight bytes and scales.
@@ -256,7 +290,8 @@ __device__ __forceinline__ void mma_group2h(float (*acc)[CT][4], const uint32_t*
 // tiles != nullptr: grouped form; tile y holds tiles[y].rows rows (1..MR) from tiles[y].row0 with the weights of
 //                   expert tiles[y].slot and the scale tiles[y].scale.
 // CT is even. KC is 32, 64 or 128 and K is a multiple of KC (the launch code makes sure of this). ST >= 2 is
-// the number of stages of the ring.
+// the number of stages of the ring. NVFP4 with the ring: KC is 32 or 64 (gemm2_ring_scales_ok; a static_assert
+// refuses the other sets of template arguments).
 // Conditions on the data (host: mx::fast2_ok): those of the version 1 kernel; for NVFP4 and MXFP8 also: the
 // scale array is 4-byte aligned and one scale row has a multiple of 4 bytes.
 // OPT: ideas that can be compared in one build. Bit 0 (1): the output is written as pairs of values (one
@@ -266,17 +301,20 @@ __device__ __forceinline__ void mma_group2h(float (*acc)[CT][4], const uint32_t*
 // operands; fewer instructions in each K step). Bit 3 (8), with bit 2 and ST = 1: no cp.async ring; in each
 // K step a thread loads its pieces to registers with plain loads and stores them to the one stage (NVFP4, MXFP8:
 // it loads the stored bytes of its decode blocks and decodes from the registers); two barriers for each K step.
-// Bits 4..7: stages of the stored weight bytes when not ST (gemm2_raw_stages).
+// Bits 4..7: stages of the stored weight bytes when not ST (gemm2_raw_stages). Bit 8 (256): each decoded block
+// of 16 values goes to shared memory in two 16-byte stores in place of 8 stores of 4 bytes.
 // ABL: 0 in the product. Ablation variants of the benchmark (the output is then not valid): bit 0 (1): no
 // table read in the decode; bit 1 (2): no copy from device memory after the first ST - 1 stages; bit 2 (4): no
-// tensor-core instruction; bit 3 (8): no output; bit 4 (16): no decode at all.
+// tensor-core instruction; bit 3 (8): no output; bit 4 (16): no decode at all; bit 5 (32, with OPT bit 2 and the
+// copy ring): each copy reads the bytes of K step 0 again (the same copy instructions, but the bytes come from
+// the caches near the SM: the difference to the full kernel is the transport of new bytes from L2 or device memory).
 // The launch gives Gemm2Layout<...>::bytes of dynamic shared memory.
 // Pipeline of K step s: wait for its copies; barrier; issue the copies of later steps into the stages that
 // step s - 1 used; (NVFP4, MXFP8: decode the stored bytes of step s into the one BF16 weight tile; barrier;)
 // KC / 16 instruction groups.
 template <int FMT, int WR, int WC, int RT, int CT, int KC, int ST, int OPT = 0, int ABL = 0>
 __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
-    constexpr int STR = (OPT >> 4) != 0 ? (OPT >> 4) : ST;   // = gemm2_raw_stages(ST, OPT) (a host function)
+    constexpr int STR = ((OPT >> 4) & 15) != 0 ? ((OPT >> 4) & 15) : ST;   // = gemm2_raw_stages(ST, OPT) (a host function)
     using L = Gemm2Layout<FMT, WR, WC, RT, CT, KC, ST, STR>;
     constexpr int STM = (L::kDense || ST < STR) ? ST : STR;   // the smaller number of stages
     constexpr int STX = (L::kDense || ST > STR) ? ST : STR;   // the larger number of stages
@@ -286,6 +324,7 @@ __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
     constexpr int SB = FMT == kFmtNvfp4 ? 16 : 32;       // values per block scale
     static_assert(CT % 2 == 0 && (KC == 32 || KC == 64 || KC == 128), "k_gemm2: template arguments");
     static_assert((OPT & 8) != 0 ? (ST == 1 && STR == 1 && (OPT & 4) != 0) : (ST >= 2 && STR >= 2), "k_gemm2: stages");
+    static_assert(gemm2_ring_scales_ok(FMT, KC, OPT), "k_gemm2: the copy ring holds 4 block scales for each K step (NVFP4: K step 64 or less)");
 #ifdef MX_EMU
     static __align__(16) uint32_t smem[L::words];
 #else
@@ -311,6 +350,11 @@ __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
         row0 = blockIdx.y * MR;
         rows = p.M - row0 < MR ? p.M - row0 : MR;
     }
+    // The table of single NVFP4 values of this CTA: one table for all experts, or the table of its expert.
+    const uint16_t* const nv4 = q.dec_nvs ? q.dec_nvs + static_cast<int64_t>(expert) * kDecNibbleEntries : q.dec_nv4;
+    (void)nv4;
+    const uint32_t* const nvp = (FMT == kFmtNvfp4 && q.nv_bias) ? q.dec_nv + q.nv_bias[expert] : q.dec_nv;
+    (void)nvp;
     const int ncols = p.N - n0 < NC ? p.N - n0 : NC;
     const int rows16 = (rows + 15) & ~15, ncols8 = (ncols + 7) & ~7;   // rows and columns of the tiles in use
     const int64_t wrow0 = static_cast<int64_t>(expert) * p.N + n0;
@@ -392,14 +436,17 @@ __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
         }
     }
     // Decodes one block of 16 stored values (raw: 8 bytes NVFP4, 16 bytes MXFP8) with the block scale code sc.
-    auto decode_block = [&](const uint32_t* raw, uint32_t sc, uint32_t* dst) {
+    auto decode_block = [&](const uint32_t* raw, uint32_t sc, uint32_t* dst_mem) {
+        // OPT bit 8: the 8 words of the block go to shared memory in two 16-byte stores (the same bytes).
+        uint32_t o[8];
+        uint32_t* const dst = (OPT & 256) != 0 ? o : dst_mem;
         if constexpr (FMT == kFmtNvfp4) {
-            const uint32_t* tab = q.dec_nv + (sc << 8);
+            const uint32_t* tab = nvp + (sc << 8);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const uint32_t w = raw[i];
                 if constexpr ((ABL & 1) == 0 && (OPT & 2) != 0) {
-                    const uint16_t* t4 = q.dec_nv4 + (sc << 4);
+                    const uint16_t* t4 = nv4 + (sc << 4);
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
                         dst[4 * i + j] = static_cast<uint32_t>(t4[(w >> (8 * j)) & 15u]) | (static_cast<uint32_t>(t4[(w >> (8 * j + 4)) & 15u]) << 16);
@@ -429,6 +476,10 @@ __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
                 }
             }
         }
+        if constexpr ((OPT & 256) != 0 && FMT != kFmtBf16) {
+            reinterpret_cast<uint4*>(dst_mem)[0] = uint4{o[0], o[1], o[2], o[3]};
+            reinterpret_cast<uint4*>(dst_mem)[1] = uint4{o[4], o[5], o[6], o[7]};
+        }
     };
     // Issues the copies of one step of the pipeline: the activations (and dense weights) of K step v + ST - 1
     // into stage (v + ST - 1) % ST, and the stored weight bytes and scales of K step v + STR - 1 into stage
@@ -437,7 +488,7 @@ __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
         const int sa = v + ST - 1;
         if constexpr (kHoist) {
             if (sa >= 0 && sa < steps && (!(ABL & 2) || sa < ST - 1)) {
-                const int k0 = sa * KC, slot = sa % ST;
+                const int k0 = (ABL & 32) ? 0 : sa * KC, slot = sa % ST;
                 const unsigned baseA = static_cast<unsigned>((L::oA + slot * MR * RW) * 4);
 #pragma unroll
                 for (int i = 0; i < NA; ++i)
@@ -452,7 +503,7 @@ __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
             if constexpr (!kDense) {
                 const int sr = v + STR - 1;
                 if (sr >= 0 && sr < steps && (!(ABL & 2) || sr < STR - 1)) {
-                    const int k0 = sr * KC, slot = sr % STR;
+                    const int k0 = (ABL & 32) ? 0 : sr * KC, slot = sr % STR;
                     const unsigned baseR = static_cast<unsigned>((L::oRaw + slot * NC * RCH * 4) * 4);
 #pragma unroll
                     for (int i = 0; i < NWP; ++i)

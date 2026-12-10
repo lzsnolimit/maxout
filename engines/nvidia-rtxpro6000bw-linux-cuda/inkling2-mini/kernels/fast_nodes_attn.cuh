@@ -48,6 +48,8 @@ struct FastAttnArgs {
     mxk::AttnArgs a;   // the arguments of the reference kernel
     float* rowmax;     // [rows * H]: maximum logit of each (row, head)
     int rows;          // rows of the chunk
+    int scrw;          // fused kernel: keys of the logit scratch region of one CTA (a multiple of 32)
+    int abl;           // measurement only (MX_FAST_ATTN_ABL): parts of the fused kernel are left out; 0 = the kernel
 };
 
 // BF16 element i (0..3) of an 8-byte load.

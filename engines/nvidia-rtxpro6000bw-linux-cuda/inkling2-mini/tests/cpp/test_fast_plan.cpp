@@ -49,6 +49,57 @@ static void test_switches() {
     CHECK(std::strcmp(fast_fallback_name(kFallbackSwitch), "switch") == 0 && std::strcmp(fast_fallback_name(kFallbackShape), "shape") == 0);
     CHECK(std::strcmp(fast_fallback_name(kFallbackAlign), "align") == 0 && std::strcmp(fast_fallback_name(9), "?") == 0);
     CHECK(std::strcmp(fast_fallback_name(-1), "?") == 0);
+    CHECK(std::strcmp(fast_fallback_name(kFallbackWdef), "wdef") == 0 && kFallbackCount == 4);
+    // The 16-row NVFP4 kernel: switch, variants, tile count, rule.
+    {
+        auto get = [](const char* n) -> const char* { return std::strcmp(n, "MX_FAST_NV16") == 0 ? "0" : nullptr; };
+        CHECK(!read_fast_switches(get).nv16);
+        CHECK(read_fast_switches([](const char*) -> const char* { return nullptr; }).nv16);
+        bool threw = false;
+        try {
+            read_fast_switches([](const char* n) -> const char* { return std::strcmp(n, "MX_FAST_NV16") == 0 ? "2" : nullptr; });
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+        for (int v = 0; v < kNv16Count; ++v)
+            CHECK(kNv16[v].warps >= 1 && kNv16[v].ct >= 1 && (kNv16[v].kc == 64 || kNv16[v].kc == 128) && nv16_cols(kNv16[v]) == 8 * kNv16[v].ct * kNv16[v].warps);
+        CHECK(kNv16Rule >= 0 && kNv16Rule < kNv16Count && nv16_cols(kNv16[0]) == 128 && nv16_cols(kNv16[kNv16Rule]) == 128 && (kNv16[kNv16Rule].opt & 4) != 0);
+        const std::vector<int32_t> offs = {0, 0, 1, 17, 49, 49, 65};   // rows per expert: 0, 1, 16, 32, 0, 16
+        CHECK(count_row_tiles(offs, 16) == 5 && count_row_tiles(offs, 64) == 4 && count_row_tiles({0}, 16) == 0 && count_row_tiles({}, 16) == 0);
+        const int kc = kNv16[kNv16Rule].kc;
+        CHECK(nv16_rule_id(55, 55, 2304) == (2304 % kc == 0 ? kNv16Rule : -1) && nv16_rule_id(55, 55, 1152) == (1152 % kc == 0 ? kNv16Rule : -1));
+        CHECK(nv16_rule_id(0, 0, 2304) == -1 && nv16_rule_id(1, 0, 2304) == -1 && nv16_rule_id(1000, 55, 2304) == -1);
+        CHECK(nv16_rule_id(55, 55, kc + 16) == -1);
+        // Rule with the 16-row tiles: MXFP8 with few experts above 16 rows; else expert_shape2_id.
+        const int64_t tiny = 100 * kExpert2TinyTilesNum / kExpert2TinyTilesDen;
+        CHECK(expert_shape2_rule(128, 100, tiny, true) == kExpert2TinyMx && expert_shape2_rule(128, 100, tiny + 1, true) == expert_shape2_id(128, 100, true));
+        CHECK(expert_shape2_rule(128, 100, 100, false) == expert_shape2_id(128, 100, false) && expert_shape2_rule(0, 0, 0, true) == expert_shape2_id(0, 0, true));
+        CHECK(expert_shape2_rule(65536, 128, 4096, true) == kExpert2Large && expert_shape2_rule(65536, 128, 4096, false) == kExpert2Large);
+        CHECK(kExpert2TinyMx >= 0 && kExpert2TinyMx < kExpert2Count && kExpert2[kExpert2TinyMx].rows == 16);
+        const int64_t edge = kNv16TilesPctDefault;   // 16-row tiles of 100 experts at the limit
+        CHECK(nv16_rule_id(edge, 100, kc) == kNv16Rule && nv16_rule_id(edge + 1, 100, kc) == -1);
+        CHECK(nv16_rule_id(300, 100, kc, 300) == kNv16Rule && nv16_rule_id(301, 100, kc, 300) == -1 && nv16_rule_id(101, 100, kc, 100) == -1);
+        // The limit from the environment.
+        CHECK(read_fast_switches([](const char*) -> const char* { return nullptr; }).nv16_tiles_pct == kNv16TilesPctDefault);
+        CHECK(read_fast_switches([](const char* n) -> const char* { return std::strcmp(n, "MX_FAST_NV16_TILES") == 0 ? "250" : nullptr; }).nv16_tiles_pct == 250);
+        CHECK(read_fast_switches([](const char* n) -> const char* { return std::strcmp(n, "MX_FAST_NV16_TILES") == 0 ? "" : nullptr; }).nv16_tiles_pct == kNv16TilesPctDefault);
+        for (const char* bad : {"99", "100001", "12x", "abc"}) {
+            bool t2 = false;
+            try {
+                read_fast_switches([bad](const char* n) -> const char* { return std::strcmp(n, "MX_FAST_NV16_TILES") == 0 ? bad : nullptr; });
+            } catch (const std::invalid_argument&) {
+                t2 = true;
+            }
+            CHECK(t2);
+        }
+    }
+    // The per-expert NVFP4 tables: each version 2 expert variant has one (single values or byte pairs).
+    CHECK(!expert2_scaled_ok(-1) && !expert2_scaled_ok(kExpert2Count));
+    for (int v = 0; v < kExpert2Count; ++v) CHECK(expert2_scaled_ok(v));
+    CHECK(expert2_uses_pairs(0) && expert2_uses_pairs(29) && expert2_uses_pairs(34) && !expert2_uses_pairs(13) && !expert2_uses_pairs(24) &&
+          !expert2_uses_pairs(35) && !expert2_uses_pairs(28));
+    for (int v = 0; v < kNv16Count; ++v) CHECK(kNv16[v].opt >= 0 && kNv16[v].opt < 8);
 }
 
 static void test_shapes_and_conditions() {
@@ -262,7 +313,8 @@ static void test_counters() {
     CHECK(j.find("\"MX_FAST_IMPL\": " + std::to_string(kFastImplDefault)) != std::string::npos);
     CHECK(j.find("\"DENSE\": {\"on\": 1, \"calls\": 3, \"launches_wide\": 0, \"launches_square\": 3, \"launches_wide2\": 0, "
                  "\"launches_mid2\": 0, \"launches_big2\": 0, \"v2_to_v1\": 0, \"fallback_switch\": 0, "
-                 "\"fallback_shape\": 0, \"fallback_align\": 1}") != std::string::npos);
+                 "\"fallback_shape\": 0, \"fallback_align\": 1, \"fallback_wdef\": 0}") != std::string::npos);
+    CHECK(j.find("\"nv_scaled_tables\": 0, \"nv_pair_table_bytes\": 0, \"nv16_calls\": 0, \"MX_FAST_NV16\": 1, \"MX_FAST_NV16_TILES\": " + std::to_string(kNv16TilesPctDefault)) != std::string::npos);
     CHECK(j.find("\"EXPERT_NVFP4\": {\"on\": 1, \"calls\": 0, \"launches_wide\": 2, \"launches_square\": 1") != std::string::npos);
     CHECK(j.find("\"EXPERT_MXFP8\": {\"on\": 0, \"calls\": 0, \"launches_wide\": 0, \"launches_square\": 0, \"launches_wide2\": 0, "
                  "\"launches_mid2\": 0, \"launches_big2\": 0, \"v2_to_v1\": 0, \"fallback_switch\": 4") != std::string::npos);
@@ -273,10 +325,16 @@ static void test_counters() {
     c.launches2[kFastDense][kS2Mid] = 6;
     c.launches2[kFastExpertMxfp8][kS2Big] = 7;
     c.v2_to_v1[kFastExpertNvfp4] = 2;
-    CHECK(c.fast_launches() == 6 + 18);
+    c.fallback[kFastExpertNvfp4][kFallbackWdef] = 9;
+    c.scaled_tables = 40;
+    c.pair_table_bytes = 1024;
+    c.nv16_calls = 7;
+    sw.nv16 = false;
+    CHECK(c.fast_launches() == 6 + 18 && c.fallbacks() == 5 + 9);
     sw.impl = 2;
     const std::string j2 = fast_counters_json(sw, c);
-    CHECK(j2.find("\"MX_FAST_IMPL\": 2") != std::string::npos);
+    CHECK(j2.find("\"MX_FAST_IMPL\": 2, \"nv_scaled_tables\": 40, \"nv_pair_table_bytes\": 1024, \"nv16_calls\": 7, \"MX_FAST_NV16\": 0") != std::string::npos);
+    CHECK(j2.find("\"v2_to_v1\": 2, \"fallback_switch\": 0, \"fallback_shape\": 0, \"fallback_align\": 0, \"fallback_wdef\": 9}") != std::string::npos);
     CHECK(j2.find("\"launches_wide2\": 5, \"launches_mid2\": 6, \"launches_big2\": 0, \"v2_to_v1\": 0") != std::string::npos);
     CHECK(j2.find("\"launches_wide2\": 0, \"launches_mid2\": 0, \"launches_big2\": 0, \"v2_to_v1\": 2") != std::string::npos);
     CHECK(j2.find("\"launches_wide2\": 0, \"launches_mid2\": 0, \"launches_big2\": 7, \"v2_to_v1\": 0") != std::string::npos);
@@ -299,7 +357,78 @@ static void test_floor() {
     CHECK(g.floor_ms == g.compute_ms && std::fabs(g.floor_ms - 3000.0) < 1e-6);
 }
 
+// Node N5: the map of MX_FAST_NVR, the rule of the kernel with row tiles of 16 RT rows, the rule of the dense
+// kernel with copy warps, the variant tables, the name of the kernel that ran, the new counters.
+static void test_n5() {
+    // The map: "0" = off; "variant:mean,..." with ascending means, up to kNvrMapMax entries.
+    FastSwitches s = switches_of({{"MX_FAST_NVR", "0"}});
+    CHECK(s.nvr_n == 0 && fast_nvr_map_text(s) == "0" && fast_nvr_map_ok(s));
+    CHECK(nvr_rule_id(s, 4096, 128, 2304) == -1);
+    s = switches_of({{"MX_FAST_NVR", "4:40,5:96"}});
+    CHECK(s.nvr_n == 2 && s.nvr_variant[0] == 4 && s.nvr_mean[0] == 40 && s.nvr_variant[1] == 5 && s.nvr_mean[1] == 96);
+    CHECK(fast_nvr_map_text(s) == "4:40,5:96" && fast_nvr_map_ok(s));
+    // Mean rows of the experts with rows: up to 40 -> variant 4, up to 96 -> variant 5, above -> -1.
+    CHECK(nvr_rule_id(s, 40 * 128, 128, 2304) == 4 && nvr_rule_id(s, 40 * 128 + 1, 128, 2304) == 5);
+    CHECK(nvr_rule_id(s, 96 * 128, 128, 2304) == 5 && nvr_rule_id(s, 96 * 128 + 1, 128, 2304) == -1);
+    CHECK(nvr_rule_id(s, 1, 1, 2304) == 4 && nvr_rule_id(s, 100, 2, 1152) == 5);
+    CHECK(nvr_rule_id(s, 0, 0, 2304) == -1 && nvr_rule_id(s, 10, 0, 2304) == -1);   // no expert with rows
+    CHECK(nvr_rule_id(s, 100, 10, kNvr[4].kc + 16) == -1);                          // K is not a multiple of the K step
+    s = switches_of({{"MX_FAST_NVR", "17:64"}});                                    // a variant with a K step of 64
+    CHECK(kNvr[17].kc == 64 && nvr_rule_id(s, 640, 10, 192) == 17 && nvr_rule_id(s, 640, 10, 96) == -1);
+    s = switches_of({{"MX_FAST_NVR", "1:10,2:20,3:30,4:40"}});
+    CHECK(s.nvr_n == kNvrMapMax && fast_nvr_map_text(s) == "1:10,2:20,3:30,4:40");
+    s = switches_of({{"MX_FAST_NVR", ""}});   // empty: the default
+    FastSwitches d;
+    parse_nvr_map(kNvrMapDefault, d);
+    CHECK(fast_nvr_map_text(s) == fast_nvr_map_text(d) && fast_nvr_map_text(switches_of({})) == fast_nvr_map_text(d) && fast_nvr_map_ok(d));
+    for (const char* bad : {"1", "x", "4:", ":40", "4:40,", "4:40;5:96", "4:0", "-1:40", "4:40,5:40", "4:96,5:40", "1:1,2:2,3:3,4:4,5:5", "4:40 ", "256:40",
+                            "4:1000001"}) {
+        CHECK_THROWS(switches_of({{"MX_FAST_NVR", bad}}));
+    }
+    s = switches_of({{"MX_FAST_NVR", "200:40"}});   // the text is good; the launch code refuses the variant
+    CHECK(!fast_nvr_map_ok(s) && nvr_rule_id(s, 10, 1, 2304) == -1);
+    // Variant tables.
+    CHECK(kNvrCount == 22 && kDenseCwCount == 6);
+    for (int v = 0; v < kNvrCount; ++v) {
+        CHECK(nvr_rows(kNvr[v]) == 16 * kNvr[v].rt && nvr_cols(kNvr[v]) == 8 * kNvr[v].ct * kNvr[v].warps);
+        CHECK(kNvr[v].rt >= 1 && kNvr[v].rt <= 8 && (kNvr[v].kc == 64 || kNvr[v].kc == 128) && nvr_rows(kNvr[v]) >= kExpert2MinTileRows);
+        for (int u = 0; u < v; ++u) CHECK(std::strcmp(kNvr[u].name, kNvr[v].name) != 0);
+    }
+    CHECK(nvr_has_abl(0) && nvr_has_abl(5) && !nvr_has_abl(4));
+    CHECK(nvr_rows(kNvr[5]) == 64 && nvr_cols(kNvr[5]) == 128 && nvr_rows(kNvr[7]) == 128 && nvr_cols(kNvr[7]) == 64);
+    for (int v = 0; v < kDenseCwCount; ++v) {
+        CHECK(cw_rows(kDenseCw[v]) == 16 * kDenseCw[v].rt * kDenseCw[v].wr && cw_cols(kDenseCw[v]) == 8 * kDenseCw[v].ct * kDenseCw[v].wc);
+        CHECK(kDenseCw[v].cw >= 1 && kDenseCw[v].st >= 2 && kDenseCw[v].ct % 2 == 0);
+    }
+    CHECK(cw_rows(kDenseCw[0]) == 128 && cw_cols(kDenseCw[0]) == 96 && cw_cols(kDenseCw[1]) == 128 && cw_has_abl(0) && !cw_has_abl(2));
+    // MX_FAST_CW and the dense rule: the copy-warp variant runs only the calls of the big tile.
+    CHECK(switches_of({}).cw == kDenseCwDefault && switches_of({{"MX_FAST_CW", "-1"}}).cw == -1 && switches_of({{"MX_FAST_CW", "1"}}).cw == 1);
+    CHECK(switches_of({{"MX_FAST_CW", ""}}).cw == kDenseCwDefault);
+    for (const char* bad : {"x", "-2", "64", "1x"}) CHECK_THROWS(switches_of({{"MX_FAST_CW", bad}}));
+    CHECK(dense_shape2_id(8192, 3072, 2304) == kDense2Big && dense_cw_rule_id(1, 8192, 3072, 2304) == 1 && dense_cw_rule_id(0, 2048, 2304, 3072) == 0);
+    CHECK(dense_cw_rule_id(-1, 8192, 3072, 2304) == -1 && dense_cw_rule_id(kDenseCwCount, 8192, 3072, 2304) == -1);
+    CHECK(dense_shape2_id(16, 3072, 2304) != kDense2Big && dense_cw_rule_id(1, 16, 3072, 2304) == -1);      // a decode round
+    CHECK(dense_shape2_id(8192, 2304, 64) != kDense2Big && dense_cw_rule_id(1, 8192, 2304, 64) == -1);      // one K step
+    CHECK(dense_cw_rule_id(1, 8192, 3072, 2304 + 16) == -1);                                                // K step
+    // The name of the kernel that ran (review R1, finding N8c).
+    CHECK(std::strcmp(fast_shape_label(2, false, "big2h", "square"), "big2h") == 0);
+    CHECK(std::strcmp(fast_shape_label(2, true, "mid2s16", "square"), "square") == 0);   // version 2 gave the call to version 1
+    CHECK(std::strcmp(fast_shape_label(1, false, "big2h", "wide"), "wide") == 0);
+    CHECK(std::strcmp(fast_shape_label(1, true, "big2h", "wide+square"), "wide+square") == 0);
+    // Counters and the JSON line.
+    FastCounters c;
+    c.nvr_calls = 3;
+    c.cw_calls = 5;
+    s = switches_of({{"MX_FAST_NVR", "4:40,5:96"}, {"MX_FAST_CW", "1"}});
+    const std::string j = fast_counters_json(s, c);
+    CHECK(j.find("\"nvr_calls\": 3, \"cw_calls\": 5, \"MX_FAST_NVR\": \"4:40,5:96\", \"MX_FAST_CW\": 1") != std::string::npos);
+    CHECK(j.front() == '{' && j.back() == '}' && j.find('\n') == std::string::npos);
+    c.clear();
+    CHECK(c.nvr_calls == 0 && c.cw_calls == 0);
+}
+
 int main(int, char**) {
+    test_n5();
     test_switches();
     test_shapes_and_conditions();
     test_tiles();

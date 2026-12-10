@@ -23,7 +23,7 @@ B=${1:?build dir}; M=${2:?model dir}; IDS=${3:?token id file}; O=${4:-$B/card_st
 T=$(cd "$(dirname "$0")" && pwd)
 SRC=$(dirname "$T")
 SIZES=${SIZES:-"256 2048 8192"}; REPS=${REPS:-3}; T_BUILD=${T_BUILD:-1800}; T_RUN=${T_RUN:-1200}
-NAMES="ATTN CONV ACT QR"
+NAMES="ATTN CONV ACT QR KV MIX CTRL"
 OFF=""; for n in $NAMES; do OFF="$OFF MX_FAST_$n=0"; done
 mkdir -p "$O"
 SUMMARY="$O/summary.txt"; : > "$SUMMARY"; : > "$O/states.txt"

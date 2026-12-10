@@ -140,6 +140,47 @@ struct RefEngine::Impl {
     int cur_visit = Model::kVisits;
     int cur_node = -1;
     int64_t pos = 0;
+    // N1 hook: batch mode (src/engine/batch_engine.cuh). All values are zero in the single-stream engine.
+    struct N1 {
+        bool batch = false;             // the caches and the convolution state come from stream slots
+        uint16_t *pair3 = nullptr, *chid3 = nullptr;   // round: buffers of the 3 attention-input controllers, [3][rows][..]
+        float *cgain3 = nullptr, *cforget3 = nullptr;
+        int64_t rows3 = 0;              // rows of each of these buffers
+        bool fuse = false;              // round: fused launches (K/V, combine + convolution, controller norms)
+        bool mgemm = false;             // round: the attention projections of a layer application in one launch
+        int attn_kind = 0;              // round attention kernel: 0 reference structure, 1 one CTA per (row, key group), 2 the same with staged blocks
+        int64_t max_pos = 0;            // round: largest position of a row
+        // Round: variant of the version 2 GEMM kernel per class (-1: the rule of src/engine/fast_plan.hpp).
+        // Dense classes: 0 unembedding, 1 N >= 2304, 2 N >= 1024, 3 smaller N. Expert: 0 NVFP4, 1 MXFP8.
+        int dense2[4] = {-1, -1, -1, -1};
+        int expert2[2] = {-1, -1};
+        static int dense_class(int N) { return N >= 100000 ? 0 : (N >= 2304 ? 1 : (N >= 1024 ? 2 : 3)); }
+        uint64_t moe_calls = 0, moe_experts = 0;   // round: layer applications and distinct experts (sum)
+        int32_t *pin_ids = nullptr, *pin_plan = nullptr;   // round: page-locked host buffers [rows x 8] and [3, rows x 8] (nullptr: not used)
+        // Round: launch graphs (src/engine/batch_engine.cuh, idea L1). recording: forward() records its launches
+        // in segments between the host steps; n1_cap() ends and starts a segment.
+        bool recording = false, in_segment = false;
+        void* rec_out = nullptr;        // std::vector<cudaGraphExec_t>* of the round that is recorded
+        void* play = nullptr;           // the same of the round that n1_replay() runs
+        bool one_wslot = false;         // the weight scratch of the reference expert path has one slot only
+        int64_t scratch_rows = 0;       // rows of the attention key scratch (0: max_chunk)
+        int round_rows = 0;             // > 0: forward() runs a decode round of this number of rows
+        bool skip_host_logits = false;  // round: no copy of the logits to the host
+        const int64_t* h_pos = nullptr; // round: position of each row
+        const int64_t *d_pos = nullptr, *d_slab_off = nullptr, *d_glob_off = nullptr;   // round: per row, on the device
+        int32_t* d_greedy = nullptr;    // round: greedy token of each row (nullptr: not computed)
+        int32_t* h_greedy = nullptr;
+    } n1;
+    void n1_sconv(const mxk::ConvArgs& a, uint16_t* state);
+    void n1_attn(const mxk::AttnArgs& a, int T, bool global);
+    void n1_kv_write(VisitState& vs, int T, bool global);
+    void n1_greedy(int rows);
+    void n1_route_plan(int T);
+    void n1_kv(VisitState& vs, const LayerW& lw, int T);
+    void n1_blend3(const LayerW& lw, const float* const* dests, int T);
+    void n1_attn_proj(const LayerW& lw, const uint16_t* xq, const uint16_t* xk, const uint16_t* xv, int T);
+    void n1_cap(bool begin);
+    void n1_replay(const int32_t* tokens, int T);
 
     template <class T>
     T* alloc(size_t n) {
@@ -218,6 +259,8 @@ struct RefEngine::Impl {
     bool fast_expert(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K, uint16_t* C,
                      int64_t c_stride);
     void moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* out);
+    void moe_route_host(int T);
+    void moe_experts(const LayerW& lw, const uint16_t* x, int T);
     void dump_row(const uint16_t* buf, int T);
     void dump_sub(const uint16_t* buf, int T);
     const float* forward(const int32_t* tokens, int T, LogitsMode mode);
@@ -404,6 +447,7 @@ void RefEngine::Impl::alloc_buffers() {
     b_down = alloc<uint16_t>(Tm * 8 * D);
     // Dequantised experts of one layer application: one slot per expert that has rows.
     wslots = static_cast<int>(std::min<size_t>(Model::kExperts, Tm * 8));
+    if (n1.batch && n1.one_wslot) wslots = 1;   // N1 hook: the fast expert kernels need no dequantised weights (plan_tiles checks the slots)
     wscratch = alloc<uint16_t>(static_cast<size_t>(wslots) * 2 * Model::kInter * D);
     d_slot_expert = alloc<int32_t>(Model::kExperts);
     d_slot_scale = alloc<float>(Model::kExperts);
@@ -413,9 +457,10 @@ void RefEngine::Impl::alloc_buffers() {
     d_inexact = alloc_zero<unsigned int>(1);
     d_sum = alloc_zero<unsigned long long>(1);
     maxkeys = std::max<int64_t>(Model::kWindow, opt.max_ctx);
-    attn_scratch = alloc<float>(Tm * Model::kHeads * static_cast<size_t>(maxkeys));
+    attn_scratch = alloc<float>((n1.scratch_rows > 0 ? static_cast<size_t>(n1.scratch_rows) : Tm) * Model::kHeads * static_cast<size_t>(maxkeys));   // N1 hook
     d_logits = alloc<float>(nodes.logit_rows(opt.max_chunk) * Model::kVocabPadded);   // P2 hook: MX_LOGIT_ROWS (default: Tm rows)
     for (int v = 0; v < Model::kVisits; ++v) {
+        if (n1.batch) break;   // N1 hook: the stream slots hold the caches and the convolution state
         VisitState& s = V[v];
         s.cap = layer_is_global(kVisits[v].layer) ? opt.max_ctx : Model::kWindow;
         s.kcache = alloc<uint16_t>(static_cast<size_t>(s.cap) * Model::kKvDim);
@@ -436,6 +481,7 @@ void RefEngine::Impl::gemm(const uint16_t* A, int64_t a_stride, const int32_t* r
                            int64_t c_stride, bool out_bf16, bool use_scale, float scale) {
     if (K % 16 != 0) throw std::runtime_error("gemm: K must be a multiple of 16");
     mxk::GemmArgs p{A, a_stride, rowidx, W, M, N, K, C, c_stride, out_bf16 ? 1 : 0, use_scale ? 1 : 0, scale};
+    fast.force_dense2 = n1.round_rows ? n1.dense2[N1::dense_class(N)] : -1;   // N1 hook: kernel variant of a round
     if (!opt.scalar_gemm && fast.dense(p) > 0) {   // fast dense kernel; 0: not used, the reference kernel runs
         count();
         return;
@@ -466,23 +512,36 @@ void RefEngine::Impl::mix(const std::vector<const uint16_t*>& srcs, const uint16
     a.D = D;
     a.eps = 1e-6f;
     a.norm_eps = Model::kRmsEps;
+    if (nodes.mix(a, T, Q) > 0) {   // P2 hook: fast block mix (1 launch); 0 = the reference kernel runs
+        count();
+        return;
+    }
     mxk::k_mix<<<dim3(T, Q), 256>>>(a);
     count();
 }
 
 void RefEngine::Impl::blend(const LayerW& lw, int stream, const float* dest, const float* m, const uint16_t* normw, uint16_t* out, int T) {
+    if (nodes.pair(dest, m, pair, D, 1e-6f, T) > 0) {   // P2 hook: fast pair norm; 0 = the reference kernel runs
+        count();
+    } else {
     mxk::k_pair_rms<<<T, 256>>>(dest, m, pair, D, 1e-6f);
     count();
+    }   // P2 hook end
     gemm(pair, 2 * D, nullptr, lw.c_down[stream], T, Model::kGateRank, 2 * D, chid, Model::kGateRank, true);
     gemm(chid, Model::kGateRank, nullptr, lw.c_gain[stream], T, D, Model::kGateRank, cgain, D, false);
     gemm(chid, Model::kGateRank, nullptr, lw.c_forget[stream], T, D, Model::kGateRank, cforget, D, false);
+    if (nodes.blend(dest, m, cgain, cforget, normw, out, D, Model::kRmsEps, T) > 0) {   // P2 hook: fast blend and norm; 0 = the reference kernel runs
+        count();
+    } else {
     mxk::k_blend_norm<<<T, 256>>>(dest, m, cgain, cforget, normw, out, D, Model::kRmsEps);
     count();
+    }   // P2 hook end
 }
 
 void RefEngine::Impl::sconv(const uint16_t* x, uint16_t* state, const uint16_t* taps, const uint16_t* dyn, const uint16_t* addend,
                             const uint16_t* residual, uint16_t* out, int T, int C) {
     mxk::ConvArgs a{x, state, taps, dyn, Model::kHeadDim, addend, residual, out, T, C};
+    if (n1.round_rows) return n1_sconv(a, state);   // N1 hook: each row has the state of its stream
     if (nodes.conv(a, state) > 0) {   // P2 hook: fast short convolution with the state update (1 launch); 0 = reference
         count();
         return;
@@ -499,6 +558,8 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
     const int H = Model::kHeads, KH = Model::kKvHeads, HD = Model::kHeadDim, DR = Model::kDRel, E = Model::kRelExtent;
     {
         Scope s(this, kNodeAttnProj);
+        if (n1.round_rows && n1.mgemm && T <= 16 && !opt.scalar_gemm) n1_attn_proj(lw, xq, xk, xv, T);   // N1 hook: the projections in one launch
+        else {
         gemm(xq, D, nullptr, lw.wq, T, Model::kQDim, D, b_q, Model::kQDim, true);
         gemm(xq, D, nullptr, lw.wr, T, H * DR, D, b_r, H * DR, true);
         gemm(xq, D, nullptr, lw.wgate, T, Model::kQDim, D, b_gate, Model::kQDim, true);
@@ -509,6 +570,7 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
             gemm(xk, D, nullptr, lw.k_dynw, T, KH * 4, D, b_dynk, KH * 4, true);
             gemm(xv, D, nullptr, lw.v_dynw, T, KH * 4, D, b_dynv, KH * 4, true);
         }
+        }   // N1 hook end
         const float* tau = lw.global ? d_tau : nullptr;
         const int64_t rows = static_cast<int64_t>(T) * H;
         if (const int nl = nodes.qr(b_q, lw.q_scale, b_r, lw.r_scale, tau, b_qc, b_rc, lw.rel_proj, b_rel, T, H, HD, DR, E, Model::kQkClip,
@@ -525,11 +587,18 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
     }
     {
         Scope s(this, kNodeKvWrite);
+        if (n1.round_rows && n1.fuse) n1_kv(vs, lw, T);   // N1 hook: K and V convolution, finish and cache write in one launch
+        else {
         sconv(b_k, vs.st_k, lw.k_conv, lw.global ? b_dynk : nullptr, nullptr, nullptr, b_yk, T, Model::kKvDim);
         sconv(b_v, vs.st_v, lw.v_conv, lw.global ? b_dynv : nullptr, nullptr, nullptr, b_yv, T, Model::kKvDim);
         const int64_t n = 2 * static_cast<int64_t>(T) * KH;
+        if (nodes.kvfin(b_yk, b_yv, b_kc, b_vc, T, KH, HD, Model::kQkClip, Model::kRmsEps) > 0) {   // P2 hook: fast K/V finish; 0 = the reference kernel runs
+            count();
+        } else {
         mxk::k_kv_finish<<<static_cast<unsigned>((n + 127) / 128), 128>>>(b_yk, b_yv, b_kc, b_vc, T, KH, HD, Model::kQkClip, Model::kRmsEps);
         count();
+        }   // P2 hook end
+        }   // N1 hook end
     }
     {
         Scope s(this, kNodeAttn);
@@ -552,6 +621,20 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
         a.H = H;
         a.KH = KH;
         a.scaling = 1.0f / std::sqrt(static_cast<float>(HD));
+        if (n1.scratch_rows > 0 && !n1.round_rows && T > n1.scratch_rows &&
+            !(nodes.sw.on[kNkAttn] && T >= kAttnMinRows && key_runs_ok(pos, T, a.window, vs.cap)))
+            throw std::runtime_error("attention: the reference kernel needs a key scratch of more rows");   // N1 hook
+        if (opt.attn_def == 2) {   // N4 hook: version 2 of the attention numerics (kernels/ref_kernels.cuh, k_attn_v2)
+            if (n1.round_rows) throw std::runtime_error("attention definition 2: the decode round has no kernel for it");
+            if (const int nl = nodes.attn_v2(a, T); nl > 0) {   // fast kernels of version 2; 0 = the reference kernel runs
+                for (int i = 0; i < nl; ++i) count();
+            } else {
+                mxk::k_attn_v2<<<dim3(H, T), 128>>>(a);
+                count();
+            }
+        } else   // N4 hook end
+        if (n1.round_rows) n1_attn(a, T, lw.global);   // N1 hook: each row reads the cache of its stream
+        else
         if (const int nl = nodes.attn(a, T); nl > 0) {   // P2 hook: fast attention kernels; 0 = the reference kernel runs
             for (int i = 0; i < nl; ++i) count();
         } else {
@@ -561,10 +644,14 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
     }
     {
         Scope s(this, kNodeKvWrite);
+        if (n1.round_rows) {   // N1 hook: each row goes to the cache of its stream (n1_kv did it already when the launches are fused)
+            if (!n1.fuse) n1_kv_write(vs, T, lw.global);
+        } else {
         const int first = static_cast<int>(first_row_to_write(T, vs.cap));
         const int64_t n = static_cast<int64_t>(T - first) * Model::kKvDim;
         mxk::k_kv_write<<<static_cast<unsigned>((n + 255) / 256), 256>>>(b_kc, b_vc, vs.kcache, vs.vcache, pos, first, T, vs.cap, Model::kKvDim);
         count();
+        }   // N1 hook end
     }
     {
         Scope s(this, kNodeAttnProj);
@@ -632,30 +719,45 @@ void RefEngine::Impl::gemm_group(const uint16_t* A, int64_t a_stride, const int3
 bool RefEngine::Impl::fast_expert(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K,
                                   uint16_t* C, int64_t c_stride) {
     if (opt.scalar_gemm) return false;
-    // The fast kernel computes the kExact weight definition; another definition runs the reference kernels.
-    if (!lw.mxfp8 && opt.expert_weights != ExpertWeightDef::kExact) return false;
-    const float* scale = lw.mxfp8 ? nullptr : (w13 ? lw.s13.data() : lw.s2.data());
+    // N3 hook. NVFP4 weight definition: kExact: the kernel applies the FP32 outer scale to the sum. kHfLoader, kBf16:
+    // the outer scale of the definition is inside the weight (per-expert value tables of the version 2 kernel); the
+    // scale array is the one that plan_tiles gives to k_dequant_nvfp4_scaled.
+    const bool in_weight = !lw.mxfp8 && opt.expert_weights != ExpertWeightDef::kExact;
+    const float* scale = lw.mxfp8 ? nullptr
+                         : (opt.expert_weights == ExpertWeightDef::kHfLoader ? (w13 ? lw.s13h.data() : lw.s2h.data()) : (w13 ? lw.s13.data() : lw.s2.data()));
+    fast.force_expert2 = n1.round_rows ? n1.expert2[lw.mxfp8 ? 1 : 0] : -1;   // N1 hook: kernel variant of a round
     const int launches = fast.expert(lw.mxfp8, A, a_stride, rowidx, w13 ? lw.w13 : lw.w2, w13 ? lw.w13_scale : lw.w2_scale, h_rows.offs, scale,
-                                     N, K, C, c_stride);
+                                     N, K, C, c_stride, in_weight);   // N3 hook: in_weight
     for (int i = 0; i < launches; ++i) count();
     return launches > 0;
 }
 
-void RefEngine::Impl::moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* out) {
-    const int E = Model::kExperts, J = Model::kInter;
+// Host part of the routing: the expert ids of the rows come to the host, the rows are sorted by expert, and the
+// row maps go to the device.
+void RefEngine::Impl::moe_route_host(int T) {
+    const int E = Model::kExperts;
     const int R = T * 8;
-    {
-        Scope s(this, kNodeRouter);
-        gemm(x, D, nullptr, lw.router_w, T, E, D, b_rlog, E, false);
-        mxk::k_route<<<(T + 63) / 64, 64>>>(b_rlog, lw.router_b, d_ids, d_gamma, T, E, Model::kRouteScale);
-        count();
+        if (n1.round_rows && n1.pin_ids) n1_route_plan(T);   // N1 hook: page-locked host buffers, one copy of the plan
+        else {
         cu(cudaMemcpy(h_ids.data(), d_ids, static_cast<size_t>(R) * 4, cudaMemcpyDeviceToHost), "copy ids");
         prof.host_syncs++;
         sort_rows_by_expert(h_ids.data(), T, 8, E, h_rows);
+        }   // N1 hook end
+        if (n1.round_rows) {   // N1 hook: count the distinct experts of the round
+            n1.moe_calls++;
+            for (int e = 0; e < E; ++e) n1.moe_experts += h_rows.offs[static_cast<size_t>(e) + 1] > h_rows.offs[static_cast<size_t>(e)] ? 1 : 0;
+        }
+        if (!(n1.round_rows && n1.pin_ids)) {   // N1 hook
         cu(cudaMemcpy(d_rowtok, h_rows.rowtok.data(), static_cast<size_t>(R) * 4, cudaMemcpyHostToDevice), "copy rowtok");
         cu(cudaMemcpy(d_rowflat, h_rows.rowflat.data(), static_cast<size_t>(R) * 4, cudaMemcpyHostToDevice), "copy rowflat");
         cu(cudaMemcpy(d_src2dst, h_rows.src2dst.data(), static_cast<size_t>(R) * 4, cudaMemcpyHostToDevice), "copy src2dst");
-    }
+        }   // N1 hook end
+}
+
+// The two grouped expert GEMMs with the SwiGLU between them (b_gu, b_act, b_down).
+void RefEngine::Impl::moe_experts(const LayerW& lw, const uint16_t* x, int T) {
+    const int J = Model::kInter;
+    const int R = T * 8;
     {
         Scope s(this, kNodeExpGateUp);
         if (!fast_expert(lw, true, x, D, d_rowtok, 2 * J, D, b_gu, 2 * J)) {
@@ -679,9 +781,28 @@ void RefEngine::Impl::moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* 
             dequant(lw, slots, false);
             gemm_group(b_act, J, nullptr, static_cast<int>(h_tiles.size()), D, J, b_down, D, !lw.mxfp8 && opt.expert_weights == ExpertWeightDef::kExact);
         }
+    }
+}
+
+void RefEngine::Impl::moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* out) {
+    const int E = Model::kExperts;
+    {
+        Scope s(this, kNodeRouter);
+        gemm(x, D, nullptr, lw.router_w, T, E, D, b_rlog, E, false);
+        mxk::k_route<<<(T + 63) / 64, 64>>>(b_rlog, lw.router_b, d_ids, d_gamma, T, E, Model::kRouteScale);
+        count();
+        n1_cap(false);   // N1 hook: a recorded launch segment of a round ends before the host reads the ids
+        moe_route_host(T);
+    }
+    moe_experts(lw, x, T);
+    {
+        Scope s(this, kNodeExpDown);
+        n1_cap(true);   // N1 hook: the next recorded segment starts
         const int64_t total = static_cast<int64_t>(T) * D;
+        if (!(n1.round_rows && n1.fuse)) {   // N1 hook: the convolution launch of a round makes the sum too (n1_sconv)
         mxk::k_combine<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_down, d_src2dst, out, T, D);
         count();
+        }   // N1 hook end
     }
 }
 
@@ -699,7 +820,7 @@ void RefEngine::Impl::dump_sub(const uint16_t* buf, int T) {
 
 const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode mode) {
     if (T < 1 || T > opt.max_chunk) throw std::runtime_error("forward: rows out of range");
-    if (pos + T > opt.max_ctx) throw std::runtime_error("forward: context is above max_ctx");
+    if (!n1.round_rows && pos + T > opt.max_ctx) throw std::runtime_error("forward: context is above max_ctx");   // N1 hook: a round has a position per row
     for (int t = 0; t < T; ++t)
         if (tokens[t] < 0 || tokens[t] >= Model::kVocabPadded) throw std::runtime_error("forward: token id out of range");
     const size_t row_bytes = static_cast<size_t>(T) * D * 2;
@@ -707,8 +828,9 @@ const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode m
     {
         Scope s(this, kNodeEmbed);
         cu(cudaMemcpy(d_tok, tokens, static_cast<size_t>(T) * 4, cudaMemcpyHostToDevice), "copy tokens");
-        for (int t = 0; t < T; ++t) h_tau[t] = log_scale_tau(pos + t);
+        for (int t = 0; t < T; ++t) h_tau[t] = log_scale_tau(n1.round_rows ? n1.h_pos[t] : pos + t);   // N1 hook
         cu(cudaMemcpy(d_tau, h_tau.data(), static_cast<size_t>(T) * 4, cudaMemcpyHostToDevice), "copy tau");
+        n1_cap(true);   // N1 hook: the first recorded launch segment of a round starts
         mxk::k_embed_norm<<<T, 256>>>(d_tok, embed, embed_norm, stack[0], D, Model::kRmsEps);
         count();
     }
@@ -757,6 +879,8 @@ const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode m
             if (in_kind != kF32) throw std::runtime_error("forward: a looped layer needs FP32 mixes");
             void* outs[4] = {msg[0], msg[1], msg[2], msg[3]};
             mix({bank0, bank1}, nullptr, lw.msg_query, 4, nullptr, outs, T);
+            if (n1.round_rows && n1.mgemm && T <= 16 && !opt.scalar_gemm) n1_blend3(lw, dests, T);   // N1 hook: the 3 controllers with 2 GEMM launches
+            else
             for (int st = 0; st < 3; ++st) blend(lw, st, dests[lw.global ? st : 0], msg[st], lw.attn_norm[st], xin[st], T);
             xq = xin[0];
             xk = xin[1];
@@ -865,12 +989,15 @@ const float* RefEngine::Impl::forward(const int32_t* tokens, int T, LogitsMode m
             const int64_t total = static_cast<int64_t>(rows) * Model::kVocab;
             mxk::k_softcap<<<static_cast<unsigned>((total + 255) / 256), 256>>>(d_logits, rows, Model::kVocabPadded, Model::kVocab, Model::kLogitCap);
             count();
+            if (n1.round_rows && n1.d_greedy) n1_greedy(rows);   // N1 hook: greedy tokens on the device
+            if (!n1.skip_host_logits) {                          // N1 hook
             host_logits.resize(static_cast<size_t>(rows) * Model::kVocab);
             for (int r = 0; r < rows; ++r)
                 cu(cudaMemcpy(host_logits.data() + static_cast<size_t>(r) * Model::kVocab, d_logits + static_cast<size_t>(r) * Model::kVocabPadded,
                               static_cast<size_t>(Model::kVocab) * 4, cudaMemcpyDeviceToHost),
                    "copy logits");
             prof.host_syncs++;
+            }   // N1 hook end
         }
         result = host_logits.data();
     }
@@ -1025,3 +1152,5 @@ GemmSelfTest RefEngine::gemm_self_test() {
 }
 
 }  // namespace mx
+
+#include "engine/batch_engine.cuh"   // N1 hook: the multi-stream engine core (BatchEngine) on this forward code

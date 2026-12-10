@@ -1,0 +1,79 @@
+// See real_engine.hpp.
+#include "sched/real_engine.hpp"
+
+#include <stdexcept>
+#include <string>
+
+namespace mx {
+
+class RealEngine::Pool : public KvPool {
+public:
+    explicit Pool(RealEngine& e) : e_(e) {}
+    int64_t tokens_total() const override {
+        std::lock_guard<std::mutex> lk(e_.mu_);
+        return e_.eng_->pool_tokens_total();
+    }
+    int64_t tokens_free() const override {
+        std::lock_guard<std::mutex> lk(e_.mu_);
+        return e_.eng_->pool_tokens_free();
+    }
+    bool reserve(int slot, int64_t tokens) override {
+        std::lock_guard<std::mutex> lk(e_.mu_);
+        if (tokens < 0 || slot < 0 || slot >= e_.eng_->streams() || e_.eng_->is_open(slot)) return false;
+        return e_.eng_->open(slot, tokens);
+    }
+    void release(int slot) override {
+        std::lock_guard<std::mutex> lk(e_.mu_);
+        if (slot >= 0 && slot < e_.eng_->streams()) e_.eng_->release(slot);
+    }
+
+private:
+    RealEngine& e_;
+};
+
+RealEngine::RealEngine(const BatchOptions& opt) : eng_(std::make_unique<BatchEngine>(opt)), pool_(std::make_unique<Pool>(*this)) {
+    greedy_.resize(static_cast<size_t>(eng_->streams()));
+}
+RealEngine::~RealEngine() = default;
+KvPool& RealEngine::pool() { return *pool_; }
+BatchEngine& RealEngine::batch() { return *eng_; }
+
+int32_t RealEngine::prefill_chunk(const PrefillChunk& c) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (c.n < 1 || c.ids == nullptr) throw std::logic_error("prefill_chunk: empty chunk");
+    if (c.pos0 != eng_->position(c.slot)) throw std::logic_error("prefill_chunk: position gap");
+    const float* lg = eng_->prefill_chunk(c.slot, c.ids, c.n, c.last);
+    if (!c.last) return -1;
+    static const SamplingParams greedy_sp{};
+    return sample_logits_host(lg, Model::kVocab, c.sp ? *c.sp : greedy_sp, c.sample_salt);
+}
+
+void RealEngine::decode_round(const std::vector<DecodeRow>& rows, std::vector<std::vector<int32_t>>& out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (rows.empty()) throw std::logic_error("decode_round: no rows");
+    out.assign(rows.size(), {});
+    rows_.clear();
+    bool all_greedy = true;
+    int prev = -1;
+    for (const DecodeRow& r : rows) {
+        if (r.slot <= prev) throw std::logic_error("decode_round: slots not distinct and ascending");
+        prev = r.slot;
+        if (r.pos != eng_->position(r.slot)) throw std::logic_error("decode_round: position gap");
+        rows_.push_back(RoundRow{r.slot, r.token});
+        all_greedy = all_greedy && row_is_greedy(r.sp);
+    }
+    const int R = static_cast<int>(rows.size());
+    const float* lg = eng_->decode_round(rows_.data(), R, greedy_.data(), !all_greedy);
+    for (int i = 0; i < R; ++i) {
+        const DecodeRow& r = rows[static_cast<size_t>(i)];
+        if (row_is_greedy(r.sp)) out[static_cast<size_t>(i)].push_back(greedy_[static_cast<size_t>(i)]);
+        else out[static_cast<size_t>(i)].push_back(sample_logits_host(lg + static_cast<size_t>(i) * Model::kVocab, Model::kVocab, *r.sp, r.sample_salt));
+    }
+}
+
+void RealEngine::release(int slot) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot >= 0 && slot < eng_->streams()) eng_->release(slot);
+}
+
+}  // namespace mx

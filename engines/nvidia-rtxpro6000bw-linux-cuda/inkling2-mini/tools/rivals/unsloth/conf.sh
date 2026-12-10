@@ -18,3 +18,12 @@ US_Q4XL=$US_DIR/Inkling-2-Mini-UD-Q4_K_XL.gguf
 US_Q8XL=$US_DIR/Inkling-2-Mini-UD-Q8_K_XL.gguf
 US_DRAFT=$US_DIR/dspark-Inkling-2-Mini-Q8_0.gguf
 UNSLOTH_DRAFT_N=${UNSLOTH_DRAFT_N:-2}
+# unsloth_libpath: LD_LIBRARY_PATH for the prebuilt: its own directory ("Keep llama-server and its bundled libraries
+# together") and the CUDA runtime that setup.sh installs (directories in cuda_libs.txt; the portable bundles do not
+# carry it).
+unsloth_libpath() {
+  local p
+  p="$(dirname "$(readlink -f "$UNSLOTH_BIN")")"
+  [ -s "$RV_ROOT/unsloth/cuda_libs.txt" ] && p="$p:$(cat "$RV_ROOT/unsloth/cuda_libs.txt")"
+  export LD_LIBRARY_PATH="$p${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}

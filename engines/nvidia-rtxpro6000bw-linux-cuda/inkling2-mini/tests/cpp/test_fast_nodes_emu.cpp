@@ -30,6 +30,8 @@
 #undef volatile
 #undef asm
 #include "kernels/fast_nodes_attn.cuh"
+#include "kernels/fast_nodes_attn2.cuh"
+#include "kernels/fast_nodes_attn3.cuh"
 #include "kernels/fast_nodes_elem.cuh"
 
 using namespace mx;
@@ -79,6 +81,18 @@ void test_switches() {
     env["MX_LOGIT_ROWS"] = "16";
     s = read_node_switches(get);
     CHECK(!s.on[kNkAttn] && s.on[kNkConv] && s.stats && s.check && s.logit_rows == 16 && s.attn_warps == 16);
+    CHECK(s.attn_fused);
+    env["MX_FAST_ATTN_FUSED"] = "0";
+    CHECK(!read_node_switches(get).attn_fused);
+    env["MX_FAST_ATTN_FUSED"] = "2";
+    CHECK_THROWS(read_node_switches(get));
+    env["MX_FAST_ATTN_FUSED"] = "";
+    CHECK(s.attn_rw == 2);
+    env["MX_FAST_ATTN_RW"] = "4";
+    CHECK(read_node_switches(get).attn_rw == 4);
+    env["MX_FAST_ATTN_RW"] = "3";
+    CHECK_THROWS(read_node_switches(get));
+    env["MX_FAST_ATTN_RW"] = "";
     env["MX_FAST_ATTN_WARPS"] = "32";
     CHECK(read_node_switches(get).attn_warps == 32);
     env["MX_FAST_ATTN_WARPS"] = "33";
@@ -187,10 +201,33 @@ void attn_case(int T, int64_t pos0, int window, int64_t cap, int KH, int extent,
     a.out = out_fast.p();
     std::fill(scratch.begin(), scratch.end(), -7.0f);
     std::vector<float> rowmax(static_cast<size_t>(T) * H, 123.0f);
-    const mxn::FastAttnArgs p{a, rowmax.data(), T};
+    const mxn::FastAttnArgs p{a, rowmax.data(), T, 0, 0};
     mx_emu::launch(dim3(static_cast<unsigned>(H), static_cast<unsigned>((T + 31) / 32)), static_cast<unsigned>(mxn::kAttnThreads * warps),
                    [&] { mxn::k_fast_attn_logits(p); });
     mx_emu::launch(dim3(static_cast<unsigned>(KH), static_cast<unsigned>(T)), mxn::kAttnThreads, [&] { mxn::k_fast_attn_values(p); });
+    // The fused kernel (second round) on the same input.
+    Buf16 out_fused(static_cast<size_t>(T) * H * 128);
+    a.out = out_fused.p();
+    std::fill(scratch.begin(), scratch.end(), -7.0f);
+    for (int rw : {4, 2, 1}) {
+        // The logit scratch of the fused kernel: one region per CTA.
+        const int64_t rc = 8 * rw, blocks = (T + rc - 1) / rc, scrw = attn2_scratch_keys(pos0, T, window, rc);
+        CHECK(scrw % 32 == 0 && scrw >= std::min<int64_t>(pos0 + T, window > 0 ? window - 1 + rc : pos0 + T));
+        std::vector<float> scratch2(static_cast<size_t>(blocks * rc * H * scrw), -7.0f);
+        mxk::AttnArgs a2 = a;
+        a2.scratch = scratch2.data();
+        const mxn::FastAttnArgs p2{a2, nullptr, T, static_cast<int>(scrw), 0};
+        std::memset(out_fused.p(), 0xff, out_fused.n * 2);
+        const dim3 grid2(static_cast<unsigned>(KH), static_cast<unsigned>((T + 8 * rw - 1) / (8 * rw)));
+        if (rw == 4) mx_emu::launch(grid2, mxn::kA2Threads, [&] { mxn::k_fast_attn2<4>(p2); });
+        else if (rw == 2) mx_emu::launch(grid2, mxn::kA2Threads, [&] { mxn::k_fast_attn2<2>(p2); });
+        else mx_emu::launch(grid2, mxn::kA2Threads, [&] { mxn::k_fast_attn2<1>(p2); });
+        const bool same2 = out_ref.same(out_fused);
+        CHECK(same2);
+        if (!same2) std::fprintf(stderr, "attn_case fused rw=%d T=%d pos0=%lld window=%d cap=%lld KH=%d differs\n", rw, T, static_cast<long long>(pos0),
+                                 window, static_cast<long long>(cap), KH);
+    }
+    a.out = out_fast.p();
     const bool same = out_ref.same(out_fast);
     CHECK(same);
     if (!same) std::fprintf(stderr, "attn_case T=%d pos0=%lld window=%d cap=%lld KH=%d differs\n", T, static_cast<long long>(pos0), window,
@@ -219,6 +256,21 @@ void test_attn() {
     attn_case(6, 9, 8, 8, 1, 8);            // the key runs change inside a group of 4 keys
     for (int warps : {1, 2, 3, 4, 8, 32}) attn_case(37, 9, 16, 16, 1, 16, warps);   // other warp counts of the logit kernel
     attn_case(100, 2048, 0, 2200, 1, 64);   // 4 row blocks, 2,148 keys
+    // Cases of the fused kernel: full windows (shifted mode) with and without a ring wrap, a window that is not a
+    // multiple of the tile, the change from the start of the context to full windows inside one CTA, rows that
+    // are not a multiple of 4 or 32, a window above one key tile, keys in the cache and in the chunk.
+    attn_case(45, 300, 136, 136, 1, 136);
+    attn_case(64, 1000, 256, 255, 1, 64);
+    attn_case(50, 120, 136, 140, 2, 136);
+    attn_case(33, 0, 40, 40, 1, 40);
+    attn_case(130, 0, 0, 200, 1, 16);
+    attn_case(35, 290, 0, 400, 1, 300);
+    // Scratch rule of the fused kernel.
+    CHECK(attn2_scratch_keys(0, 2048, 0, 16) == 2048 && attn2_scratch_keys(16384, 2048, 0, 16) == 18432);
+    CHECK(attn2_scratch_keys(0, 2048, 1024, 16) == 1056 && attn2_scratch_keys(0, 256, 1024, 32) == 256 && attn2_scratch_keys(5, 40, 0, 16) == 64);
+    CHECK(attn2_scratch_fits(0, 2048, 0, 16, 24, 2112) && attn2_scratch_fits(0, 2048, 1024, 16, 24, 2112));
+    CHECK(!attn2_scratch_fits(0, 40, 0, 16, 24, 40));     // 48 rows of regions, 64 keys each, in 40 x 40
+    CHECK(!attn2_scratch_fits(0, 2048, 1024, 16, 24, 1024));
     const KeyRuns r = key_runs_from(3, 20, 10, 8);   // keys 3..20, chunk from 10, ring of 8: slots 3..7, 0..1, rows 0..10
     CHECK(r.n == 18 && r.ncache == 7 && r.s0 == 3 && r.n1 == 5 && r.c0 == 0);
 }
@@ -308,14 +360,256 @@ void test_qr() {
     }
 }
 
+// --- K/V finish ---------------------------------------------------------------------------------------------
+void test_kvfin() {
+    for (int T : {1, 5, 40}) {
+        const int H = 3, Wd = 128;
+        Buf16 yk(static_cast<size_t>(T) * H * Wd, 4.0f), yv(static_cast<size_t>(T) * H * Wd, 2.0f);
+        std::memset(yk.p(), 0, static_cast<size_t>(Wd) * 2);   // a row of zeros: norm 0
+        std::memset(yv.p(), 0, static_cast<size_t>(Wd) * 2);
+        for (int d = 0; d < Wd; ++d) yk.p()[Wd + d] = f32_to_bf16(rndf(0.05f));   // a row below the threshold
+        Buf16 k_ref(yk.n), v_ref(yv.n), k_fast(yk.n), v_fast(yv.n);
+        const unsigned blocks = static_cast<unsigned>((2 * static_cast<int64_t>(T) * H + 127) / 128);
+        mx_emu::launch_serial(dim3(blocks), 128, [&] { mxk::k_kv_finish(yk.p(), yv.p(), k_ref.p(), v_ref.p(), T, H, Wd, 22.627417f, 1e-6f); });
+        mx_emu::launch_serial(dim3(blocks), 128, [&] { mxn::k_fast_kv_finish(yk.p(), yv.p(), k_fast.p(), v_fast.p(), T, H, Wd, 22.627417f, 1e-6f); });
+        CHECK(k_ref.same(k_fast));
+        CHECK(v_ref.same(v_fast));
+    }
+}
+
+// --- block mix ------------------------------------------------------------------------------------------------
+void mix_case(int T, int Q, int n, bool with_addend, int norm_mask, int D) {
+    std::vector<Buf16> src;
+    for (int i = 0; i < n; ++i) src.emplace_back(static_cast<size_t>(T) * D, 2.0f + static_cast<float>(i));
+    Buf16 addend(static_cast<size_t>(T) * D, 1.0f), normw(static_cast<size_t>(D), 1.5f);
+    std::vector<float> query(static_cast<size_t>(Q) * D);
+    for (auto& v : query) v = rndf(0.05f);
+    std::vector<std::vector<uint32_t>> o_ref(static_cast<size_t>(Q)), o_fast(static_cast<size_t>(Q));
+    mxk::MixArgs a{};
+    for (int i = 0; i < n; ++i) a.src[i] = src[static_cast<size_t>(i)].p();
+    a.addend = with_addend ? addend.p() : nullptr;
+    a.n = n;
+    a.query = query.data();
+    a.D = D;
+    a.eps = 1e-6f;
+    a.norm_eps = 1e-5f;
+    mxk::MixArgs b = a;
+    for (int q = 0; q < Q; ++q) {
+        o_ref[static_cast<size_t>(q)].assign(static_cast<size_t>(T) * D, 0xdeadbeefu);
+        o_fast[static_cast<size_t>(q)].assign(static_cast<size_t>(T) * D, 0xdeadbeefu);
+        a.normw[q] = b.normw[q] = ((norm_mask >> q) & 1) ? normw.p() : nullptr;
+        a.out[q] = o_ref[static_cast<size_t>(q)].data();
+        b.out[q] = o_fast[static_cast<size_t>(q)].data();
+    }
+    mx_emu::launch(dim3(static_cast<unsigned>(T), static_cast<unsigned>(Q)), 256, [&] { mxk::k_mix(a); });
+    mx_emu::launch(dim3(static_cast<unsigned>(T), static_cast<unsigned>(Q)), mxn::kMixThreads, [&] { mxn::k_fast_mix(b); });
+    for (int q = 0; q < Q; ++q) {
+        const size_t bytes = static_cast<size_t>(T) * D * (((norm_mask >> q) & 1) ? 2 : 4);
+        CHECK(std::memcmp(o_ref[static_cast<size_t>(q)].data(), o_fast[static_cast<size_t>(q)].data(), bytes) == 0);
+    }
+}
+
+void test_mix() {
+    mix_case(2, 1, 1, false, 0, 2304);   // one source
+    mix_case(2, 1, 6, false, 0, 2304);   // six sources, FP32 output
+    mix_case(1, 4, 2, false, 0, 2304);   // the message mix: 4 queries
+    mix_case(2, 1, 3, true, 0, 2304);    // addend of the last source
+    mix_case(2, 1, 3, true, 1, 2304);    // with the norm: BF16 output
+    mix_case(1, 3, 4, false, 5, 2304);   // queries with and without a norm
+    mix_case(1, 2, 2, false, 2, 700);    // a width that is not a multiple of 256
+    mix_case(1, 1, 2, false, 1, 100);    // fewer values than threads
+    // The tree order: one large value at one place, small values at the other places.
+    float v[256], c[32];
+    for (int i = 0; i < 256; ++i) v[i] = (i == 77) ? 16777216.0f : 0.75f + 0.001f * static_cast<float>(i);
+    float ref[256];
+    std::memcpy(ref, v, sizeof(ref));
+    for (int s = 128; s > 0; s >>= 1)
+        for (int i = 0; i < s; ++i) ref[i] += ref[i + s];
+    for (int i = 0; i < 32; ++i) c[i] = mxn::mix_tree_a(v, i);
+    CHECK(mxn::mix_tree_b(c) == ref[0]);
+}
+
+// --- loop controllers -----------------------------------------------------------------------------------------
+void test_ctrl() {
+    for (int D : {2304, 700, 100}) {
+        const int T = 2;
+        std::vector<float> dest(static_cast<size_t>(T) * D), msg(dest.size()), gain(dest.size()), forget(dest.size());
+        for (size_t i = 0; i < dest.size(); ++i) {
+            dest[i] = rndf(3.0f);
+            msg[i] = rndf(2.0f);
+            gain[i] = rndf(4.0f);
+            forget[i] = rndf(4.0f);
+        }
+        Buf16 w(static_cast<size_t>(D), 1.5f), p_ref(static_cast<size_t>(T) * 2 * D), p_fast(static_cast<size_t>(T) * 2 * D);
+        Buf16 b_ref(static_cast<size_t>(T) * D), b_fast(static_cast<size_t>(T) * D);
+        mx_emu::launch(dim3(static_cast<unsigned>(T)), 256, [&] { mxk::k_pair_rms(dest.data(), msg.data(), p_ref.p(), D, 1e-6f); });
+        mx_emu::launch(dim3(static_cast<unsigned>(T)), mxn::kMixThreads, [&] { mxn::k_fast_pair_rms(dest.data(), msg.data(), p_fast.p(), D, 1e-6f); });
+        CHECK(p_ref.same(p_fast));
+        mx_emu::launch(dim3(static_cast<unsigned>(T)), 256,
+                       [&] { mxk::k_blend_norm(dest.data(), msg.data(), gain.data(), forget.data(), w.p(), b_ref.p(), D, 1e-5f); });
+        mx_emu::launch(dim3(static_cast<unsigned>(T)), mxn::kMixThreads,
+                       [&] { mxn::k_fast_blend_norm(dest.data(), msg.data(), gain.data(), forget.data(), w.p(), b_fast.p(), D, 1e-5f); });
+        CHECK(b_ref.same(b_fast));
+    }
+}
+
+
+// --- attention, version 2 of the numerics --------------------------------------------------------------------
+// One sequence of N positions with its inputs. A chunk (pos0, T) reads the keys before pos0 from a cache that
+// this test fills by the slot rule, so each chunk split of the sequence must give the bits of the host model.
+struct Attn2Seq {
+    int N, window, KH, H, extent;
+    int64_t cap;
+    Buf16 q, rel, gate, sink, K, V;
+    Buf16 model;   // [N, H, 128]: the definition, value by value (attn2_model)
+    Attn2Seq(int n, int window_, int64_t cap_, int kh, int extent_)
+        : N(n), window(window_), KH(kh), H(3 * kh), extent(extent_), cap(cap_), q(static_cast<size_t>(n) * H * 128, 1.0f),
+          rel(static_cast<size_t>(n) * H * extent_, 2.0f), gate(static_cast<size_t>(n) * H * 128, 3.0f), sink(static_cast<size_t>(n) * H, 3.0f),
+          K(static_cast<size_t>(n) * kh * 128, 1.0f), V(static_cast<size_t>(n) * kh * 128, 2.0f), model(static_cast<size_t>(n) * H * 128) {}
+};
+// The definition of docs/ARCHITECTURE.md section 4.1 for one query, with the instruction model of the emulation
+// (products added in ascending k). Written from the text of the definition, not from the kernel.
+void attn2_model(Attn2Seq& s, int64_t pos, int h) {
+    const int g = h / 3;
+    const int64_t row = pos * s.H + h;
+    const int64_t lo = key_range(pos, s.window).lo, base = lo / 16 * 16;
+    const float scaling = 1.0f / std::sqrt(128.0f);
+    const float sinkf = bf16_to_f32(s.sink.p()[row]);
+    std::vector<float> l(static_cast<size_t>(pos - lo + 1));
+    float m = sinkf;
+    for (int64_t j = lo; j <= pos; ++j) {
+        float acc = 0.0f;
+        for (int d = 0; d < 128; ++d)
+            acc = mx_emu::dot_step(acc, bf16_to_f32(s.q.p()[row * 128 + d]), bf16_to_f32(s.K.p()[(j * s.KH + g) * 128 + d]));
+        float y = bf16_to_f32(f32_to_bf16(acc));
+        y = bf16_to_f32(f32_to_bf16(y * scaling));
+        if (pos - j < s.extent) y = bf16_to_f32(f32_to_bf16(y + bf16_to_f32(s.rel.p()[row * s.extent + (pos - j)])));
+        l[static_cast<size_t>(j - lo)] = y;
+        m = std::max(m, y);
+    }
+    float S = 0.0f;
+    for (int64_t b = base; b <= pos; b += 16) {
+        float e[16];
+        for (int i = 0; i < 16; ++i) e[i] = (b + i >= lo && b + i <= pos) ? expf(l[static_cast<size_t>(b + i - lo)] - m) : 0.0f;
+        const float lo8 = ((e[0] + e[1]) + (e[2] + e[3])) + ((e[4] + e[5]) + (e[6] + e[7]));
+        const float hi8 = ((e[8] + e[9]) + (e[10] + e[11])) + ((e[12] + e[13]) + (e[14] + e[15]));
+        S += lo8 + hi8;
+    }
+    S += expf(sinkf - m);
+    for (int d = 0; d < 128; ++d) {
+        float acc = 0.0f;
+        for (int64_t b = base; b <= pos; b += 16) {
+            for (int i = 0; i < 16; ++i) {
+                const int64_t j = b + i;
+                const bool in = j >= lo && j <= pos;
+                const float p = in ? bf16_to_f32(f32_to_bf16(expf(l[static_cast<size_t>(j - lo)] - m) / S)) : 0.0f;
+                const float v = in ? bf16_to_f32(s.V.p()[(j * s.KH + g) * 128 + d]) : 0.0f;
+                acc = mx_emu::dot_step(acc, p, v);
+            }
+        }
+        const float gt = bf16_to_f32(s.gate.p()[row * 128 + d]);
+        s.model.p()[row * 128 + d] = f32_to_bf16(bf16_to_f32(f32_to_bf16(acc)) * (1.0f / (1.0f + expf(-gt))));
+    }
+}
+// The fast kernels of version 2 on the arguments of one chunk, against the model.
+void attn2_fast(Attn2Seq& s, const mxk::AttnArgs& a, int T, const uint16_t* want) {
+    CHECK(attn3_scratch_ok(a.pos0, T, a.window, a.maxkeys));
+    Buf16 out(static_cast<size_t>(T) * a.H * 128);
+    std::memset(out.p(), 0xff, out.n * 2);
+    std::fill(a.scratch, a.scratch + static_cast<size_t>(T) * a.H * a.maxkeys, -7.0f);
+    mxk::AttnArgs b = a;
+    b.out = out.p();
+    const mxn::FastAttnArgs p{b, nullptr, T, 0, 0};
+    mx_emu::launch(dim3(static_cast<unsigned>(a.KH), static_cast<unsigned>(attn3_blocks(a.pos0, T))), kA3Threads, [&] { mxn::k_fast_attn3(p); });
+    const bool same = std::memcmp(out.p(), want, out.n * 2) == 0;
+    CHECK(same);
+    if (!same) std::fprintf(stderr, "attn2_fast pos0=%lld T=%d window=%d cap=%lld differs\n", static_cast<long long>(a.pos0), T, s.window,
+                            static_cast<long long>(s.cap));
+}
+// One chunk (pos0, T) of the sequence: the reference kernel of version 2 and the fast kernels against the model.
+// stale: the cache slots and chunk rows that no query of the chunk reads as an in-range key hold this pattern
+// (hypothesis H2 in the model of the emulation: a zero probability hides the value operand).
+void attn2_chunk(Attn2Seq& s, int64_t pos0, int T) {
+    const int H = s.H, KH = s.KH;
+    const int64_t maxkeys = (std::max<int64_t>(std::max<int64_t>(s.N, s.window), 64) + 3) / 4 * 4;
+    Buf16 kcache(static_cast<size_t>(s.cap) * KH * 128, 1.0f), vcache(static_cast<size_t>(s.cap) * KH * 128, 2.0f);   // stale values
+    const int64_t first = pos0 - s.cap > 0 ? pos0 - s.cap : 0;
+    for (int64_t j = first; j < pos0; ++j) {
+        std::memcpy(kcache.p() + cache_slot(j, s.cap) * KH * 128, s.K.p() + j * KH * 128, static_cast<size_t>(KH) * 256);
+        std::memcpy(vcache.p() + cache_slot(j, s.cap) * KH * 128, s.V.p() + j * KH * 128, static_cast<size_t>(KH) * 256);
+    }
+    std::vector<uint4> scratch_store(static_cast<size_t>(T) * H * maxkeys / 4 + 1);   // 16-byte address
+    float* scratch = reinterpret_cast<float*>(scratch_store.data());
+    std::fill(scratch, scratch + static_cast<size_t>(T) * H * maxkeys, -7.0f);
+    Buf16 out(static_cast<size_t>(T) * H * 128);
+    mxk::AttnArgs a{};
+    a.q = s.q.p() + pos0 * H * 128;
+    a.rel = s.rel.p() + pos0 * H * s.extent;
+    a.gate = s.gate.p() + pos0 * H * 128;
+    a.sink = s.sink.p() + pos0 * H;
+    a.kc = s.K.p() + pos0 * KH * 128;
+    a.vc = s.V.p() + pos0 * KH * 128;
+    a.kcache = kcache.p();
+    a.vcache = vcache.p();
+    a.scratch = scratch;
+    a.out = out.p();
+    a.pos0 = pos0;
+    a.cap = s.cap;
+    a.maxkeys = maxkeys;
+    a.window = s.window;
+    a.extent = s.extent;
+    a.H = H;
+    a.KH = KH;
+    a.scaling = 1.0f / std::sqrt(128.0f);
+    CHECK(key_runs_ok(pos0, T, s.window, s.cap));
+    const uint16_t* want = s.model.p() + pos0 * H * 128;
+    std::memset(out.p(), 0xff, out.n * 2);
+    mx_emu::launch(dim3(static_cast<unsigned>(H), static_cast<unsigned>(T)), 128, [&] { mxk::k_attn_v2(a); });
+    const bool same_ref = std::memcmp(out.p(), want, out.n * 2) == 0;
+    CHECK(same_ref);
+    if (!same_ref) std::fprintf(stderr, "attn2_chunk reference pos0=%lld T=%d window=%d cap=%lld differs\n", static_cast<long long>(pos0), T, s.window,
+                                static_cast<long long>(s.cap));
+    attn2_fast(s, a, T, want);
+}
+void attn2_seq(int N, int window, int64_t cap, int KH, int extent, const std::vector<std::vector<int>>& splits) {
+    Attn2Seq s(N, window, cap, KH, extent);
+    for (int64_t pos = 0; pos < N; ++pos)
+        for (int h = 0; h < s.H; ++h) attn2_model(s, pos, h);
+    for (const std::vector<int>& sp : splits) {
+        int64_t pos0 = 0;
+        for (int T : sp) {
+            if (T > 0) attn2_chunk(s, pos0, T);   // a negative entry skips rows (the cache rule fills the cache)
+            pos0 += T > 0 ? T : -T;
+        }
+        CHECK(pos0 <= N);
+    }
+}
+void test_attn_v2() {
+    CHECK(attn3_blocks(0, 1) == 1 && attn3_blocks(0, 32) == 1 && attn3_blocks(0, 33) == 2 && attn3_blocks(31, 2) == 2 && attn3_blocks(16384, 2048) == 64);
+    CHECK(attn3_scratch_ok(0, 2048, 0, 2048) && attn3_scratch_ok(16384, 2048, 0, 18432) && attn3_scratch_ok(5000, 256, 1024, 1024));
+    CHECK(!attn3_scratch_ok(0, 64, 0, 70) && !attn3_scratch_ok(0, 100, 0, 32));
+    // Global layer: one chunk, two chunks, rows of 1 (decode rounds), a chunk that starts inside a block of 16 keys.
+    attn2_seq(70, 0, 128, 1, 24, {{70}, {37, 33}, {-16, 1, 1, 1, -13, 5, 33}, {-69, 1}});
+    // Local layer, the window is not a multiple of 16 and the ring has window - 1 slots; 2 KV groups.
+    attn2_seq(60, 21, 20, 2, 21, {{60}, {19, 41}, {-40, 1, 19}});
+    // Local layer with a full ring, window = extent = 32.
+    attn2_seq(100, 32, 32, 1, 32, {{100}, {-33, 67}, {-64, 1, 2, 33}});
+    // One position.
+    attn2_seq(1, 0, 16, 1, 4, {{1}});
+}
+
 }  // namespace
 
 int main() {
     test_switches();
     test_key_runs();
     test_attn();
+    test_attn_v2();
     test_conv();
     test_act();
     test_qr();
+    test_kvfin();
+    test_mix();
+    test_ctrl();
     return test_result("fast_nodes_emu");
 }
