@@ -83,6 +83,14 @@ Working rules of the coordinator and the task owner (interpretation, not the own
 - The coordinator brings the numbers to the owner before an output-changing path becomes the default in a claim.
 - Each comparison cell names the activation path of each side. Like-for-like: the native path of this engine against the default path of the rival; the BF16 path against the rival's BF16 path is the second line.
 
+### Owner rule of 2026-12-10 on defaults (it replaces "new options are off by default")
+
+Owner's words (verbatim): "新选项默认关,由你决定 我不喜欢这个规则 我要的是 有用的选项就默认打开 只有影响质量了才需要确认". Later the same day: "其他的几个问题也是 不影响质量就可以 影响质量的你找个subagent讨论下".
+
+Agent interpretation (not the owner's words):
+- An option whose output is shown equal to the default path (bit-identical by gate, or no output change by construction) and that gives a measured gain for the workload above is ON by default, with a switch to turn it off. Applied on 2026-12-10 to the server: prefix cache, prefix extension, draft model, `--chunks-per-step 16`, `--first-burst 4` (`docs/SERVER.md`).
+- An option that changes the output (attention numerics version 2, native FP4 / FP8 expert activations, FP8 KV) stays behind its switch until an independent review of the quality evidence gives the verdict "no quality drop"; the verdict comes from that discussion, with a pass rule fixed before the test.
+
 ## Capacity floor
 
 - At least 8 to 16 parallel streams (owner). The total KV pool is as large as possible (owner); no minimum number was given. Open question 2.

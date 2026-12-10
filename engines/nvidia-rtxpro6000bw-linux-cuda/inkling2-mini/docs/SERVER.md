@@ -46,7 +46,8 @@ head of `tools/mx_server.cpp`.
 
 Device engine (a build with CUDA and `cmake/n1.cmake`): `mx_server --real-engine --model DIR --tokenizer
 DIR/tokenizer.json [--expert-weights hf] [--streams 16] [--stream-ctx 92160] [--mem-limit-gib 93] [--chunk 2048]
-[--chunks-per-step 8] [--first-burst 4] [--draft] [--prefix-cache [--prefix-extend]] [--default-temperature T] [--default-seed random|N]`.
+[--chunks-per-step 16] [--first-burst 4] [--no-draft] [--no-prefix-cache] [--no-prefix-extend] [--default-temperature T] [--default-seed random|N]`.
+Defaults of the device engine since 2026-12-10 (owner rule, `CONTRACT.md`: a useful option that does not change the output is on): prefix cache ON, prefix extension ON, draft model ON, `--chunks-per-step 16`, `--first-burst 4`. The switches `--no-prefix-cache`, `--no-prefix-extend` and `--no-draft` turn each off; `--prefix-cache`, `--prefix-extend` and `--draft` are still accepted. The fake engine keeps its old defaults (off, 1, 0). The start line of the server prints the state of each.
 The program prints one `memory:` line (weights, work buffers, slabs, pool in GiB and tokens, backend) before
 `listening`. Context limit: a request whose prompt + max_tokens is above min(`--stream-ctx`, pool tokens) gets
 HTTP 400 (the engine rounds its stream size up to a multiple of 1,024, so this limit is never above it). The options of section 2a are off by default. The protocol cells run with `tools/protocol/run_own_cells.sh` (one exclusive hold of the card
@@ -86,7 +87,7 @@ threads only call `submit()` and set the cancel flag of their request. One step:
    A callback that throws in a step ends every active stream with an engine error (the slots and the pool
    promises are released): a stream can have lost tokens that the engine made, so its position and last token
    no longer match the engine state.
-6. **Prefix cache** (`--prefix-cache`, off by default; exact prompts, or prefixes with `--prefix-extend`). After
+6. **Prefix cache** (on by default with the device engine, `--no-prefix-cache` turns it off; exact prompts and, with the prefix extension, prefixes). After
    the last prefill chunk of EVERY request (greedy, sampled, with penalties) the scheduler asks the engine for a
    checkpoint (`Engine::checkpoint`; a slab copy and two device syncs per request). When such a stream ends,
    its slot is parked: the engine state and the pool promise stay. A later request with the same prompt takes
@@ -96,7 +97,9 @@ threads only call `submit()` and set the cancel flag of their request. One step:
    `cache_evictions`. The device engine has `BatchEngine::checkpoint` and `rewind` (`MX_BATCH_HAS_CHECKPOINT`),
    so the option works on the card. Details, `--prefix-extend` and the limits: section 2a.
 
-### 2a. Options of the device server (all off by default)
+### 2a. Options of the device server (on by default since 2026-12-10; see the off switches above)
+
+Stated property of the prefix cache: it has NO per-user key. Every client of one server shares it. A client that sends the full prompt of another client sees a cache hit (`cached_tokens`, short TTFT) and so learns that this prompt was sent; a partial prefix of a parked prompt does not match, so a prompt cannot be read token by token; with the prefix extension a hit takes the parked slot of the other client (its next warm turn is slower). No output of a request depends on the cache. A deployment with clients that must not learn of each other needs `--no-prefix-cache` or one server per client group.
 
 - `--prefix-cache`: rule 6. Cache key = the full prompt token ids only (worker A6, review R7-N2). The first
   token of a hit: the stored one when the sampling rule is equal (both greedy, or both sampled with equal

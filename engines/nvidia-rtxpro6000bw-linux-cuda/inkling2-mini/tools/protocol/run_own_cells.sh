@@ -23,6 +23,9 @@ B=${1:?build dir}; M=${2:?model dir}; O=${3:?out dir}
 T=$(cd "$(dirname "$0")" && pwd); SRC=$(dirname "$(dirname "$T")")
 CELLS=${CELLS-"chat:16 agent64k:16"}; STREAMS=${STREAMS:-16}; STREAM_CTX=${STREAM_CTX:-92160}; MEM=${MEM:-93}
 CHUNK=${CHUNK:-2048}; P=${P:-8}; WEIGHTS=${WEIGHTS:-hf}; SERVER_FLAGS=${SERVER_FLAGS:-}; SERVER_ENV=${SERVER_ENV:-}
+# The server has the draft model on by default; this script measures plain rounds unless SERVER_FLAGS turns it on
+# again (a later flag wins; run_own_cells_draft.sh does that).
+PLAIN_FLAGS=${PLAIN_FLAGS---no-draft}
 MAX_TOKENS=${MAX_TOKENS:-256}; LABEL=${LABEL:-own-plain}; RUN_TAG=${RUN_TAG:-a1}; REP=${REP:-0}; SMOKE=${SMOKE:-1}
 KV_HOLD=${KV_HOLD:-}; HOLD_S=${HOLD_S:-1500}; OTHER_MIB=${OTHER_MIB:-2000}; LOCK=${LOCK:-/content/mx/card.lock}; PORT=${PORT:-0}
 DATA_DIR=${DATA_DIR:-$SRC/baselines/data}
@@ -54,7 +57,7 @@ rm -f "$O/port"
 # shellcheck disable=SC2086
 env $SERVER_ENV "$B/mx_server" --tokenizer "$M/tokenizer.json" --real-engine --model "$M" --expert-weights "$WEIGHTS" \
   --streams "$STREAMS" --chunk "$CHUNK" --chunks-per-step "$P" --stream-ctx "$STREAM_CTX" --mem-limit-gib "$MEM" \
-  --port "$PORT" --port-file "$O/port" $SERVER_FLAGS > "$O/server.log" 2>&1 &
+  --port "$PORT" --port-file "$O/port" $PLAIN_FLAGS $SERVER_FLAGS > "$O/server.log" 2>&1 &
 SP=$!; echo "$SP" > "$O/server.pid"
 for _ in $(seq 1 "${START_S:-420}"); do [ -s "$O/port" ] && break; kill -0 "$SP" 2>/dev/null || break; sleep 1; done
 if [ ! -s "$O/port" ]; then say "FAIL: the server did not start: $(tail -3 "$O/server.log" | tr '\n' ' ')"; exit 1; fi

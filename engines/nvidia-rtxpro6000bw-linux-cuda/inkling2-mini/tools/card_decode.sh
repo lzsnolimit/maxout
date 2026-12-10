@@ -206,7 +206,7 @@ if has server; then
   rm -f "$O/port"
   flock -s -w 3600 "$LOCK" bash -c '
     B=$1; M=$2; O=$3; MEM=$4
-    "$B/mx_server" --tokenizer "$M/tokenizer.json" --real-engine --model "$M" --expert-weights exact --streams 4 --chunk 256 --stream-ctx 4096 \
+    "$B/mx_server" --tokenizer "$M/tokenizer.json" --real-engine --no-draft --no-prefix-cache --model "$M" --expert-weights exact --streams 4 --chunk 256 --stream-ctx 4096 \
       --mem-limit-gib "$MEM" --port 0 --port-file "$O/port" > "$O/5_server.log" 2>&1 &
     SP=$!
     for i in $(seq 1 240); do [ -s "$O/port" ] && break; kill -0 $SP 2>/dev/null || break; sleep 1; done

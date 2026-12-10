@@ -14,12 +14,15 @@
 // A4: --default-temperature T (a build with the protocol hook MX_PROTOCOL_HAS_DEFAULT_SP): the temperature of a
 // request that has no temperature field (default 0: greedy; 1.0 is the generation_config.json of the checkpoint,
 // which vLLM applies by default). --prefix-extend (a build with the scheduler hook MX_SCHED_HAS_PREFIX_EXTEND;
-// needs --prefix-cache; default off): a request whose prompt starts with the prompt of a parked slot prefills
+// needs the prefix cache): a request whose prompt starts with the prompt of a parked slot prefills
 // only its new tokens. With --draft a sampled request (no penalties) also runs speculative rounds.
 // A6: --default-seed random|N (default random): the seed of a request that has no seed field; random = a new
 // seed per request (as vLLM); N (for example 0, the old rule) = that seed for every such request (tests).
 // --default-temperature takes a strict number (a bad value is refused).
-// A3 hook: --draft (default off; a build with cmake/a3.cmake and the CUDA engine): speculative decode rounds with
+// DEFAULTS (owner rule of 2026-12-10): with --real-engine the options that do not change the output are ON:
+// prefix cache, prefix extension, draft model, --chunks-per-step 16, --first-burst 4. Off switches: --no-prefix-cache,
+// --no-prefix-extend, --no-draft. With --fake-engine the defaults are as before (off, 1, 0).
+// A3 hook: --draft (a build with cmake/a3.cmake and the CUDA engine): speculative decode rounds with
 // the bundled draft model (src/sched/real_engine_spec.hpp). A greedy request gets 1 to 8 tokens per round; other
 // requests run plain rounds. The memory of the draft model is not in the plan of --mem-limit-gib.
 // --real-engine exists in a build with the CUDA engine (cmake/n1.cmake defines MX_HAVE_REAL_ENGINE): the
@@ -72,7 +75,8 @@ int main(int argc, char** argv) {
     std::string host = "127.0.0.1", tokenizer, port_file, model_id = "inkling-2-mini";
     int port = 0;
     bool fake = false, real = false;
-    bool draft = false;   // A3 hook
+    bool draft = false;   // A3 hook; set from the switches and the defaults below
+    mx::ServerSwitches sw;   // options that do not change the output: -1 = not given (resolve_server_defaults)
     double default_temperature = 0.0;   // A4
     bool prefix_extend = false;         // A4
     bool random_seed = true;            // A6: --default-seed random (default) or N
@@ -97,13 +101,15 @@ int main(int argc, char** argv) {
         else if (a == "--model-id") model_id = val();
         else if (a == "--fake-engine") fake = true;
         else if (a == "--real-engine") real = true;
-        else if (a == "--draft") draft = true;   // A3 hook
+        else if (a == "--draft") sw.draft = 1;   // A3 hook
+        else if (a == "--no-draft") sw.draft = 0;
         else if (a == "--default-temperature") {   // A4; strict number since A6 (review R7-N6)
             if (!mx::parse_number_option(val(), 0.0, 2.0, default_temperature)) usage("--default-temperature must be a number in 0..2");
         } else if (a == "--default-seed") {        // A6
             if (!mx::parse_seed_option(val(), random_seed, default_seed)) usage("--default-seed must be 'random' or an unsigned integer");
         }
-        else if (a == "--prefix-extend") prefix_extend = true;                           // A4
+        else if (a == "--prefix-extend") sw.prefix_extend = 1;                           // A4
+        else if (a == "--no-prefix-extend") sw.prefix_extend = 0;
         else if (a == "--model") model_dir = val();
         else if (a == "--expert-weights") expert_weights = val();
         else if (a == "--kv-backend") kv_backend = val();
@@ -111,10 +117,11 @@ int main(int argc, char** argv) {
         else if (a == "--mem-limit-gib") mem_limit_gib = std::atof(val());
         else if (a == "--streams") sc.max_streams = static_cast<int>(num("--streams", val()));
         else if (a == "--chunk") sc.chunk_tokens = static_cast<int>(num("--chunk", val()));
-        else if (a == "--chunks-per-step") sc.chunks_per_step = static_cast<int>(num("--chunks-per-step", val()));
-        else if (a == "--prefix-cache") sc.prefix_cache = true;
+        else if (a == "--chunks-per-step") sw.chunks_per_step = static_cast<int>(num("--chunks-per-step", val()));
+        else if (a == "--prefix-cache") sw.prefix_cache = 1;
+        else if (a == "--no-prefix-cache") sw.prefix_cache = 0;
         else if (a == "--fake-checkpoints") fc.checkpoints = true;
-        else if (a == "--first-burst") sc.first_burst = static_cast<int>(num("--first-burst", val()));
+        else if (a == "--first-burst") sw.first_burst = static_cast<int>(num("--first-burst", val()));
         else if (a == "--max-queue") sc.max_queue = static_cast<int>(num("--max-queue", val()));
         else if (a == "--kv-tokens") kv_tokens = num("--kv-tokens", val());
         else if (a == "--default-max-tokens") default_max_tokens = static_cast<int>(num("--default-max-tokens", val()));
@@ -133,6 +140,29 @@ int main(int argc, char** argv) {
 #endif
     if (fake == real) usage("give --fake-engine or --real-engine");
     if (real && model_dir.empty()) usage("--real-engine needs --model");
+    // Options that do not change the output are ON by default with the device engine (owner rule of 2026-12-10;
+    // resolve_server_defaults in src/server/protocol.hpp). An explicit switch wins; --no-prefix-cache,
+    // --no-prefix-extend and --no-draft turn each off.
+    {
+#ifdef MX_HAVE_SPEC_ENGINE
+        const bool has_spec = true;
+#else
+        const bool has_spec = false;
+#endif
+#ifdef MX_SCHED_HAS_PREFIX_EXTEND
+        const bool has_extend = true;
+#else
+        const bool has_extend = false;
+#endif
+        if (sw.chunks_per_step == 0 || sw.chunks_per_step < -1) usage("--chunks-per-step must be >= 1");
+        if (sw.first_burst < -1) usage("--first-burst must be >= 0");
+        const mx::ServerDefaults sd = mx::resolve_server_defaults(sw, real, has_spec, has_extend);
+        sc.prefix_cache = sd.prefix_cache;
+        prefix_extend = sd.prefix_extend;
+        draft = sd.draft;
+        sc.chunks_per_step = sd.chunks_per_step;
+        sc.first_burst = sd.first_burst;
+    }
     // A3 hook: the draft model needs the device engine; a row can then give up to 8 tokens in a round.
     if (draft && !real) usage("--draft needs --real-engine");
 #ifndef MX_HAVE_SPEC_ENGINE
@@ -268,9 +298,11 @@ int main(int argc, char** argv) {
         f.close();
         std::rename((port_file + ".tmp").c_str(), port_file.c_str());
     }
-    std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld, default temperature %g, prefix extend %d, default seed %s)\n",
+    std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld, default temperature %g, prefix cache %d, prefix extend %d, "
+                "draft %d, chunks per step %d, first burst %d, default seed %s)\n",
                 host.c_str(), http.port(), real ? "cuda" : "fake", sc.max_streams, sc.chunk_tokens, static_cast<long long>(kv_tokens), default_temperature,
-                prefix_extend ? 1 : 0, random_seed ? "random" : std::to_string(default_seed).c_str());
+                sc.prefix_cache ? 1 : 0, prefix_extend ? 1 : 0, draft ? 1 : 0, sc.chunks_per_step, sc.first_burst,
+                random_seed ? "random" : std::to_string(default_seed).c_str());
     std::fflush(stdout);
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     sched.stop();   // ends all requests; their connection threads then end

@@ -219,5 +219,26 @@ int main() {
         CHECK(!parse_seed_option(nullptr, rnd, s));
         CHECK(rnd && s == 18446744073709551615ULL);   // unchanged on a refusal
     }
+    {
+        // Defaults of the server options that do not change the output (owner rule of 2026-12-10).
+        ServerSwitches sw;
+        ServerDefaults d = resolve_server_defaults(sw, true, true, true);   // device engine, full build
+        CHECK(d.prefix_cache && d.prefix_extend && d.draft && d.chunks_per_step == 16 && d.first_burst == 4);
+        d = resolve_server_defaults(sw, true, false, false);                // device engine, build without the two parts
+        CHECK(d.prefix_cache && !d.prefix_extend && !d.draft && d.chunks_per_step == 16 && d.first_burst == 4);
+        d = resolve_server_defaults(sw, false, true, true);                 // fake engine: as before
+        CHECK(!d.prefix_cache && !d.prefix_extend && !d.draft && d.chunks_per_step == 1 && d.first_burst == 0);
+        sw.prefix_cache = 0;                                                // cache off: the extension follows it
+        d = resolve_server_defaults(sw, true, true, true);
+        CHECK(!d.prefix_cache && !d.prefix_extend && d.draft);
+        sw = ServerSwitches{};
+        sw.prefix_extend = 0; sw.draft = 0; sw.chunks_per_step = 8; sw.first_burst = 0;   // each off switch and value wins
+        d = resolve_server_defaults(sw, true, true, true);
+        CHECK(d.prefix_cache && !d.prefix_extend && !d.draft && d.chunks_per_step == 8 && d.first_burst == 0);
+        sw = ServerSwitches{};
+        sw.prefix_cache = 1; sw.prefix_extend = 1; sw.draft = 1;            // explicit on switches, also with the fake engine
+        d = resolve_server_defaults(sw, false, false, false);
+        CHECK(d.prefix_cache && d.prefix_extend && d.draft && d.chunks_per_step == 1 && d.first_burst == 0);
+    }
     return test_result("srv_protocol");
 }

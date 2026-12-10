@@ -36,6 +36,29 @@ uint64_t draw_request_seed();
 bool parse_number_option(const char* text, double lo, double hi, double& out);
 bool parse_seed_option(const char* text, bool& random, uint64_t& seed);
 
+// Defaults of mx_server for the options that do not change the output (owner rule of 2026-12-10, CONTRACT.md:
+// a useful option is on by default; only an option that affects quality needs the owner's confirmation).
+// A field of ServerSwitches is -1 when the command line did not give it, else the given value.
+// With the device engine: prefix cache on, prefix extension on (when the build has it and the cache is on),
+// speculative rounds with the draft model on (when the build has them), 16 chunks per step, first burst 4
+// (the configuration of the claim run, baselines/RESULTS.md). With the fake engine (tests): as before.
+struct ServerSwitches {
+    int prefix_cache = -1, prefix_extend = -1, draft = -1, chunks_per_step = -1, first_burst = -1;
+};
+struct ServerDefaults {
+    bool prefix_cache = false, prefix_extend = false, draft = false;
+    int chunks_per_step = 1, first_burst = 0;
+};
+inline ServerDefaults resolve_server_defaults(const ServerSwitches& s, bool real, bool has_spec, bool has_extend) {
+    ServerDefaults d;
+    d.prefix_cache = s.prefix_cache >= 0 ? s.prefix_cache != 0 : real;
+    d.prefix_extend = s.prefix_extend >= 0 ? s.prefix_extend != 0 : (real && has_extend && d.prefix_cache);
+    d.draft = s.draft >= 0 ? s.draft != 0 : (real && has_spec);
+    d.chunks_per_step = s.chunks_per_step >= 0 ? s.chunks_per_step : (real ? 16 : 1);
+    d.first_burst = s.first_burst >= 0 ? s.first_burst : (real ? 4 : 0);
+    return d;
+}
+
 struct ChatRequest {
     std::string model;
     bool stream = false;
