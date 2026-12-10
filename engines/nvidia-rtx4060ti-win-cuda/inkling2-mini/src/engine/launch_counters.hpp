@@ -53,6 +53,7 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"speck_dense", "launches", speck_launches(2)},
         {"rowclass16", "launches", rowclass16_launches()},
         {"solo_local_fast", "launches", solo_local_fast_launches()},
+        {"solo_fused", "launches", ModelRunner::solo_fused_launches()},
         {"pf_pair2", "pairs", ModelRunner::prefill_pair2_pairs()},
         {"pf_embed_pre", "chunks", ModelRunner::embed_prestage_hits()},
         {"prefill_ctrl_fused", "launches", ctrl_pf_launches()},
