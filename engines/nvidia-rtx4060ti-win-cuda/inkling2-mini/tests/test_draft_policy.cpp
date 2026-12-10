@@ -1502,10 +1502,16 @@ int test_small_rule() {
     CHECK(std::fabs(small_round_ms(m, false, 1, 2, 0.0f) - 30.04f) < 2.0f && std::fabs(small_round_ms(m, false, 1, 8, 0.0f) - 61.94f) < 2.0f);
     CHECK(std::fabs(small_round_ms(m, false, 2, 8, 0.0f) - 64.61f) < 2.0f && std::fabs(small_round_ms(m, false, 3, 12, 0.0f) - 74.66f) < 2.0f);
     CHECK(std::fabs(small_round_ms(m, false, 3, 15, 0.0f) - 87.49f) < 2.0f && std::fabs(small_round_ms(m, false, 2, 16, 0.0f, 2) - 58.23f) < 2.0f);
-    CHECK(std::fabs(small_round_ms(m, false, 3, 16, 0.0f, 3) - 64.23f) < 2.0f && std::fabs(small_round_ms(m, true, 1, 8, 0.0f) - 42.71f) < 2.0f);
-    CHECK(std::fabs(small_round_ms(m, true, 2, 8, 0.0f) - 44.92f) < 2.0f && std::fabs(small_round_ms(m, true, 2, 16, 0.0f, 2) - 58.63f) < 2.0f);
-    CHECK(std::fabs(small_round_ms(m, true, 2, 12, 0.0f, 2) - 52.26f) < 2.0f && std::fabs(small_round_ms(m, true, 3, 12, 0.0f) - 55.20f) < 2.0f);
-    CHECK(std::fabs(small_round_ms(m, true, 3, 15, 0.0f, 3) - 62.68f) < 2.0f && std::fabs(small_round_ms(m, true, 3, 16, 0.0f, 3) - 64.67f) < 2.0f);
+    CHECK(std::fabs(small_round_ms(m, false, 3, 16, 0.0f, 3) - 64.23f) < 2.0f);
+    // INK4060_ROWCLASS16: the rounds of the deployed build (w4-drule window w1, 20K context for each stream)
+    {
+        struct Pt { int n, rows, deep; float ms; };
+        const Pt pts[] = {{1, 2, 0, 25.46f}, {1, 3, 0, 29.09f}, {1, 4, 0, 32.72f}, {1, 5, 0, 34.31f}, {1, 6, 0, 37.04f}, {1, 7, 0, 39.37f},
+                          {1, 8, 0, 40.93f}, {2, 6, 0, 40.04f}, {2, 8, 0, 44.19f}, {2, 10, 2, 47.24f}, {2, 12, 2, 52.47f}, {2, 14, 2, 54.96f},
+                          {2, 16, 2, 58.45f}, {3, 9, 0, 49.53f}, {3, 12, 0, 53.62f}, {3, 14, 2, 60.00f}, {3, 15, 3, 61.71f}, {3, 16, 3, 63.64f},
+                          {4, 16, 0, 64.08f}};
+        for (const Pt& q : pts) CHECK(std::fabs(small_round_ms(m, true, q.n, q.rows, 20.0f * q.n, q.deep) - q.ms) < 2.0f);
+    }
     CHECK(near(small_round_ms(m, true, 1, 40, 0.0f), small_round_ms(m, true, 1, 16, 0.0f)));   // rows cut to the budget
     CHECK(near(small_round_ms(m, false, 0, 0, 0.0f), small_round_ms(m, false, 1, 1, 0.0f)));
     const SmallCostModel pm = parse_small_cost("1,2,3,4,5,6,7,8,9,0.5,11,12");
@@ -1677,6 +1683,116 @@ int test_small_rule() {
     return 0;
 }
 
+// INK4060_DRAFT_CONF_RULE: confidence value, switch, calibration line, draft count of a step, rows of a round.
+int test_conf_rule() {
+    // confidence from block maxima: 1 / sum of exp(v - max)
+    CHECK(draft_conf_from_blocks(nullptr, 4) == 0.0f);
+    {
+        const float one[1] = {3.0f};
+        CHECK(draft_conf_from_blocks(one, 0) == 0.0f && near(draft_conf_from_blocks(one, 1), 1.0f));
+        const float two[2] = {5.0f, 5.0f};
+        CHECK(near(draft_conf_from_blocks(two, 2), 0.5f));
+        const float v[4] = {-1.0f, 2.0f, 2.0f - std::log(3.0f), -40.0f};   // 1 + 1/3 + exp(-3), the last block is outside the span
+        CHECK(near(draft_conf_from_blocks(v, 4), 1.0f / (1.0f + 1.0f / 3.0f + std::exp(-3.0f)), 1e-5f));
+        const float far[3] = {30.0f, -30.0f, -30.0f};
+        CHECK(draft_conf_from_blocks(far, 3) == 1.0f);
+        const float edge[2] = {0.0f, -kConfLogitSpan};   // a block at the span is not in the sum
+        CHECK(draft_conf_from_blocks(edge, 2) == 1.0f);
+        const float bad[2] = {std::nanf(""), 1.0f};      // no finite sum: 0
+        CHECK(draft_conf_from_blocks(bad, 2) == 0.0f);
+        const float ninf[2] = {-INFINITY, -INFINITY};
+        CHECK(draft_conf_from_blocks(ninf, 2) == 0.0f);
+    }
+    // switch text, master switch, row class
+    CHECK(conf_rule_in_force("1", nullptr, true) == 1 && conf_rule_in_force("2", nullptr, true) == 2 && conf_rule_in_force("3", "0", true) == 3);
+    CHECK(conf_rule_in_force(nullptr, nullptr, true) == 0 && conf_rule_in_force("0", nullptr, true) == 0 && conf_rule_in_force("4", nullptr, true) == 0);
+    CHECK(conf_rule_in_force("11", nullptr, true) == 0 && conf_rule_in_force("", nullptr, true) == 0);
+    CHECK(conf_rule_in_force("3", "1", true) == 0 && conf_rule_in_force("3", nullptr, false) == 0);
+    // configuration text
+    {
+        const ConfRuleCfg d = conf_rule_cfg(7, nullptr, nullptr);
+        CHECK(d.flags == 3 && near(d.base_ms, 22.0f) && near(d.row_ms, 2.36f) && d.min_drafts == 1 && d.odd_counts);
+        const ConfRuleCfg c = conf_rule_cfg(1, "0.1,,0.3,x,2,0.6", "20,3,0.5,9");
+        CHECK(c.flags == 1 && near(c.acc[0], 0.1f) && near(c.acc[1], d.acc[1]) && near(c.acc[2], 0.3f) && near(c.acc[3], d.acc[3]));
+        CHECK(near(c.acc[4], d.acc[4]) && near(c.acc[5], 0.6f) && near(c.acc[8], d.acc[8]));   // "2" is above 1: not taken
+        CHECK(near(c.base_ms, 20.0f) && near(c.row_ms, 3.0f) && near(c.ctx_ms_per_k, 0.5f));
+        const ConfRuleCfg e = conf_rule_cfg(0, "", "-1,2");
+        CHECK(e.flags == 0 && near(e.base_ms, d.base_ms) && near(e.row_ms, 2.0f));
+        const ConfRuleCfg t = conf_rule_cfg(2, "0.5x,0.25", "30ms");   // text after a number: the item is not taken
+        CHECK(t.flags == 2 && near(t.acc[0], d.acc[0]) && near(t.acc[1], 0.25f) && near(t.base_ms, d.base_ms));
+    }
+    // calibration line: the knot values, a line between them, cut at the ends
+    {
+        ConfRuleCfg c;
+        for (int i = 0; i < kConfKnots; ++i) CHECK(near(conf_accept(c, c.knot[i]), c.acc[i], 1e-5f));
+        for (int i = 1; i < kConfKnots; ++i) {
+            CHECK(c.knot[i] > c.knot[i - 1] && c.acc[i] >= c.acc[i - 1]);
+            CHECK(near(conf_accept(c, 0.5f * (c.knot[i - 1] + c.knot[i])), 0.5f * (c.acc[i - 1] + c.acc[i]), 1e-3f));
+        }
+        CHECK(near(conf_accept(c, -1.0f), c.acc[0]) && near(conf_accept(c, 2.0f), c.acc[kConfKnots - 1]));
+        c.knot[3] = c.knot[2];   // a step: the value at the knot is that of the upper side of the step
+        CHECK(near(conf_accept(c, c.knot[2]), c.acc[2], 1e-5f) && near(conf_accept(c, c.knot[3] + 1e-4f), c.acc[3], 1e-2f));
+        ConfRuleCfg z;
+        for (int i = 0; i < kConfKnots; ++i) z.knot[i] = 0.5f;   // all knots equal
+        CHECK(near(conf_accept(z, 0.5f), z.acc[1]));
+    }
+    // draft count of a 1-stream step
+    {
+        ConfRuleCfg c;
+        const float sure[7] = {1, 1, 1, 1, 1, 1, 1};
+        CHECK(conf_draft_count(c, sure, 7, 20.0f) == 7 && conf_draft_count(c, sure, 5, 20.0f) == 5 && conf_draft_count(c, sure, 9, 0.0f) == 7);
+        const float none[7] = {0, 0, 0, 0, 0, 0, 0};
+        CHECK(conf_draft_count(c, none, 7, 20.0f) == 1 && conf_draft_count(c, none, 0, 20.0f) == 1);
+        const float brk[7] = {1, 1, 1, 0.05f, 1, 1, 1};   // the chain breaks at position 4: 3 drafts
+        CHECK(conf_draft_count(c, brk, 7, 20.0f) == 3);
+        ConfRuleCfg m3 = c;
+        m3.min_drafts = 3;
+        CHECK(conf_draft_count(m3, none, 7, 20.0f) == 3 && conf_draft_count(m3, none, 2, 20.0f) == 2);
+        ConfRuleCfg flat = c;   // rows without cost: all drafts with a chance stay
+        flat.row_ms = 0.0f;
+        const float half[7] = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+        CHECK(conf_draft_count(flat, half, 7, 0.0f) == 7);
+        ConfRuleCfg dear = c;   // a row that costs as much as the step: one draft
+        dear.row_ms = 1000.0f;
+        CHECK(conf_draft_count(dear, half, 7, -5.0f) == 1);
+    }
+    // rows of a round of 2 and 3 streams
+    {
+        ConfRuleCfg c;
+        SmallCostModel m;
+        const int ns2[2] = {7, 7};
+        float cf[4][kSpecMaxDrafts] = {};
+        for (int s = 0; s < 4; ++s) for (int i = 0; i < kSpecMaxDrafts; ++i) cf[s][i] = 1.0f;
+        int keep[4] = {};
+        CHECK(conf_trim_round(c, m, 2, ns2, cf, 40.0f, keep) == 14 && keep[0] == 7 && keep[1] == 7);
+        for (int i = 0; i < kSpecMaxDrafts; ++i) cf[1][i] = 0.0f;   // stream 1 has no chance: its first draft only
+        CHECK(conf_trim_round(c, m, 2, ns2, cf, 40.0f, keep) == 8 && keep[0] == 7 && keep[1] == 1);
+        cf[0][2] = 0.0f;   // stream 0 breaks at position 3: 2 drafts, the next odd count is 3
+        CHECK(conf_trim_round(c, m, 2, ns2, cf, 40.0f, keep) == 4 && keep[0] == 3 && keep[1] == 1);
+        ConfRuleCfg ex = c;
+        ex.odd_counts = false;
+        CHECK(conf_trim_round(ex, m, 2, ns2, cf, 40.0f, keep) == 3 && keep[0] == 2 && keep[1] == 1);
+        const int ns3[3] = {5, 4, 4};
+        for (int s = 0; s < 4; ++s) for (int i = 0; i < kSpecMaxDrafts; ++i) cf[s][i] = 1.0f;
+        CHECK(conf_trim_round(c, m, 3, ns3, cf, 60.0f, keep) == 13 && keep[0] == 5 && keep[1] == 4 && keep[2] == 4);
+        cf[2][1] = 0.0f;   // stream 2 breaks at position 2: 1 draft; an even count of 4 drafts stays 4 (the limit of the stream)
+        CHECK(conf_trim_round(c, m, 3, ns3, cf, 60.0f, keep) == 10 && keep[0] == 5 && keep[1] == 4 && keep[2] == 1);
+        ConfRuleCfg m2 = c;
+        m2.min_drafts = 2;
+        for (int s = 0; s < 4; ++s) for (int i = 0; i < kSpecMaxDrafts; ++i) cf[s][i] = 0.0f;
+        const int ns1[2] = {1, 7};
+        CHECK(conf_trim_round(m2, m, 2, ns1, cf, 0.0f, keep) == 4 && keep[0] == 1 && keep[1] == 3);   // 2 drafts, next odd count 3
+        const int nsb[1] = {9};   // draft counts and stream counts outside the range are cut
+        CHECK(conf_trim_round(c, m, 0, nsb, cf, 0.0f, keep) == 1 && keep[0] == 1);
+    }
+    const std::string mt = conf_rule_metrics(3, 5, 6, 7, 8);
+    CHECK(mt.find("ink4060_draft_conf_rule 3\n") != std::string::npos && mt.find("ink4060_draft_conf_steps_total 5\n") != std::string::npos &&
+          mt.find("ink4060_draft_conf_drafts_cut_total 6\n") != std::string::npos &&
+          mt.find("ink4060_draft_conf_fused_stream_rounds_total 7\n") != std::string::npos &&
+          mt.find("ink4060_draft_conf_fused_drafts_cut_total 8\n") != std::string::npos);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1700,7 +1816,8 @@ int main(int argc, char** argv) {
     if (test_round_glue() != 0) return 1;
     if (test_graph_budget() != 0) return 1;
     if (test_small_rule() != 0) return 1;
+    if (test_conf_rule() != 0) return 1;
     std::printf("[PASS] draft policy: depth switch, row classes, histogram, estimator, cost model, allocator, scratch sizes, "
-                "prompt lookup, bounded depth rule, fused round glue, graph byte budget, rule of 2 and 3 streams\n");
+                "prompt lookup, bounded depth rule, fused round glue, graph byte budget, rule of 2 and 3 streams, confidence rule\n");
     return 0;
 }

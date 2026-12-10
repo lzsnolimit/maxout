@@ -1325,6 +1325,7 @@ int main(int argc, char** argv) {
     bool profile_diag = false;
     bool ctx_only = false;
     bool multi_mixed = false;  // --multi-mixed (with --multi-ctx): mixed deterministic schedule, see the multi-ctx block
+    bool multi_plain = false;       // --multi-plain (with --multi-ctx): plain greedy decode steps, no drafter (token reference)
     int multi_pairs = 2;  // --multi-pairs N (with --multi-ctx and INK4060_MOE_PF_BATCH=1): streams (0,1) [and (2,3)] prefill as pairs
     int multi_ctx = 0;    // --multi-ctx N (with --test-dspark): only the fused 4-way bench, each stream with N context tokens
     bool scan_split = false;      // --scan-split: --chunk-scan also runs every length as two prefill calls
@@ -1416,6 +1417,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--ctx-file") ctx_file = next_val();
         else if (a == "--multi-mixed") multi_mixed = true;
+        else if (a == "--multi-plain") multi_plain = true;
         else if (a == "--multi-pairs") multi_pairs = std::max(0, std::min(2, std::atoi(next_val().c_str())));
         else if (a == "--multi-ctx") multi_ctx = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--scan-split") scan_split = true;
@@ -1773,7 +1775,17 @@ int main(int argc, char** argv) {
                 items[k].stats = &sts[s];
                 if (keep_hist) items[k].history = &hist[s];
             }
-            if (!drafter->speculative_step_multi(runner, items, n_act, &err)) {
+            if (multi_plain) {
+                // --multi-plain: one plain decode step for each active stream (the token reference of the schedule)
+                for (int k = 0; k < n_act; ++k) {
+                    int32_t nt = -1;
+                    if (!runner.decode_step(seqs[act[k]], anchors[act[k]], greedy, &nt, nullptr, &err)) {
+                        std::fprintf(stderr, "decode_step failed in --multi-plain: %s\n", err.c_str());
+                        return 1;
+                    }
+                    ems[k].push_back(nt);
+                }
+            } else if (!drafter->speculative_step_multi(runner, items, n_act, &err)) {
                 std::fprintf(stderr, "speculative_step_multi(%d) failed: %s\n", n_act, err.c_str());
                 return 1;
             }
@@ -1864,6 +1876,15 @@ int main(int argc, char** argv) {
             std::fclose(gf);
         };
         dump_gens("G", "w");
+        if (multi_plain) {
+            // --multi-plain is a token reference only: the plain steps do not feed the drafter, so no drafter round
+            // (profile rounds, --spec-phases) can follow them.
+            for (int s = 0; s < n_use; ++s) {
+                drafter->release_seq(dseqs[s]);
+                seqs[s].release_all(pool);
+            }
+            return 0;
+        }
         if (round_profile && !multi_mixed && n_use == 4) {
             // Per-class eager profile (MultiProf) of 32 more fused rounds at the same context. The same kernels run
             // as in the graph rounds, so the token stream continues without change (hash line below).
@@ -1964,8 +1985,9 @@ int main(int argc, char** argv) {
                 if (ps->prof) item.pop_back();
                 ps->alloc = item == "a";
                 ps->ns = ps->alloc ? 0 : std::atoi(item.c_str());
-                if (item == "o" || item == "r") {
-                    ps->small = item == "o" ? 0 : 1;
+                if (item == "o" || item == "r" || item == "c") {
+                    // "c" = "r" with the rows of rounds of 2 and 3 streams from the confidence of the drafter
+                    ps->small = item == "o" ? 0 : (item == "r" ? 1 : 3);
                     ps->ns = -1;
                 } else if (item.size() >= 2 && item.size() <= 5 && item.front() == 'f') {
                     ps->small = 2;

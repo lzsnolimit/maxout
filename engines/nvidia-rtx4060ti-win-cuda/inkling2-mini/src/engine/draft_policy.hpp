@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -750,11 +751,18 @@ struct SmallCostModel {
     float keep8_base = 19.41f, keep8_row = 5.317f;     // 2..8 rows
     float keep15_base = 18.14f, keep15_row = 4.277f;   // 9..15 rows
     float keep16_ms = 55.0f;                           // 16 rows
-    float c16_base = 21.04f, c16_row = 2.71f;          // 1..8 rows, INK4060_ROWCLASS16=1
-    float c16_row_hi = 1.6f;                           // each row above 8, INK4060_ROWCLASS16=1
-    float stream_ms = 2.6f;                            // each stream after the first
+    // The values with INK4060_ROWCLASS16 (the code default since 2026-12-09) and the stream and deep terms are a
+    // least-squares fit to the rounds of the deployed build (w4-drule window w1, 2026-12-09, production
+    // environment, code text, 20K context for each stream; median ms): 1 stream 25.46 / 29.09 / 32.72 / 34.31 /
+    // 37.04 / 39.37 / 40.93 at 2..8 rows; 2 streams 40.04 / 44.19 / 47.24 / 52.47 / 54.96 / 58.45 at 6 / 8 / 10 /
+    // 12 / 14 / 16 rows; 3 streams 49.53 / 53.62 / 60.00 / 61.71 / 63.64 at 9 / 12 / 14 / 15 / 16 rows; 4 streams
+    // 64.08 at 16 rows. Largest error of the model 1.8 ms (2 streams, 10 rows), root mean square 0.75 ms. The
+    // `keep*` values (INK4060_ROWCLASS16=0) are those of the kernels of 2026-12-08: not measured again.
+    float c16_base = 21.48f, c16_row = 2.385f;         // 1..8 rows, INK4060_ROWCLASS16=1
+    float c16_row_hi = 1.65f;                          // each row above 8, INK4060_ROWCLASS16=1
+    float stream_ms = 2.78f;                           // each stream after the first
     float ctx_ms_per_k = 0.0271f;                      // for each stream and 1000 context tokens
-    float deep_stream_ms = 0.9f;                       // each stream with more than 4 rows (16-row class only)
+    float deep_stream_ms = 0.65f;                      // each stream with more than 4 rows (16-row class only)
 };
 
 // INK4060_SPEC_SMALL_COST="k8b,k8r,k15b,k15r,k16,c16b,c16r,c16hi,stream,ctx,deep": values of SmallCostModel in this
@@ -935,6 +943,184 @@ inline std::string spec_small_metrics(int mode, uint64_t deep2, uint64_t deep3, 
     o += "ink4060_spec_small_deep2_rounds_total " + std::to_string(deep2) + "\n";
     o += "ink4060_spec_small_deep3_rounds_total " + std::to_string(deep3) + "\n";
     o += "ink4060_spec_small_switches_total " + std::to_string(switches) + "\n";
+    return o;
+}
+
+// =============================================================================
+// Verify rows from the confidence of the drafter (INK4060_DRAFT_CONF_RULE, off by default).
+// The Markov head top-1 kernel leaves, for each draft position, the largest final logit of each block of 32
+// vocabulary rows. From these the host makes a confidence value for the position (no kernel change, no VRAM).
+//   bit 0 ("1", "3"): a 1-stream step drafts the 7 tokens of the block, and the verify launch gets only the first k
+//          drafts: the k with the most expected tokens for each ms of the step time.
+//   bit 1 ("2", "3"): a greedy round of 2 or 3 streams gets, for each stream, the first drafts that pay for their
+//          rows in the round (conf_trim_round), from the drafts of the shape that the rule of the round chose.
+// The verify checks every draft that it gets, and with INK4060_ROWCLASS16 all decode launches of 1..16 rows are
+// one row class, so the output tokens do not change; only the number of rows of a step or round does.
+// =============================================================================
+
+// Confidence of one draft position: the softmax probability of the top-1 token over the block maxima `v[0..n-1]`
+// (1 / sum of exp(v - max)). The sum has one term for each block, not for each token, so the value is an upper
+// bound of the top-1 probability of the drafter. 0 for an empty list.
+// Blocks more than kConfLogitSpan below the largest value are not in the sum (each is below 1.2e-7 of the top-1
+// term, so all blocks of the vocabulary together change the value by less than 0.1 %): the host cost is one
+// compare for each block and one exp for the few blocks near the top.
+constexpr float kConfLogitSpan = 16.0f;
+inline float draft_conf_from_blocks(const float* v, int n) {
+    if (!v || n <= 0) return 0.0f;
+    float mx = v[0];
+    for (int i = 1; i < n; ++i) mx = std::max(mx, v[i]);
+    const float lo = mx - kConfLogitSpan;
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        if (v[i] > lo) sum += std::exp(v[i] - mx);
+    }
+    return sum >= 1.0f ? 1.0f / sum : 0.0f;   // a list with a NaN or without a finite largest value: 0
+}
+
+constexpr int kConfKnots = 9;
+constexpr int kConfMaxParts = 4 * kSpecMaxDrafts;   // draft positions of one round that can have a confidence value
+struct ConfRuleCfg {
+    int flags = 0;   // conf_rule_in_force: bit 0 = 1-stream steps, bit 1 = rounds of 2 and 3 streams
+    // Acceptance of a draft position (given that the chain came to it) by its confidence value: a line between the
+    // knots.
+    float knot[kConfKnots] = {0.0f, 0.30f, 0.50f, 0.70f, 0.85f, 0.95f, 0.99f, 0.999f, 1.0f};
+    // Values: w4-drule window w2 (2026-12-10, full model, 2 streams with 7 + 7 drafts, code text and pi text,
+    // 3,065 tested positions; 22 / 152 / 225 / 256 / 242 / 279 / 353 / 466 / 1,070 positions at the knots).
+    float acc[kConfKnots] = {0.080f, 0.254f, 0.351f, 0.591f, 0.640f, 0.779f, 0.876f, 0.938f, 0.993f};
+    // 1-stream step time in ms: base + row x verify rows + ctx x 1000 context tokens, with the 7 drafts in the
+    // base. Values: w4-drule window w1 (2026-12-09, deployed build, code text, 20K): 7 drafts made and k verified:
+    // 26.8 / 30.2 / 33.6 / 34.9 / 37.5 / 39.6 / 40.9 ms for k = 1..7.
+    float base_ms = 22.0f, row_ms = 2.36f, ctx_ms_per_k = 0.0271f;
+    int min_drafts = 1;
+    bool odd_counts = true;   // rounds of 2 and 3 streams: 1, 3, 5 or 7 drafts for a stream (fewer round shapes)
+};
+
+// INK4060_DRAFT_CONF_RULE text: "1", "2" or "3" (bits as above); all other text = 0. Off with the master switch
+// INK4060_REFERENCE_KERNELS (a number other than 0) and without INK4060_ROWCLASS16 in force (the launches of the
+// row counts that the rule can make must be one row class).
+inline int conf_rule_in_force(const char* rule_text, const char* reference_text, bool rowclass16) {
+    if (reference_text && std::atoi(reference_text) != 0) return 0;
+    if (!rowclass16 || !rule_text || rule_text[0] < '1' || rule_text[0] > '3' || rule_text[1] != '\0') return 0;
+    return rule_text[0] - '0';
+}
+
+// INK4060_DRAFT_CONF_CAL="a0,...,a8" (acceptance at the 9 knots) and INK4060_DRAFT_CONF_COST="base,row,ctx". An
+// empty or invalid item keeps its default.
+inline ConfRuleCfg conf_rule_cfg(int flags, const char* cal_text, const char* cost_text) {
+    ConfRuleCfg c;
+    c.flags = flags & 3;
+    auto parse = [](const char* s, float* out, int n, float hi) {
+        for (int i = 0; s && i < n; ++i) {
+            char* end = nullptr;
+            const float v = std::strtof(s, &end);
+            if (end != s && v >= 0.0f && v <= hi && (*end == ',' || *end == '\0')) out[i] = v;
+            while (*s && *s != ',') ++s;
+            if (*s == '\0') break;
+            ++s;
+        }
+    };
+    parse(cal_text, c.acc, kConfKnots, 1.0f);
+    float cost[3] = {c.base_ms, c.row_ms, c.ctx_ms_per_k};
+    parse(cost_text, cost, 3, 1e6f);
+    c.base_ms = cost[0];
+    c.row_ms = cost[1];
+    c.ctx_ms_per_k = cost[2];
+    return c;
+}
+
+// Acceptance estimate of a draft position with the confidence value `conf`.
+inline float conf_accept(const ConfRuleCfg& c, float conf) {
+    const float x = std::clamp(conf, c.knot[0], c.knot[kConfKnots - 1]);
+    int i = 1;
+    while (i < kConfKnots - 1 && c.knot[i] < x) ++i;
+    const float w = c.knot[i] - c.knot[i - 1];
+    const float t = w > 0.0f ? (x - c.knot[i - 1]) / w : 1.0f;
+    return c.acc[i - 1] + t * (c.acc[i] - c.acc[i - 1]);
+}
+
+// Draft count of a 1-stream step: k in min_drafts..n with the most expected tokens for each ms. conf[i] =
+// confidence of draft position i + 1 (n positions were drafted), ctx_k = context of the stream in 1000 tokens.
+// Ties keep the smaller count.
+inline int conf_draft_count(const ConfRuleCfg& c, const float* conf, int n, float ctx_k) {
+    const int cap = std::clamp(n, 1, kSpecMaxDrafts);
+    const int lo = std::clamp(c.min_drafts, 1, cap);
+    const float fixed = c.base_ms + c.ctx_ms_per_k * std::max(0.0f, ctx_k);
+    float chain = 1.0f, tok = 1.0f, best_rate = -1.0f;
+    int best = lo;
+    for (int k = 1; k <= cap; ++k) {
+        chain *= conf_accept(c, conf[k - 1]);
+        tok += chain;
+        if (k < lo) continue;
+        const float rate = tok / std::max(1e-3f, fixed + c.row_ms * static_cast<float>(k + 1));
+        if (rate > best_rate) {
+            best_rate = rate;
+            best = k;
+        }
+    }
+    return best;
+}
+
+// Rows of a round of n = 2..4 greedy streams. ns[s] = drafts that stream s has, conf[s][i] = confidence of its
+// draft position i + 1, ctx_k_sum = context of all streams in 1000 tokens. Each stream starts with min_drafts
+// drafts; then the draft with the largest chain acceptance of all streams is added while it raises the expected
+// tokens for each ms of the model round time (small_round_ms with INK4060_ROWCLASS16). With odd_counts a stream
+// then gets the next odd count (not above its drafts). Sets keep[s] in 1..ns[s]; returns the kept drafts of all
+// streams.
+inline int conf_trim_round(const ConfRuleCfg& c, const SmallCostModel& m, int n, const int* ns,
+                           float (*conf)[kSpecMaxDrafts], float ctx_k_sum, int* keep) {
+    const int nn = std::clamp(n, 1, kSpecMaxStreams);
+    float chain[kSpecMaxStreams][kSpecMaxDrafts + 1];
+    int cap[kSpecMaxStreams];
+    float tok = 0.0f;
+    int rows = 0;
+    auto deep_streams = [&]() {
+        int d = 0;
+        for (int s = 0; s < nn; ++s) d += keep[s] + 1 > 4 ? 1 : 0;
+        return d;
+    };
+    for (int s = 0; s < nn; ++s) {
+        cap[s] = std::clamp(ns[s], 1, kSpecMaxDrafts);
+        chain[s][0] = 1.0f;
+        for (int k = 1; k <= cap[s]; ++k) chain[s][k] = chain[s][k - 1] * conf_accept(c, conf[s][k - 1]);
+        keep[s] = std::clamp(c.min_drafts, 1, cap[s]);
+        for (int k = 0; k <= keep[s]; ++k) tok += chain[s][k];
+        rows += keep[s] + 1;
+    }
+    float t = std::max(1e-3f, small_round_ms(m, true, nn, rows, ctx_k_sum, deep_streams()));
+    for (;;) {
+        int bs = -1;
+        for (int s = 0; s < nn; ++s) {
+            if (keep[s] < cap[s] && (bs < 0 || chain[s][keep[s] + 1] > chain[bs][keep[bs] + 1])) bs = s;
+        }
+        if (bs < 0) break;
+        ++keep[bs];
+        const float t2 = std::max(1e-3f, small_round_ms(m, true, nn, rows + 1, ctx_k_sum, deep_streams()));
+        const float tok2 = tok + chain[bs][keep[bs]];
+        if (tok2 / t2 <= tok / t) {
+            --keep[bs];
+            break;
+        }
+        tok = tok2;
+        t = t2;
+        ++rows;
+    }
+    int sum = 0;
+    for (int s = 0; s < nn; ++s) {
+        if (c.odd_counts) keep[s] = std::min(cap[s], keep[s] | 1);
+        sum += keep[s];
+    }
+    return sum;
+}
+
+// /metrics lines of the rule: 1-stream steps that used it and their drafts that the verify did not get; the same
+// for the streams of rounds of 2 and 3 streams.
+inline std::string conf_rule_metrics(int flags, uint64_t steps, uint64_t cut, uint64_t fused_streams, uint64_t fused_cut) {
+    std::string o;
+    o += "ink4060_draft_conf_rule " + std::to_string(flags) + "\n";
+    o += "ink4060_draft_conf_steps_total " + std::to_string(steps) + "\n";
+    o += "ink4060_draft_conf_drafts_cut_total " + std::to_string(cut) + "\n";
+    o += "ink4060_draft_conf_fused_stream_rounds_total " + std::to_string(fused_streams) + "\n";
+    o += "ink4060_draft_conf_fused_drafts_cut_total " + std::to_string(fused_cut) + "\n";
     return o;
 }
 

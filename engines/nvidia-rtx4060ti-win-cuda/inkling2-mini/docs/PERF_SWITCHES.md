@@ -332,7 +332,7 @@ production server.
 |---|---|
 | `INK4060_SPEC_SMALL` (off) | `1`: the row class of each round is kept, so the output tokens do not change: a 3-stream round uses 4 + 4 + 4 drafts (15 rows) when the rule below finds a gain; 2-stream rounds do not change (8 rows is the limit of their class). `16`: budget of 16 rows without the class rule: 2 streams use 7 + 7 drafts and 3 streams 5 + 4 + 4 drafts (16 rows = the kernel class of the 4-stream round, so **the output tokens of 2- and 3-stream rounds change** to those of that class). With `INK4060_ROWCLASS16=1`, `1` has the shapes of `16` and changes the speed only (one class for 1..16 rows). Greedy rounds only; `INK4060_SPEC_DEPTH`, `INK4060_MULTI_NS`, `INK4060_ADAPT_ROWS` and `INK4060_NGRAM` rounds keep their rules. 1-stream steps keep the rule of today. Off under `INK4060_REFERENCE_KERNELS` and with a prefill chunk below 64. VRAM from the KV pool at `--chunk 1024`: `1` = 199,680 B (32 tokens: SWA backups of 5 rows for each stream); `16` = 4,048,896 B (3.86 MiB, about 624 tokens: SWA backups of 8 rows and 4 more Markov head rows). Counters: `ink4060_spec_small_mode`, `ink4060_spec_small_deep2_rounds_total`, `ink4060_spec_small_deep3_rounds_total`, `ink4060_spec_small_switches_total` |
 | `INK4060_SPEC_SMALL_FAIR="fair,gain_in,gain_out,min_rounds,dwell"` (`0.05,0.04,0.01,4,2`) | Rule of the deep shape (`spec_small_plan`): used at once when its model time is not above the time of the round of today (the case of `16` with the kernels of today); else when, for `dwell` consecutive rounds, every stream has `min_rounds` rounds of evidence, keeps `1 - fair` of its expected rate and all streams together gain `gain_in` |
-| `INK4060_SPEC_SMALL_COST="k8b,k8r,k15b,k15r,k16,c16b,c16r,c16hi,stream,ctx,deep"` | Time model in ms (`SmallCostModel`): base and row cost of 2..8 rows and of 9..15 rows, the 16-row round, base and row cost with `INK4060_ROWCLASS16=1` (to 8 rows and above), each more stream, 1000 context tokens of a stream, each stream with more than 4 rows. Defaults = the measured points below. Measure again when the kernels of a class change |
+| `INK4060_SPEC_SMALL_COST="k8b,k8r,k15b,k15r,k16,c16b,c16r,c16hi,stream,ctx,deep"` | Time model in ms (`SmallCostModel`): base and row cost of 2..8 rows and of 9..15 rows, the 16-row round, base and row cost with `INK4060_ROWCLASS16=1` (to 8 rows and above), each more stream, 1000 context tokens of a stream, each stream with more than 4 rows. The defaults with `INK4060_ROWCLASS16` (`c16b`, `c16r`, `c16hi`, `stream`, `deep` = 21.48, 2.385, 1.65, 2.78, 0.65) are a fit to the rounds of the deployed build of 2026-12-09 (wave 4 `w4-drule` window w1; largest error 1.8 ms); the other defaults = the measured points below. Measure again when the kernels of a class change |
 | `INK4060_SPEC_SMALL_FIX=<digits>`, `INK4060_SPEC_TRACE=<file>`, `INK4060_DRAFT_CONF=1` | Measurement only. Fixed draft counts, one digit for each stream, for rounds of that stream count (`7`: 1-stream steps with 7 drafts). Trace: one line for each greedy stream-round (`R streams index state position drafts accepted round_ms time_ms`). With the trace, `INK4060_DRAFT_CONF=1` adds the top-1 probability of the drafter at each draft position of a 1-stream step (lines `C`; about 9 ms of host time for each step) |
 
 Round times of window c1 (ms for each round; tokens for each round depend on the text):
@@ -368,6 +368,24 @@ with 5..8 rows for each stream with the 4-row rounds, on the mini model). The dr
 rounds has no test without the full model. The draft position counters of `/metrics`
 (`ink4060_dspark_pos<k>_proposed_total`, `_tested_total`, `_accepted_total`, `ink4060_dspark_rounds_drafts<d>_total`)
 are always on.
+
+### Verify rows from the confidence of the drafter (`INK4060_DRAFT_CONF_RULE`, off by default)
+
+Measured in the wave 4 windows w1 and w2 of agent `w4-drule` (2026-12-09 / 10, full model, CLI fixed schedule,
+production flags, 20K context for each stream). The switch is not set on the production server.
+
+| Switch (default) | Effect |
+|---|---|
+| `INK4060_DRAFT_CONF_RULE` (off) | Bits. `1`: a greedy 1-stream step drafts the 7 tokens of the block and the verify launch gets the first k drafts with the most expected tokens for each ms (`conf_draft_count`). `2`: a greedy round of 2 or 3 streams gets, for each stream, the first drafts that pay for their rows (`conf_trim_round`; odd draft counts or all drafts of the stream), from the drafts of the shape that the rule of the round chose (with `INK4060_SPEC_SMALL=1`: 7 + 7 and 5 + 4 + 4). `3`: both. The confidence of a draft position is 1 / sum of exp(v - max) over the block maxima that the Markov head top-1 kernel writes (one value for each 32 vocabulary rows): no kernel change and no VRAM; each draft position has its own part of the top-1 scratch, and the host reads the parts through a pinned buffer of 0.7 MB. Off under `INK4060_REFERENCE_KERNELS` and without `INK4060_ROWCLASS16` (the row counts that the rule makes must be one row class). Rounds of 4 streams, sampling streams, `INK4060_SPEC_DEPTH`, `INK4060_MULTI_NS`, `INK4060_ADAPT_ROWS`, `INK4060_NGRAM` and lookup rounds keep their rules. Counters: `ink4060_draft_conf_rule`, `ink4060_draft_conf_steps_total`, `ink4060_draft_conf_drafts_cut_total`, `ink4060_draft_conf_fused_stream_rounds_total`, `ink4060_draft_conf_fused_drafts_cut_total` |
+| `INK4060_DRAFT_CONF_CAL="a0,...,a8"` | Acceptance of a draft position at the confidence values 0, 0.3, 0.5, 0.7, 0.85, 0.95, 0.99, 0.999, 1 (a line between them). Defaults = the fit of window w2 (3,065 tested positions, code and pi text): `0.080,0.254,0.351,0.591,0.640,0.779,0.876,0.938,0.993` |
+| `INK4060_DRAFT_CONF_COST="base,row,ctx"` (`22.0,2.36,0.0271`) | 1-stream step time in ms with 7 drafts made: base + row x verify rows + ctx x 1000 context tokens (window w1). Rounds of 2 and 3 streams use `SmallCostModel` |
+
+- Same output: tokens of the mixed schedule 4 -> 3 -> 2 -> 1 at 4 x 20K (2 code texts, 2 pi texts; 820 / 1,640 /
+  2,460 / 3,280 tokens) are equal for plain greedy decode steps, the rules of main (production CLI) and
+  `INK4060_SPEC_SMALL=1` + `INK4060_DRAFT_CONF_RULE=3` (8,200 tokens, window w2). `--test-dspark` L2: 4 of 4 exact.
+- Time for each token in the same runs, new rules against the rules of main: 1 stream -4.9 %, 2 streams -23.4 %,
+  3 streams -6.9 %, 4 streams -0.1 % (not changed by the switches). One run for each side.
+- The kernel dependency: the confidence needs the block maxima of all vocabulary blocks from the top-1 kernels.
 
 ## Older switches (not changed by the integrations)
 

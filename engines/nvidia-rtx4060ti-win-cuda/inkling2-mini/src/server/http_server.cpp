@@ -3323,6 +3323,8 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_spec_split_launches_total " << ModelRunner::spec_split_launches() << "\n"
         << spec_small_metrics(ModelRunner::spec_small_env(), dspark_spec_counters().small_deep2, dspark_spec_counters().small_deep3,
                               dspark_spec_counters().small_switches)
+        << conf_rule_metrics(dspark_spec_counters().conf_flags, dspark_spec_counters().conf_steps, dspark_spec_counters().conf_cut,
+                             dspark_spec_counters().conf_fused_streams, dspark_spec_counters().conf_fused_cut)
         << spec_cache_metrics(m.dspark_stats)
         << "ink4060_attn_tc_ntile_mask " << attn_tc_ntile_mask() << "\n"
         << "ink4060_attn_tc_ntile_selfcheck " << attn_tc_ntile_selfcheck_state() << "\n"

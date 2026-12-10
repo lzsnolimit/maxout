@@ -40,6 +40,9 @@ bool env_switch_on(const char* name) {
     return switch_text_on(std::getenv(name));
 }
 
+// INK4060_DRAFT_CONF_RULE bits in force in the drafter that was initialised last (/metrics).
+std::atomic<int> g_conf_flags{0};
+
 // --round-profile helper (no-op when the profiler pointer is null)
 inline void prof_draft_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, cudaStream_t stream) {
     if (!p) return;
@@ -85,6 +88,7 @@ void DSparkDrafter::shutdown() {
         cuda_backend_->free_pinned_ram(h_meta_stage_);
         cuda_backend_->free_pinned_ram(h_block_table_stage_);
         ckpt_stage_.release(*cuda_backend_);
+        if (h_conf_vals_) cuda_backend_->free_pinned_ram(h_conf_vals_);
     }
     d_fuse_alpha_ = nullptr;
     d_fold_q8_codes_ = nullptr;
@@ -121,6 +125,8 @@ void DSparkDrafter::shutdown() {
     h_draft_ids_stage_ = nullptr;
     h_meta_stage_ = nullptr;
     h_block_table_stage_ = nullptr;
+    h_conf_vals_ = nullptr;
+    h_conf_cap_ = 0;
     layers_.clear();
     total_vram_bytes_ = 0;
     weights_ = nullptr;
@@ -395,6 +401,25 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
                                  ModelRunner::moe_tc_min_rows_in_force());
     for (SpecModeState& st : small_state_) st = SpecModeState{};
     accept_prior_num_ = accept_prior_den_ = 0.0f;
+    // INK4060_DRAFT_CONF_RULE: draft count of a 1-stream step from the confidence of the drafter.
+    {
+        const int flags = conf_rule_cfg_ >= 0
+                              ? conf_rule_cfg_
+                              : conf_rule_in_force(std::getenv("INK4060_DRAFT_CONF_RULE"), std::getenv("INK4060_REFERENCE_KERNELS"),
+                                                   ModelRunner::rowclass16_env());
+        conf_cfg_ = conf_rule_cfg(flags, std::getenv("INK4060_DRAFT_CONF_CAL"), std::getenv("INK4060_DRAFT_CONF_COST"));
+        g_conf_flags.store(conf_cfg_.flags, std::memory_order_relaxed);
+        h_conf_cap_ = 0;
+        if (flags != 0 && !h_conf_vals_) {
+            const size_t cap = static_cast<size_t>(kConfMaxParts) * static_cast<size_t>((cfg_.unpadded_vocab_size + 31) / 32);
+            h_conf_vals_ = static_cast<float*>(cuda_backend_->alloc_pinned_ram(cap * sizeof(float)));
+            if (!h_conf_vals_) {
+                if (err) *err = "Failed allocating the pinned buffer of INK4060_DRAFT_CONF_RULE";
+                return false;
+            }
+        }
+        if (h_conf_vals_) h_conf_cap_ = static_cast<size_t>(kConfMaxParts) * static_cast<size_t>((cfg_.unpadded_vocab_size + 31) / 32);
+    }
     if (!spec_trace_) {
         const char* tr = std::getenv("INK4060_SPEC_TRACE");
         if (tr && tr[0]) spec_trace_ = std::fopen(tr, "ab");
@@ -1269,7 +1294,8 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
                                 std::vector<int32_t>& out_draft_tokens,
                                 std::vector<std::vector<float>>* out_draft_probs,
                                 std::string* err,
-                                int num_draft_steps) {
+                                int num_draft_steps,
+                                float* out_conf) {
     if (!ready_) {
         if (err) *err = "DSparkDrafter not initialized";
         return false;
@@ -1395,6 +1421,11 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     // Fast path: Greedy DSpark Block-8 runs ENTIRE 3-layer transformer + ALL NS Markov steps
     // inside ONE WDDM CUDA Graph with ZERO intermediate CPU syncs!
     if (sp.temperature <= 0.0f) {
+        // INK4060_DRAFT_CONF_RULE: step s writes its block maxima (and block ids) to part s of the two scratch
+        // buffers, so all steps of the draft are still there after the graph. Each buffer holds one value for each
+        // vocabulary row, the parts need 7 values for each 32 rows. Without the rule every step uses part 0.
+        const size_t conf_blocks = static_cast<size_t>((V + 31) / 32);
+        const size_t conf_step = (conf_cfg_.flags & 1) ? conf_blocks : 0;
         auto enqueue_greedy_all = [&](const DecodeStepMeta* meta_ptr) {
             enqueue_transformer_and_ctx(meta_ptr);
             for (int s = 0; s < NS; ++s) {
@@ -1408,7 +1439,8 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
                                           d_markov_in_, d_markov_latent_, R, stream_);
                 launch_dspark_markov_q8_top1(d_markov_latent_, d_fold_q8_codes_, d_fold_q8_sc_,
                                              d_base_logits_ + static_cast<size_t>(s) * V, d_fold_bias_,
-                                             d_step_bias_, reinterpret_cast<int32_t*>(d_step_logits_),
+                                             d_step_bias_ + static_cast<size_t>(s) * conf_step,
+                                             reinterpret_cast<int32_t*>(d_step_logits_) + static_cast<size_t>(s) * conf_step,
                                              d_draft_ids_ + s + 1, V, R, cfg_.final_logit_softcapping, stream_);
             }
         };
@@ -1438,8 +1470,20 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
 
         cudaMemcpyAsync(h_draft_ids_stage_ + 1, d_draft_ids_ + 1,
                         static_cast<size_t>(NS) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        const bool want_conf = out_conf && conf_step != 0 && h_conf_cap_ >= static_cast<size_t>(NS) * conf_blocks;
+        if (want_conf) {
+            cudaMemcpyAsync(h_conf_vals_, d_step_bias_, static_cast<size_t>(NS) * conf_blocks * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream_);
+        }
         if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark greedy draft sync", err)) return false;
         for (int s = 0; s < NS; ++s) out_draft_tokens[s] = h_draft_ids_stage_[s + 1];
+        if (out_conf) {
+            for (int s = 0; s < NS; ++s) {
+                out_conf[s] = want_conf ? draft_conf_from_blocks(h_conf_vals_ + static_cast<size_t>(s) * conf_blocks,
+                                                                 static_cast<int>(conf_blocks))
+                                        : 1.0f;
+            }
+        }
         return true;
     }
 
@@ -1496,6 +1540,10 @@ namespace {
 std::atomic<uint64_t> g_small_deep2{0};
 std::atomic<uint64_t> g_small_deep3{0};
 std::atomic<uint64_t> g_small_switches{0};
+std::atomic<uint64_t> g_conf_steps{0};
+std::atomic<uint64_t> g_conf_cut{0};
+std::atomic<uint64_t> g_conf_fused_streams{0};
+std::atomic<uint64_t> g_conf_fused_cut{0};
 }  // namespace
 
 bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap) {
@@ -1609,11 +1657,21 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
     // Measurement only (set_small_override, INK4060_SPEC_SMALL_FIX), greedy stream: a fixed draft count of 1..7
     // (2..8 verify rows: the row class of today's steps, so the tokens do not change).
     const bool greedy = sp.temperature <= 0.0f;
+    bool planned_fixed = false;
     if (fixed_draft_steps <= 0 && greedy) {
         DSparkSeqState* dp = &dseq;
         int planned = ns;
-        if (small_round_plan(&dp, &pos0, 1, &planned, kSpecMaxDrafts)) ns = std::clamp(planned, 1, max_ns);
+        planned_fixed = small_round_plan(&dp, &pos0, 1, &planned, kSpecMaxDrafts);
+        if (planned_fixed) ns = std::clamp(planned, 1, max_ns);
     }
+    // INK4060_DRAFT_CONF_RULE, greedy stream, no fixed count: the step drafts the whole block, and the verify gets
+    // the first drafts that the confidence of the drafter pays for (conf_draft_count). The rule of today stays for
+    // a measurement phase "o" (set_small_override(0)); a phase "r" uses the rule.
+    const bool conf_ready = (conf_cfg_.flags & 1) != 0 && greedy && fixed_draft_steps <= 0;
+    const bool conf_rule = conf_ready && !planned_fixed && small_override_ != 0;
+    if (conf_rule) ns = max_ns;
+    float conf[kSpecMaxDrafts] = {};
+    const bool conf_read = conf_rule || (conf_ready && spec_trace_ != nullptr);
     const auto small_t0 = std::chrono::steady_clock::now();
 
     RoundProfiler::Clock::time_point prof_round0{}, prof_t{};
@@ -1624,13 +1682,34 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
     std::vector<int32_t> draft_toks;
     std::vector<std::vector<float>> draft_probs;
     if (!draft_block(dseq, anchor_token, pos0, sp, draft_toks,
-                     (sp.temperature > 0.0f) ? &draft_probs : nullptr, err, ns)) {
+                     (sp.temperature > 0.0f) ? &draft_probs : nullptr, err, ns, conf_read ? conf : nullptr)) {
         return false;
     }
     // INK4060_DRAFT_CONF=1 with INK4060_SPEC_TRACE (diagnostic, measurement runs only): the top-1 probability of the
     // drafter at each draft position, for an offline test of a confidence rule for the draft count.
     static const bool s_conf = env_switch_on("INK4060_DRAFT_CONF");
     if (s_conf && greedy && spec_trace_ && !trace_draft_confidence(anchor_token, pos0, draft_toks, err)) return false;
+    if (conf_read) {
+        const int drafted = static_cast<int>(draft_toks.size());
+        const int keep = conf_rule ? std::clamp(conf_draft_count(conf_cfg_, conf, drafted, 1e-3f * static_cast<float>(pos0)), 1, drafted)
+                                   : drafted;
+        if (spec_trace_) {
+            // "B <streams> <stream> <pos0> <drafts made> <confidence of each position> <drafts that the verify gets>"
+            std::string line = "B 1 0 " + std::to_string(pos0) + " " + std::to_string(drafted);
+            char buf[32];
+            for (int i = 0; i < drafted; ++i) {
+                std::snprintf(buf, sizeof(buf), " %.4f", conf[i]);
+                line += buf;
+            }
+            std::fprintf(spec_trace_, "%s %d\n", line.c_str(), keep);
+        }
+        if (conf_rule) {
+            g_conf_steps.fetch_add(1, std::memory_order_relaxed);
+            g_conf_cut.fetch_add(static_cast<uint64_t>(drafted - keep), std::memory_order_relaxed);
+            draft_toks.resize(static_cast<size_t>(keep));
+            ns = keep;
+        }
+    }
     if (rprof_) {
         rprof_->add_host(RoundProfiler::DraftWall, RoundProfiler::ms_since(prof_t));
         prof_t = RoundProfiler::Clock::now();
@@ -1807,7 +1886,8 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
                                       std::vector<int32_t>* out_draft_tokens,
                                       const int* ns_arr,
                                       int num_streams,
-                                      std::string* err) {
+                                      std::string* err,
+                                      float (*out_conf)[kSpecMaxDrafts]) {
     if (!ready_) {
         if (err) *err = "DSparkDrafter not initialized";
         return false;
@@ -1921,6 +2001,11 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         reinterpret_cast<int32_t*>(d_step_logits_) + 2 * n_blocks,
         reinterpret_cast<int32_t*>(d_step_logits_) + 3 * n_blocks,
     };
+    // INK4060_DRAFT_CONF_RULE bit 1: draft position (stream s, step) writes its block maxima and block ids to part
+    // row_offs[s] + step of the two scratch buffers (each holds one value for each vocabulary row), so all
+    // positions of the round are still there after the graph. Without the bit: the 4 parts above, one for each stream.
+    const bool conf_parts = (conf_cfg_.flags & 2) != 0 && static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks) <= static_cast<size_t>(V) &&
+                            total_ns <= kConfMaxParts;
 
     auto enqueue_multi_all = [&](bool use_meta) {
         if (draft_batch_layers()) {
@@ -2036,8 +2121,9 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
                                           d_markov_in_multi_[s], d_markov_latent_multi_[s], R, stream_);
                 lat_act[n_act] = d_markov_latent_multi_[s];
                 base_act[n_act] = d_base_logits_ + static_cast<size_t>(row_offs[s] + step) * V;
-                pval_act[n_act] = part_vals[s];
-                pid_act[n_act] = part_ids[s];
+                const size_t part = static_cast<size_t>(row_offs[s] + step) * static_cast<size_t>(n_blocks);
+                pval_act[n_act] = conf_parts ? d_step_bias_ + part : part_vals[s];
+                pid_act[n_act] = conf_parts ? reinterpret_cast<int32_t*>(d_step_logits_) + part : part_ids[s];
                 out_act[n_act] = d_draft_ids_multi_[s] + step + 1;
                 ++n_act;
             }
@@ -2110,7 +2196,21 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         cudaMemcpyAsync(h_draft_ids_stage_ + s * 8 + 1, d_draft_ids_multi_[s] + 1,
                         static_cast<size_t>(eff_ns[s]) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     }
+    const bool want_conf = out_conf && conf_parts && h_conf_cap_ >= static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks);
+    if (want_conf) {
+        cudaMemcpyAsync(h_conf_vals_, d_step_bias_, static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks) * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream_);
+    }
     if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark greedy draft_block_multi sync", err)) return false;
+    if (out_conf) {
+        for (int s = 0; s < num_streams; ++s) {
+            for (int i = 0; i < eff_ns[s]; ++i) {
+                out_conf[s][i] = want_conf ? draft_conf_from_blocks(h_conf_vals_ + static_cast<size_t>(row_offs[s] + i) * static_cast<size_t>(n_blocks),
+                                                                    n_blocks)
+                                           : 1.0f;
+            }
+        }
+    }
 
     for (int s = 0; s < num_streams; ++s) {
         out_draft_tokens[s].resize(static_cast<size_t>(eff_ns[s]));
@@ -2164,6 +2264,11 @@ DSparkSpecCounters dspark_spec_counters() {
     c.small_deep2 = g_small_deep2.load(std::memory_order_relaxed);
     c.small_deep3 = g_small_deep3.load(std::memory_order_relaxed);
     c.small_switches = g_small_switches.load(std::memory_order_relaxed);
+    c.conf_flags = g_conf_flags.load(std::memory_order_relaxed);
+    c.conf_steps = g_conf_steps.load(std::memory_order_relaxed);
+    c.conf_cut = g_conf_cut.load(std::memory_order_relaxed);
+    c.conf_fused_streams = g_conf_fused_streams.load(std::memory_order_relaxed);
+    c.conf_fused_cut = g_conf_fused_cut.load(std::memory_order_relaxed);
     return c;
 }
 
@@ -2315,9 +2420,45 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     }
     std::vector<int32_t> drafts[4];
     std::vector<std::vector<float>> probs[4];
+    // INK4060_DRAFT_CONF_RULE bit 1, greedy rounds of 2 and 3 streams with the draft counts of the rules above (no
+    // fixed count, no lookup source): the verify gets, for each stream, the first drafts that pay for their rows
+    // (conf_trim_round). A measurement phase "o" or "r" keeps all drafts; a phase "c" uses the rule.
+    float conf[4][kSpecMaxDrafts] = {};
+    const bool conf_ready = (conf_cfg_.flags & 2) != 0 && all_greedy && (num_streams == 2 || num_streams == 3) && !spec_round &&
+                            fixed_ns == 0 && !s_adapt_rows && !s_ngram && !lookup_round;
+    const bool conf_trim = conf_ready && (small_override_ < 0 || small_override_ == 3);
+    const bool conf_read = conf_trim || (conf_ready && spec_trace_ != nullptr);
     if (all_greedy) {
-        if (!draft_block_multi(dseqs, anchors, pos0s, drafts, ns_arr, num_streams, err)) {
+        if (!draft_block_multi(dseqs, anchors, pos0s, drafts, ns_arr, num_streams, err, conf_read ? conf : nullptr)) {
             return false;
+        }
+        if (conf_read) {
+            int keep[4] = {};
+            float ctx_sum = 0.0f;
+            for (int s = 0; s < num_streams; ++s) {
+                keep[s] = ns_arr[s];
+                ctx_sum += 1e-3f * static_cast<float>(pos0s[s]);
+            }
+            if (conf_trim) conf_trim_round(conf_cfg_, small_cfg_.cost, num_streams, ns_arr, conf, ctx_sum, keep);
+            for (int s = 0; s < num_streams; ++s) {
+                keep[s] = std::clamp(keep[s], 1, ns_arr[s]);
+                if (spec_trace_) {
+                    std::string line = "B " + std::to_string(num_streams) + " " + std::to_string(s) + " " + std::to_string(pos0s[s]) + " " +
+                                       std::to_string(ns_arr[s]);
+                    char buf[32];
+                    for (int i = 0; i < ns_arr[s]; ++i) {
+                        std::snprintf(buf, sizeof(buf), " %.4f", conf[s][i]);
+                        line += buf;
+                    }
+                    std::fprintf(spec_trace_, "%s %d\n", line.c_str(), keep[s]);
+                }
+                if (conf_trim) {
+                    g_conf_fused_streams.fetch_add(1, std::memory_order_relaxed);
+                    g_conf_fused_cut.fetch_add(static_cast<uint64_t>(ns_arr[s] - keep[s]), std::memory_order_relaxed);
+                    ns_arr[s] = keep[s];
+                }
+            }
+            if (conf_trim) note_round_shape(num_streams, ns_arr);
         }
     } else {
         for (int s = 0; s < num_streams; ++s) {
