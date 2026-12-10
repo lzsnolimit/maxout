@@ -159,6 +159,10 @@ struct PrefixCacheTuning {
     // persist_pump(true) call fills (N x 16 MiB of VRAM -> RAM copy in the call). The scheduler uses the limit
     // between decode rounds. persist_pump(false) and a call that completes the pending writes have no limit.
     size_t persist_pump_bufs = 1;
+    // INK4060_TURN_FAST bit 1 (on in from_env; off in this struct): the stage buffers of the deferred write stay
+    // allocated when no write is pending (persist_stage_bufs x 16 MiB of pinned RAM), in place of one allocation
+    // and one free of each buffer for each insert_checkpoint call. Same cache decisions and same files.
+    bool persist_stage_keep = false;
 
     static PrefixCacheTuning from_env();
 };
@@ -189,6 +193,7 @@ struct PrefixCacheHostStats {
     uint64_t persist_pump_ns = 0;        // owner thread: copies into the stage buffers and completion
     uint64_t persist_wait_ns = 0;        // owner thread: wait for the writer thread inside a drain
     uint64_t persist_stage_allocs = 0;   // stage buffers taken from the backend
+    uint64_t persist_stage_keeps = 0;    // times that the stage buffers were kept when the last write ended
     size_t persist_pending = 0;          // deferred writes not complete now
 };
 
@@ -426,7 +431,7 @@ private:
     void persist_drain_locked();
     void persist_drain_idle_locked();
     int32_t block_owners_locked(BlockId id) const;
-    void persist_release_stage_locked();
+    void persist_release_stage_locked(bool force = false);
     void bind_node_pack_locked(CachedNode& node, uint64_t pack_id, uint32_t slot_index);
     void unbind_node_pack_locked(CachedNode& node);
     void free_node_checkpoint_ram_locked(CachedNode& node, bool clear_ssd_flag);

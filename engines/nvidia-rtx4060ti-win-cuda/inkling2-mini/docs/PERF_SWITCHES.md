@@ -93,6 +93,39 @@ the entries after a restart is the order of the direct write. A deferred write t
 reservation back; a checkpoint whose RAM copy left the RAM tier during the pending write is then lost (the direct
 write found the error at the insert and kept the RAM copy).
 
+### Host work at the start of a turn (`INK4060_TURN_FAST`, mask, default 7)
+
+A turn with a cached prefix has host work while the GPU is idle: the restore of the drafter checkpoint at the
+admission, and two checkpoint saves before the tail chunk. The paths below change only that host time. Each one
+stores and restores the same bytes as its off value (`tests/test_turn_fast.cu`, `tests/test_host_path.cpp`
+`test_stage_keep`), so the output tokens do not change. The mask is read one time. `0` gives the paths of before.
+A text that is not a number of 0 or more gives the default; a number gives its low 4 bits (`16` is 0).
+Unlike the switches above, the master switch `INK4060_REFERENCE_KERNELS=1` sets the mask to 0. A mask other than the
+default is printed at the start (`[SCHED] INK4060_TURN_FAST mask in force`). The mask in force is
+`sched.host.turn_fast.mask`.
+
+| Path | Bit (default) | Off value gives | Counters in `sched.host` |
+|---|---|---|---|
+| Kept stage buffers: the stage buffers of the deferred SSD write-through (`INK4060_CKPT_ASYNC` x 16 MiB of pinned RAM) stay allocated when no write is pending. A new tuning or a new SSD store frees them | 1 (on) | one allocation and one free of each buffer for each checkpoint insert (the free is in the pump call after the write) | `persist_stage_keeps`, `persist_stage_allocs` |
+| Drafter checkpoint save through one pinned stage buffer: the local rings and the layer-1 KV blocks of the sequence are copied to the buffer with queued copies and one synchronisation; the vectors of the RAM entry are made from the buffer. The buffer stays allocated. Its size is the largest checkpoint so far (8 MiB of rings + 18 KiB for each 16 context tokens that the drafter keeps: 26 MiB with `--dspark-kv-window 16384`); when it must grow it takes two times its size or more; a checkpoint above 72 MiB (no drafter window and a long context) uses the copies of before | 2 (on) | one blocking copy to pageable memory for the rings and for each block | `turn_fast.dspark_save_stage`, `dspark_save_plain`, `dspark_stage_allocs`, `dspark_stage_bytes` |
+| Drafter checkpoint restore through the same buffer: host copy of the entry into the buffer, queued copies to the device, the synchronisation of before | 4 (on) | one blocking copy from pageable memory for each block and for the rings | `turn_fast.dspark_upload_stage`, `dspark_upload_plain`; `admit_dspark_ms_sum`, `admit_dspark_restores` (time and count of the restore calls of both paths, also calls that find no checkpoint) |
+| Drafter checkpoint file on a writer thread: an entry that stays in RAM gets its file (checksum, write, rename, SSD index entry, budget eviction) from one writer thread with at most one file in work. A call that saves a checkpoint, reads a checkpoint from SSD, attaches a store or ends the drafter waits for that file first; the scheduler waits for it when it stops | 8 (**off**) | the save call writes the file itself | `turn_fast.dspark_ssd_async`, `dspark_ssd_sync`, `dspark_ssd_async_failed`, `dspark_ssd_waits` |
+
+Bit 8 is off by default because it changes when the SSD store makes its index decisions for the drafter file. The
+budget eviction, the access tick and the index entry of that file are then made by the writer thread some
+milliseconds after the save call, and not by the scheduler thread inside the call; the `reconcile_ssd_evictions`
+call that follows the save then finds nothing for this file, and the prefix cache sees such an eviction at its next
+call. With an SSD store at its budget this has two effects that the off value does not have: the eviction victims,
+the access ticks and the entry order after a restart depend on thread timing; and a block that is parked in RAM can
+be dropped together with its evicted pack, so that the next request on that prefix makes a cold prefill (review
+finding S1 of wave 4). The output tokens do not change. Before bit 8 becomes a default, the drafter file needs a
+reserve step on the scheduler thread and a write step on the writer thread, as the block packs have
+(`reserve_block_pack` / `write_reserved_block_pack`). If the process is stopped without its normal shutdown while a
+file is in work, the drafter checkpoint of the last turn is not on SSD (a temporary file at most); the next turn on
+that prefix then starts the drafter without its context, which changes the draft acceptance and not the output. A
+file write that fails is counted (`dspark_ssd_async_failed`); the RAM entry stays. The CLI test lines that print
+the bytes of a drafter checkpoint write read the counters before the file is complete when bit 8 is on.
+
 Other fields of `sched.host` (no switch): `prepare_ms_sum`, `run_ms_sum`, `tap_ms_sum`, `commit_ms_sum`, `ckpt_ms_sum`,
 `dspark_ckpt_ms_sum`, `pump_ms_sum` (scheduler thread, around the prefill steps); `embed_*`, `pair_enqueue_ms_sum`,
 `pair_sync_ms_sum`, `single_enqueue_ms_sum`, `single_sync_ms_sum` (runner calls: host time to the last launch, then the
