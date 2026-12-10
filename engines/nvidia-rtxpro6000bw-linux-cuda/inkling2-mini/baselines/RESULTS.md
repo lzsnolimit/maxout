@@ -290,3 +290,52 @@ What the table shows:
 - Both goal cells stay lost on `d_warm` and `d_all_cold` against `vllm-plain` (0.80x and 0.72x); the warm TTFT and the warm aggregate with TTFT are better than those of `vllm-plain` (1.28x and 1.35x). The gap that is left in the warm cell is the plain decode round (55.7 against 44.4 ms at 83K x 16, 30.6 against 21.9 ms at 19K x 16).
 - Survey values (one run, rivals not in the same hold): no claim.
 
+
+## State at the end of 2026-12-10: draft model behind the server, claim run of agent64k x 16, session cell
+
+Tree: commit 6324e5e. Own configuration unless a line says another: `mx_server --real-engine --draft --prefix-cache --first-burst 4`, expert weights `hf`, BF16 activations, BF16 KV, attention numerics version 1, draft model with 8 rows per stream, 16 slots. All default paths are bit-identical to the reference path (card gates of that tree). Rival: vLLM 0.35.0rc1.dev663 in its default configuration for this card (`vllm serve ... --max-model-len 131072 --max-num-seqs 16 --gpu-memory-utilization 0.93`), "plain" without and "draft" with `--speculative-config {"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}`.
+
+### Claim run, cell D, agent64k x 16 (16 streams x about 83K prompt tokens) [M]
+
+Protocol section 3: own engine and the best rival of the cell interleaved (A B B A A B, then B A A B), 5 runs per engine, every run on an exclusive and empty card, temperature 0, `max_tokens` 256 with `ignore_eos`, prompt tokens of the engines within 0.071 %. Own switch for this cell: `--chunks-per-step 16` (docs/PROTOCOL.md section 7). The draft configuration of the rival has no common window in this cell (its requests wait for pool memory; 56 tokens/s warm), so vLLM plain is its best configuration here.
+
+| Metric, tokens/s | this engine, min..max (median), n = 5 | vLLM plain, min..max (median), n = 5 | `verdict.py` |
+|---|---|---|---|
+| cold all-streams decode (`d_all_cold`, primary) | 489.4..528.9 (500.7) | 357.7..362.3 (360.3) | exceeds |
+| warm decode (`d_warm`) | 457.7..488.3 (481.4) | 364.0..366.2 (364.9) | exceeds |
+| warm all-streams decode (`d_all_warm`) | 494.5..521.4 (503.2) | 364.9..366.1 (365.5) | exceeds |
+
+Beside the verdicts (first 3 runs per engine): warm aggregate with TTFT 472.9..486.8 against 244.2..267.4; warm TTFT p50 0.15..0.26 s against 4.18..5.65 s; cold TTFT p50 139..141 s against 42..43 s; cold aggregate with TTFT 13.9 against 42.2..42.5. The cold prefill is LOST (about 5K against about 16K prompt tokens per second at this context).
+
+Limits: the cold windows of this engine are 2.3 to 3.4 s long and their token counts are estimates of the tool (a chunk of a speculative round holds several tokens); the rival windows are 4.3 to 4.4 s. The rival got a compile pass in its start command; this engine needs none. The rival quantises the expert activations by default on this card and this engine does not; the survey of 2026-12-10 showed the same speed for the rival's BF16 path.
+
+### Survey values of the same tree (one run per cell, exclusive card; no claim)
+
+| Cell | this engine | vLLM plain | vLLM draft |
+|---|---|---|---|
+| agent16k x 16, cold all-streams decode | 919.4 (`--chunks-per-step 16`; window 2.9 s) | 721.6 | 1,482.7 |
+| agent16k x 16, warm decode | 816.7 | 738.0 | 1,406.0 |
+| agent16k x 16, warm TTFT p50, s | 0.08 | 4.95 | 3.70 |
+| chat x 16, cold all-streams decode (older tree 13d853d + adapter) | 1,136.8 | 981.7 | 1,871.0 |
+
+So at about 19K and below, the draft configuration of the rival is ahead on decode (0.62x and 0.58x at agent16k x 16). Cause [M]: the cost of a row of a verify round outside the attention (expert and dense nodes).
+
+### Cell S, coding-agent session (docs/PROTOCOL.md section 2c), client setting [M]
+
+Interleaved (A B B A A B, then B A A B), 5 runs per engine, each run alone on an empty card, 0 errors, first-turn prompt tokens within 0.082 %. Own: `--draft --prefix-cache --prefix-extend --default-temperature 1.0`, 16 slots x 100,352, random default seed. Rival: vLLM plain, prefix caching at its default.
+
+| Metric | this engine, min..max | vLLM plain, min..max | range rule |
+|---|---|---|---|
+| warm-turn TTFT p50, s (lower is better) | 0.98..1.08 (median 1.05) | 2.66..2.78 (median 2.73) | exceeds |
+| warm-turn TTFT p95, s | 2.02..3.35 (median 2.40) | 5.32..5.49 (median 5.38) | exceeds |
+| warm per-stream decode p50, tokens/s | 12.6..14.3 (median 13.6) | 7.5..10.1 (median 8.9) | exceeds |
+| generated tokens / session time, tokens/s | 69.3..70.0 (median 69.8) | 94.9..105.5 (median 100.2) | lost |
+| session time, s | 234.1..236.5 | 155.4..172.6 | lost |
+| first-turn TTFT p50, s | 18.57..18.62 | 11.99..25.58 | no provable difference |
+| first-turn TTFT p95, s | 164.7..164.9 | 50.4..51.0 | lost |
+
+vLLM draft, one run: 107.5 tokens/s, warm-turn TTFT p50 / p95 3.05 / 8.55 s. The total rate is lost by the first-turn prefill of 828K prompt tokens (114 s more than the rival). The verdict words follow the range rule of section 3 with 5 runs per engine; `verdict.py` does not read the files of this tool, so the rule was applied by a table script on the run files. The tool is new (2026-12-10) and has had one independent review with no blocking finding.
+
+### Not measured
+
+- The rival in the client setting of cells D (sampling); 12 streams against a rival; the pool cell K of the rival with its draft model; the session cell in the protocol setting against the rival.

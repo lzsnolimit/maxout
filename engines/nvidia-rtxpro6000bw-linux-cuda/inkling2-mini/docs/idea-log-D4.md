@@ -172,6 +172,7 @@ rows (a stream with fewer than 8 tokens left).
 | 3 | One kernel in which each CTA takes the code of its run (the code of idea 1 for a run of 8 rows, else the general code). | REPLACED by idea 4 | Each run 8 rows: 5.864 ms (idea 1: 5.801). 1 short run of 16: 9.550 against 10.777 (the CTAs of the short run stay slow: value launch 6.549). With the code of idea 4 for the short runs: 6.029. |
 | 4 | Instance "global layer" (GLOB = 1): the window 0 at compile time, the run length a run-time value. No argument from the engine; serves each round of a global layer. | KEPT | 16 x 8 x 83,000: 8.540 -> 5.607 ms (general again 8.546); 8 x 8 x 19,000: 1.077 -> 0.823 (1.080); 16 x 8 x 650: 0.111 -> 0.080; 8 x 8 x 842: 0.077 -> 0.060; 2 x 8 x 83,000: 2.454 -> 2.290. With 1 short run: 16 x 83,000: 10.736 -> 5.849 (10.721); 8 x 19,000: 1.253 -> 0.826; 16 x 650: 0.121 -> 0.080. With 8 short runs of 16 at 83,000: 10.882 -> 5.751. |
 | 5 | Idea 4 + a path in the loader code for the weights of a short run (cache keys: one test per weight in place of three). | REJECTED, not in the tree | Each run 8 rows: 6.089 ms (idea 4: 5.617); 1 short run: 6.034 (5.842). More code in the loop makes the common path slower. |
+| 6 | LOCAL layers: instance GLOB = 2, one kernel with two code bodies; a CTA takes the body "the window of each row of the run is full" (position of row 0 >= window - 1: the first key of row j is union key j and the run has window - 1 cache keys, as compile-time expressions), else the general body. The kernel code moves into body functions for it. | MEASURED, NOT in the live tree (private tree only; see below) | Isolated, local application (window 1,024): 8 runs 0.097 -> 0.076 ms (one body, each window full), 0.080 ms (two bodies); 16 runs 0.162 -> 0.132 (one body), 0.138 (two bodies). In situ 8 streams x 19K: round p50 44.693 -> 43.941 ms (-0.75 ms, -1.7 %; again 44.687); attention node 10.867 -> 10.193. In situ 16 streams x 0.65K (no window is full, each CTA takes the general body): 44.404 -> 44.898 ms (+0.49 ms; attention node 6.632 -> 7.100): SLOWER. Card check 395 of 395 equal; gate at N = 1, 4, 8, 16 and with launch graphs: all trace files equal. |
 
 New fact found with idea 2 [M]: with the general instance ONE short run makes the launch pair slower for the whole
 round (16 runs x 83,000 keys: 10.74 ms against 8.54 ms; the value launch 7.19 against 4.94 ms), because the CTAs
@@ -197,11 +198,17 @@ Counter: "calls_global" in the line "mx_attn_spec_stats".
 
 ## 8. Not built (part 2), with bounds
 
-- A compile-time case for the LOCAL layers (40 of the 48 launches of a round; 0.092 ms at 8 runs, 0.157 ms at 16
-  runs [M, part 1]): a window value at compile time does not remove the code of the local case (the window start
-  of each row and the keys that a row skips stay run-time values), so the expected gain is the one that node D6
-  measured with the run length at compile time: -4 to -5 % = -0.15 ms per round at 8 runs, -0.3 ms at 16 runs
-  [E from M]: at or below the stop value (0.5 % of the round). Not built.
+- LOCAL layers (idea 6): a gain of 0.75 ms per round is measured where each window is full, but the kernel with
+  two bodies is slower than the general kernel when its CTAs take the general body (+0.012 ms per local launch
+  at 16 runs and short context: +0.49 ms per round), and the body functions change the machine code of the value
+  kernels (isolated: general 1.077 -> 1.127 ms and global instance 0.823 -> 0.850 ms at 8 runs x 19,000 keys; no
+  change at 16 runs x 83,000 keys; no change of the attention node in situ at 8 x 19K). Open points before it can
+  go into the tree: (a) the launch code must take the general kernel when no row can have a full window
+  (largest position < window - 1; both kernels are correct for each call, so launch graphs stay valid);
+  (b) rounds with short and long streams together take the slower general body for the short streams;
+  (c) find why the body functions change the value kernels (the shared arrays are function arguments there).
+  The files are in the private tree of node D7 (result file of node D7).
+  A window VALUE at compile time alone is not enough: the window start of each row stays a run-time value.
 - Stripes of the logit launch for the new instance at 16 runs x 83,000: 22 stripes 2.655 ms against 2.689 ms with
   the 7 of the plan (-0.03 ms per launch, -0.3 ms per round): below the stop value.
 - Items 1a and 1b of part 1 (section 3, "What remains" of the result file of node D4) are open as before.
