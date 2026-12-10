@@ -40,8 +40,10 @@ bool env_switch_on(const char* name) {
     return switch_text_on(std::getenv(name));
 }
 
-// INK4060_DRAFT_CONF_RULE bits in force in the drafter that was initialised last (/metrics).
+// INK4060_DRAFT_CONF_RULE bits and INK4060_SPEC_SMALL mode in force (/metrics): set by init(), then by each round and
+// by spec_small_for() / conf_rule_for() with the row class guard of the runner.
 std::atomic<int> g_conf_flags{0};
+std::atomic<int> g_small_mode{0};
 
 // --round-profile helper (no-op when the profiler pointer is null)
 inline void prof_draft_begin(RoundProfiler* p, RoundProfiler::Clock::time_point t0, cudaStream_t stream) {
@@ -391,6 +393,10 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     // of 16 rows the Markov head rows of depth 4 (markov_drafts_). The depth of the depth rules stays multi_drafts_.
     int small_mode = spec_small_norm(spec_small_cfg_ >= 0 ? spec_small_cfg_ : ModelRunner::spec_small_env());
     if (max_prefill_chunk < kSpecMinChunk) small_mode = 0;
+    // The default and the promotion of "1" hold only with one row class for decode launches of 1..16 rows: the
+    // rounds ask the runner (spec_small_for). INK4060_SPEC_SMALL=16 and set_spec_small() have no guard.
+    small_needs_class_ = spec_small_cfg_ < 0 && spec_small_needs_class(std::getenv("INK4060_SPEC_SMALL"));
+    g_small_mode.store(small_mode, std::memory_order_relaxed);
     markov_drafts_ = std::max(multi_drafts_, spec_small_markov_drafts(small_mode));
     stream_cap_ = std::max(multi_drafts_, spec_small_runner_drafts(small_mode));
     const size_t kMaxMultiNS = dspark_markov_rows(markov_drafts_);  // single-stream 7, multi 4 x drafts
@@ -404,7 +410,8 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
         const int flags = conf_rule_cfg_ >= 0
                               ? conf_rule_cfg_
                               : conf_rule_in_force(std::getenv("INK4060_DRAFT_CONF_RULE"), std::getenv("INK4060_REFERENCE_KERNELS"),
-                                                   ModelRunner::rowclass16_env());
+                                                   ModelRunner::one_row_class_env());
+        conf_needs_class_ = conf_rule_cfg_ < 0;
         conf_cfg_ = conf_rule_cfg(flags, std::getenv("INK4060_DRAFT_CONF_CAL"), std::getenv("INK4060_DRAFT_CONF_COST"));
         g_conf_flags.store(conf_cfg_.flags, std::memory_order_relaxed);
         h_conf_cap_ = 0;
@@ -1464,7 +1471,19 @@ std::atomic<uint64_t> g_conf_fused_streams{0};
 std::atomic<uint64_t> g_conf_fused_cut{0};
 }  // namespace
 
-bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap) {
+int DSparkDrafter::spec_small_for(const ModelRunner& runner) const {
+    const int v = row_class_rule(small_cfg_.mode, small_needs_class_, runner.one_row_class());
+    g_small_mode.store(v, std::memory_order_relaxed);
+    return v;
+}
+
+int DSparkDrafter::conf_rule_for(const ModelRunner& runner) const {
+    const int v = row_class_rule(conf_cfg_.flags, conf_needs_class_, runner.one_row_class());
+    g_conf_flags.store(v, std::memory_order_relaxed);
+    return v;
+}
+
+bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap, bool rule_ok) {
     // a stream cannot have more drafts than the row buffers of the runner hold (a runner with another mode)
     const int cap = std::min(stream_cap_, runner_cap);
     const int markov_rows = static_cast<int>(dspark_markov_rows(markov_drafts_));
@@ -1484,7 +1503,7 @@ bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* po
         std::copy(fixed, fixed + n, ns);
         return true;
     }
-    if (small_cfg_.mode == 0 || n < 2 || n > 3) return false;
+    if (small_cfg_.mode == 0 || !rule_ok || n < 2 || n > 3) return false;
     const PosAcceptEst* est[4] = {};
     for (int s = 0; s < n; ++s) est[s] = &dseqs[s]->pos_acc;
     SpecModeState& st = small_state_[n];
@@ -1585,7 +1604,8 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
     // INK4060_DRAFT_CONF_RULE, greedy stream, no fixed count: the step drafts the whole block, and the verify gets
     // the first drafts that the confidence of the drafter pays for (conf_draft_count). The rule of today stays for
     // a measurement phase "o" (set_small_override(0)); a phase "r" uses the rule.
-    const bool conf_ready = (conf_cfg_.flags & 1) != 0 && greedy && fixed_draft_steps <= 0;
+    // The bits in force for this runner: 0 without one row class for decode launches of 1..16 rows (row class guard).
+    const bool conf_ready = (conf_rule_for(runner) & 1) != 0 && greedy && fixed_draft_steps <= 0;
     const bool conf_rule = conf_ready && !planned_fixed && small_override_ != 0;
     if (conf_rule) ns = max_ns;
     float conf[kSpecMaxDrafts] = {};
@@ -2183,6 +2203,7 @@ DSparkSpecCounters dspark_spec_counters() {
     c.small_deep3 = g_small_deep3.load(std::memory_order_relaxed);
     c.small_switches = g_small_switches.load(std::memory_order_relaxed);
     c.conf_flags = g_conf_flags.load(std::memory_order_relaxed);
+    c.small_mode = g_small_mode.load(std::memory_order_relaxed);
     c.conf_steps = g_conf_steps.load(std::memory_order_relaxed);
     c.conf_cut = g_conf_cut.load(std::memory_order_relaxed);
     c.conf_fused_streams = g_conf_fused_streams.load(std::memory_order_relaxed);
@@ -2317,11 +2338,13 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         spec_mode_.deep = false;
         spec_mode_.streak = 0;
     }
-    // INK4060_SPEC_SMALL (off by default), greedy rounds of 2 and 3 streams outside the depth rules above: the
-    // round of today or the deep shape inside the 16-row budget (spec_small_plan). The verify still checks every
-    // drafted token.
+    // INK4060_SPEC_SMALL, greedy rounds of 2 and 3 streams outside the depth rules above: the round of today or the
+    // deep shape inside the 16-row budget (spec_small_plan). The verify still checks every drafted token. The mode
+    // and the confidence bits in force for this runner are 0 without the row class (row class guard).
+    const int small_in_force = spec_small_for(runner);
+    const int conf_in_force = conf_rule_for(runner);
     if (all_greedy && !spec_round && fixed_ns == 0 && !s_adapt_rows && !s_ngram) {
-        small_round_plan(dseqs, pos0s, num_streams, ns_arr, runner.multi_rows_per_stream() - 1);
+        small_round_plan(dseqs, pos0s, num_streams, ns_arr, runner.multi_rows_per_stream() - 1, small_in_force != 0);
     }
     const auto small_t0 = std::chrono::steady_clock::now();
     if (lookup_round) {
@@ -2332,7 +2355,7 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     // INK4060_DRAFT_CONF_RULE bit 1, greedy rounds of 2 and 3 streams with the draft counts of the rules above (no
     // fixed count, no lookup source): the verify gets, for each stream, the first drafts that pay for their rows
     // (conf_trim_round). A measurement phase "o" or "r" keeps all drafts; a phase "c" uses the rule.
-    const bool conf_ready = (conf_cfg_.flags & 2) != 0 && all_greedy && (num_streams == 2 || num_streams == 3) && !spec_round &&
+    const bool conf_ready = (conf_in_force & 2) != 0 && all_greedy && (num_streams == 2 || num_streams == 3) && !spec_round &&
                             fixed_ns == 0 && !s_adapt_rows && !s_ngram && !lookup_round;
     const bool conf_trim = conf_ready && (small_override_ < 0 || small_override_ == 3);
     const bool conf_read = conf_trim || (conf_ready && spec_trace_ != nullptr);

@@ -6,6 +6,15 @@ reference kernels"); two of them (`INK4060_ATTN_TC_DECODE`, `INK4060_ROWCLASS16`
 an environment switch (read one time, at the first use) and a launch counter. The master switch `INK4060_REFERENCE_KERNELS=1` (a value that is not
 0) forces the reference path of every kernel fast path and wins over each switch and each run-time override.
 
+Two draft rules change no kernel and no output token, only the number of verify rows of a step or round:
+`INK4060_SPEC_SMALL` (rounds of 2 and 3 streams with up to 16 rows) and `INK4060_DRAFT_CONF_RULE` (verify rows from
+the confidence of the drafter). Since 2026-12-10 both are **on by default** (`INK4060_SPEC_SMALL=16` and
+`INK4060_DRAFT_CONF_RULE=3` in force when the variables are not set), but only while one row class for decode
+launches of 1..16 rows is in force (section "Row class guard of the draft rules") and the master switch is off.
+`INK4060_SPEC_SMALL=0` and `INK4060_DRAFT_CONF_RULE=0` give the rules of before. The server prints the values in
+force in one line at start (`[SCHED] draft rules in force: ...`), and `/metrics` has them
+(`ink4060_spec_small_mode`, `ink4060_draft_conf_rule`).
+
 The counters are printed by the CLI in the `[LAUNCH-COUNT]` line (`name=value`) and by the server in `/metrics`
 (`ink4060_<name>_launches_total`; `_rounds_total` for `dspark_ingest_batch`, `_pairs_total` for `moe_pf_batch` and `pf_pair2`, `_chunks_total` for `pf_embed_pre`). The list is in
 `src/engine/launch_counters.hpp`. A CUDA graph capture counts one time; a graph replay does not count. A counter
@@ -205,6 +214,9 @@ global attention (`INK4060_ATTN_TC_DECODE` selects one kernel for all launches o
 of 9 rows or more (tensor-core attention kernels, as before). With sampling (temperature above 0) the tokens of a
 request depend on the round structure through the draft acceptance test, with or without the switch.
 
+The draft rules `INK4060_SPEC_SMALL` and `INK4060_DRAFT_CONF_RULE` rest on this property together with
+`INK4060_ATTN_TC_DECODE`: their guard is in the section "Row class guard of the draft rules".
+
 The switch acts only in a decode scope of the calling thread (`set_rowclass16_decode_scope`; `ModelRunner` opens
 it around the launches of a decode step, a verify block and a fused verify round). A caller outside the scope
 (prefill chunk, drafter, `--profile-at`) keeps its kernels. One exception to "the same bits for each row count":
@@ -327,15 +339,22 @@ rounds change the time at which a stream ends and rounds of 2, 3 and 4 streams h
 | `INK4060_SPEC_ROWS32` (on) | Fused rounds of 17..32 rows (`INK4060_SPEC_DEPTH`) run inside `VerifyRows32Scope` (node SPEC-K kernels: 16-row class in one launch, fused small kernels, dense shapes for 17..32 rows; needs a prefill chunk of 96 rows or more). `0`: row-dot and loop gate in two halves and the reference small-kernel launches. Same output bits in both |
 | `INK4060_SPEC_COST="base,ctx,moe,row,markov,tile2,gemv,slow,deep"` | Time model of the allocator in ms (`SpecCostModel`); an empty item keeps its default. The defaults are measured values of the integration build of 2026-12-08 (source text, `INK4060_ATTN_TC_DECODE=7`, n-tile kernel, moe2 kernels): `61.2,0.0271,38.8,0.225,0.21,0.0105,4.6,1.53,6.5` |
 
-### Rounds of 2 and 3 streams inside the 16-row budget (`INK4060_SPEC_SMALL`, off by default)
+### Rounds of 2 and 3 streams inside the 16-row budget (`INK4060_SPEC_SMALL`; not set = `16` with the row class guard, since 2026-12-10)
+
+Default: when the variable is not set, the mode in force is `16` if one row class for decode launches of 1..16 rows
+is in force (section "Row class guard of the draft rules" below) and the master switch is off; else the mode is off.
+`INK4060_SPEC_SMALL=0` = off (the rounds of before: 3 drafts for each stream). Before 2026-12-10 the switch was off
+when it was not set. Cost of the default at `--chunk 1024`: 4,048,896 B (3.86 MiB) of row buffers from the KV pool,
+about 624 pool tokens (the server test `tests/test_server_http.cpp` holds the loss at 656 tokens or less with the
+MoE pair prefill of production). The numbers behind the default are after the section of
+`INK4060_DRAFT_CONF_RULE` ("The two rules as defaults").
 
 Measured in the pi-wave window c1 of 2026-12-09 (CLI fixed schedule, full model, source text, 8K context for each
-stream, production flags; one run for each cell, 40..135 rounds for each setting). The switch is not set on the
-production server.
+stream, production flags; one run for each cell, 40..135 rounds for each setting).
 
 | Switch (default) | Effect |
 |---|---|
-| `INK4060_SPEC_SMALL` (off) | `1`: the row class of each round is kept, so the output tokens do not change: a 3-stream round uses 4 + 4 + 4 drafts (15 rows) when the rule below finds a gain; 2-stream rounds do not change (8 rows is the limit of their class). `16`: budget of 16 rows without the class rule: 2 streams use 7 + 7 drafts and 3 streams 5 + 4 + 4 drafts (16 rows = the kernel class of the 4-stream round, so **the output tokens of 2- and 3-stream rounds change** to those of that class). With `INK4060_ROWCLASS16=1`, `1` has the shapes of `16` and changes the speed only (one class for 1..16 rows). Greedy rounds only; `INK4060_SPEC_DEPTH`, `INK4060_MULTI_NS`, `INK4060_ADAPT_ROWS` and `INK4060_NGRAM` rounds keep their rules. 1-stream steps keep the rule of today. Off under `INK4060_REFERENCE_KERNELS` and with a prefill chunk below 64. VRAM from the KV pool at `--chunk 1024`: `1` = 199,680 B (32 tokens: SWA backups of 5 rows for each stream); `16` = 4,048,896 B (3.86 MiB, about 624 tokens: SWA backups of 8 rows and 4 more Markov head rows). Counters: `ink4060_spec_small_mode`, `ink4060_spec_small_deep2_rounds_total`, `ink4060_spec_small_deep3_rounds_total`, `ink4060_spec_small_switches_total` |
+| `INK4060_SPEC_SMALL` (not set: `16` with the row class guard, else off) | `0`: off. `1`: the row class of each round is kept, so the output tokens do not change: a 3-stream round uses 4 + 4 + 4 drafts (15 rows) when the rule below finds a gain; 2-stream rounds do not change (8 rows is the limit of their class). `16`: budget of 16 rows: 2 streams use 7 + 7 drafts and 3 streams 5 + 4 + 4 drafts. With one row class for decode launches of 1..16 rows in force (the guard), `16` changes the speed only, the default (not set) is `16`, and `1` has the shapes of `16`. Without the guard, the default is off, `1` keeps its class rule, and `16` set by name is used as given: 16 rows are then the kernel class of the 4-stream round, so **the output tokens of 2- and 3-stream rounds change** to those of that class. The default and `1` are checked again for each round against the runner (model, KV layout, device, CUDA graphs): without the guard there, the round of before is used. Greedy rounds only; `INK4060_SPEC_DEPTH`, `INK4060_MULTI_NS`, `INK4060_ADAPT_ROWS` and `INK4060_NGRAM` rounds keep their rules. 1-stream steps keep the rule of today. Off under `INK4060_REFERENCE_KERNELS` and with a prefill chunk below 64. VRAM from the KV pool at `--chunk 1024`: `1` = 199,680 B (32 tokens: SWA backups of 5 rows for each stream); `16` = 4,048,896 B (3.86 MiB, about 624 tokens: SWA backups of 8 rows and 4 more Markov head rows). Counters: `ink4060_spec_small_mode`, `ink4060_spec_small_deep2_rounds_total`, `ink4060_spec_small_deep3_rounds_total`, `ink4060_spec_small_switches_total` |
 | `INK4060_SPEC_SMALL_FAIR="fair,gain_in,gain_out,min_rounds,dwell"` (`0.05,0.04,0.01,4,2`) | Rule of the deep shape (`spec_small_plan`): used at once when its model time is not above the time of the round of today (the case of `16` with the kernels of today); else when, for `dwell` consecutive rounds, every stream has `min_rounds` rounds of evidence, keeps `1 - fair` of its expected rate and all streams together gain `gain_in` |
 | `INK4060_SPEC_SMALL_COST="k8b,k8r,k15b,k15r,k16,c16b,c16r,c16hi,stream,ctx,deep"` | Time model in ms (`SmallCostModel`): base and row cost of 2..8 rows and of 9..15 rows, the 16-row round, base and row cost with `INK4060_ROWCLASS16=1` (to 8 rows and above), each more stream, 1000 context tokens of a stream, each stream with more than 4 rows. The defaults with `INK4060_ROWCLASS16` (`c16b`, `c16r`, `c16hi`, `stream`, `deep` = 21.48, 2.385, 1.65, 2.78, 0.65) are a fit to the rounds of the deployed build of 2026-12-09 (wave 4 `w4-drule` window w1; largest error 1.8 ms); the other defaults = the measured points below. Measure again when the kernels of a class change |
 | `INK4060_SPEC_SMALL_FIX=<digits>`, `INK4060_SPEC_TRACE=<file>`, `INK4060_DRAFT_CONF=1` | Measurement only. Fixed draft counts, one digit for each stream, for rounds of that stream count (`7`: 1-stream steps with 7 drafts). Trace: one line for each greedy stream-round (`R streams index state position drafts accepted round_ms time_ms`). With the trace, `INK4060_DRAFT_CONF=1` adds the top-1 probability of the drafter at each draft position of a 1-stream step (lines `C`; about 9 ms of host time for each step) |
@@ -374,14 +393,19 @@ rounds has no test without the full model. The draft position counters of `/metr
 (`ink4060_dspark_pos<k>_proposed_total`, `_tested_total`, `_accepted_total`, `ink4060_dspark_rounds_drafts<d>_total`)
 are always on.
 
-### Verify rows from the confidence of the drafter (`INK4060_DRAFT_CONF_RULE`, off by default)
+### Verify rows from the confidence of the drafter (`INK4060_DRAFT_CONF_RULE`; not set = `3` with the row class guard, since 2026-12-10)
+
+Default: when the variable is not set, the bits in force are `3` if one row class for decode launches of 1..16 rows
+is in force (section "Row class guard of the draft rules" below) and the master switch is off; else the rule is off.
+`INK4060_DRAFT_CONF_RULE=0` = off (the draft counts of before). Before 2026-12-10 the rule was off when the variable
+was not set. The rule takes no VRAM. It makes more decode graph shapes (see "The two rules as defaults").
 
 Measured in the wave 4 windows w1 and w2 of agent `w4-drule` (2026-12-09 / 10, full model, CLI fixed schedule,
-production flags, 20K context for each stream). The switch is not set on the production server.
+production flags, 20K context for each stream).
 
 | Switch (default) | Effect |
 |---|---|
-| `INK4060_DRAFT_CONF_RULE` (off) | Bits. `1`: a greedy 1-stream step drafts the 7 tokens of the block and the verify launch gets the first k drafts with the most expected tokens for each ms (`conf_draft_count`). `2`: a greedy round of 2 or 3 streams gets, for each stream, the first drafts that pay for their rows (`conf_trim_round`; odd draft counts or all drafts of the stream), from the drafts of the shape that the rule of the round chose (with `INK4060_SPEC_SMALL=1`: 7 + 7 and 5 + 4 + 4). `3`: both. The confidence of a draft position is 1 / sum of exp(v - max) over the block maxima that the Markov head top-1 kernel writes (one value for each 32 vocabulary rows): no kernel change and no VRAM; each draft position has its own part of the top-1 scratch, and the host reads the parts through a pinned buffer of 0.7 MB. Off under `INK4060_REFERENCE_KERNELS` and without `INK4060_ROWCLASS16` (the row counts that the rule makes must be one row class). Limit: the check reads only the text of `INK4060_ROWCLASS16`. It does not see a switch that splits the row class of 1..16 rows again (`INK4060_DENSE_M16=0`, `INK4060_MOE16`, `INK4060_MOE_M16_MIN_ROWS`, the run-time override `set_rowclass16_override`). Do not set one of these with the rule on: the row counts that the rule makes can then change tokens. `INK4060_SPEC_SMALL=1` has the same limit. The shape counter `ink4060_spec_round_shapes` counts a round with the rule one time, with the rows after the trim. Rounds of 4 streams, sampling streams, `INK4060_SPEC_DEPTH`, `INK4060_MULTI_NS`, `INK4060_ADAPT_ROWS`, `INK4060_NGRAM` and lookup rounds keep their rules. Counters: `ink4060_draft_conf_rule`, `ink4060_draft_conf_steps_total`, `ink4060_draft_conf_drafts_cut_total`, `ink4060_draft_conf_fused_stream_rounds_total`, `ink4060_draft_conf_fused_drafts_cut_total` |
+| `INK4060_DRAFT_CONF_RULE` (not set: `3` with the row class guard, else off) | Bits. `0`: off. `1`: a greedy 1-stream step drafts the 7 tokens of the block and the verify launch gets the first k drafts with the most expected tokens for each ms (`conf_draft_count`). `2`: a greedy round of 2 or 3 streams gets, for each stream, the first drafts that pay for their rows (`conf_trim_round`; odd draft counts or all drafts of the stream), from the drafts of the shape that the rule of the round chose (with `INK4060_SPEC_SMALL=1`: 7 + 7 and 5 + 4 + 4). `3`: both. The confidence of a draft position is 1 / sum of exp(v - max) over the block maxima that the Markov head top-1 kernel writes (one value for each 32 vocabulary rows): no kernel change and no VRAM; each draft position has its own part of the top-1 scratch, and the host reads the parts through a pinned buffer of 0.7 MB. Off under `INK4060_REFERENCE_KERNELS` and without the row class guard (the row counts that the rule makes must be one row class): each value of the switch, also one set by name, is 0 when the guard does not hold, at start by the process switches and for each step or round by the runner. The shape counter `ink4060_spec_round_shapes` counts a round with the rule one time, with the rows after the trim. Rounds of 4 streams, sampling streams, `INK4060_SPEC_DEPTH`, `INK4060_MULTI_NS`, `INK4060_ADAPT_ROWS`, `INK4060_NGRAM` and lookup rounds keep their rules. Counters: `ink4060_draft_conf_rule`, `ink4060_draft_conf_steps_total`, `ink4060_draft_conf_drafts_cut_total`, `ink4060_draft_conf_fused_stream_rounds_total`, `ink4060_draft_conf_fused_drafts_cut_total` |
 | `INK4060_DRAFT_CONF_CAL="a0,...,a8"` | Acceptance of a draft position at the confidence values 0, 0.3, 0.5, 0.7, 0.85, 0.95, 0.99, 0.999, 1 (a line between them). Defaults = the fit of window w2 (3,065 tested positions, code and pi text): `0.080,0.254,0.351,0.591,0.640,0.779,0.876,0.938,0.993` |
 | `INK4060_DRAFT_CONF_COST="base,row,ctx"` (`22.0,2.36,0.0271`) | 1-stream step time in ms with 7 drafts made: base + row x verify rows + ctx x 1000 context tokens (window w1). Rounds of 2 and 3 streams use `SmallCostModel` |
 
@@ -391,6 +415,86 @@ production flags, 20K context for each stream). The switch is not set on the pro
 - Time for each token in the same runs, new rules against the rules of main: 1 stream -4.9 %, 2 streams -23.4 %,
   3 streams -6.9 %, 4 streams -0.1 % (not changed by the switches). One run for each side.
 - The kernel dependency: the confidence needs the block maxima of all vocabulary blocks from the top-1 kernels.
+
+### The two rules as defaults (2026-12-10)
+
+Measured by agent `w4-integ` on the candidate exe of `c754201` (pi session `sub`, 67 turns, HTTP replay on the test
+port with a loopback client, cold, production configuration, 2 runs for each side):
+
+| Side | Wall time of the session (2 runs) | Turns that differ |
+|---|---|---|
+| Production exe (build `nl-integ8`) | 281.8 / 281.7 s | - |
+| Candidate, the two rules off | 274.5 / 274.1 s | - |
+| Candidate, `INK4060_SPEC_SMALL=1` + `INK4060_DRAFT_CONF_RULE=3` (= the defaults of today) | 267.1 / 267.3 s | 0 of 67 |
+
+- Same output: 0 of 67 turns differ with the rules on; the CLI fixed schedule gives 20,486 equal tokens; level L2 of
+  the quality gate is exact with the rules.
+- VRAM: 3.86 MiB from the KV pool (about 624 pool tokens) for the row buffers of the deep rounds
+  (`INK4060_SPEC_SMALL`). The confidence rule takes none.
+- Graph shapes: the rules make more decode graph shapes (a round of 2 or 3 streams has a graph for each combination
+  of row counts). In pi `sub` there were about 3 times the graph captures: 1.6..1.7 s of capture time for each
+  session against 0.4..0.5 s. The byte budget of the graphs (`INK4060_GRAPH_CACHE_MIB`) limits their memory.
+- Off values: `INK4060_SPEC_SMALL=0` and `INK4060_DRAFT_CONF_RULE=0`. Each one alone is valid. The master switch
+  turns both off.
+- These numbers are of the candidate of `c754201`, not of a later build. Measure again when the kernels of a row
+  count change.
+
+### Row class guard of the draft rules
+
+The two rules change the row count of decode launches. The output tokens stay those of plain greedy decode only if
+a row has the same bits for each row count (1..16), each row index and each stream count of its launch. One
+function answers "one row class for decode launches of 1..16 rows is in force": `row_class_split` /
+`one_row_class` in `src/engine/row_class.hpp` (inputs: `RowClassInputs`; host test `tests/test_draft_policy.cpp`).
+`ModelRunner` fills the inputs at two times:
+
+- At start, from the process switches only (`ModelRunner::one_row_class_env()`): this sets the default of
+  `INK4060_SPEC_SMALL`, the promotion of `1` to the budget of 16 rows, `INK4060_DRAFT_CONF_RULE`, and so the row
+  buffers that come out of the KV pool. **The value is read one time.** A run-time override of a test hook
+  (`set_rowclass16_override`, `set_attn_tc_decode_override`, `set_reference_kernels_override`) that changes later
+  is not seen.
+- For each runner, at its `init()` (`ModelRunner::one_row_class()`): the same switches and the start configuration
+  (model tensors, KV layout, device). CUDA graphs and the MoE trace are read at each call. The drafter asks this
+  value for each step and round: without the guard, a rule that came from the environment is off for that round
+  (`INK4060_SPEC_SMALL=16` set by name has no guard). The start line of the server names the first input that
+  splits the class.
+
+Inputs that split the class (the guard is then false):
+
+| Input | Why it splits |
+|---|---|
+| `INK4060_REFERENCE_KERNELS` (not 0) | All fast paths are off, the row class with them |
+| `INK4060_ROWCLASS16=0`, `set_rowclass16_override(0)` | Dense linears, experts and the loop gate select FP32 kernels by row count (1 row, 2..8, 9..15, 16) |
+| `INK4060_MOE16=verify` or `prefill` | The experts keep the FP32 kernels below 16 rows (the row class moves them only inside the `m16` family) |
+| `INK4060_ATTN_TC_DECODE` even, `0`, negative or not a number | Global attention on the FP32 kernels, which are selected by row count (1 row, 2..8 rows) |
+| `INK4060_ATTN_FAST=0` | Turns the tensor-core global attention off (a condition of its launch rule) |
+| `INK4060_SINGLE_GRAPH=0`; `INK4060_MULTI_VERIFY_GRAPH` other than `0` and `1`; CUDA graphs off (`--no-graph`, `set_cuda_graph(false)`); the MoE trace | Verify launches then have host positions, and such a launch uses the FP32 global attention kernel when it ends before position 256. The kernel of a position then follows the row count of its launch |
+| Global KV layout other than k3v3 (`--kv-quant` without `-g3`); a host KV slab; heads other than 3 for each KV head; a device other than compute capability 8.9 | Each one is a condition of the tensor-core global attention (`attn_fast_ok`): without it the FP32 kernels run |
+| Dense tensors (attention projections, output projection, unembed) that are not `Q6_G32` | `Q8_G32` uses the FP32 GEMV for 1..8 rows and a tensor-core kernel above (the row class does not change it) |
+| MXFP8 experts | 1-row decode kernels of their own |
+| Hidden size or gate rank not a multiple of 8, gate rank above 128 | The loop gate then selects kernels by row count (above 8 rows) |
+
+Switches that do not split the class (not inputs of the guard):
+
+| Switch | Why the bits of a row stay the same for each row count |
+|---|---|
+| `INK4060_DENSE_M16=0` | Each decode launch of 1..16 rows then uses the 64x64-tile kernel (with the row class on, the m16 group launch and the FP32 GEMV are not used): one kernel for each row count, the kernel that the unembed has in each configuration, with the bits of the m16 tiles (table "Kernel paths") |
+| `INK4060_MOE_M16_MIN_ROWS` | With the row class on, `moe_use_m16` and `moe_tc_min_rows` do not read it: the m16 family serves each row count |
+| `INK4060_ATTN_TC_DECODE` = `1`, `3`, `5` | Tensor-core path on with other operand forms: each mode gives a row the same bits for each row count (`tests/test_attn_global_fast.cu` runs 7, 1, 3, 5). The bits differ between modes, not between row counts |
+| `INK4060_ATTN_TC_NTILE` | Same output bits as the row-tile kernels (same test) |
+| `INK4060_ROW1` | The 1-row unembed route has the bits of the 64x64-tile kernel (`tests/test_rowclass.cu`) |
+| `INK4060_LOCAL_NARROW`, `INK4060_LOCAL_SPLIT`, `INK4060_LOCAL_RPB`, `INK4060_SOLO_LOCAL_FAST` | Layouts of the local verify attention with the bits of the reference kernel (`tests/test_decfix_round.cu`) |
+| `INK4060_SOLO_FUSED` | Body of the fused round for one stream: same bits as the single-stream body (GATE 3d of `tests/test_e2e_mini.cu`) |
+| `INK4060_DECFIX`, `INK4060_D10`, `INK4060_MOE2`, `INK4060_MOE_M16_TAB`, `INK4060_MOE_M16_LUT` / `_GY` / `_UF` / `_NT`, `INK4060_DENSE_SMEM`, `INK4060_MULTI_FUSE` | Fast paths and launch merges with the bits of the path that they replace (first tables of this file) |
+| `INK4060_KDENSE`, `INK4060_KMOE` | FP32 kernels of the classes of `INK4060_ROWCLASS16=0`: a decode launch does not reach them with the row class on (they serve prefill tails and the drafter) |
+| `INK4060_SPEC_ROWS32`, `INK4060_SPECK`, `INK4060_DENSE_PF`, the prefill switches | Launches of 17 rows or more, or prefill chunks: not decode launches of 1..16 rows |
+| `INK4060_MULTI_VERIFY_GRAPH=0` | Eager fused rounds with device step meta: the kernel paths of the graph |
+| The drafter switches (`INK4060_DSPARK_*`, `INK4060_DRAFT_BATCH`, `INK4060_DRAFT_MULTI_GRAPH`) | The drafter selects draft tokens only; the verify model gives each output token |
+
+Limits of the guard: (1) it does not see a failed shared-memory request of the tensor-core attention kernel (the
+kernel then prints one line on stderr and the FP32 kernels run); (2) one exception exists with and without the
+rules: a verify block of 1 row runs eagerly and uses the FP32 global attention kernel below position 256 (the rules
+make no such block: each step has at least 1 draft); (3) a test that changes an override after the start must give
+the drafter its rule values itself (`set_spec_small`, `set_conf_rule`: no guard).
 
 ## Older switches (not changed by the integrations)
 
@@ -405,7 +509,7 @@ change them, and they have no launch counter of their own.
 | `INK4060_DRAFT_BATCH` (on), `INK4060_DRAFT_MULTI_GRAPH` (on) | `0`: per-stream drafter layers / eager multi-stream draft |
 | `INK4060_MULTI_NS` (3) | Drafts for each stream in a fused round (1..3; up to the depth of `INK4060_SPEC_DEPTH`) |
 | `INK4060_ADAPT_ROWS` (off), `INK4060_NGRAM` (off) | `1`: per-stream draft lengths 1..3 / prompt-lookup drafts |
-| `INK4060_MOE16` (m16), `INK4060_MOE_M16_MIN_ROWS` (16) | MoE kernel family of multi-row verify (`verify`, `prefill`) and the smallest row count for the m16 kernels (`INK4060_ROWCLASS16=1` selects the m16 kernels for each row count) |
+| `INK4060_MOE16` (m16), `INK4060_MOE_M16_MIN_ROWS` (16) | MoE kernel family of multi-row verify (`verify`, `prefill`) and the smallest row count for the m16 kernels (`INK4060_ROWCLASS16=1` selects the m16 kernels for each row count). `INK4060_MOE16` other than `m16` turns the two draft rules off (row class guard) |
 | `INK4060_MOE_M16_LUT` (on), `INK4060_MOE_M16_GY` (0), `INK4060_MOE_M16_UF`, `INK4060_MOE_M16_NT` | Tuning of the m16 MoE kernels (table decode, grid rows, load-ahead groups, threads) |
 | `INK4060_LOCAL_RPB` (4) | Rows for each block of the fast local attention |
 | `INK4060_DISABLE_SM120_FP4` (off) | `1`: no native FP4 path on compute capability 12.0 |

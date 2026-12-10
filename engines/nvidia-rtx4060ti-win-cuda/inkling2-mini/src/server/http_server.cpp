@@ -826,6 +826,10 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         restore_async_ = false;
         std::printf("[SCHED] INK4060_RESTORE_ASYNC=0: cache hits with SSD data use the synchronous acquire\n");
     }
+    // The two draft rules as they are in force for this runner (the row class guard, engine/row_class.hpp).
+    std::printf("%s\n", draft_rules_start_line(drafter_ ? drafter_->spec_small_for(runner_) : 0,
+                                               drafter_ ? drafter_->conf_rule_for(runner_) : 0,
+                                               row_class_split(runner_.row_class_inputs())).c_str());
     if (turn_fast_env() != kTurnFastDefault) {
         std::printf("[SCHED] INK4060_TURN_FAST mask in force: %d (default %d; 0 = the turn-start host paths of before)\n",
                     turn_fast_env(), kTurnFastDefault);
@@ -3376,7 +3380,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_spec_depth " << ModelRunner::spec_depth_env() << "\n"
         << "ink4060_spec_deep_rounds_total " << ModelRunner::spec_deep_rounds() << "\n"
         << "ink4060_spec_split_launches_total " << ModelRunner::spec_split_launches() << "\n"
-        << spec_small_metrics(ModelRunner::spec_small_env(), dspark_spec_counters().small_deep2, dspark_spec_counters().small_deep3,
+        << spec_small_metrics(dspark_spec_counters().small_mode, dspark_spec_counters().small_deep2, dspark_spec_counters().small_deep3,
                               dspark_spec_counters().small_switches)
         << conf_rule_metrics(dspark_spec_counters().conf_flags, dspark_spec_counters().conf_steps, dspark_spec_counters().conf_cut,
                              dspark_spec_counters().conf_fused_streams, dspark_spec_counters().conf_fused_cut)

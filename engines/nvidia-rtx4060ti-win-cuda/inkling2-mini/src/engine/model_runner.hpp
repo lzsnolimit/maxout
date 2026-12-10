@@ -9,6 +9,7 @@
 #include "engine/cuda_graph.hpp"
 #include "engine/draft_policy.hpp"
 #include "engine/round_profile.hpp"
+#include "engine/row_class.hpp"
 #include "engine/vision.hpp"
 #include "format/ik4060_loader.hpp"
 #include "kernels/ink4060_kernels.cuh"
@@ -361,10 +362,26 @@ public:
     // ---- INK4060_SPEC_DEPTH (off by default): 5..8 verify rows for each stream in fused rounds ----
     // Depth in force from the environment: INK4060_SPEC_DEPTH=4..7, else 3; 3 with INK4060_REFERENCE_KERNELS=1.
     static int spec_depth_env();
-    // INK4060_SPEC_SMALL in force (0, 1 or 16; spec_small_in_force with INK4060_REFERENCE_KERNELS and
-    // INK4060_ROWCLASS16), and the draft counts that size the runner buffers and the Markov head of the drafter.
+    // INK4060_SPEC_SMALL in force by the process switches (0, 1 or 16; spec_small_in_force with
+    // INK4060_REFERENCE_KERNELS and one_row_class_env(); not set = 16 with the row class), and so the draft counts
+    // that size the runner buffers and the Markov head of the drafter.
     static int spec_small_env();
+    // INK4060_ROWCLASS16 in force with the experts on the m16 family: the kernels of the row class are in use. Only
+    // the time model of the draft rules reads it (SmallRoundCfg::c16). It is NOT the guard of the rules: see below.
     static bool rowclass16_env();
+    // "One row class for decode launches of 1..16 rows is in force" (engine/row_class.hpp): the guard of the default
+    // of INK4060_SPEC_SMALL, of the promotion of INK4060_SPEC_SMALL=1 to the budget of 16 rows and of
+    // INK4060_DRAFT_CONF_RULE.
+    //   row_class_env_inputs() / one_row_class_env(): the process switches only, with the start configuration of
+    //     production. The value of the first call stays (read at start; a later test override is not seen). It
+    //     sizes the buffers (spec_small_env()) before a runner exists.
+    //   row_class_inputs() / one_row_class(): the same switches (as read at init()) and the start configuration of
+    //     this runner (model tensors, KV layout, device; CUDA graphs and the MoE trace as they are at the call). The
+    //     drafter asks it for each round.
+    static RowClassInputs row_class_env_inputs();
+    static bool one_row_class_env();
+    RowClassInputs row_class_inputs() const;
+    bool one_row_class() const { return row_class_static_ok_ && rcfg_.use_cuda_graph && d_moe_trace_ == nullptr; }
     // Byte limit of the decode CUDA graphs, fused rounds and single-stream steps (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
     // 120 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool
     // only with INK4060_GRAPH_CACHE_CHARGE=1.
@@ -541,6 +558,8 @@ private:
     int multi_drafts_ = kDefaultMultiDraftsPerStream;   // draft count that sizes the row buffers of a stream
     int rule_drafts_ = kDefaultMultiDraftsPerStream;    // RunnerConfig::multi_drafts_per_stream in force
     int spec_small_ = 0;                                // RunnerConfig::spec_small in force
+    RowClassInputs row_class_in_{};                     // row_class_inputs() without the graph state, set by init()
+    bool row_class_static_ok_ = false;                  // one_row_class(row_class_in_)
 
     // Bound global weights
     const LoadedTensor* t_embed_ = nullptr;

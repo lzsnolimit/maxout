@@ -689,7 +689,8 @@ inline std::string lookup_summary_line(uint64_t lookup_rounds, uint64_t drafted,
 }
 
 // =============================================================================
-// Rounds of 2 and 3 streams inside the 16-row budget (INK4060_SPEC_SMALL, off by default).
+// Rounds of 2 and 3 streams inside the 16-row budget (INK4060_SPEC_SMALL; not set = "16" when one row class for
+// decode launches of 1..16 rows is in force, else off).
 //   "1"  = the row class of each round is kept (same output tokens as without the switch): a 3-stream round uses
 //          4 drafts for each stream (15 rows, the 9..15 row class of the 12-row round) when the estimate pays for
 //          the longer round. 2-stream rounds do not change (8 rows is the limit of their class).
@@ -712,13 +713,21 @@ inline int parse_spec_small(const char* s) {
 }
 
 // Mode in force: 0 = off (also with the master switch INK4060_REFERENCE_KERNELS, a number other than 0),
-// 1 = class kept, 16 = budget of 16 rows (asked for, or "1" together with INK4060_ROWCLASS16=1).
-inline int spec_small_in_force(const char* small_text, const char* reference_text, bool rowclass16) {
+// 1 = class kept, 16 = budget of 16 rows (asked for, or "1" together with the row class).
+// `row_class` = one row class for decode launches of 1..16 rows is in force (engine/row_class.hpp,
+// ModelRunner::one_row_class_env()): the round shape then does not change the output tokens.
+// Variable not set (nullptr): the default = 16 with the row class, else 0. "0" (and all other text) = off.
+inline int spec_small_in_force(const char* small_text, const char* reference_text, bool row_class) {
     if (reference_text && std::atoi(reference_text) != 0) return 0;
+    if (!small_text) return row_class ? 16 : 0;
     const int m = parse_spec_small(small_text);
     if (m == 0) return 0;
-    return (m == 16 || rowclass16) ? 16 : 1;
+    return (m == 16 || row_class) ? 16 : 1;
 }
+// True when the mode in force of this text keeps the output tokens only with the row class (the default and the
+// promotion of "1"). "16" is asked for by name: it keeps its meaning without the class (other tokens for rounds of 2
+// and 3 streams).
+inline bool spec_small_needs_class(const char* small_text) { return parse_spec_small(small_text) != 16; }
 
 // Buffers that the mode needs. Runner: SWA backups of 5 or 8 rows for each stream (the depth of the runner).
 // Drafter: Markov head rows for all streams of a round together (12 at the default depth 3; 16 at depth 4 hold
@@ -947,7 +956,8 @@ inline std::string spec_small_metrics(int mode, uint64_t deep2, uint64_t deep3, 
 }
 
 // =============================================================================
-// Verify rows from the confidence of the drafter (INK4060_DRAFT_CONF_RULE, off by default).
+// Verify rows from the confidence of the drafter (INK4060_DRAFT_CONF_RULE; not set = "3" when one row class for
+// decode launches of 1..16 rows is in force, else off).
 // The Markov head top-1 kernel leaves, for each draft position, the largest final logit of each block of 32
 // vocabulary rows. From these the host makes a confidence value for the position (no kernel change, no VRAM).
 //   bit 0 ("1", "3"): a 1-stream step drafts the 7 tokens of the block, and the verify launch gets only the first k
@@ -1005,12 +1015,25 @@ struct ConfRuleCfg {
 };
 
 // INK4060_DRAFT_CONF_RULE text: "1", "2" or "3" (bits as above); all other text = 0. Off with the master switch
-// INK4060_REFERENCE_KERNELS (a number other than 0) and without INK4060_ROWCLASS16 in force (the launches of the
-// row counts that the rule can make must be one row class).
-inline int conf_rule_in_force(const char* rule_text, const char* reference_text, bool rowclass16) {
+// INK4060_REFERENCE_KERNELS (a number other than 0) and without the row class (`row_class` = one row class for
+// decode launches of 1..16 rows is in force, engine/row_class.hpp: the launches of the row counts that the rule can
+// make must be one row class).
+// Variable not set (nullptr): the default = 3 (both bits) with the row class. "0" = off.
+inline int conf_rule_in_force(const char* rule_text, const char* reference_text, bool row_class) {
     if (reference_text && std::atoi(reference_text) != 0) return 0;
-    if (!rowclass16 || !rule_text || rule_text[0] < '1' || rule_text[0] > '3' || rule_text[1] != '\0') return 0;
+    if (!row_class) return 0;
+    if (!rule_text) return 3;
+    if (rule_text[0] < '1' || rule_text[0] > '3' || rule_text[1] != '\0') return 0;
     return rule_text[0] - '0';
+}
+
+// Start line of the server: the values in force of the two draft rules and the row class guard.
+// `split` = row_class_split() of the runner (nullptr = one row class is in force).
+inline std::string draft_rules_start_line(int spec_small, int conf_rule, const char* split) {
+    std::string o = "[SCHED] draft rules in force: INK4060_SPEC_SMALL=" + std::to_string(spec_small) +
+                    " INK4060_DRAFT_CONF_RULE=" + std::to_string(conf_rule) + " | one row class for decode launches of 1..16 rows: ";
+    o += split ? std::string("no (") + split + ")" : std::string("yes");
+    return o;
 }
 
 // INK4060_DRAFT_CONF_CAL="a0,...,a8" (acceptance at the 9 knots) and INK4060_DRAFT_CONF_COST="base,row,ctx". An

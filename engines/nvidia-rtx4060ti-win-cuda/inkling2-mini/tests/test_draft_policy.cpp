@@ -6,6 +6,7 @@
 //                                             sequences of HTTP runs (tests/data/spec_http_seq.txt)
 #include "engine/draft_policy.hpp"
 #include "engine/graph_budget.hpp"
+#include "engine/row_class.hpp"
 #include "engine/spec_scratch.hpp"
 
 #include <chrono>
@@ -1481,7 +1482,12 @@ int test_small_rule() {
     CHECK(spec_small_in_force("1", nullptr, false) == 1 && spec_small_in_force("1", "0", false) == 1);
     CHECK(spec_small_in_force("1", nullptr, true) == 16 && spec_small_in_force("16", nullptr, false) == 16);
     CHECK(spec_small_in_force("1", "1", false) == 0 && spec_small_in_force("16", "2", true) == 0);
-    CHECK(spec_small_in_force(nullptr, nullptr, true) == 0 && spec_small_in_force("0", nullptr, true) == 0);
+    CHECK(spec_small_in_force("0", nullptr, true) == 0 && spec_small_in_force("", nullptr, true) == 0);
+    // Not set: the default is the budget of 16 rows with the row class, off without it and with the master switch.
+    CHECK(spec_small_in_force(nullptr, nullptr, true) == 16 && spec_small_in_force(nullptr, "0", true) == 16);
+    CHECK(spec_small_in_force(nullptr, nullptr, false) == 0 && spec_small_in_force(nullptr, "1", true) == 0);
+    // The default and "1" need the row class for the same tokens; "16" is asked for by name.
+    CHECK(spec_small_needs_class(nullptr) && spec_small_needs_class("1") && spec_small_needs_class("0") && !spec_small_needs_class("16"));
     CHECK(spec_small_runner_drafts(0) == 3 && spec_small_runner_drafts(1) == 4 && spec_small_runner_drafts(16) == 7);
     CHECK(spec_small_markov_drafts(0) == 3 && spec_small_markov_drafts(1) == 3 && spec_small_markov_drafts(16) == 4);
 
@@ -1714,7 +1720,10 @@ int test_conf_rule() {
     }
     // switch text, master switch, row class
     CHECK(conf_rule_in_force("1", nullptr, true) == 1 && conf_rule_in_force("2", nullptr, true) == 2 && conf_rule_in_force("3", "0", true) == 3);
-    CHECK(conf_rule_in_force(nullptr, nullptr, true) == 0 && conf_rule_in_force("0", nullptr, true) == 0 && conf_rule_in_force("4", nullptr, true) == 0);
+    CHECK(conf_rule_in_force("0", nullptr, true) == 0 && conf_rule_in_force("4", nullptr, true) == 0);
+    // Not set: the default is both bits with the row class, off without it and with the master switch.
+    CHECK(conf_rule_in_force(nullptr, nullptr, true) == 3 && conf_rule_in_force(nullptr, "0", true) == 3);
+    CHECK(conf_rule_in_force(nullptr, nullptr, false) == 0 && conf_rule_in_force(nullptr, "1", true) == 0);
     CHECK(conf_rule_in_force("11", nullptr, true) == 0 && conf_rule_in_force("", nullptr, true) == 0);
     CHECK(conf_rule_in_force("3", "1", true) == 0 && conf_rule_in_force("3", nullptr, false) == 0);
     // configuration text
@@ -1804,6 +1813,71 @@ int test_conf_rule() {
 
 }  // namespace
 
+// engine/row_class.hpp: "one row class for decode launches of 1..16 rows is in force", each input alone, the text
+// rules of the switches, the value in force of a rule, the start line of the server.
+int test_row_class_guard() {
+    const RowClassInputs prod;   // the defaults = the production configuration
+    CHECK(one_row_class(prod) && row_class_split(prod) == nullptr);
+    struct Case {
+        void (*set)(RowClassInputs&);
+        const char* name;
+    };
+    const Case cases[] = {
+        {[](RowClassInputs& i) { i.reference_kernels = true; }, "INK4060_REFERENCE_KERNELS"},
+        {[](RowClassInputs& i) { i.rowclass16 = false; }, "INK4060_ROWCLASS16"},
+        {[](RowClassInputs& i) { i.moe16_m16 = false; }, "INK4060_MOE16"},
+        {[](RowClassInputs& i) { i.attn_tc_mode = 0; }, "INK4060_ATTN_TC_DECODE"},
+        {[](RowClassInputs& i) { i.attn_tc_mode = 6; }, "INK4060_ATTN_TC_DECODE"},
+        {[](RowClassInputs& i) { i.attn_tc_mode = -1; }, "INK4060_ATTN_TC_DECODE"},
+        {[](RowClassInputs& i) { i.attn_fast = false; }, "INK4060_ATTN_FAST"},
+        {[](RowClassInputs& i) { i.single_graph = false; }, "INK4060_SINGLE_GRAPH"},
+        {[](RowClassInputs& i) { i.multi_verify_graph = 2; }, "INK4060_MULTI_VERIFY_GRAPH"},
+        {[](RowClassInputs& i) { i.multi_verify_graph = 3; }, "INK4060_MULTI_VERIFY_GRAPH"},
+        {[](RowClassInputs& i) { i.cuda_graph = false; }, "CUDA graphs off"},
+        {[](RowClassInputs& i) { i.kv_global_k3v3 = false; }, "global KV layout (not k3v3)"},
+        {[](RowClassInputs& i) { i.kv_vram_only = false; }, "host KV slab"},
+        {[](RowClassInputs& i) { i.heads_3_per_kv = false; }, "attention heads (not 3 for each KV head)"},
+        {[](RowClassInputs& i) { i.sm89 = false; }, "device (not compute capability 8.9)"},
+        {[](RowClassInputs& i) { i.dense_q6 = false; }, "dense tensors (not Q6_G32)"},
+        {[](RowClassInputs& i) { i.experts_tc = false; }, "experts (MXFP8)"},
+        {[](RowClassInputs& i) { i.loop_gate_batch = false; }, "loop gate shape"},
+    };
+    for (const Case& c : cases) {
+        RowClassInputs in;
+        c.set(in);
+        CHECK(!one_row_class(in));
+        CHECK(row_class_split(in) != nullptr && std::strcmp(row_class_split(in), c.name) == 0);
+    }
+    // Values that keep the class: each odd tensor-core mode, eager fused rounds with device step meta.
+    for (int mode : {1, 3, 5, 7}) {
+        RowClassInputs in;
+        in.attn_tc_mode = mode;
+        CHECK(one_row_class(in));
+    }
+    {
+        RowClassInputs in;
+        in.multi_verify_graph = 0;
+        CHECK(one_row_class(in));
+        in.rowclass16 = false;   // the first input that splits gives the name
+        in.sm89 = false;
+        CHECK(std::strcmp(row_class_split(in), "INK4060_ROWCLASS16") == 0);
+    }
+    // text rules of the switches
+    CHECK(row_class_switch_on(nullptr) && row_class_switch_on("1") && row_class_switch_on("") && !row_class_switch_on("0") && !row_class_switch_on("0x"));
+    CHECK(row_class_moe16_m16(nullptr) && row_class_moe16_m16("m16") && row_class_moe16_m16("x"));
+    CHECK(!row_class_moe16_m16("verify") && !row_class_moe16_m16("prefill"));
+    CHECK(row_class_multi_verify_graph(nullptr) == 1 && row_class_multi_verify_graph("0") == 0 && row_class_multi_verify_graph("2") == 2);
+    // value in force of a rule for one round
+    CHECK(row_class_rule(16, true, true) == 16 && row_class_rule(16, true, false) == 0);
+    CHECK(row_class_rule(16, false, false) == 16 && row_class_rule(3, false, true) == 3 && row_class_rule(0, true, true) == 0);
+    // start line of the server
+    CHECK(draft_rules_start_line(16, 3, nullptr) ==
+          "[SCHED] draft rules in force: INK4060_SPEC_SMALL=16 INK4060_DRAFT_CONF_RULE=3 | one row class for decode launches of 1..16 rows: yes");
+    CHECK(draft_rules_start_line(0, 0, "INK4060_MOE16") ==
+          "[SCHED] draft rules in force: INK4060_SPEC_SMALL=0 INK4060_DRAFT_CONF_RULE=0 | one row class for decode launches of 1..16 rows: no (INK4060_MOE16)");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--replay") == 0) return run_replay(argv[2]);
     if (argc == 3 && std::strcmp(argv[1], "--replay-http") == 0) return run_replay_http(argv[2]);
@@ -1826,6 +1900,7 @@ int main(int argc, char** argv) {
     if (test_graph_budget() != 0) return 1;
     if (test_small_rule() != 0) return 1;
     if (test_conf_rule() != 0) return 1;
+    if (test_row_class_guard() != 0) return 1;
     std::printf("[PASS] draft policy: depth switch, row classes, histogram, estimator, cost model, allocator, scratch sizes, "
                 "prompt lookup, bounded depth rule, fused round glue, graph byte budget, rule of 2 and 3 streams, confidence rule\n");
     return 0;

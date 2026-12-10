@@ -1222,6 +1222,7 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     c3.use_cuda_graph = true;
     c3.max_prefill_chunk = 128;
     c3.multi_drafts_per_stream = 3;
+    c3.spec_small = 0;   // the buffers of the depth alone; the default of INK4060_SPEC_SMALL has its own part below
     RunnerConfig c7 = c3;
     c7.multi_drafts_per_stream = 7;
     ModelRunner r3, r7, r7h;   // r7h: the route without the SPEC-K kernels (halves), its own graph cache
@@ -1493,6 +1494,41 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
         CHECK(rs1.init(weights, pool, cuda_be, cs1, &err));
         CHECK(rs16.init(weights, pool, cuda_be, cs16, &err));
         CHECK(r3.spec_small() == 0 && rs1.spec_small() == 1 && rs16.spec_small() == 16);
+        {
+            // RunnerConfig::spec_small = -1 (the default): the mode in force by the process switches. In the test
+            // environment (no switch set) that is the budget of 16 rows, with one row class for decode launches of
+            // 1..16 rows by the process switches. The guard of this runner also reads the start configuration: this
+            // model and device have one row class only with the k3v3 global KV layout and CUDA graphs.
+            RunnerConfig cdef = c3;
+            cdef.spec_small = -1;
+            ModelRunner rdef;
+            CHECK(rdef.init(weights, pool, cuda_be, cdef, &err));
+            CHECK(ModelRunner::one_row_class_env() && ModelRunner::spec_small_env() == 16);
+            CHECK(rdef.spec_small() == 16 && rdef.multi_drafts_per_stream() == 3 && rdef.multi_rows_per_stream() == 8);
+            CHECK(rdef.scratch_vram_bytes() == rs16.scratch_vram_bytes());
+            const RowClassInputs env_in = ModelRunner::row_class_env_inputs();
+            // A new read of the switches sees the test override of INK4060_ATTN_TC_DECODE; the value of
+            // one_row_class_env() is that of its first call (no override then).
+            CHECK(env_in.rowclass16 && env_in.moe16_m16 && env_in.attn_fast && env_in.single_graph &&
+                  env_in.multi_verify_graph == 1 && !env_in.reference_kernels && env_in.attn_tc_mode == tc_mode);
+            CHECK(one_row_class(env_in) == (tc_mode != 0));
+            const RowClassInputs in = rdef.row_class_inputs();
+            CHECK(in.cuda_graph && in.kv_global_k3v3 == k4v4_g3 && in.kv_vram_only && in.heads_3_per_kv && in.sm89 && in.dense_q6 &&
+                  in.experts_tc && in.loop_gate_batch);
+            // tc_mode is the test override of INK4060_ATTN_TC_DECODE at the init of rdef (0 = the FP32 kernels).
+            CHECK(in.attn_tc_mode == tc_mode);
+            CHECK(rdef.one_row_class() == (k4v4_g3 && tc_mode != 0));
+            CHECK((row_class_split(in) == nullptr) == rdef.one_row_class());
+            rdef.set_cuda_graph(false);   // eager verify launches use host positions: no row class
+            CHECK(!rdef.one_row_class() && !rdef.row_class_inputs().cuda_graph);
+            rdef.set_cuda_graph(true);
+            CHECK(rdef.one_row_class() == (k4v4_g3 && tc_mode != 0));
+            std::string terr;
+            CHECK(rdef.set_moe_trace(true, &terr));   // the MoE trace runs the steps eagerly
+            CHECK(!rdef.one_row_class() && !rdef.row_class_inputs().cuda_graph);
+            CHECK(rdef.set_moe_trace(false, &terr));
+            CHECK(rdef.one_row_class() == (k4v4_g3 && tc_mode != 0));
+        }
         CHECK(rs1.multi_drafts_per_stream() == 3 && rs1.multi_rows_per_stream() == 5 && rs1.multi_verify_rows() == 20);
         CHECK(rs16.multi_drafts_per_stream() == 3 && rs16.multi_rows_per_stream() == 8 && rs16.multi_verify_rows() == 32);
         CHECK(rs1.scratch_vram_bytes() - r3.scratch_vram_bytes() == runner_spec_extra_bytes(cfg, 128, true, 4));
@@ -2317,6 +2353,7 @@ int main() {
     {
         RunnerConfig bcfg = rcfg;
         bcfg.enable_dspark = true;
+        bcfg.spec_small = 0;   // the pair prefill scratch of the default depth (not the row buffers of INK4060_SPEC_SMALL)
         ModelRunner ref_runner, pair_runner, pair2_runner;
         bcfg.prefill_pair2 = 1;   // no effect without the pair prefill scratch
         CHECK(ref_runner.init(weights, pool, cuda_be, bcfg, &err));

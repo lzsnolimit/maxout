@@ -454,8 +454,34 @@ bool ModelRunner::rowclass16_env() {
     return v;
 }
 
+RowClassInputs ModelRunner::row_class_env_inputs() {
+    RowClassInputs in;
+    in.reference_kernels = reference_kernels_forced();
+    // rowclass16_on() is false outside a decode scope: ask inside one (no launch, no counter).
+    const bool prev = set_rowclass16_decode_scope(true);
+    in.rowclass16 = rowclass16_on();
+    set_rowclass16_decode_scope(prev);
+    in.moe16_m16 = moe16_mode() == Moe16Mode::M16;
+    in.attn_tc_mode = attn_tc_decode_mode();
+    in.attn_fast = row_class_switch_on(std::getenv("INK4060_ATTN_FAST"));
+    in.single_graph = single_graph_enabled();
+    in.multi_verify_graph = row_class_multi_verify_graph(std::getenv("INK4060_MULTI_VERIFY_GRAPH"));
+    return in;
+}
+
+bool ModelRunner::one_row_class_env() {
+    static const bool v = ink4060::one_row_class(row_class_env_inputs());   // the free function of engine/row_class.hpp
+    return v;
+}
+
+RowClassInputs ModelRunner::row_class_inputs() const {
+    RowClassInputs in = row_class_in_;
+    in.cuda_graph = rcfg_.use_cuda_graph && d_moe_trace_ == nullptr;
+    return in;
+}
+
 int ModelRunner::spec_small_env() {
-    static const int v = spec_small_in_force(std::getenv("INK4060_SPEC_SMALL"), std::getenv("INK4060_REFERENCE_KERNELS"), rowclass16_env());
+    static const int v = spec_small_in_force(std::getenv("INK4060_SPEC_SMALL"), std::getenv("INK4060_REFERENCE_KERNELS"), one_row_class_env());
     return v;
 }
 
@@ -924,6 +950,32 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
 
     if (!bind_weights(err)) return false;
     if (!alloc_scratch(err)) return false;
+
+    // Guard of the draft rules (engine/row_class.hpp): the process switches as they are now, and the start
+    // configuration of this runner. Each condition is the launch rule of a kernel family of the decode path.
+    {
+        RowClassInputs in = row_class_env_inputs();
+        const int kv_code = kv_pool_->layout().kernel_code();
+        in.kv_global_k3v3 = (kv_code & 2) != 0;
+        in.kv_vram_only = kv_pool_->host_global_kv_slab() == nullptr &&
+                          (reinterpret_cast<uintptr_t>(kv_pool_->global_kv_slab()) & 15u) == 0;
+        in.heads_3_per_kv = cfg_.num_attention_heads == cfg_.num_key_value_heads * 3 && (cfg_.num_key_value_heads & 1) == 0;
+        int dev = 0, major = 0, minor = 0;
+        in.sm89 = cudaGetDevice(&dev) == cudaSuccess &&
+                  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 9;
+        in.dense_q6 = t_unembed_->meta.qtype == QuantType::Q6_G32;
+        in.experts_tc = true;
+        for (const LayerWeights& lw : layers_) {
+            for (const LoadedTensor* t : {lw.wq_du, lw.wk_dv, lw.wv_dv, lw.wo_ud, lw.gate_attn, lw.wr_du}) {
+                in.dense_q6 = in.dense_q6 && t->meta.qtype == QuantType::Q6_G32;
+            }
+            in.experts_tc = in.experts_tc && lw.moe_w13->meta.qtype != QuantType::MXFP8 && lw.moe_w2->meta.qtype != QuantType::MXFP8;
+        }
+        in.loop_gate_batch = (cfg_.hidden_size & 7) == 0 && (cfg_.loop.gate_rank & 7) == 0 && cfg_.loop.gate_rank <= 128;
+        row_class_in_ = in;
+        row_class_static_ok_ = ink4060::one_row_class(in);
+    }
 
     const size_t n_slots = std::max<size_t>(1, kv_pool_->stats().max_local_slots);
     decode_graphs_.clear();
