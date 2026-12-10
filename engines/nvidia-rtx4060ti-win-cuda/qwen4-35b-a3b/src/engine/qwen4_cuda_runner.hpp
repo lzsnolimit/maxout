@@ -59,22 +59,76 @@ struct NodeTimingMs {
 //   - >= 300,032-token full-VRAM k4v4 Paged KV pool (0 historical raw_k!)
 class Qwen4CudaRunner {
 public:
+    static constexpr int kMaxSlots = 4;
+
+    struct SlotCheckpoint {
+        int seq_pos = 0;
+        int mtp_seq_pos = 0;
+        bool has_mtp_prev_streams = false;
+        int32_t ple_token_hist[2] = {248044, 248044};
+        std::vector<int32_t> pages;
+        std::vector<float> gdn_ssm;          // [30 * 32 * 128 * 128] FP32
+        std::vector<uint16_t> gdn_conv;      // [30 * 8192 * 3] FP16
+        std::vector<uint16_t> ple_conv;      // [9 * 8192] FP16
+        std::vector<uint16_t> qsa_tail;      // [11 * 4 * 128] FP16
+        std::vector<float> mtp_prev_streams; // [8192] FP32
+        size_t host_bytes() const {
+            return gdn_ssm.size() * sizeof(float) +
+                   gdn_conv.size() * sizeof(uint16_t) +
+                   ple_conv.size() * sizeof(uint16_t) +
+                   qsa_tail.size() * sizeof(uint16_t) +
+                   mtp_prev_streams.size() * sizeof(float);
+        }
+    };
+
     Qwen4CudaRunner() = default;
     ~Qwen4CudaRunner();
 
     Qwen4CudaRunner(const Qwen4CudaRunner&) = delete;
     Qwen4CudaRunner& operator=(const Qwen4CudaRunner&) = delete;
 
+    // kv_capacity_tokens <= 0 auto-sizes KV pool to stay <= 15.50 GiB VRAM (300K for 1-slot, ~268K for 4-slot).
     bool init(
         const std::string& model_dir,
         int kv_capacity_tokens = 300032,
         bool load_mtp = true,
         int max_chunk = 128,
-        std::string* err = nullptr
+        std::string* err = nullptr,
+        int max_slots = 1
     );
     void shutdown();
 
     void reset_sequence();
+    void reset_slot(int slot_id);
+    bool bind_slot(int slot_id);
+    int active_slot() const { return active_slot_; }
+    int max_slots() const { return max_slots_; }
+    int slot_seq_pos(int slot_id) const;
+
+    // Exact bit-identical CoW prefix checkpoint export & restore (QSA pages retained CoW, GDN/PLE states exact FP32/FP16).
+    bool export_slot_checkpoint(int slot_id, SlotCheckpoint& out, std::string* err = nullptr);
+    bool restore_slot_checkpoint(int slot_id, const SlotCheckpoint& ckpt, std::string* err = nullptr);
+    void release_checkpoint(SlotCheckpoint& ckpt);
+
+    // Wave S1: Fused W-way Plain 1-token-per-stream decode (W in 1..4, M=W, CUDA-Graphed, exact parity vs 1W!)
+    bool forward_batch_plain_w(
+        const int* slot_ids,
+        const int32_t* tokens,
+        int W,
+        int32_t* out_next_tokens,
+        std::vector<uint16_t>* out_logits_per_stream = nullptr,
+        std::string* err = nullptr
+    );
+
+    // Wave S1: Fused W-way 100% Lossless 1207 MTP K=3 Speculative Decode (W in 1..4, M=W*4 <= 16, CUDA-Graphed!)
+    bool decode_mtp_batch_w_round(
+        const int* slot_ids,
+        const int32_t* current_tokens,
+        int W,
+        std::vector<int32_t>* out_emitted_per_stream,
+        int* out_accepted_per_stream,
+        std::string* err = nullptr
+    );
 
     // Forward `tokens[0..T-1]` at sequence position `pos_offset`, updating KV/GDN/PLE states.
     // Returns greedy argmax next token ID for the last token, and optionally copies full FP16
@@ -132,6 +186,13 @@ public:
 private:
     bool alloc_state_and_scratch(std::string* err);
     bool ensure_pages_for(int target_len, std::string* err);
+    bool ensure_pages_for_slot(int slot_id, int target_len, std::string* err);
+    void sync_active_slot_to_table();
+    void sync_table_to_active_slot();
+    void invalidate_single_stream_graphs();
+    void emit_multi_w_embed_and_layer0(int W, int T_w);
+    void emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec_gdn, const void* host_meta_for_sparse = nullptr);
+    void emit_multi_w_mtp_draft_chain(int W, int K);
     struct PleBatch {
         std::vector<uint16_t> packed;
         std::vector<uint8_t> uheads;
@@ -221,15 +282,36 @@ private:
     ink4060::DecodeCudaGraph verify_tree_graph_b_;
     ink4060::DecodeCudaGraph verify_adapt_a_[3];       // T=5, 7, 9 static verify graphs (Wave D9)
     ink4060::DecodeCudaGraph verify_adapt_b_[3];
+    // Wave S1: Multi-stream W in {1,2,3,4} CUDA Graphs (slot-agnostic via d_multi_meta_!)
+    ink4060::DecodeCudaGraph multi_plain_a_[4];        // index W-1, T_w=1
+    ink4060::DecodeCudaGraph multi_plain_b_[4];
+    ink4060::DecodeCudaGraph multi_mtp_draft_[4];      // index W-1, K=3 batched M=W MTP draft
+    ink4060::DecodeCudaGraph multi_verify_a_[4];       // index W-1, T_w=4 (M = W*4 <= 16)
+    ink4060::DecodeCudaGraph multi_verify_b_[4];
     int captured_mtp_k_ = 0;
     int captured_tree_t_ = 0;
+    int captured_single_slot_ = -1;
     bool use_cuda_graph_ = true;
+
+    int max_slots_ = 1;
+    int active_slot_ = 0;
+    int mtp_ring_stride_ = 4096;
+    struct SlotRuntime {
+        int seq_pos = 0;
+        int mtp_seq_pos = 0;
+        bool has_mtp_prev_streams = false;
+        int32_t ple_token_hist[2] = {248044, 248044};
+        std::vector<int32_t> host_pages;
+        maxout::SuffixDraftIndex suffix_idx;
+    };
+    SlotRuntime slots_[kMaxSlots];
 
     int max_chunk_ = 128;
     int seq_pos_ = 0;
 
-    // Sequence page table (host + device mirror)
+    // Sequence page tables (per-slot device mirror: [max_slots_, max_pages_bt_])
     std::vector<int32_t> host_pages_;
+    int32_t* d_block_tables_all_ = nullptr;
     int32_t* d_block_table_ = nullptr;
     int32_t* d_seq_pos_ = nullptr;
     int32_t* d_mtp_pos_ = nullptr;
@@ -237,13 +319,21 @@ private:
     uint64_t* d_active_vocab_mask_ = nullptr;
     int max_pages_bt_ = 0;
 
-    // Sequence recurrent states (GDN: 30 layers, PLE: 1 layer, QSA raw_k tail: 10+1 layers)
+    // Multi-slot contiguous recurrent state pools (slot s at +s * slot_stride)
     void* state_slab_ = nullptr;
     size_t state_slab_bytes_ = 0;
-    std::vector<float*> gdn_ssm_;         // [30] each [32, 128, 128] FP32
-    std::vector<half*> gdn_conv_;         // [30] each [8192, 3] FP16
-    std::vector<half*> qsa_raw_k_tail_;   // [11] each [4, 128] FP16 (only 11 KiB total!)
-    half* ple_conv_state_ = nullptr;      // [9, 8192] FP16
+    float* gdn_ssm_pool_ = nullptr;       // [max_slots_, 30, 32, 128, 128] FP32
+    half* gdn_conv_pool_ = nullptr;       // [max_slots_, 30, 8192, 3] FP16
+    half* qsa_tail_pool_ = nullptr;       // [max_slots_, 11, 4, 128] FP16
+    half* ple_conv_pool_ = nullptr;       // [max_slots_, 9, 8192] FP16
+    float* d_mtp_prev_streams_pool_ = nullptr; // [max_slots_, 8192] FP32
+    void* d_multi_meta_ = nullptr;        // MultiSlotBatchMeta
+    void* d_gdn_layer_weights_ = nullptr; // [30] GdnLayerWeightEntry
+    void* d_qsa_idx_commit_entries_ = nullptr; // [10] QsaIdxCommitLayerEntry
+    std::vector<float*> gdn_ssm_;         // [30] pointers into active_slot_
+    std::vector<half*> gdn_conv_;         // [30] pointers into active_slot_
+    std::vector<half*> qsa_raw_k_tail_;   // [11] pointers into active_slot_
+    half* ple_conv_state_ = nullptr;      // pointer into active_slot_
     half* ple_head_bias_ = nullptr;       // [16, 128] FP16
     int32_t ple_token_hist_[2] = {248044, 248044};
 
@@ -303,14 +393,15 @@ private:
     half* d_shared_gate_ = nullptr;       // [max_chunk, 1]
     half* d_logits_ = nullptr;            // [vocab_size] FP16
 
-    // MTP + Speculative Verify-K compact buffers (supports up to K=12 drafts -> T=13!)
-    static constexpr int kMaxSpecT = 13;  // anchor + up to K=12 drafts
+    // MTP + Speculative Verify-K compact buffers (supports up to 4-way K=3 -> T=16!)
+    static constexpr int kMaxSpecT = 16;  // 4-way x (1 + K=3) = 16 rows!
     float* d_mtp_prev_streams_ = nullptr; // [8192] FP32 (pre-mixer trunk/MTP stream stack)
     float* d_mtp_streams_ = nullptr;      // [kMaxSpecT, 8192] FP32
     half* d_mtp_hid_norm_ = nullptr;      // [kMaxSpecT, 8192] FP16
     half* d_mtp_proj_h_ = nullptr;        // [kMaxSpecT, 8192] FP16
     half* d_mtp_proj_e_ = nullptr;        // [kMaxSpecT, 2048] FP16
-    int32_t* d_mtp_bt_ = nullptr;         // [1024] modular 16K page table for MTP layer
+    int32_t* d_mtp_bt_base_ = nullptr;    // [1024] base modular MTP page table (all slots)
+    int32_t* d_mtp_bt_ = nullptr;         // active slot's view into d_mtp_bt_base_
     half* d_spec_gdn_qkv_ = nullptr;      // [30, kMaxSpecT, 8192] aliased in d_pf_streams_ [1..7.1 MiB)
     half* d_spec_gdn_conv_ = nullptr;     // [30, kMaxSpecT, 8192] aliased in d_pf_streams_ [8..14.1 MiB)
     half* d_spec_gdn_a_ = nullptr;        // [30, kMaxSpecT, 32]
@@ -318,6 +409,7 @@ private:
     half* d_spec_ple_gval_ = nullptr;     // [kMaxSpecT, 8192]
     half* d_spec_ple_nconv_ = nullptr;    // [kMaxSpecT, 8192]
     half* d_spec_qsa_tail_bak_ = nullptr; // [11, 4, 128] (11 KiB)
+    half* d_spec_qsa_idx_k_ = nullptr;    // [10, kMaxSpecT, 128] (40 KiB)
     int32_t* d_spec_argmax_ = nullptr;    // [kMaxSpecT]
     int32_t* d_moe_u_buf_ = nullptr;      // [2304] unique-expert dedup scratch for M<=16 (9 KiB)
     void* d_gdn_commit_entries_ = nullptr;// [30] GdnCommitLayerEntry (2.1 KiB)

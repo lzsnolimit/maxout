@@ -1,0 +1,2174 @@
+// Win32/POSIX OpenAI-Compatible 4-Way Fused Concurrent HTTP SSE Server for Qwen4-35B-A3B (RTX 4060 Ti 16 GB).
+// Supports:
+//   - GET  /health, /api/status, /v1/models
+//   - POST /v1/chat/completions (streaming SSE & non-streaming JSON, Qwen4 <think> & XML <tool_call>)
+//   - POST /v1/completions      (streaming SSE & non-streaming JSON)
+//   - Continuous 4-way batching:
+//       * C=1 greedy (<= 2048 ctx): 100% lossless ADAPT-TREE (~192.6 tok/s)
+//       * C=2..4 greedy:            100% lossless fused Wx4 1207 MTP K=3 CUDA Graphs
+//       * Non-greedy (temp > 0):    fused W-way Plain CUDA Graphs + host sampling
+//   - Bounded-RAM CoW Hybrid Prefix Cache (retains CoW QSA k4v4 VRAM pages + host recurrent checkpoints)
+
+#include "engine/qwen4_cuda_runner.hpp"
+#include "maxout/json_lite.hpp"
+#include "maxout/sampling.hpp"
+#include "tokenizer/qwen4_tokenizer.hpp"
+
+#include <cuda_runtime.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <psapi.h>
+using SocketFd = SOCKET;
+static constexpr SocketFd kInvalidSocket = INVALID_SOCKET;
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+using SocketFd = int;
+static constexpr SocketFd kInvalidSocket = -1;
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+using maxout::JsonValue;
+using maxout::SamplingParams;
+using maxout::parse_json;
+using qwen4::Qwen4CudaRunner;
+using qwen4::Qwen4Tokenizer;
+using SlotCheckpoint = qwen4::Qwen4CudaRunner::SlotCheckpoint;
+
+std::atomic<bool> g_stop{false};
+std::atomic<SocketFd> g_listen_fd{kInvalidSocket};
+
+void close_socket(SocketFd fd) {
+    if (fd == kInvalidSocket) return;
+#ifdef _WIN32
+    ::closesocket(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+void shutdown_socket_rw(SocketFd fd) {
+    if (fd == kInvalidSocket) return;
+#ifdef _WIN32
+    ::shutdown(fd, SD_BOTH);
+#else
+    ::shutdown(fd, SHUT_RDWR);
+#endif
+}
+
+#ifdef _WIN32
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        g_stop.store(true);
+        SocketFd lfd = g_listen_fd.exchange(kInvalidSocket);
+        close_socket(lfd);
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+void handle_signal(int) {
+    g_stop.store(true);
+    SocketFd lfd = g_listen_fd.exchange(kInvalidSocket);
+    close_socket(lfd);
+}
+#endif
+
+double now_ms() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+int64_t unix_sec() {
+    using clock = std::chrono::system_clock;
+    return std::chrono::duration_cast<std::chrono::seconds>(clock::now().time_since_epoch()).count();
+}
+
+double get_process_rss_mib() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, pmc.cb)) {
+        return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+    }
+#endif
+    return 0.0;
+}
+
+float fp16_bits_to_f32(uint16_t h) {
+    uint32_t sign = (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t frac = h & 0x03ffu;
+    uint32_t f = 0;
+    if (exp == 0) {
+        if (frac == 0) {
+            f = sign;
+        } else {
+            exp = 1;
+            while ((frac & 0x0400u) == 0) { frac <<= 1; --exp; }
+            frac &= 0x03ffu;
+            f = sign | ((exp + 112) << 23) | (frac << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7f800000u | (frac << 13);
+    } else {
+        f = sign | ((exp + 112) << 23) | (frac << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string json_serialize(const JsonValue& v) {
+    switch (v.type) {
+        case JsonValue::Type::kNull: return "null";
+        case JsonValue::Type::kBool: return v.bval ? "true" : "false";
+        case JsonValue::Type::kNumber: {
+            if (v.is_int) return std::to_string(v.ival);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.nval);
+            return buf;
+        }
+        case JsonValue::Type::kString: return "\"" + json_escape(v.sval) + "\"";
+        case JsonValue::Type::kArray: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i > 0) out += ",";
+                out += json_serialize(v.arr[i]);
+            }
+            out += "]";
+            return out;
+        }
+        case JsonValue::Type::kObject: {
+            std::string out = "{";
+            bool first = true;
+            for (const auto& [k, val] : v.obj) {
+                if (!first) out += ",";
+                first = false;
+                out += "\"" + json_escape(k) + "\":" + json_serialize(val);
+            }
+            out += "}";
+            return out;
+        }
+    }
+    return "null";
+}
+
+size_t valid_utf8_prefix_len(const std::string& s) {
+    const size_t n = s.size();
+    if (n == 0) return 0;
+    size_t i = n;
+    while (i > 0 && (n - i) < 4 && (static_cast<unsigned char>(s[i - 1]) & 0xC0) == 0x80) {
+        --i;
+    }
+    if (i == 0) return n;
+    const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+    size_t expected = 1;
+    if ((lead & 0x80) == 0x00) expected = 1;
+    else if ((lead & 0xE0) == 0xC0) expected = 2;
+    else if ((lead & 0xF0) == 0xE0) expected = 3;
+    else if ((lead & 0xF8) == 0xF0) expected = 4;
+    else return n;
+    const size_t have = n - (i - 1);
+    return (have < expected) ? (i - 1) : n;
+}
+
+size_t clamp_utf8_boundary(const std::string& s, size_t max_bytes) {
+    if (max_bytes >= s.size()) return s.size();
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) {
+        --n;
+    }
+    return n;
+}
+
+bool send_all(SocketFd fd, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        int flags = 0;
+#ifndef _WIN32
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
+#endif
+#endif
+        int chunk = static_cast<int>(std::min<size_t>(len - off, 1U << 20));
+        int n = static_cast<int>(::send(fd, data + off, chunk, flags));
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_str(SocketFd fd, const std::string& s) {
+    return send_all(fd, s.data(), s.size());
+}
+
+void send_http_json(SocketFd fd, int status, const char* reason, const std::string& body) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
+        << "Content-Type: application/json\r\n"
+        << "Access-Control-Allow-Origin: *\r\n"
+        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    (void)send_str(fd, oss.str());
+}
+
+void send_http_no_content(SocketFd fd) {
+    const std::string resp =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+    (void)send_str(fd, resp);
+}
+
+bool send_sse_headers(SocketFd fd) {
+    const std::string hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "X-Accel-Buffering: no\r\n\r\n";
+    return send_str(fd, hdr);
+}
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+bool read_http_request(SocketFd fd, HttpRequest& out) {
+    std::string buf;
+    buf.reserve(4096);
+    char tmp[8192];
+    size_t hdr_end = std::string::npos;
+    constexpr size_t kMaxHeader = 64 * 1024;
+    constexpr size_t kMaxBody = 64 * 1024 * 1024;
+
+    while (hdr_end == std::string::npos) {
+        int n = static_cast<int>(::recv(fd, tmp, sizeof(tmp), 0));
+        if (n <= 0) return false;
+        buf.append(tmp, static_cast<size_t>(n));
+        hdr_end = buf.find("\r\n\r\n");
+        if (buf.size() > kMaxHeader && hdr_end == std::string::npos) return false;
+    }
+
+    const std::string hdr = buf.substr(0, hdr_end);
+    size_t line_end = hdr.find("\r\n");
+    const std::string req_line = (line_end == std::string::npos) ? hdr : hdr.substr(0, line_end);
+    {
+        std::istringstream iss(req_line);
+        if (!(iss >> out.method >> out.path)) return false;
+        size_t qpos = out.path.find('?');
+        if (qpos != std::string::npos) out.path = out.path.substr(0, qpos);
+    }
+
+    size_t content_length = 0;
+    bool has_content_length = false;
+    bool is_chunked = false;
+    size_t pos = (line_end == std::string::npos) ? hdr.size() : (line_end + 2);
+    while (pos < hdr.size()) {
+        size_t next = hdr.find("\r\n", pos);
+        std::string line = (next == std::string::npos) ? hdr.substr(pos) : hdr.substr(pos, next - pos);
+        pos = (next == std::string::npos) ? hdr.size() : (next + 2);
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = line.substr(0, colon);
+        for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::string val = line.substr(colon + 1);
+        if (key == "content-length") {
+            content_length = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
+            has_content_length = true;
+        } else if (key == "transfer-encoding") {
+            for (char& c : val) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (val.find("chunked") != std::string::npos) is_chunked = true;
+        }
+    }
+    if (content_length > kMaxBody) return false;
+
+    const size_t body_start = hdr_end + 4;
+    if (is_chunked) {
+        std::string raw = buf.substr(body_start);
+        out.body.clear();
+        size_t cur = 0;
+        while (true) {
+            size_t crlf = raw.find("\r\n", cur);
+            while (crlf == std::string::npos) {
+                int n = static_cast<int>(::recv(fd, tmp, sizeof(tmp), 0));
+                if (n <= 0) return false;
+                raw.append(tmp, static_cast<size_t>(n));
+                if (raw.size() > kMaxBody) return false;
+                crlf = raw.find("\r\n", cur);
+            }
+            std::string sz_str = raw.substr(cur, crlf - cur);
+            size_t semi = sz_str.find(';');
+            if (semi != std::string::npos) sz_str.resize(semi);
+            size_t chunk_sz = static_cast<size_t>(std::strtoull(sz_str.c_str(), nullptr, 16));
+            cur = crlf + 2;
+            if (chunk_sz == 0) break;
+            if (out.body.size() + chunk_sz > kMaxBody) return false;
+            while (raw.size() < cur + chunk_sz + 2) {
+                int n = static_cast<int>(::recv(fd, tmp, sizeof(tmp), 0));
+                if (n <= 0) return false;
+                raw.append(tmp, static_cast<size_t>(n));
+                if (raw.size() > kMaxBody + 65536) return false;
+            }
+            out.body.append(raw, cur, chunk_sz);
+            cur += chunk_sz + 2;
+        }
+        return true;
+    }
+
+    if (!has_content_length) {
+        out.body.clear();
+        return true;
+    }
+    out.body = buf.substr(body_start);
+    while (out.body.size() < content_length) {
+        int n = static_cast<int>(::recv(fd, tmp, sizeof(tmp), 0));
+        if (n <= 0) return false;
+        out.body.append(tmp, static_cast<size_t>(n));
+    }
+    if (out.body.size() > content_length) out.body.resize(content_length);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Qwen4 Chat Template + <think> + XML <tool_call> Parser
+// -----------------------------------------------------------------------------
+using ToolParamTypeMap = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
+struct ChatMessage {
+    std::string role;
+    std::string content;
+    std::string reasoning_content;
+    std::string tool_call_id;
+    std::vector<ParsedToolCall> tool_calls;
+};
+
+std::string trim_ascii_ws(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+std::string extract_text_content(const JsonValue* v) {
+    if (!v) return {};
+    if (v->is_string()) return v->as_string();
+    if (v->is_array()) {
+        std::string out;
+        for (const auto& item : v->arr) {
+            if (item.is_object()) {
+                if (const auto* t = item.get("text"); t && t->is_string()) {
+                    out += t->as_string();
+                }
+            } else if (item.is_string()) {
+                out += item.as_string();
+            }
+        }
+        return out;
+    }
+    return {};
+}
+
+std::vector<ChatMessage> normalize_qwen4_messages(const std::vector<ChatMessage>& raw_msgs) {
+    std::vector<ChatMessage> msgs = raw_msgs;
+    for (auto& m : msgs) {
+        if (m.role == "developer") m.role = "system";
+        if (m.role.empty()) m.role = "user";
+    }
+    std::vector<ChatMessage> out;
+    out.reserve(msgs.size());
+    std::unordered_map<std::string, size_t> id_pos;
+    size_t i = 0;
+    const size_t n = msgs.size();
+    while (i < n) {
+        if (msgs[i].role == "assistant") {
+            id_pos.clear();
+            for (size_t pos = 0; pos < msgs[i].tool_calls.size(); ++pos) {
+                const auto& cid = msgs[i].tool_calls[pos].id;
+                if (!cid.empty() && id_pos.find(cid) == id_pos.end()) id_pos[cid] = pos;
+            }
+            out.push_back(msgs[i++]);
+            continue;
+        }
+        if (msgs[i].role != "tool") {
+            out.push_back(msgs[i++]);
+            continue;
+        }
+        struct ToolEntry { size_t order; size_t orig; const ChatMessage* msg; };
+        std::vector<ToolEntry> run;
+        bool unresolved = false;
+        size_t off = 0;
+        while (i < n && msgs[i].role == "tool") {
+            auto it = msgs[i].tool_call_id.empty() ? id_pos.end() : id_pos.find(msgs[i].tool_call_id);
+            if (it == id_pos.end()) {
+                unresolved = true;
+                run.push_back({off, off, &msgs[i]});
+            } else {
+                run.push_back({it->second, off, &msgs[i]});
+            }
+            ++off;
+            ++i;
+        }
+        if (!unresolved) {
+            std::sort(run.begin(), run.end(), [](const ToolEntry& a, const ToolEntry& b) {
+                return (a.order != b.order) ? (a.order < b.order) : (a.orig < b.orig);
+            });
+        }
+        for (const auto& te : run) out.push_back(*te.msg);
+    }
+    return out;
+}
+
+std::string render_qwen4_tool_call_body(const ParsedToolCall& tc) {
+    std::string body = "<function=" + tc.name + ">\n";
+    std::string args_s = trim_ascii_ws(tc.arguments_json);
+    if (!args_s.empty()) {
+        JsonValue jargs;
+        if (parse_json(args_s, jargs, nullptr) && jargs.is_object()) {
+            for (const auto& [k, v] : jargs.obj) {
+                body += "<parameter=" + k + ">\n";
+                body += v.is_string() ? v.as_string() : json_serialize(v);
+                body += "\n</parameter>\n";
+            }
+        } else {
+            body += "<parameter=>\n" + args_s + "\n</parameter>\n";
+        }
+    }
+    body += "</function>\n";
+    return body;
+}
+
+std::vector<int32_t> encode_messages_qwen4(
+    const Qwen4Tokenizer& tok,
+    const std::vector<ChatMessage>& raw_msgs,
+    const std::vector<std::string>& tool_defs_json,
+    bool enable_thinking,
+    const std::string& reasoning_effort,
+    std::vector<int>* out_turn_boundaries = nullptr
+) {
+    std::vector<int32_t> ids;
+    auto push_seg = [&](const std::string& s, bool allow_sp) {
+        if (s.empty()) return;
+        auto v = tok.encode(s, allow_sp);
+        ids.insert(ids.end(), v.begin(), v.end());
+    };
+
+    std::vector<ChatMessage> msgs = normalize_qwen4_messages(raw_msgs);
+    const std::string eff = reasoning_effort.empty() ? (enable_thinking ? "high" : "off") : reasoning_effort;
+
+    {
+        ChatMessage effort_msg;
+        effort_msg.role = "system";
+        effort_msg.content = "Reasoning effort is set to " + eff + ".";
+        msgs.insert(msgs.begin(), std::move(effort_msg));
+    }
+
+    auto render_tools_block = [&]() {
+        push_seg("# Tools\n\n"
+                 "You may call one or more functions to assist with the user query.\n\n"
+                 "You are provided with function signatures within <tools></tools> XML tags:\n"
+                 "<tools>\n",
+                 true);
+        for (const auto& td : tool_defs_json) {
+            push_seg(td, false);
+            push_seg("\n", true);
+        }
+        push_seg("</tools>\n\nIf you choose to call a function, use exactly this format:\n", true);
+        push_seg("<tool_call>\n", true);
+        push_seg("<function={function-name}>\n"
+                 "<parameter={parameter-name}>\n"
+                 "{parameter-value}\n"
+                 "</parameter>\n"
+                 "</function>\n",
+                 false);
+        push_seg("</tool_call>", true);
+    };
+
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        if (m.role == "system") {
+            push_seg("<|im_start|>system\n", true);
+            push_seg(m.content, false);
+            if (i == 0 && !tool_defs_json.empty()) {
+                if (!m.content.empty()) push_seg("\n\n", true);
+                render_tools_block();
+            }
+            push_seg("<|im_end|>\n", true);
+        } else if (m.role == "user") {
+            push_seg("<|im_start|>user\n", true);
+            push_seg(m.content, false);
+            push_seg("<|im_end|>\n", true);
+        } else if (m.role == "tool") {
+            push_seg("<|im_start|>tool\n", true);
+            push_seg(m.content, false);
+            push_seg("\n<|im_end|>\n", true);
+        } else if (m.role == "assistant") {
+            push_seg("<|im_start|>assistant\n", true);
+            const std::string r_trim = trim_ascii_ws(m.reasoning_content);
+            push_seg("<think>", true);
+            if (!r_trim.empty()) push_seg(r_trim, false);
+            push_seg("</think>", true);
+            const std::string c_trim = trim_ascii_ws(m.content);
+            if (!c_trim.empty()) push_seg(c_trim, false);
+            for (const auto& tc : m.tool_calls) {
+                push_seg("<tool_call>\n", true);
+                push_seg(render_qwen4_tool_call_body(tc), false);
+                push_seg("</tool_call>", true);
+            }
+            push_seg("<|im_end|>", true);
+            push_seg("\n", true);
+        } else {
+            push_seg("<|im_start|>" + m.role + "\n", true);
+            push_seg(m.content, false);
+            push_seg("<|im_end|>\n", true);
+        }
+        if (out_turn_boundaries && ids.size() >= 16) {
+            out_turn_boundaries->push_back(static_cast<int>(ids.size()));
+        }
+    }
+
+    push_seg("<|im_start|>assistant\n", true);
+    push_seg("<think>", true);
+    if (!enable_thinking) {
+        push_seg("</think>", true);
+    }
+    return ids;
+}
+
+struct ParsedAssistantOutput {
+    std::string reasoning;
+    std::string content;
+    std::vector<ParsedToolCall> tool_calls;
+};
+
+bool parse_qwen4_xml_tool_call(
+    const std::string& inner,
+    const ToolParamTypeMap& param_types,
+    std::string& out_name,
+    std::string& out_args_json
+) {
+    size_t fn_pos = inner.find("<function=");
+    if (fn_pos == std::string::npos) return false;
+    size_t fn_gt = inner.find('>', fn_pos + 10);
+    if (fn_gt == std::string::npos) return false;
+    out_name = trim_ascii_ws(inner.substr(fn_pos + 10, fn_gt - (fn_pos + 10)));
+    if (out_name.empty()) return false;
+
+    size_t body_start = fn_gt + 1;
+    if (body_start < inner.size() && inner[body_start] == '\r') ++body_start;
+    if (body_start < inner.size() && inner[body_start] == '\n') ++body_start;
+
+    size_t fn_end = inner.rfind("</function>");
+    const size_t body_end = (fn_end != std::string::npos && fn_end >= body_start) ? fn_end : inner.size();
+    const std::string body = inner.substr(body_start, body_end - body_start);
+
+    const std::unordered_map<std::string, std::string>* fn_schema = nullptr;
+    if (auto it = param_types.find(out_name); it != param_types.end()) fn_schema = &it->second;
+
+    std::vector<std::pair<std::string, std::string>> params;
+    size_t cur = 0;
+    while (cur < body.size()) {
+        size_t p_open = body.find("<parameter=", cur);
+        if (p_open == std::string::npos) break;
+        size_t p_gt = body.find('>', p_open + 11);
+        if (p_gt == std::string::npos) break;
+        std::string key = trim_ascii_ws(body.substr(p_open + 11, p_gt - (p_open + 11)));
+        size_t val_start = p_gt + 1;
+        if (val_start < body.size() && body[val_start] == '\r') ++val_start;
+        if (val_start < body.size() && body[val_start] == '\n') ++val_start;
+
+        size_t p_close = std::string::npos;
+        size_t search = val_start;
+        while (true) {
+            size_t cand = body.find("</parameter>", search);
+            if (cand == std::string::npos) break;
+            if (p_close == std::string::npos) p_close = cand;
+            size_t after = cand + 12;
+            while (after < body.size() && (body[after] == ' ' || body[after] == '\t' ||
+                                           body[after] == '\r' || body[after] == '\n')) {
+                ++after;
+            }
+            if (after >= body.size() || body.compare(after, 11, "<parameter=") == 0) {
+                p_close = cand;
+                break;
+            }
+            search = cand + 12;
+        }
+        if (p_close == std::string::npos) break;
+
+        size_t val_end = p_close;
+        if (val_end > val_start && body[val_end - 1] == '\n') --val_end;
+        if (val_end > val_start && body[val_end - 1] == '\r') --val_end;
+        std::string val = body.substr(val_start, val_end - val_start);
+        if (!key.empty()) params.emplace_back(std::move(key), std::move(val));
+        cur = p_close + 12;
+    }
+
+    std::string j = "{";
+    for (size_t i = 0; i < params.size(); ++i) {
+        if (i > 0) j += ",";
+        const std::string& k = params[i].first;
+        const std::string& v = params[i].second;
+        j += "\"" + json_escape(k) + "\":";
+        bool force_string = false;
+        if (fn_schema) {
+            auto pit = fn_schema->find(k);
+            if (pit != fn_schema->end() && pit->second == "string") force_string = true;
+        }
+        if (force_string) {
+            j += "\"" + json_escape(v) + "\"";
+        } else {
+            JsonValue jv;
+            if (!v.empty() && parse_json(v, jv, nullptr)) j += json_serialize(jv);
+            else j += "\"" + json_escape(v) + "\"";
+        }
+    }
+    j += "}";
+    out_args_json = std::move(j);
+    return true;
+}
+
+ParsedAssistantOutput parse_assistant_output(
+    const std::string& raw,
+    bool thinking_opened,
+    uint64_t req_id,
+    const ToolParamTypeMap& param_types
+) {
+    ParsedAssistantOutput out;
+    std::string rest = raw;
+
+    if (thinking_opened) {
+        size_t end_th = rest.find("</think>");
+        if (end_th != std::string::npos) {
+            out.reasoning = rest.substr(0, end_th);
+            rest = rest.substr(end_th + 8);
+            while (!rest.empty() && (rest[0] == '\n' || rest[0] == '\r')) rest.erase(0, 1);
+        } else {
+            out.reasoning = rest;
+            rest.clear();
+        }
+    } else {
+        size_t beg_th = rest.find("<think>");
+        size_t end_th = rest.find("</think>");
+        if (beg_th != std::string::npos && end_th != std::string::npos && end_th > beg_th) {
+            out.reasoning = rest.substr(beg_th + 7, end_th - (beg_th + 7));
+            rest = rest.substr(0, beg_th) + rest.substr(end_th + 8);
+            while (!rest.empty() && (rest[0] == '\n' || rest[0] == '\r')) rest.erase(0, 1);
+        }
+    }
+
+    size_t pos = 0;
+    int tc_idx = 0;
+    while (true) {
+        size_t b = rest.find("<tool_call>", pos);
+        if (b == std::string::npos) {
+            out.content += rest.substr(pos);
+            break;
+        }
+        out.content += rest.substr(pos, b - pos);
+        size_t e = rest.find("</tool_call>", b + 11);
+        if (e == std::string::npos) {
+            out.content += rest.substr(b);
+            break;
+        }
+        std::string inner = rest.substr(b + 11, e - (b + 11));
+        std::string tc_name, tc_args;
+        if (parse_qwen4_xml_tool_call(inner, param_types, tc_name, tc_args)) {
+            ParsedToolCall tc;
+            tc.id = "call_" + std::to_string(req_id) + "_" + std::to_string(tc_idx++);
+            tc.name = std::move(tc_name);
+            tc.arguments_json = std::move(tc_args);
+            out.tool_calls.push_back(std::move(tc));
+        } else {
+            JsonValue jtc;
+            if (parse_json(inner, jtc, nullptr) && jtc.is_object()) {
+                if (const auto* nv = jtc.get("name"); nv && nv->is_string()) {
+                    ParsedToolCall tc;
+                    tc.id = "call_" + std::to_string(req_id) + "_" + std::to_string(tc_idx++);
+                    tc.name = nv->as_string();
+                    if (const auto* av = jtc.get("arguments")) {
+                        tc.arguments_json = av->is_string() ? av->as_string() : json_serialize(*av);
+                    } else {
+                        tc.arguments_json = "{}";
+                    }
+                    out.tool_calls.push_back(std::move(tc));
+                }
+            }
+        }
+        pos = e + 12;
+    }
+
+    while (!out.content.empty() && (out.content.back() == '\n' || out.content.back() == ' ')) {
+        if (!out.tool_calls.empty()) out.content.pop_back();
+        else break;
+    }
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// Bounded-RAM CoW Hybrid Prefix Cache (VRAM CoW QSA Pages + Host Recurrent State)
+// -----------------------------------------------------------------------------
+struct HybridPrefixEntry {
+    std::vector<int32_t> tokens;
+    SlotCheckpoint ckpt;
+    uint64_t lru_tick = 0;
+};
+
+class HybridPrefixCache {
+public:
+    explicit HybridPrefixCache(size_t ram_budget_bytes) : ram_budget_bytes_(ram_budget_bytes) {}
+
+    void shutdown(Qwen4CudaRunner& runner) {
+        for (auto& e : entries_) runner.release_checkpoint(e.ckpt);
+        entries_.clear();
+        ram_used_bytes_ = 0;
+    }
+
+    // Find longest exact prefix strictly shorter than prompt (leaves >= 1 token to produce logits).
+    const HybridPrefixEntry* find_longest_match(const std::vector<int32_t>& prompt_ids) {
+        const HybridPrefixEntry* best = nullptr;
+        size_t best_len = 0;
+        for (auto& e : entries_) {
+            const size_t n = e.tokens.size();
+            if (n == 0 || n >= prompt_ids.size() || n <= best_len) continue;
+            if (std::memcmp(e.tokens.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) {
+                best = &e;
+                best_len = n;
+            }
+        }
+        if (best) {
+            const_cast<HybridPrefixEntry*>(best)->lru_tick = ++tick_;
+            ++hits_;
+            reused_tokens_ += best_len;
+        } else {
+            ++misses_;
+        }
+        return best;
+    }
+
+    bool insert(Qwen4CudaRunner& runner, int slot_id, const std::vector<int32_t>& prefix_tokens) {
+        if (ram_budget_bytes_ == 0 || prefix_tokens.size() < 16) return false;
+        for (auto& e : entries_) {
+            if (e.tokens == prefix_tokens) {
+                e.lru_tick = ++tick_;
+                return true;
+            }
+        }
+        SlotCheckpoint ckpt;
+        if (!runner.export_slot_checkpoint(slot_id, ckpt, nullptr)) return false;
+        const size_t bytes = ckpt.host_bytes();
+        if (bytes > ram_budget_bytes_) {
+            runner.release_checkpoint(ckpt);
+            return false;
+        }
+        while (!entries_.empty() && (ram_used_bytes_ + bytes > ram_budget_bytes_)) {
+            evict_oldest(runner);
+        }
+        ram_used_bytes_ += bytes;
+        entries_.push_back(HybridPrefixEntry{prefix_tokens, std::move(ckpt), ++tick_});
+        return true;
+    }
+
+    void ensure_free_kv_pages(Qwen4CudaRunner& runner, int min_free_pages) {
+        while (!entries_.empty() && runner.kv_pool().free_page_count() < min_free_pages) {
+            evict_oldest(runner);
+        }
+    }
+
+    size_t entry_count() const { return entries_.size(); }
+    size_t ram_used_bytes() const { return ram_used_bytes_; }
+    size_t ram_budget_bytes() const { return ram_budget_bytes_; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+    uint64_t reused_tokens() const { return reused_tokens_; }
+
+private:
+    void evict_oldest(Qwen4CudaRunner& runner) {
+        if (entries_.empty()) return;
+        size_t victim = 0;
+        for (size_t i = 1; i < entries_.size(); ++i) {
+            if (entries_[i].lru_tick < entries_[victim].lru_tick) victim = i;
+        }
+        const size_t bytes = entries_[victim].ckpt.host_bytes();
+        runner.release_checkpoint(entries_[victim].ckpt);
+        if (ram_used_bytes_ >= bytes) ram_used_bytes_ -= bytes;
+        else ram_used_bytes_ = 0;
+        entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(victim));
+    }
+
+    size_t ram_budget_bytes_ = 0;
+    size_t ram_used_bytes_ = 0;
+    uint64_t tick_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t reused_tokens_ = 0;
+    std::vector<HybridPrefixEntry> entries_;
+};
+
+// -----------------------------------------------------------------------------
+// Request / Slot / Scheduler State
+// -----------------------------------------------------------------------------
+struct PendingRequest {
+    uint64_t req_id = 0;
+    SocketFd client_fd = kInvalidSocket;
+    bool is_chat = true;
+    bool stream = false;
+    bool include_usage = false;
+    bool enable_thinking = false;
+    bool has_tools = false;
+    ToolParamTypeMap tool_param_types;
+    std::string model_name;
+    std::vector<int32_t> prompt_ids;
+    std::vector<int> turn_boundaries;
+    int max_tokens = 256;
+    SamplingParams sp{};
+    std::vector<std::string> stop_seqs;
+    double enqueue_ms = 0.0;
+
+    std::atomic<bool> cancelled{false};
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    bool done = false;
+    bool ok = false;
+    int http_status = 200;
+    std::string err_msg;
+    std::string full_text;
+    std::string finish_reason = "stop";
+    int prompt_tokens = 0;
+    int cached_tokens = 0;
+    int completion_tokens = 0;
+    double ttft_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+enum class SlotPhase { kIdle, kPrefilling, kDecoding };
+
+struct ActiveSlot {
+    int slot_id = 0;
+    bool busy = false;
+    SlotPhase phase = SlotPhase::kIdle;
+    bool sse_started = false;
+    std::shared_ptr<PendingRequest> req;
+    int prefill_cursor = 0;
+    std::vector<int> ckpt_targets;
+    size_t ckpt_idx = 0;
+    int32_t current_tok = 0;
+    int generated_tokens = 0;
+    std::unordered_map<int32_t, int> token_counts;
+    std::string utf8_buf;
+    std::string stop_hold_buf;
+    size_t max_stop_len = 0;
+    std::string full_text;
+    std::string finish_reason = "stop";
+    bool in_thinking = false;
+    bool in_tool_call = false;
+    std::string tag_buf;
+    double start_ms = 0.0;
+    double first_tok_ms = 0.0;
+    bool got_first_tok = false;
+};
+
+struct ServerStats {
+    std::mutex mu;
+    uint64_t total_requests = 0;
+    uint64_t completed_requests = 0;
+    uint64_t failed_requests = 0;
+    size_t active_requests = 0;
+    size_t queued_requests = 0;
+    uint64_t total_prompt_tokens = 0;
+    uint64_t total_reused_tokens = 0;
+    uint64_t total_generated_tokens = 0;
+    double last_prefill_tps = 0.0;
+    double last_decode_agg_tps = 0.0;
+    double last_decode_stream_tps = 0.0;
+    int last_decode_ways = 1;
+    size_t prefix_entries = 0;
+    double prefix_ram_used_mib = 0.0;
+    double prefix_ram_budget_mib = 0.0;
+    uint64_t prefix_hits = 0;
+    uint64_t prefix_misses = 0;
+    uint64_t prefix_reused_tokens = 0;
+    int kv_capacity_tokens = 0;
+    int kv_mtp_capacity_tokens = 0;
+    int kv_free_pages = 0;
+    int kv_num_pages = 0;
+};
+
+struct ServerContext {
+    Qwen4CudaRunner runner;
+    Qwen4Tokenizer tok;
+    std::string model_id = "qwen4-35b-a3b";
+    int max_slots = 4;
+    int prefill_chunk = 1024;
+    size_t prefix_ram_bytes = 1536ULL << 20;
+    bool enable_adapt_tree_c1 = true;
+
+    std::atomic<uint64_t> next_req_id{1};
+    std::mutex queue_mu;
+    std::condition_variable queue_cv;
+    std::deque<std::shared_ptr<PendingRequest>> queue;
+    bool accepting_requests = true;  // guarded by queue_mu
+    std::mutex clients_mu;
+    std::condition_variable clients_cv;
+    size_t active_client_threads = 0;
+    std::unordered_set<SocketFd> active_client_fds;
+    ServerStats stats;
+};
+
+// Emit one OpenAI chat/completion SSE chunk; returns false if socket disconnected.
+bool emit_sse_delta(
+    const ActiveSlot& sl,
+    const std::string& content_delta,
+    const std::string& reasoning_delta,
+    const char* finish_reason_opt
+) {
+    const auto& req = *sl.req;
+    if (req.client_fd == kInvalidSocket) return false;
+    std::ostringstream oss;
+    if (req.is_chat) {
+        oss << "data: {\"id\":\"chatcmpl-" << req.req_id
+            << "\",\"object\":\"chat.completion.chunk\",\"created\":" << unix_sec()
+            << ",\"model\":\"" << json_escape(req.model_name)
+            << "\",\"choices\":[{\"index\":0,\"delta\":{";
+        bool first = true;
+        if (!content_delta.empty()) {
+            oss << "\"content\":\"" << json_escape(content_delta) << "\"";
+            first = false;
+        }
+        if (!reasoning_delta.empty()) {
+            if (!first) oss << ",";
+            oss << "\"reasoning_content\":\"" << json_escape(reasoning_delta) << "\"";
+            first = false;
+        }
+        oss << "},\"finish_reason\":";
+        if (finish_reason_opt) oss << "\"" << finish_reason_opt << "\"";
+        else oss << "null";
+        oss << "}]}\n\n";
+    } else {
+        oss << "data: {\"id\":\"cmpl-" << req.req_id
+            << "\",\"object\":\"text_completion\",\"created\":" << unix_sec()
+            << ",\"model\":\"" << json_escape(req.model_name)
+            << "\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(content_delta)
+            << "\",\"finish_reason\":";
+        if (finish_reason_opt) oss << "\"" << finish_reason_opt << "\"";
+        else oss << "null";
+        oss << "}]}\n\n";
+    }
+    return send_str(req.client_fd, oss.str());
+}
+
+bool emit_sse_tool_calls(const ActiveSlot& sl, const std::vector<ParsedToolCall>& tcs) {
+    const auto& req = *sl.req;
+    if (req.client_fd == kInvalidSocket || tcs.empty()) return true;
+    std::ostringstream oss;
+    oss << "data: {\"id\":\"chatcmpl-" << req.req_id
+        << "\",\"object\":\"chat.completion.chunk\",\"created\":" << unix_sec()
+        << ",\"model\":\"" << json_escape(req.model_name)
+        << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[";
+    for (size_t i = 0; i < tcs.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "{\"index\":" << i
+            << ",\"id\":\"" << json_escape(tcs[i].id)
+            << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tcs[i].name)
+            << "\",\"arguments\":\"" << json_escape(tcs[i].arguments_json) << "\"}}";
+    }
+    oss << "]},\"finish_reason\":null}]}\n\n";
+    return send_str(req.client_fd, oss.str());
+}
+
+bool emit_sse_usage_and_done(const ActiveSlot& sl) {
+    const auto& req = *sl.req;
+    if (req.client_fd == kInvalidSocket) return false;
+    if (req.include_usage) {
+        std::ostringstream oss;
+        oss << "data: {\"id\":\"" << (req.is_chat ? "chatcmpl-" : "cmpl-") << req.req_id
+            << "\",\"object\":\"" << (req.is_chat ? "chat.completion.chunk" : "text_completion")
+            << "\",\"created\":" << unix_sec()
+            << ",\"model\":\"" << json_escape(req.model_name)
+            << "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" << req.prompt_tokens
+            << ",\"completion_tokens\":" << sl.generated_tokens
+            << ",\"total_tokens\":" << (req.prompt_tokens + sl.generated_tokens)
+            << ",\"prompt_tokens_details\":{\"cached_tokens\":" << req.cached_tokens << "}}}\n\n";
+        if (!send_str(req.client_fd, oss.str())) return false;
+    }
+    return send_str(req.client_fd, "data: [DONE]\n\n");
+}
+
+// Feed decoded text piece through streaming <think> / <tool_call> splitter and send SSE.
+bool stream_piece(ActiveSlot& sl, const std::string& piece, bool flush_all) {
+    if (!sl.req->stream) return true;
+    if (!sl.sse_started) {
+        if (!send_sse_headers(sl.req->client_fd)) {
+            sl.req->cancelled.store(true);
+            return false;
+        }
+        sl.sse_started = true;
+    }
+    if (!sl.req->is_chat) {
+        if (piece.empty()) return true;
+        if (!emit_sse_delta(sl, piece, "", nullptr)) {
+            sl.req->cancelled.store(true);
+            return false;
+        }
+        return true;
+    }
+
+    sl.tag_buf += piece;
+    constexpr size_t kHoldTag = 12;  // len("</tool_call>")
+    while (!sl.tag_buf.empty()) {
+        if (sl.in_thinking) {
+            size_t p = sl.tag_buf.find("</think>");
+            if (p != std::string::npos) {
+                std::string r = sl.tag_buf.substr(0, p);
+                sl.tag_buf.erase(0, p + 8);
+                sl.in_thinking = false;
+                if (!r.empty() && !emit_sse_delta(sl, "", r, nullptr)) {
+                    sl.req->cancelled.store(true);
+                    return false;
+                }
+                while (!sl.tag_buf.empty() && (sl.tag_buf[0] == '\n' || sl.tag_buf[0] == '\r')) {
+                    sl.tag_buf.erase(0, 1);
+                }
+                continue;
+            }
+            if (!flush_all) {
+                if (sl.tag_buf.size() <= kHoldTag) break;
+                size_t emit_n = clamp_utf8_boundary(sl.tag_buf, sl.tag_buf.size() - kHoldTag);
+                if (emit_n == 0) break;
+                std::string r = sl.tag_buf.substr(0, emit_n);
+                sl.tag_buf.erase(0, emit_n);
+                if (!emit_sse_delta(sl, "", r, nullptr)) {
+                    sl.req->cancelled.store(true);
+                    return false;
+                }
+                break;
+            } else {
+                std::string r = std::move(sl.tag_buf);
+                sl.tag_buf.clear();
+                if (!r.empty() && !emit_sse_delta(sl, "", r, nullptr)) {
+                    sl.req->cancelled.store(true);
+                    return false;
+                }
+                break;
+            }
+        } else if (sl.in_tool_call) {
+            // Buffer tool_call XML until complete; emit structured tool_calls at end of turn!
+            size_t p = sl.tag_buf.find("</tool_call>");
+            if (p != std::string::npos) {
+                sl.tag_buf.erase(0, p + 12);
+                sl.in_tool_call = false;
+                continue;
+            }
+            if (flush_all) sl.tag_buf.clear();
+            break;
+        } else {
+            size_t ptc = sl.req->has_tools ? sl.tag_buf.find("<tool_call>") : std::string::npos;
+            if (ptc != std::string::npos) {
+                std::string c = sl.tag_buf.substr(0, ptc);
+                sl.tag_buf.erase(0, ptc + 11);
+                sl.in_tool_call = true;
+                if (!c.empty() && !emit_sse_delta(sl, c, "", nullptr)) {
+                    sl.req->cancelled.store(true);
+                    return false;
+                }
+                continue;
+            }
+            if (!flush_all) {
+                const size_t hold = sl.req->has_tools ? kHoldTag : 0;
+                if (sl.tag_buf.size() <= hold) break;
+                size_t emit_n = clamp_utf8_boundary(sl.tag_buf, sl.tag_buf.size() - hold);
+                if (emit_n == 0) break;
+                std::string c = sl.tag_buf.substr(0, emit_n);
+                sl.tag_buf.erase(0, emit_n);
+                if (!emit_sse_delta(sl, c, "", nullptr)) {
+                    sl.req->cancelled.store(true);
+                    return false;
+                }
+                break;
+            } else {
+                std::string c = std::move(sl.tag_buf);
+                sl.tag_buf.clear();
+                if (!c.empty() && !emit_sse_delta(sl, c, "", nullptr)) {
+                    sl.req->cancelled.store(true);
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+// Accept one newly generated token into ActiveSlot; returns true if the request is now finished.
+bool ingest_generated_token(ServerContext& ctx, ActiveSlot& sl, int32_t tok_id) {
+    auto& req = *sl.req;
+    if (!sl.got_first_tok) {
+        sl.got_first_tok = true;
+        sl.first_tok_ms = now_ms();
+    }
+    if (tok_id == ctx.tok.eos_id() || tok_id == ctx.tok.im_end_id()) {
+        sl.finish_reason = "stop";
+        return true;
+    }
+
+    sl.generated_tokens += 1;
+    sl.token_counts[tok_id] += 1;
+
+    std::string raw_piece = ctx.tok.decode_token(tok_id);
+    sl.utf8_buf += raw_piece;
+    const size_t vlen = valid_utf8_prefix_len(sl.utf8_buf);
+    if (vlen > 0) {
+        std::string valid = sl.utf8_buf.substr(0, vlen);
+        sl.utf8_buf.erase(0, vlen);
+        sl.stop_hold_buf += valid;
+
+        // Check custom stop sequences
+        if (!req.stop_seqs.empty()) {
+            size_t earliest = std::string::npos;
+            for (const auto& st : req.stop_seqs) {
+                if (st.empty()) continue;
+                size_t pos = sl.stop_hold_buf.find(st);
+                if (pos != std::string::npos && pos < earliest) earliest = pos;
+            }
+            if (earliest != std::string::npos) {
+                std::string emit_before = sl.stop_hold_buf.substr(0, earliest);
+                sl.stop_hold_buf.clear();
+                sl.full_text += emit_before;
+                (void)stream_piece(sl, emit_before, false);
+                sl.finish_reason = "stop";
+                return true;
+            }
+            if (sl.stop_hold_buf.size() > sl.max_stop_len) {
+                size_t safe = clamp_utf8_boundary(sl.stop_hold_buf, sl.stop_hold_buf.size() - sl.max_stop_len);
+                if (safe > 0) {
+                    std::string out_s = sl.stop_hold_buf.substr(0, safe);
+                    sl.stop_hold_buf.erase(0, safe);
+                    sl.full_text += out_s;
+                    if (!stream_piece(sl, out_s, false)) return true;
+                }
+            }
+        } else {
+            std::string out_s = std::move(sl.stop_hold_buf);
+            sl.stop_hold_buf.clear();
+            sl.full_text += out_s;
+            if (!stream_piece(sl, out_s, false)) return true;
+        }
+    }
+
+    if (sl.generated_tokens >= req.max_tokens) {
+        sl.finish_reason = "length";
+        return true;
+    }
+    return false;
+}
+
+void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string& err_msg = "") {
+    auto req = sl.req;
+    if (!req) {
+        sl.busy = false;
+        sl.phase = SlotPhase::kIdle;
+        return;
+    }
+
+    // Flush any remaining buffered text on normal finish
+    if (ok && !req->cancelled.load()) {
+        std::string tail = sl.stop_hold_buf + sl.utf8_buf;
+        sl.stop_hold_buf.clear();
+        sl.utf8_buf.clear();
+        if (!tail.empty()) {
+            sl.full_text += tail;
+            (void)stream_piece(sl, tail, false);
+        }
+        (void)stream_piece(sl, "", true);
+    }
+
+    std::string final_reason = sl.finish_reason;
+    if (ok && req->is_chat && req->has_tools && req->stream && !req->cancelled.load()) {
+        ParsedAssistantOutput parsed = parse_assistant_output(
+            sl.full_text, req->enable_thinking, req->req_id, req->tool_param_types);
+        if (!parsed.tool_calls.empty()) {
+            (void)emit_sse_tool_calls(sl, parsed.tool_calls);
+            final_reason = "tool_calls";
+        }
+    }
+
+    if (req->stream && !req->cancelled.load()) {
+        if (ok) {
+            if (!sl.sse_started) {
+                (void)send_sse_headers(req->client_fd);
+                sl.sse_started = true;
+            }
+            (void)emit_sse_delta(sl, "", "", final_reason.c_str());
+            (void)emit_sse_usage_and_done(sl);
+        } else if (!sl.sse_started) {
+            send_http_json(req->client_fd, 500, "Internal Server Error",
+                           "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}");
+        }
+    }
+
+    const double end_ms = now_ms();
+    {
+        std::lock_guard<std::mutex> lk(req->done_mu);
+        req->ok = ok && !req->cancelled.load();
+        req->err_msg = err_msg;
+        req->full_text = sl.full_text;
+        req->finish_reason = final_reason;
+        req->completion_tokens = sl.generated_tokens;
+        req->ttft_ms = sl.got_first_tok ? (sl.first_tok_ms - req->enqueue_ms) : (end_ms - req->enqueue_ms);
+        req->total_ms = end_ms - req->enqueue_ms;
+        req->done = true;
+    }
+    req->done_cv.notify_all();
+
+    {
+        std::lock_guard<std::mutex> lk(ctx.stats.mu);
+        if (ok) ctx.stats.completed_requests += 1;
+        else ctx.stats.failed_requests += 1;
+        ctx.stats.total_prompt_tokens += static_cast<uint64_t>(req->prompt_tokens);
+        ctx.stats.total_reused_tokens += static_cast<uint64_t>(req->cached_tokens);
+        ctx.stats.total_generated_tokens += static_cast<uint64_t>(sl.generated_tokens);
+    }
+
+    ctx.runner.reset_slot(sl.slot_id);
+    sl.req.reset();
+    sl.busy = false;
+    sl.phase = SlotPhase::kIdle;
+    sl.sse_started = false;
+    sl.prefill_cursor = 0;
+    sl.ckpt_targets.clear();
+    sl.ckpt_idx = 0;
+    sl.generated_tokens = 0;
+    sl.token_counts.clear();
+    sl.utf8_buf.clear();
+    sl.stop_hold_buf.clear();
+    sl.full_text.clear();
+    sl.tag_buf.clear();
+    sl.in_thinking = false;
+    sl.in_tool_call = false;
+    sl.got_first_tok = false;
+}
+
+// -----------------------------------------------------------------------------
+// Dedicated GPU Scheduler Loop (Continuous 4-Way Batching + CoW Prefix Cache)
+// -----------------------------------------------------------------------------
+void scheduler_loop(ServerContext* ctx) {
+    HybridPrefixCache prefix_cache(ctx->prefix_ram_bytes);
+    std::vector<ActiveSlot> slots(static_cast<size_t>(ctx->max_slots));
+    for (int i = 0; i < ctx->max_slots; ++i) slots[static_cast<size_t>(i)].slot_id = i;
+
+    std::vector<float> logits_f32(static_cast<size_t>(ctx->runner.config().vocab_size));
+
+    auto refresh_stats = [&](size_t active_cnt, size_t queued_cnt) {
+        std::lock_guard<std::mutex> lk(ctx->stats.mu);
+        ctx->stats.active_requests = active_cnt;
+        ctx->stats.queued_requests = queued_cnt;
+        ctx->stats.prefix_entries = prefix_cache.entry_count();
+        ctx->stats.prefix_ram_used_mib = prefix_cache.ram_used_bytes() / (1024.0 * 1024.0);
+        ctx->stats.prefix_ram_budget_mib = prefix_cache.ram_budget_bytes() / (1024.0 * 1024.0);
+        ctx->stats.prefix_hits = prefix_cache.hits();
+        ctx->stats.prefix_misses = prefix_cache.misses();
+        ctx->stats.prefix_reused_tokens = prefix_cache.reused_tokens();
+        ctx->stats.kv_capacity_tokens = ctx->runner.kv_pool().capacity_tokens();
+        ctx->stats.kv_mtp_capacity_tokens = ctx->runner.kv_pool().mtp_capacity_tokens();
+        ctx->stats.kv_free_pages = ctx->runner.kv_pool().free_page_count();
+        ctx->stats.kv_num_pages = ctx->runner.kv_pool().num_pages();
+    };
+
+    while (!g_stop.load()) {
+        // 1. Admit queued requests into idle slots (or wait if completely idle)
+        size_t active_cnt = 0;
+        for (const auto& s : slots) if (s.busy) ++active_cnt;
+
+        {
+            std::unique_lock<std::mutex> lk(ctx->queue_mu);
+            if (active_cnt == 0 && ctx->queue.empty()) {
+                refresh_stats(0, 0);
+                ctx->queue_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return g_stop.load() || !ctx->queue.empty();
+                });
+                if (g_stop.load()) break;
+            }
+
+            for (auto& sl : slots) {
+                if (sl.busy || ctx->queue.empty()) continue;
+                auto req = ctx->queue.front();
+                ctx->queue.pop_front();
+                if (req->cancelled.load()) {
+                    std::lock_guard<std::mutex> dlk(req->done_mu);
+                    req->done = true;
+                    req->ok = false;
+                    req->done_cv.notify_all();
+                    continue;
+                }
+
+                // Ensure KV pool headroom before admitting
+                const int need_pages = (static_cast<int>(req->prompt_ids.size()) + req->max_tokens + 63) / 16 + 16;
+                prefix_cache.ensure_free_kv_pages(ctx->runner, std::min(need_pages, 512));
+
+                sl.busy = true;
+                sl.phase = SlotPhase::kPrefilling;
+                sl.sse_started = false;
+                sl.req = req;
+                sl.start_ms = now_ms();
+                sl.generated_tokens = 0;
+                sl.token_counts.clear();
+                sl.utf8_buf.clear();
+                sl.stop_hold_buf.clear();
+                sl.full_text.clear();
+                sl.tag_buf.clear();
+                sl.finish_reason = "stop";
+                sl.in_thinking = (req->is_chat && req->enable_thinking);
+                sl.in_tool_call = false;
+                sl.got_first_tok = false;
+                sl.max_stop_len = 0;
+                for (const auto& st : req->stop_seqs) {
+                    sl.max_stop_len = std::max(sl.max_stop_len, st.size());
+                }
+
+                // CoW Hybrid Prefix Cache lookup
+                const HybridPrefixEntry* hit = prefix_cache.find_longest_match(req->prompt_ids);
+                std::string rerr;
+                if (hit && ctx->runner.restore_slot_checkpoint(sl.slot_id, hit->ckpt, &rerr)) {
+                    sl.prefill_cursor = static_cast<int>(hit->tokens.size());
+                    req->cached_tokens = sl.prefill_cursor;
+                } else {
+                    ctx->runner.reset_slot(sl.slot_id);
+                    sl.prefill_cursor = 0;
+                    req->cached_tokens = 0;
+                }
+
+                sl.ckpt_targets.clear();
+                for (int b : req->turn_boundaries) {
+                    if (b > sl.prefill_cursor && b < static_cast<int>(req->prompt_ids.size())) {
+                        sl.ckpt_targets.push_back(b);
+                    }
+                }
+                sl.ckpt_idx = 0;
+                ++active_cnt;
+            }
+            refresh_stats(active_cnt, ctx->queue.size());
+        }
+
+        // Drop any cancelled active slots immediately
+        for (auto& sl : slots) {
+            if (sl.busy && sl.req && sl.req->cancelled.load()) {
+                finish_slot(*ctx, sl, false, "client disconnected");
+            }
+        }
+
+        // 2. Step ONE chunk on any prefilling slot (interleaved cleanly with decode!)
+        bool did_prefill = false;
+        for (auto& sl : slots) {
+            if (!sl.busy || sl.phase != SlotPhase::kPrefilling) continue;
+            auto& req = *sl.req;
+            const int total_p = static_cast<int>(req.prompt_ids.size());
+            int end_pos = std::min(total_p, sl.prefill_cursor + ctx->prefill_chunk);
+            bool do_ckpt = false;
+            while (sl.ckpt_idx < sl.ckpt_targets.size() && sl.ckpt_targets[sl.ckpt_idx] <= sl.prefill_cursor) {
+                ++sl.ckpt_idx;
+            }
+            if (sl.ckpt_idx < sl.ckpt_targets.size() && sl.ckpt_targets[sl.ckpt_idx] <= end_pos) {
+                end_pos = sl.ckpt_targets[sl.ckpt_idx];
+                do_ckpt = true;
+            }
+
+            const int chunk_len = end_pos - sl.prefill_cursor;
+            const bool is_final_chunk = (end_pos == total_p);
+
+            prefix_cache.ensure_free_kv_pages(ctx->runner, (chunk_len + 31) / 16 + 64);
+            ctx->runner.bind_slot(sl.slot_id);
+
+            int32_t next_tok = 0;
+            std::vector<uint16_t> logits_f16;
+            std::vector<uint16_t>* logits_ptr = (is_final_chunk && req.sp.needs_host_sampling()) ? &logits_f16 : nullptr;
+            std::string perr;
+            auto tp0 = std::chrono::steady_clock::now();
+            bool ok = ctx->runner.forward_tokens(
+                req.prompt_ids.data() + sl.prefill_cursor,
+                chunk_len,
+                next_tok,
+                logits_ptr,
+                false,
+                &perr,
+                is_final_chunk && ctx->runner.weights().mtp().loaded
+            );
+            auto tp1 = std::chrono::steady_clock::now();
+            if (!ok) {
+                finish_slot(*ctx, sl, false, perr);
+                continue;
+            }
+            const double psec = std::chrono::duration<double>(tp1 - tp0).count();
+            if (chunk_len >= 32 && psec > 1e-6) {
+                std::lock_guard<std::mutex> lk(ctx->stats.mu);
+                ctx->stats.last_prefill_tps = chunk_len / psec;
+            }
+            sl.prefill_cursor = end_pos;
+            did_prefill = true;
+
+            if (do_ckpt) {
+                std::vector<int32_t> pfx(req.prompt_ids.begin(), req.prompt_ids.begin() + end_pos);
+                prefix_cache.insert(ctx->runner, sl.slot_id, pfx);
+                ++sl.ckpt_idx;
+            }
+
+            if (is_final_chunk) {
+                if (req.sp.needs_host_sampling() && logits_f16.size() == logits_f32.size()) {
+                    for (size_t i = 0; i < logits_f32.size(); ++i) logits_f32[i] = fp16_bits_to_f32(logits_f16[i]);
+                    next_tok = maxout::sample_logits_host(
+                        logits_f32.data(), static_cast<int>(logits_f32.size()), req.sp,
+                        static_cast<uint64_t>(sl.generated_tokens) + req.req_id * 1000003ULL, &sl.token_counts);
+                }
+                sl.current_tok = next_tok;
+                if (ingest_generated_token(*ctx, sl, next_tok)) {
+                    finish_slot(*ctx, sl, true);
+                } else {
+                    sl.phase = SlotPhase::kDecoding;
+                }
+            }
+            break;  // One prefill chunk per tick keeps decoding slots low-latency!
+        }
+
+        // 3. Collect all currently decoding slots and dispatch FUSED decode!
+        std::vector<int> greedy_slots;
+        std::vector<int> sampled_slots;
+        for (int i = 0; i < ctx->max_slots; ++i) {
+            const auto& sl = slots[static_cast<size_t>(i)];
+            if (!sl.busy || sl.phase != SlotPhase::kDecoding) continue;
+            if (sl.req->sp.needs_host_sampling()) sampled_slots.push_back(i);
+            else greedy_slots.push_back(i);
+        }
+
+        // 3a. Greedy decoding slots: C=1 ADAPT-TREE (~192.6 tok/s) OR C=2..4 Fused Wx4 1207 MTP K=3!
+        if (!greedy_slots.empty()) {
+            const int W = static_cast<int>(greedy_slots.size());
+            prefix_cache.ensure_free_kv_pages(ctx->runner, W * 4 + 32);
+
+            auto td0 = std::chrono::steady_clock::now();
+            int emitted_total = 0;
+
+            if (W == 1 && ctx->enable_adapt_tree_c1 && ctx->runner.weights().mtp().loaded &&
+                ctx->runner.slot_seq_pos(greedy_slots[0]) + 10 <= ctx->runner.config().indexer_budget) {
+                auto& sl = slots[static_cast<size_t>(greedy_slots[0])];
+                ctx->runner.bind_slot(sl.slot_id);
+                std::vector<int32_t> em;
+                int acc = 0;
+                std::string derr;
+                if (!ctx->runner.decode_mtp_adapt_tree_round(sl.current_tok, em, acc, &derr)) {
+                    finish_slot(*ctx, sl, false, derr);
+                } else {
+                    emitted_total = static_cast<int>(em.size());
+                    bool finished = false;
+                    for (int32_t t : em) {
+                        sl.current_tok = t;
+                        if (ingest_generated_token(*ctx, sl, t)) { finished = true; break; }
+                    }
+                    if (finished) finish_slot(*ctx, sl, true);
+                }
+            } else if (ctx->runner.weights().mtp().loaded) {
+                int sids[Qwen4CudaRunner::kMaxSlots] = {};
+                int32_t ctoks[Qwen4CudaRunner::kMaxSlots] = {};
+                for (int w = 0; w < W; ++w) {
+                    sids[w] = greedy_slots[static_cast<size_t>(w)];
+                    ctoks[w] = slots[static_cast<size_t>(sids[w])].current_tok;
+                }
+                std::vector<int32_t> em[Qwen4CudaRunner::kMaxSlots];
+                int acc[Qwen4CudaRunner::kMaxSlots] = {};
+                std::string derr;
+                if (!ctx->runner.decode_mtp_batch_w_round(sids, ctoks, W, em, acc, &derr)) {
+                    for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
+                } else {
+                    for (int w = 0; w < W; ++w) {
+                        auto& sl = slots[static_cast<size_t>(sids[w])];
+                        emitted_total += static_cast<int>(em[w].size());
+                        bool finished = false;
+                        for (int32_t t : em[w]) {
+                            sl.current_tok = t;
+                            if (ingest_generated_token(*ctx, sl, t)) { finished = true; break; }
+                        }
+                        if (finished) finish_slot(*ctx, sl, true);
+                    }
+                }
+            } else {
+                int sids[Qwen4CudaRunner::kMaxSlots] = {};
+                int32_t ctoks[Qwen4CudaRunner::kMaxSlots] = {};
+                int32_t ntoks[Qwen4CudaRunner::kMaxSlots] = {};
+                for (int w = 0; w < W; ++w) {
+                    sids[w] = greedy_slots[static_cast<size_t>(w)];
+                    ctoks[w] = slots[static_cast<size_t>(sids[w])].current_tok;
+                }
+                std::string derr;
+                if (!ctx->runner.forward_batch_plain_w(sids, ctoks, W, ntoks, nullptr, &derr)) {
+                    for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
+                } else {
+                    emitted_total = W;
+                    for (int w = 0; w < W; ++w) {
+                        auto& sl = slots[static_cast<size_t>(sids[w])];
+                        sl.current_tok = ntoks[w];
+                        if (ingest_generated_token(*ctx, sl, ntoks[w])) finish_slot(*ctx, sl, true);
+                    }
+                }
+            }
+
+            auto td1 = std::chrono::steady_clock::now();
+            const double dsec = std::chrono::duration<double>(td1 - td0).count();
+            if (emitted_total > 0 && dsec > 1e-6) {
+                const double agg = emitted_total / dsec;
+                std::lock_guard<std::mutex> lk(ctx->stats.mu);
+                ctx->stats.last_decode_agg_tps = agg;
+                ctx->stats.last_decode_stream_tps = agg / W;
+                ctx->stats.last_decode_ways = W;
+            }
+        }
+
+        // 3b. Sampled (temperature > 0 / penalties) decoding slots: fused Plain W-way + host sampling!
+        if (!sampled_slots.empty()) {
+            const int W = static_cast<int>(sampled_slots.size());
+            prefix_cache.ensure_free_kv_pages(ctx->runner, W * 2 + 32);
+
+            int sids[Qwen4CudaRunner::kMaxSlots] = {};
+            int32_t ctoks[Qwen4CudaRunner::kMaxSlots] = {};
+            int32_t gtoks[Qwen4CudaRunner::kMaxSlots] = {};
+            std::vector<uint16_t> logits_per_stream[Qwen4CudaRunner::kMaxSlots];
+            for (int w = 0; w < W; ++w) {
+                sids[w] = sampled_slots[static_cast<size_t>(w)];
+                ctoks[w] = slots[static_cast<size_t>(sids[w])].current_tok;
+            }
+
+            auto td0 = std::chrono::steady_clock::now();
+            std::string derr;
+            if (!ctx->runner.forward_batch_plain_w(sids, ctoks, W, gtoks, logits_per_stream, &derr)) {
+                for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
+            } else {
+                for (int w = 0; w < W; ++w) {
+                    auto& sl = slots[static_cast<size_t>(sids[w])];
+                    for (size_t i = 0; i < logits_f32.size(); ++i) {
+                        logits_f32[i] = fp16_bits_to_f32(logits_per_stream[w][i]);
+                    }
+                    int32_t sampled = maxout::sample_logits_host(
+                        logits_f32.data(), static_cast<int>(logits_f32.size()), sl.req->sp,
+                        static_cast<uint64_t>(sl.generated_tokens) + sl.req->req_id * 1000003ULL,
+                        &sl.token_counts);
+                    sl.current_tok = sampled;
+                    if (ingest_generated_token(*ctx, sl, sampled)) finish_slot(*ctx, sl, true);
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                const double dsec = std::chrono::duration<double>(td1 - td0).count();
+                if (dsec > 1e-6) {
+                    const double agg = W / dsec;
+                    std::lock_guard<std::mutex> lk(ctx->stats.mu);
+                    ctx->stats.last_decode_agg_tps = agg;
+                    ctx->stats.last_decode_stream_tps = agg / W;
+                    ctx->stats.last_decode_ways = W;
+                }
+            }
+        }
+
+        if (!did_prefill && greedy_slots.empty() && sampled_slots.empty()) {
+            std::this_thread::yield();
+        }
+    }
+
+    for (auto& sl : slots) {
+        if (sl.busy) finish_slot(*ctx, sl, false, "server shutting down");
+    }
+    // Reject any future enqueues and drain all queued requests so every waiting handle_client wakes cleanly!
+    std::deque<std::shared_ptr<PendingRequest>> leftover;
+    {
+        std::lock_guard<std::mutex> lk(ctx->queue_mu);
+        ctx->accepting_requests = false;
+        leftover.swap(ctx->queue);
+    }
+    for (auto& req : leftover) {
+        if (req->stream && !req->cancelled.load()) {
+            send_http_json(req->client_fd, 503, "Service Unavailable",
+                           "{\"error\":{\"message\":\"server shutting down\",\"type\":\"server_error\"}}");
+        }
+        {
+            std::lock_guard<std::mutex> dlk(req->done_mu);
+            req->ok = false;
+            req->err_msg = "server shutting down";
+            req->done = true;
+        }
+        req->done_cv.notify_all();
+    }
+    prefix_cache.shutdown(ctx->runner);
+}
+
+// -----------------------------------------------------------------------------
+// HTTP Request Handlers
+// -----------------------------------------------------------------------------
+std::string build_status_json(ServerContext& ctx) {
+    size_t vram_free = 0, vram_total = 0;
+    cudaMemGetInfo(&vram_free, &vram_total);
+    const double vram_used_mib = (vram_total - vram_free) / (1024.0 * 1024.0);
+    const double vram_total_mib = vram_total / (1024.0 * 1024.0);
+    const double rss_mib = get_process_rss_mib();
+
+    std::lock_guard<std::mutex> lk(ctx.stats.mu);
+    std::ostringstream oss;
+    oss << "{"
+        << "\"status\":\"ok\","
+        << "\"model\":\"" << json_escape(ctx.model_id) << "\","
+        << "\"max_slots\":" << ctx.max_slots << ","
+        << "\"active_requests\":" << ctx.stats.active_requests << ","
+        << "\"queued_requests\":" << ctx.stats.queued_requests << ","
+        << "\"total_requests\":" << ctx.stats.total_requests << ","
+        << "\"completed_requests\":" << ctx.stats.completed_requests << ","
+        << "\"failed_requests\":" << ctx.stats.failed_requests << ","
+        << "\"kv_pool\":{"
+        << "\"capacity_tokens\":" << ctx.stats.kv_capacity_tokens << ","
+        << "\"mtp_capacity_tokens\":" << ctx.stats.kv_mtp_capacity_tokens << ","
+        << "\"num_pages\":" << ctx.stats.kv_num_pages << ","
+        << "\"free_pages\":" << ctx.stats.kv_free_pages << ","
+        << "\"used_pages\":" << (ctx.stats.kv_num_pages - ctx.stats.kv_free_pages)
+        << "},"
+        << "\"prefix_cache\":{"
+        << "\"entries\":" << ctx.stats.prefix_entries << ","
+        << "\"ram_used_mib\":" << ctx.stats.prefix_ram_used_mib << ","
+        << "\"ram_budget_mib\":" << ctx.stats.prefix_ram_budget_mib << ","
+        << "\"hits\":" << ctx.stats.prefix_hits << ","
+        << "\"misses\":" << ctx.stats.prefix_misses << ","
+        << "\"reused_tokens\":" << ctx.stats.prefix_reused_tokens
+        << "},"
+        << "\"perf\":{"
+        << "\"last_prefill_tps\":" << ctx.stats.last_prefill_tps << ","
+        << "\"last_decode_agg_tps\":" << ctx.stats.last_decode_agg_tps << ","
+        << "\"last_decode_stream_tps\":" << ctx.stats.last_decode_stream_tps << ","
+        << "\"last_decode_ways\":" << ctx.stats.last_decode_ways << ","
+        << "\"total_prompt_tokens\":" << ctx.stats.total_prompt_tokens << ","
+        << "\"total_reused_tokens\":" << ctx.stats.total_reused_tokens << ","
+        << "\"total_generated_tokens\":" << ctx.stats.total_generated_tokens
+        << "},"
+        << "\"memory\":{"
+        << "\"vram_used_mib\":" << vram_used_mib << ","
+        << "\"vram_total_mib\":" << vram_total_mib << ","
+        << "\"host_rss_mib\":" << rss_mib
+        << "}}";
+    return oss.str();
+}
+
+void parse_common_sampling(const JsonValue& body, PendingRequest& req) {
+    if (const auto* v = body.get("max_tokens"); v && v->is_number()) {
+        req.max_tokens = std::max(1, static_cast<int>(v->as_int(256)));
+    }
+    if (const auto* v = body.get("max_completion_tokens"); v && v->is_number()) {
+        req.max_tokens = std::max(1, static_cast<int>(v->as_int(req.max_tokens)));
+    }
+    if (const auto* v = body.get("temperature"); v && v->is_number()) {
+        req.sp.temperature = static_cast<float>(std::max(0.0, v->as_double(0.0)));
+    }
+    if (const auto* v = body.get("top_p"); v && v->is_number()) {
+        req.sp.top_p = static_cast<float>(std::clamp(v->as_double(0.95), 0.01, 1.0));
+    }
+    if (const auto* v = body.get("top_k"); v && v->is_number()) {
+        req.sp.top_k = std::max(0, static_cast<int>(v->as_int(0)));
+    }
+    if (const auto* v = body.get("min_p"); v && v->is_number()) {
+        req.sp.min_p = static_cast<float>(std::clamp(v->as_double(0.0), 0.0, 1.0));
+    }
+    if (const auto* v = body.get("repetition_penalty"); v && v->is_number()) {
+        req.sp.repetition_penalty = static_cast<float>(std::max(0.1, v->as_double(1.0)));
+    }
+    if (const auto* v = body.get("presence_penalty"); v && v->is_number()) {
+        req.sp.presence_penalty = static_cast<float>(v->as_double(0.0));
+    }
+    if (const auto* v = body.get("frequency_penalty"); v && v->is_number()) {
+        req.sp.frequency_penalty = static_cast<float>(v->as_double(0.0));
+    }
+    if (const auto* v = body.get("seed"); v && v->is_number()) {
+        req.sp.seed = static_cast<uint64_t>(v->as_int(42));
+    }
+    if (const auto* v = body.get("stream"); v && v->is_bool()) {
+        req.stream = v->as_bool(false);
+    }
+    if (const auto* so = body.get("stream_options"); so && so->is_object()) {
+        if (const auto* iu = so->get("include_usage"); iu && iu->is_bool()) {
+            req.include_usage = iu->as_bool(false);
+        }
+    }
+    if (const auto* v = body.get("stop")) {
+        if (v->is_string() && !v->as_string().empty()) {
+            req.stop_seqs.push_back(v->as_string());
+        } else if (v->is_array()) {
+            for (const auto& item : v->arr) {
+                if (item.is_string() && !item.as_string().empty()) {
+                    req.stop_seqs.push_back(item.as_string());
+                }
+            }
+        }
+    }
+}
+
+void handle_client(ServerContext* ctx, SocketFd fd) {
+    struct ClientGuard {
+        ServerContext* ctx;
+        SocketFd fd;
+        ~ClientGuard() {
+            {
+                std::lock_guard<std::mutex> clk(ctx->clients_mu);
+                ctx->active_client_fds.erase(fd);
+            }
+            close_socket(fd);
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> clk(ctx->clients_mu);
+                if (ctx->active_client_threads > 0) --ctx->active_client_threads;
+                notify = (ctx->active_client_threads == 0);
+            }
+            if (notify) ctx->clients_cv.notify_all();
+        }
+    } guard{ctx, fd};
+
+    // Configure TCP_NODELAY + timeouts
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+#ifdef _WIN32
+    DWORD rcv_ms = 30000, snd_ms = 30000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_ms), sizeof(rcv_ms));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&snd_ms), sizeof(snd_ms));
+#else
+    struct timeval tv{30, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+    HttpRequest hreq;
+    if (!read_http_request(fd, hreq)) return;
+
+    if (hreq.method == "OPTIONS") {
+        send_http_no_content(fd);
+        return;
+    }
+
+    if (hreq.method == "GET" && (hreq.path == "/health" || hreq.path == "/")) {
+        send_http_json(fd, 200, "OK", "{\"status\":\"ok\"}");
+        return;
+    }
+
+    if (hreq.method == "GET" && hreq.path == "/api/status") {
+        send_http_json(fd, 200, "OK", build_status_json(*ctx));
+        return;
+    }
+
+    if (hreq.method == "GET" && hreq.path == "/v1/models") {
+        std::ostringstream oss;
+        oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(ctx->model_id)
+            << "\",\"object\":\"model\",\"created\":" << unix_sec()
+            << ",\"owned_by\":\"maxout\"}]}";
+        send_http_json(fd, 200, "OK", oss.str());
+        return;
+    }
+
+    const bool is_chat = (hreq.path == "/v1/chat/completions");
+    const bool is_cmpl = (hreq.path == "/v1/completions");
+    if (hreq.method != "POST" || (!is_chat && !is_cmpl)) {
+        send_http_json(fd, 404, "Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"invalid_request_error\"}}");
+        return;
+    }
+
+    JsonValue jbody;
+    std::string jerr;
+    if (!parse_json(hreq.body, jbody, &jerr) || !jbody.is_object()) {
+        send_http_json(fd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"invalid JSON: " + json_escape(jerr) + "\",\"type\":\"invalid_request_error\"}}");
+        return;
+    }
+
+    auto req = std::make_shared<PendingRequest>();
+    req->req_id = ctx->next_req_id.fetch_add(1);
+    req->client_fd = fd;
+    req->is_chat = is_chat;
+    req->enqueue_ms = now_ms();
+    req->model_name = ctx->model_id;
+    if (const auto* mv = jbody.get("model"); mv && mv->is_string() && !mv->as_string().empty()) {
+        req->model_name = mv->as_string();
+    }
+    parse_common_sampling(jbody, *req);
+
+    if (is_chat) {
+        const auto* jmsgs = jbody.get("messages");
+        if (!jmsgs || !jmsgs->is_array() || jmsgs->arr.empty()) {
+            send_http_json(fd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"messages array required\",\"type\":\"invalid_request_error\"}}");
+            return;
+        }
+        std::vector<ChatMessage> msgs;
+        for (const auto& jm : jmsgs->arr) {
+            if (!jm.is_object()) continue;
+            ChatMessage m;
+            if (const auto* r = jm.get("role"); r && r->is_string()) m.role = r->as_string();
+            m.content = extract_text_content(jm.get("content"));
+            if (const auto* rc = jm.get("reasoning_content"); rc && rc->is_string()) m.reasoning_content = rc->as_string();
+            if (const auto* tcid = jm.get("tool_call_id"); tcid && tcid->is_string()) m.tool_call_id = tcid->as_string();
+            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->is_array()) {
+                for (const auto& tc : tcs->arr) {
+                    if (!tc.is_object()) continue;
+                    ParsedToolCall ptc;
+                    if (const auto* id = tc.get("id"); id && id->is_string()) ptc.id = id->as_string();
+                    if (const auto* fn = tc.get("function"); fn && fn->is_object()) {
+                        if (const auto* nm = fn->get("name"); nm && nm->is_string()) ptc.name = nm->as_string();
+                        if (const auto* ag = fn->get("arguments")) {
+                            ptc.arguments_json = ag->is_string() ? ag->as_string() : json_serialize(*ag);
+                        }
+                    }
+                    if (!ptc.name.empty()) m.tool_calls.push_back(std::move(ptc));
+                }
+            }
+            msgs.push_back(std::move(m));
+        }
+
+        std::vector<std::string> tool_defs;
+        if (const auto* jt = jbody.get("tools"); jt && jt->is_array()) {
+            for (const auto& t : jt->arr) {
+                tool_defs.push_back(json_serialize(t));
+                if (t.is_object()) {
+                    const JsonValue* fn = t.get("function");
+                    if (fn && fn->is_object()) {
+                        std::string fn_name;
+                        if (const auto* nm = fn->get("name"); nm && nm->is_string()) fn_name = nm->as_string();
+                        const JsonValue* params = fn->get("parameters");
+                        if (!fn_name.empty() && params && params->is_object()) {
+                            const JsonValue* props = params->get("properties");
+                            if (props && props->is_object()) {
+                                auto& pmap = req->tool_param_types[fn_name];
+                                for (const auto& [pk, pv] : props->obj) {
+                                    if (pv.is_object()) {
+                                        if (const auto* pt = pv.get("type"); pt && pt->is_string()) {
+                                            pmap[pk] = pt->as_string();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        req->has_tools = !tool_defs.empty();
+
+        bool enable_thinking = false;
+        std::string reasoning_effort;
+        if (const auto* et = jbody.get("enable_thinking"); et && et->is_bool()) {
+            enable_thinking = et->as_bool(false);
+        }
+        if (const auto* ctk = jbody.get("chat_template_kwargs"); ctk && ctk->is_object()) {
+            if (const auto* et = ctk->get("enable_thinking"); et && et->is_bool()) {
+                enable_thinking = et->as_bool(enable_thinking);
+            }
+        }
+        if (const auto* re = jbody.get("reasoning_effort"); re && re->is_string()) {
+            reasoning_effort = re->as_string();
+            if (reasoning_effort != "off" && reasoning_effort != "none" && !reasoning_effort.empty()) {
+                enable_thinking = true;
+            }
+        }
+        req->enable_thinking = enable_thinking;
+
+        req->prompt_ids = encode_messages_qwen4(
+            ctx->tok, msgs, tool_defs, enable_thinking, reasoning_effort, &req->turn_boundaries);
+    } else {
+        std::string prompt;
+        if (const auto* pv = jbody.get("prompt")) {
+            if (pv->is_string()) prompt = pv->as_string();
+            else if (pv->is_array() && !pv->arr.empty() && pv->arr[0].is_string()) prompt = pv->arr[0].as_string();
+        }
+        if (prompt.empty()) {
+            send_http_json(fd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"prompt required\",\"type\":\"invalid_request_error\"}}");
+            return;
+        }
+        req->prompt_ids = ctx->tok.encode(prompt, true);
+    }
+
+    if (req->prompt_ids.empty()) {
+        send_http_json(fd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"empty encoded prompt\",\"type\":\"invalid_request_error\"}}");
+        return;
+    }
+    req->prompt_tokens = static_cast<int>(req->prompt_ids.size());
+
+    {
+        std::lock_guard<std::mutex> lk(ctx->queue_mu);
+        if (!ctx->accepting_requests || g_stop.load()) {
+            send_http_json(fd, 503, "Service Unavailable",
+                           "{\"error\":{\"message\":\"server shutting down\",\"type\":\"server_error\"}}");
+            return;
+        }
+        ctx->queue.push_back(req);
+    }
+    {
+        std::lock_guard<std::mutex> slk(ctx->stats.mu);
+        ctx->stats.total_requests += 1;
+    }
+    ctx->queue_cv.notify_one();
+
+    // Wait strictly until scheduler thread marks req->done (prevents socket close / req field races on shutdown!)
+    {
+        std::unique_lock<std::mutex> lk(req->done_mu);
+        req->done_cv.wait(lk, [&]() { return req->done; });
+    }
+
+    if (!req->stream) {
+        if (!req->ok) {
+            send_http_json(fd, 500, "Internal Server Error",
+                           "{\"error\":{\"message\":\"" + json_escape(req->err_msg) + "\",\"type\":\"server_error\"}}");
+        } else if (is_chat) {
+            ParsedAssistantOutput parsed = parse_assistant_output(
+                req->full_text, req->enable_thinking, req->req_id, req->tool_param_types);
+            std::string finish_r = parsed.tool_calls.empty() ? req->finish_reason : "tool_calls";
+            std::ostringstream oss;
+            oss << "{\"id\":\"chatcmpl-" << req->req_id
+                << "\",\"object\":\"chat.completion\",\"created\":" << unix_sec()
+                << ",\"model\":\"" << json_escape(req->model_name)
+                << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+                << json_escape(parsed.content) << "\"";
+            if (!parsed.reasoning.empty()) {
+                oss << ",\"reasoning_content\":\"" << json_escape(parsed.reasoning) << "\"";
+            }
+            if (!parsed.tool_calls.empty()) {
+                oss << ",\"tool_calls\":[";
+                for (size_t i = 0; i < parsed.tool_calls.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << "{\"id\":\"" << json_escape(parsed.tool_calls[i].id)
+                        << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                        << json_escape(parsed.tool_calls[i].name)
+                        << "\",\"arguments\":\"" << json_escape(parsed.tool_calls[i].arguments_json) << "\"}}";
+                }
+                oss << "]";
+            }
+            oss << "},\"finish_reason\":\"" << finish_r << "\"}],"
+                << "\"usage\":{\"prompt_tokens\":" << req->prompt_tokens
+                << ",\"completion_tokens\":" << req->completion_tokens
+                << ",\"total_tokens\":" << (req->prompt_tokens + req->completion_tokens)
+                << ",\"prompt_tokens_details\":{\"cached_tokens\":" << req->cached_tokens << "}},"
+                << "\"timings\":{\"ttft_ms\":" << req->ttft_ms << ",\"total_ms\":" << req->total_ms << "}}";
+            send_http_json(fd, 200, "OK", oss.str());
+        } else {
+            std::ostringstream oss;
+            oss << "{\"id\":\"cmpl-" << req->req_id
+                << "\",\"object\":\"text_completion\",\"created\":" << unix_sec()
+                << ",\"model\":\"" << json_escape(req->model_name)
+                << "\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(req->full_text)
+                << "\",\"finish_reason\":\"" << req->finish_reason << "\"}],"
+                << "\"usage\":{\"prompt_tokens\":" << req->prompt_tokens
+                << ",\"completion_tokens\":" << req->completion_tokens
+                << ",\"total_tokens\":" << (req->prompt_tokens + req->completion_tokens)
+                << ",\"prompt_tokens_details\":{\"cached_tokens\":" << req->cached_tokens << "}},"
+                << "\"timings\":{\"ttft_ms\":" << req->ttft_ms << ",\"total_ms\":" << req->total_ms << "}}";
+            send_http_json(fd, 200, "OK", oss.str());
+        }
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    std::string model_dir = "C:\\qwen4\\weights\\Qwen4-35B-A3B-exl3-2.65bpw";
+    std::string host = "127.0.0.1";
+    std::string model_id = "qwen4-35b-a3b";
+    int port = 18089;
+    int max_slots = 4;
+    int kv_tokens = 0;  // 0 => auto-size (267,776 trunk + 4,096 MTP for 4-slot <= 15.50 GiB)
+    int prefix_ram_mib = 1536;
+    bool load_mtp = true;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--model-id" && i + 1 < argc) model_id = argv[++i];
+        else if (a == "--host" && i + 1 < argc) host = argv[++i];
+        else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (a == "--max-slots" && i + 1 < argc) max_slots = std::atoi(argv[++i]);
+        else if (a == "--kv-tokens" && i + 1 < argc) kv_tokens = std::atoi(argv[++i]);
+        else if (a == "--prefix-ram-mib" && i + 1 < argc) prefix_ram_mib = std::atoi(argv[++i]);
+        else if (a == "--no-mtp") load_mtp = false;
+    }
+
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::cerr << "[FAIL] WSAStartup failed\n";
+        return 1;
+    }
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    ServerContext ctx;
+    ctx.model_id = model_id;
+    ctx.max_slots = std::max(1, std::min(Qwen4CudaRunner::kMaxSlots, max_slots));
+    ctx.prefix_ram_bytes = static_cast<size_t>(std::max(0, prefix_ram_mib)) << 20;
+
+    std::string err;
+    if (!ctx.runner.init(model_dir, kv_tokens, load_mtp, 16, &err, ctx.max_slots)) {
+        std::cerr << "[FAIL] runner.init: " << err << "\n";
+        return 1;
+    }
+    if (!ctx.tok.load(model_dir, &err)) {
+        std::cerr << "[FAIL] tokenizer.load: " << err << "\n";
+        return 1;
+    }
+
+    size_t vram_free = 0, vram_total = 0;
+    cudaMemGetInfo(&vram_free, &vram_total);
+    std::printf("[SERVER] Ready on http://%s:%d | model=%s | max_slots=%d | kv=%d+%d | prefix_ram=%d MiB | VRAM=%.1f/%.1f MiB | RSS=%.1f MiB\n",
+                host.c_str(), port, ctx.model_id.c_str(), ctx.max_slots,
+                ctx.runner.kv_pool().capacity_tokens(),
+                ctx.runner.kv_pool().mtp_capacity_tokens(),
+                prefix_ram_mib,
+                (vram_total - vram_free) / (1024.0 * 1024.0),
+                vram_total / (1024.0 * 1024.0),
+                get_process_rss_mib());
+
+    SocketFd listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd == kInvalidSocket) {
+        std::cerr << "[FAIL] socket() failed\n";
+        return 1;
+    }
+    int opt = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (host == "0.0.0.0") {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        std::cerr << "[FAIL] invalid bind host: " << host << "\n";
+        close_socket(listen_fd);
+        return 1;
+    }
+    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::cerr << "[FAIL] bind() failed on " << host << ":" << port << "\n";
+        close_socket(listen_fd);
+        return 1;
+    }
+    if (::listen(listen_fd, 64) != 0) {
+        std::cerr << "[FAIL] listen() failed\n";
+        close_socket(listen_fd);
+        return 1;
+    }
+    g_listen_fd.store(listen_fd);
+
+    std::thread sched_thread(scheduler_loop, &ctx);
+
+    while (!g_stop.load()) {
+        sockaddr_in cli{};
+        socklen_t cli_len = sizeof(cli);
+        SocketFd cfd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&cli), &cli_len);
+        if (cfd == kInvalidSocket) {
+            if (g_stop.load()) break;
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> clk(ctx.clients_mu);
+            ctx.active_client_threads += 1;
+            ctx.active_client_fds.insert(cfd);
+        }
+        std::thread(handle_client, &ctx, cfd).detach();
+    }
+
+    g_stop.store(true);
+    ctx.queue_cv.notify_all();
+    if (sched_thread.joinable()) sched_thread.join();
+    {
+        std::lock_guard<std::mutex> clk(ctx.clients_mu);
+        for (SocketFd cfd : ctx.active_client_fds) shutdown_socket_rw(cfd);
+    }
+    {
+        std::unique_lock<std::mutex> clk(ctx.clients_mu);
+        ctx.clients_cv.wait(clk, [&]() { return ctx.active_client_threads == 0; });
+    }
+    close_socket(g_listen_fd.exchange(kInvalidSocket));
+    ctx.runner.shutdown();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    std::printf("[SERVER] Shutdown complete.\n");
+    return 0;
+}

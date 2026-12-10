@@ -178,7 +178,8 @@ bool Qwen4CudaKvPool::copy_page_async(int32_t dst_page, int32_t src_page, cudaSt
     }
     const size_t kv_pb = kv_page_bytes();
     const size_t pk_pb = pk_page_bytes();
-    for (int l = 0; l < num_layers_; ++l) {
+    // Copy ONLY trunk QSA layers (MTP uses its own per-slot ring buffer, not CoW trunk pages!).
+    for (int l = 0; l < num_trunk_qsa_layers_; ++l) {
         cudaError_t ce = cudaMemcpyAsync(
             k_layers_[static_cast<size_t>(l)] + static_cast<size_t>(dst_page) * kv_pb,
             k_layers_[static_cast<size_t>(l)] + static_cast<size_t>(src_page) * kv_pb,

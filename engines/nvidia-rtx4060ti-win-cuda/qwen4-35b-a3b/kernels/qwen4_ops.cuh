@@ -801,6 +801,186 @@ void launch_argmax_f16_masked(
 );
 
 // =============================================================================
+// Wave S1: 4-Way Multi-Slot Concurrent Fused Decode & Lossless MTP Verify (W <= 4, M = W*T <= 16)
+// =============================================================================
+struct MultiSlotBatchMeta {
+    int32_t num_streams;           // W in {1, 2, 3, 4}
+    int32_t t_per_stream;          // 1 (plain W-way) or 4 (1 + K=3 fused spec verify)
+    int32_t slot_id[4];            // physical slot id in [0, max_slots)
+    int32_t seq_pos[4];            // trunk seq_pos for stream w
+    int32_t mtp_pos[4];            // MTP ring seq_pos for stream w
+    int32_t n_acc[4];              // accepted draft count (0..t_per_stream-1) for commit
+    int32_t block_table_stride;    // stride (in int32_t) between per-slot block tables
+    int32_t mtp_ring_stride;       // isolated MTP ring tokens per slot (1024 -> 4 x 1024 = 4096)
+};
+
+struct GdnLayerWeightEntry {
+    const uint16_t* A_log_bf16;
+    const uint16_t* dt_bias_bf16;
+};
+
+void launch_ple_dilated_conv_multi_w_f32(
+    float* streams_f32_io,          // [W * T_w, 8192]
+    half* ple_conv_pool_io,         // [max_slots, 9, 8192]
+    const half* gated_val,          // [W * T_w, 8192]
+    const half* normed_conv,        // [W * T_w, 8192]
+    const uint16_t* conv_w_f16,
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    cudaStream_t stream
+);
+
+void launch_ple_dilated_conv_commit_multi_w_f32(
+    half* ple_conv_pool_io,         // [max_slots, 9, 8192]
+    const half* spec_normed_conv,   // [W * T_w, 8192]
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    cudaStream_t stream
+);
+
+void launch_gdn_conv_and_ssm_multi_w_f32(
+    const half* in_qkv,             // [W * T_w, 8192]
+    const uint16_t* conv_w_bf16,
+    const half* in_a,               // [W * T_w, 32]
+    const half* in_b,               // [W * T_w, 32]
+    const uint16_t* A_log_bf16,
+    const uint16_t* dt_bias_bf16,
+    half* gdn_conv_pool_io,         // [max_slots, 30, 8192, 3]
+    float* gdn_ssm_pool_io,         // [max_slots, 30, 32, 128, 128]
+    half* conv_qkv_out,             // [W * T_w, 8192]
+    half* y_out,                    // [W * T_w, 4096]
+    int gdn_layer_idx,
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    cudaStream_t stream
+);
+
+void launch_gdn_commit_all30_multi_w_f32(
+    const GdnLayerWeightEntry* layer_weights_dev, // [30]
+    half* gdn_conv_pool_io,                       // [max_slots, 30, 8192, 3]
+    float* gdn_ssm_pool_io,                       // [max_slots, 30, 32, 128, 128]
+    const half* spec_qkv_all,                     // [30, kMaxSpecT, 8192]
+    const half* spec_conv_all,                    // [30, kMaxSpecT, 8192]
+    const half* spec_a_all,                       // [30, kMaxSpecT, 32]
+    const half* spec_b_all,                       // [30, kMaxSpecT, 32]
+    int spec_row_stride,                          // kMaxSpecT (16)
+    const MultiSlotBatchMeta* d_meta,
+    int num_gdn_layers,
+    int W,
+    cudaStream_t stream
+);
+
+struct QsaIdxCommitLayerEntry {
+    const uint16_t* ik_norm_bf16;
+    uint16_t* pk_pool_layer;
+};
+
+void launch_qsa_prep_and_write_k4v4_multi_w(
+    const half* q_proj_in,
+    const half* k_proj_in,
+    const half* v_proj_in,
+    const half* idx_qk_in,
+    const uint16_t* q_norm_bf16,
+    const uint16_t* k_norm_bf16,
+    const uint16_t* iq_norm_bf16,
+    const uint16_t* ik_norm_bf16,
+    half* q_out,
+    half* gate_out,
+    half* idx_q_out,
+    uint8_t* k_pool_layer,
+    uint8_t* v_pool_layer,
+    uint16_t* pk_pool_layer,
+    half* qsa_tail_pool_io,
+    half* spec_idx_k_out,
+    int qsa_layer_idx,
+    int num_qsa_layers,
+    const int32_t* block_tables_all,
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    int T_w,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+);
+
+void launch_qsa_pool_index_keys_commit_all10_multi_w(
+    const QsaIdxCommitLayerEntry* qsa_entries_dev,
+    half* qsa_tail_pool_io,
+    const half* spec_idx_k_all,
+    int spec_row_stride,
+    const int32_t* block_tables_all,
+    const MultiSlotBatchMeta* d_meta,
+    int num_trunk_qsa_layers,
+    int num_qsa_layers,
+    int W,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+);
+
+void launch_qsa_attn_k4v4_paged_multi_w(
+    const half* q_in,
+    const half* gate_in,
+    const uint8_t* k_pool_layer,
+    const uint8_t* v_pool_layer,
+    const int32_t* block_tables_all,
+    const int32_t* sel_blocks,
+    half* out_f16,
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    int T_w,
+    int block_topk,
+    cudaStream_t stream
+);
+
+void launch_qsa_prep_and_write_k4v4_mtp_multi_w(
+    const half* q_proj_in,
+    const half* k_proj_in,
+    const half* v_proj_in,
+    const uint16_t* q_norm_bf16,
+    const uint16_t* k_norm_bf16,
+    half* q_out,
+    half* gate_out,
+    uint8_t* k_pool_layer,
+    uint8_t* v_pool_layer,
+    const int32_t* mtp_block_table,
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    int step_idx,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+);
+
+void launch_qsa_attn_k4v4_paged_mtp_multi_w(
+    const half* q_in,
+    const half* gate_in,
+    const uint8_t* k_pool_layer,
+    const uint8_t* v_pool_layer,
+    const int32_t* mtp_block_table,
+    half* out_f16,
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    int step_idx,
+    cudaStream_t stream
+);
+
+void launch_qsa_kv_only_write_k4v4_mtp_multi_w(
+    const half* k_proj_in,          // [W * T_w, 512]
+    const half* v_proj_in,          // [W * T_w, 512]
+    const uint16_t* k_norm_bf16,
+    uint8_t* k_pool_layer,
+    uint8_t* v_pool_layer,
+    const int32_t* mtp_block_table,
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    int T_w,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+);
+
+// =============================================================================
 // Dense F16 Matrix Multiply helper via cuBLAS Tensor Core (for HC, router, PLE, in_proj_a/b)
 // =============================================================================
 // Row-major: y[M, N] = x[M, K] @ W[N, K]^T  (standard PyTorch F.linear layout!)

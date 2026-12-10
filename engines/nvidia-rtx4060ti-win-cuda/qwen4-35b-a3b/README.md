@@ -16,8 +16,9 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
 | **Plain 1-way Decode (`tg128` ABBAAB mean / median)** | `77.80` / `77.69 tok/s [M]` | **`86.30` / `86.36 tok/s [M]`** | **`+10.9%` faster** |
 | **`1207` MTP `K=4` Decode (`tg128` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` | **`182.52` / `182.49 tok/s [M]`** (`exact=129/129`) | **`+46.6%` faster** |
 | **Lossless `ADAPT-TREE` (`T in {5,7,9}` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` (ExL3 MTP4) | **`192.62` / `192.48 tok/s [M]`** (`229.2` JSON peak, `exact=129/129`) | **`+54.8%` faster** (`2.48x` vs ExL3 Plain) |
-| **40L Quality Parity vs ExLlamaV3** | Reference (`CacheLayer_quant k4v4`) | **`top1 MATCH`, `cos_sim=0.9827`, `KL=0.0374`, `greedy32=32/32` `[M]`** | **Zero quality loss** |
-| **VRAM Used / Host RSS (load)** | `14,753 MiB` (`64K`) `[M]` | **`15,502 MiB` (`300K`) / `258.5 MiB` `[M]`** | **Zero spill (`< 15,639 MiB` cliff)** |
+| **4-Way Concurrent Decode (`W=4`, `268K` KV, `0` offload)** | Single-stream (`77.8` / `124.5 tok/s [M]`) | **`342.53 tok/s [M]`** CLI (`85.6/stream`, `exact=516/516`) / **`282.82`** HTTP SSE decode (`253.53` e2e, `34 ms` warm TTFT) | **`2.75x - 4.40x` aggregate throughput** |
+| **40L Quality Parity vs ExLlamaV3** | Reference (`CacheLayer_quant k4v4`) | **`top1 MATCH`, `cos_sim=0.9827`, `KL=0.0374`, `greedy32=32/32`, 4-way `exact=516/516`, prefix `exact=49/49` `[M]`** | **Zero quality loss** |
+| **VRAM Used / Host RSS (load)** | `14,753 MiB` (`64K`) `[M]` | **`15,502 MiB` (`300K` 1-slot) / `15,492 MiB` (`268K` 4-slot) / `258 - 290 MiB` RSS `[M]`** | **Zero spill (`< 15,639 MiB` cliff)** |
 
 > Evidence tags: `[M]` = measured on real target RTX 4060 Ti 16 GB; `[C]` = computed from hardware specs or layout; `[E]` = estimated.
 
@@ -37,6 +38,11 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
    - Unique-expert deduplicated `4x4` coalesced burst MoE (`M <= 16`) + unified `m16` TC HC/Router inside static 2-Graph WDDM CUDA Graphs -> Verify hits `~99%` of RTX 4060 Ti's sustained `250 GB/s` GDDR6 bandwidth with `exact = 129/129 [M]` across all prompts.
    - Full `QWEN4_CUDA_REF=1` fallback switch, zero register spills (`0/0`), and live kernel launch counters (`gemv_fast`, `moe_fused`, `ref_fallbacks`).
 
+4. **4-Way Fused Concurrent Serving (`max_slots=4`) + Win32 OpenAI HTTP SSE Server + CoW Hybrid Prefix Cache**:
+   - Auto-sizes trunk KV pool to `267,776` tokens (`+4,096` MTP partitioned into `4 x 1,024` isolated rings, `0 MiB` extra MTP VRAM) so 4 full GDN/PLE recurrent slots stay at `15,492.4 MiB [M]` (`0 MiB` offload, `0 MiB` WDDM spill; single-slot still keeps `300,032` tokens).
+   - 9 fused multi-slot CUDA kernels (`0/0` register spills) drive `W`-way Plain (`233.26 agg tok/s [M]`, `exact=516/516`) and `W x 4 <= 16` CUDA-Graphed lossless `1207` MTP `K=3` (`342.53 agg tok/s [M]`, `85.63/stream`, `exact=516/516`), while `C=1` keeps full `ADAPT-TREE` speed.
+   - Native Win32 Winsock2 OpenAI HTTP SSE server (`qwen4_cuda_server.exe`: `/health`, `/api/status`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, Qwen4 `<think>` + XML `<tool_call>` parsing) with bounded-RAM CoW Hybrid Prefix Cache (`--prefix-ram-mib 1536`, `61.6 MiB/ckpt`, `13.31 ms [M]` restore, `34.0 ms [M]` warm `C=1` TTFT, `282.82 tok/s [M]` live `C=4` SSE decode, `exact=49/49` & `stream0_exact_vs_c1=True`).
+
 ## Build & Run (Windows, CUDA 13.x + VS2022 + Ninja)
 
 ```cmd
@@ -49,8 +55,14 @@ build\test_exl3_dq_parity.exe C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw
 :: 2. Full 3-prompt benchmark suite (Plain 1W + MTP K=4..8 + ADAPT-TREE + TREE T=9) + pp2048
 build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --kv-tokens 300032 --prefill 2048 --gen 128 --suite
 
-:: 3. 40-layer ExLlamaV3 parity check
+:: 3. 4-way fused parity + throughput + CoW prefix checkpoint benchmark (auto-sized 267,776 KV)
+build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --bench-4way --gen 128
+
+:: 4. 40-layer ExLlamaV3 parity check
 build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --parity C:\qwen4\exl3_ref_code_edit.bin --gen 0
+
+:: 5. OpenAI-compatible 4-way HTTP SSE server (with bounded 1,536 MiB RAM CoW prefix cache)
+build\qwen4_cuda_server.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --host 127.0.0.1 --port 18089 --max-slots 4 --prefix-ram-mib 1536
 ```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the full wave-by-wave HLO progression, per-node GPU profiles, parity verification, and raw `A B B A A B` trial logs.

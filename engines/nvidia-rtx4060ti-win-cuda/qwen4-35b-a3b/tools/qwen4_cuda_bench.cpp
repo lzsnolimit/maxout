@@ -150,12 +150,14 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string model_dir = "C:\\qwen4\\weights\\Qwen4-35B-A3B-exl3-2.65bpw";
     std::string parity_bin = "";
-    int kv_tokens = 300032;
+    int kv_tokens = -1;
+    int max_slots = 1;
     int gen_tokens = 128;
     int mtp_k = 0;
     bool profile = true;
     bool debug_layers = false;
     bool run_suite = false;
+    bool bench_4way = false;
     int prefill_tokens = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -163,13 +165,16 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--parity" && i + 1 < argc) parity_bin = argv[++i];
         else if (a == "--kv-tokens" && i + 1 < argc) kv_tokens = std::atoi(argv[++i]);
+        else if (a == "--max-slots" && i + 1 < argc) max_slots = std::atoi(argv[++i]);
         else if (a == "--gen" && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) mtp_k = std::atoi(argv[++i]);
         else if (a == "--prefill" && i + 1 < argc) prefill_tokens = std::atoi(argv[++i]);
         else if (a == "--no-profile") profile = false;
         else if (a == "--debug-layers") debug_layers = true;
         else if (a == "--suite") run_suite = true;
+        else if (a == "--bench-4way") { bench_4way = true; if (max_slots < 4) max_slots = 4; }
     }
+    if (kv_tokens < 0) kv_tokens = 0;  // auto-size: 300,032 (1-slot) or 267,776 (4-slot)
 
     size_t vram_free0 = 0, vram_total = 0;
     cudaMemGetInfo(&vram_free0, &vram_total);
@@ -178,7 +183,7 @@ int main(int argc, char** argv) {
 
     qwen4::Qwen4CudaRunner runner;
     std::string err;
-    if (!runner.init(model_dir, kv_tokens, true, 16, &err)) {
+    if (!runner.init(model_dir, kv_tokens, true, 16, &err, max_slots)) {
         std::cerr << "[FAIL] runner.init: " << err << "\n";
         return 1;
     }
@@ -275,6 +280,366 @@ int main(int argc, char** argv) {
     if (!tok.load(model_dir, &err)) {
         std::cerr << "[FAIL] tokenizer.load: " << err << "\n";
         return 1;
+    }
+
+    if (bench_4way) {
+        const std::vector<std::pair<std::string, std::string>> prompts = {
+            {"code_edit",
+             "<|im_start|>system\nYou are an expert C++20 and CUDA systems engineer.<|im_end|>\n"
+             "<|im_start|>user\nRefactor this C++ ring buffer class to add thread-safe SPSC lock-free push/pop "
+             "with acquire/release atomics and power-of-two masking, then write a complete unit test:\n"
+             "```cpp\n"
+             "template <typename T, size_t N>\n"
+             "class RingBuffer {\n"
+             "  T buf_[N];\n"
+             "  size_t head_ = 0, tail_ = 0;\n"
+             "public:\n"
+             "  bool push(const T& v) { if ((head_ + 1) % N == tail_) return false; buf_[head_] = v; head_ = (head_ + 1) % N; return true; }\n"
+             "  bool pop(T& out) { if (tail_ == head_) return false; out = buf_[tail_]; tail_ = (tail_ + 1) % N; return true; }\n"
+             "};\n"
+             "```<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"},
+            {"json_tool",
+             "<|im_start|>system\nRespond strictly with valid JSON tool calls matching the schema.<|im_end|>\n"
+             "<|im_start|>user\nConvert the following deployment checklist into a JSON array of tool invocations "
+             "with fields `step_id`, `tool`, `host`, `args`, `rollback_cmd`, and `timeout_sec`:\n"
+             "1. Lock GPU on west.\n2. Pause Ink4060Server on 100.98.114.39.\n"
+             "3. Run benchmark bench_exl3_baseline.py.\n4. Restore Ink4060Server and verify /api/status.\n"
+             "5. Release GPU lock.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"},
+            {"prose_tech",
+             "<|im_start|>system\nYou are a concise technical writer.<|im_end|>\n"
+             "<|im_start|>user\nExplain how QSA block-sparse attention and Gated DeltaNet hybrid layers "
+             "work together to reduce KV cache memory bandwidth at 300K context length on a 16 GB GPU."
+             "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"},
+            {"algo_sql",
+             "<|im_start|>system\nYou are a principal database systems architect.<|im_end|>\n"
+             "<|im_start|>user\nDesign a lock-free concurrent B+Tree latch crabbing protocol with optimistic "
+             "version validation and write concise C++ pseudocode for lookup and leaf split."
+             "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"},
+        };
+
+        std::vector<std::vector<int32_t>> pids(4);
+        for (int i = 0; i < 4; ++i) pids[i] = tok.encode(prompts[i].second, true);
+
+        // 1. Reference 1-way Plain on slot 0
+        std::vector<std::vector<int32_t>> ref(4);
+        runner.bind_slot(0);
+        std::printf("\n=== 4-WAY PARITY & THROUGHPUT BENCHMARK (max_slots=%d, gen=%d) ===\n",
+                    runner.max_slots(), gen_tokens);
+        for (int i = 0; i < 4; ++i) {
+            runner.reset_slot(0);
+            runner.bind_slot(0);
+            int32_t nt = 0;
+            if (!runner.forward_tokens(pids[i].data(), static_cast<int>(pids[i].size()), nt, nullptr, false, &err)) {
+                std::cerr << "[FAIL] ref prefill " << i << ": " << err << "\n";
+                return 1;
+            }
+            ref[i].push_back(nt);
+            for (int t = 0; t < gen_tokens; ++t) {
+                int32_t cur = ref[i].back();
+                if (!runner.forward_tokens(&cur, 1, nt, nullptr, false, &err)) {
+                    std::cerr << "[FAIL] ref decode " << i << ": " << err << "\n";
+                    return 1;
+                }
+                ref[i].push_back(nt);
+            }
+        }
+        std::printf("[REF 1W] Generated %d reference tokens for all 4 streams.\n", gen_tokens);
+
+        // 2. W-way Fused Plain (W = 2, 4)
+        for (int W : {2, 4}) {
+            if (W > runner.max_slots()) continue;
+            const int sids[4] = {0, 1, 2, 3};
+            // Warmup capture (2 steps)
+            {
+                int32_t cur[4] = {}, nxt[4] = {};
+                for (int w = 0; w < W; ++w) {
+                    runner.reset_slot(w);
+                    runner.bind_slot(w);
+                    runner.forward_tokens(pids[w].data(), static_cast<int>(pids[w].size()), cur[w], nullptr, false, &err);
+                }
+                for (int t = 0; t < 2; ++t) {
+                    if (!runner.forward_batch_plain_w(sids, cur, W, nxt, nullptr, &err)) {
+                        std::cerr << "[FAIL] warmup plain W=" << W << ": " << err << "\n";
+                        return 1;
+                    }
+                    for (int w = 0; w < W; ++w) cur[w] = nxt[w];
+                }
+            }
+            // Timed run
+            std::vector<std::vector<int32_t>> out(static_cast<size_t>(W));
+            int32_t cur[4] = {}, nxt[4] = {};
+            for (int w = 0; w < W; ++w) {
+                runner.reset_slot(w);
+                runner.bind_slot(w);
+                runner.forward_tokens(pids[w].data(), static_cast<int>(pids[w].size()), cur[w], nullptr, false, &err);
+                out[w].push_back(cur[w]);
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            for (int t = 0; t < gen_tokens; ++t) {
+                if (!runner.forward_batch_plain_w(sids, cur, W, nxt, nullptr, &err)) {
+                    std::cerr << "[FAIL] plain W=" << W << " step " << t << ": " << err << "\n";
+                    return 1;
+                }
+                for (int w = 0; w < W; ++w) { cur[w] = nxt[w]; out[w].push_back(nxt[w]); }
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            double sec = std::chrono::duration<double>(t1 - t0).count();
+            int total_toks = W * gen_tokens;
+            double agg_tps = total_toks / std::max(sec, 1e-6);
+            int all_eq = 0, all_tot = 0;
+            for (int w = 0; w < W; ++w) {
+                int eq = 0;
+                for (size_t i = 0; i < ref[w].size(); ++i) {
+                    if (out[w][i] == ref[w][i]) ++eq;
+                    else break;
+                }
+                all_eq += eq;
+                all_tot += static_cast<int>(ref[w].size());
+            }
+            std::printf("[PLAIN W=%d] %d tok in %.3f s -> %.2f agg tok/s (%.2f/stream, %.2f ms/step) | exact=%d/%d\n",
+                        W, total_toks, sec, agg_tps, agg_tps / W, 1000.0 * sec / gen_tokens, all_eq, all_tot);
+        }
+
+        // 3. W-way Fused Lossless 1207 MTP K=3 (W = 1, 2, 3, 4)
+        for (int W : {1, 2, 3, 4}) {
+            if (W > runner.max_slots()) continue;
+            const int sids[4] = {0, 1, 2, 3};
+            // Warmup capture (2 rounds)
+            {
+                int32_t cur[4] = {};
+                for (int w = 0; w < W; ++w) {
+                    runner.reset_slot(w);
+                    runner.bind_slot(w);
+                    runner.forward_tokens(pids[w].data(), static_cast<int>(pids[w].size()), cur[w], nullptr, false, &err, true);
+                }
+                std::vector<int32_t> em[4];
+                int acc[4] = {};
+                for (int r = 0; r < 2; ++r) {
+                    if (!runner.decode_mtp_batch_w_round(sids, cur, W, em, acc, &err)) {
+                        std::cerr << "[FAIL] warmup mtp W=" << W << ": " << err << "\n";
+                        return 1;
+                    }
+                    for (int w = 0; w < W; ++w) cur[w] = em[w].back();
+                }
+            }
+            // Timed run until all W streams reach gen_tokens + 1
+            std::vector<std::vector<int32_t>> out(static_cast<size_t>(W));
+            int32_t cur[4] = {};
+            for (int w = 0; w < W; ++w) {
+                runner.reset_slot(w);
+                runner.bind_slot(w);
+                runner.forward_tokens(pids[w].data(), static_cast<int>(pids[w].size()), cur[w], nullptr, false, &err, true);
+                out[w].push_back(cur[w]);
+            }
+            std::vector<int32_t> em[4];
+            int acc[4] = {};
+            int tot_emitted = 0, tot_acc = 0, tot_prop = 0, rounds = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            while (true) {
+                bool done = true;
+                for (int w = 0; w < W; ++w) {
+                    if (static_cast<int>(out[w].size()) < gen_tokens + 1) { done = false; break; }
+                }
+                if (done) break;
+                if (!runner.decode_mtp_batch_w_round(sids, cur, W, em, acc, &err)) {
+                    std::cerr << "[FAIL] mtp W=" << W << " round " << rounds << ": " << err << "\n";
+                    return 1;
+                }
+                for (int w = 0; w < W; ++w) {
+                    for (int32_t x : em[w]) out[w].push_back(x);
+                    cur[w] = out[w].back();
+                    tot_emitted += static_cast<int>(em[w].size());
+                    tot_acc += acc[w];
+                    tot_prop += 3;
+                }
+                ++rounds;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            double sec = std::chrono::duration<double>(t1 - t0).count();
+            double agg_tps = tot_emitted / std::max(sec, 1e-6);
+            int all_eq = 0, all_tot = 0;
+            for (int w = 0; w < W; ++w) {
+                int cmp = std::min(static_cast<int>(ref[w].size()), static_cast<int>(out[w].size()));
+                int eq = 0;
+                for (int i = 0; i < cmp; ++i) {
+                    if (out[w][i] == ref[w][i]) ++eq;
+                    else break;
+                }
+                all_eq += eq;
+                all_tot += cmp;
+            }
+            std::printf("[MTP-K3 W=%d] %d tok in %.3f s -> %.2f agg tok/s (%.2f/stream) | acc=%.1f%% | %.2f tok/rd/stream | exact=%d/%d\n",
+                        W, tot_emitted, sec, agg_tps, agg_tps / W,
+                        100.0 * tot_acc / std::max(tot_prop, 1),
+                        static_cast<double>(tot_emitted) / std::max(rounds * W, 1),
+                        all_eq, all_tot);
+        }
+
+        // 4. CoW Prefix Checkpoint Export + Restore Exactness & Latency Test
+        {
+            const std::string sys_prefix =
+                "<|im_start|>system\nYou are an expert C++20 and CUDA systems engineer specializing in "
+                "RTX 4060 Ti Ada sm_89 tensor core GEMM, WDDM CUDA Graph optimization, paged k4v4 KV caches, "
+                "and lossless speculative decoding.<|im_end|>\n";
+            const std::string user_turn =
+                "<|im_start|>user\nWrite a 5-line summary of why shared memory bank conflicts hurt GEMV.<|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n</think>\n";
+            auto pref_ids = tok.encode(sys_prefix, true);
+            auto full_ids = tok.encode(sys_prefix + user_turn, true);
+            std::vector<int32_t> suf_ids(full_ids.begin() + static_cast<ptrdiff_t>(pref_ids.size()), full_ids.end());
+
+            // Reference on slot 2: exact 2-step prefill (prefix + suffix) without checkpointing!
+            runner.reset_slot(2);
+            runner.bind_slot(2);
+            int32_t cold_t = 0;
+            runner.forward_tokens(pref_ids.data(), static_cast<int>(pref_ids.size()), cold_t, nullptr, false, &err);
+            runner.forward_tokens(suf_ids.data(), static_cast<int>(suf_ids.size()), cold_t, nullptr, false, &err);
+            std::vector<int32_t> cold_seq = {cold_t};
+            for (int t = 0; t < 48; ++t) {
+                int32_t nxt = 0;
+                runner.forward_tokens(&cold_seq.back(), 1, nxt, nullptr, false, &err);
+                cold_seq.push_back(nxt);
+            }
+
+            // Export prefix on slot 0 -> restore on slot 1 -> decode suffix
+            runner.reset_slot(0);
+            runner.bind_slot(0);
+            int32_t dummy = 0;
+            runner.forward_tokens(pref_ids.data(), static_cast<int>(pref_ids.size()), dummy, nullptr, false, &err);
+            qwen4::Qwen4CudaRunner::SlotCheckpoint ckpt;
+            auto te0 = std::chrono::steady_clock::now();
+            if (!runner.export_slot_checkpoint(0, ckpt, &err)) {
+                std::cerr << "[FAIL] export_slot_checkpoint: " << err << "\n";
+                return 1;
+            }
+            auto te1 = std::chrono::steady_clock::now();
+            runner.reset_slot(0);  // prove CoW pages survive slot 0 reset!
+
+            auto tr0 = std::chrono::steady_clock::now();
+            if (!runner.restore_slot_checkpoint(1, ckpt, &err)) {
+                std::cerr << "[FAIL] restore_slot_checkpoint: " << err << "\n";
+                return 1;
+            }
+            auto tr1 = std::chrono::steady_clock::now();
+            runner.bind_slot(1);
+            int32_t warm_t = 0;
+            runner.forward_tokens(suf_ids.data(), static_cast<int>(suf_ids.size()), warm_t, nullptr, false, &err);
+            std::vector<int32_t> warm_seq = {warm_t};
+            for (int t = 0; t < 48; ++t) {
+                int32_t nxt = 0;
+                runner.forward_tokens(&warm_seq.back(), 1, nxt, nullptr, false, &err);
+                warm_seq.push_back(nxt);
+            }
+            int ceq = 0;
+            for (size_t i = 0; i < cold_seq.size(); ++i) {
+                if (cold_seq[i] == warm_seq[i]) ++ceq;
+                else break;
+            }
+            const double ckpt_mib = ckpt.host_bytes() / (1024.0 * 1024.0);
+            runner.release_checkpoint(ckpt);
+            for (int s = 0; s < runner.max_slots(); ++s) runner.reset_slot(s);
+            size_t vf_end = 0, vt_end = 0;
+            cudaMemGetInfo(&vf_end, &vt_end);
+            std::printf("[PREFIX-CKPT] prefix=%zu tok | ckpt=%.1f MiB | export=%.2f ms | restore=%.2f ms | exact=%d/%zu | free_pages=%d/%d | VRAM=%.1f MiB | RSS=%.1f MiB\n",
+                        pref_ids.size(), ckpt_mib,
+                        std::chrono::duration<double, std::milli>(te1 - te0).count(),
+                        std::chrono::duration<double, std::milli>(tr1 - tr0).count(),
+                        ceq, cold_seq.size(),
+                        runner.kv_pool().free_page_count(), runner.kv_pool().num_pages(),
+                        (vt_end - vf_end) / (1024.0 * 1024.0), get_process_rss_mib());
+        }
+
+        // 5. Long-Context (> 2,048 tokens) Sparse QSA Exactness Parity Test:
+        //    Verifies multi_w maintains pk_pool_layer / qsa_raw_k_tail_ across the 2,048 boundary
+        //    and matches single-stream sparse QSA top-512-block attention bit-for-bit!
+        {
+            std::string long_text = "<|im_start|>system\nYou are an expert C++20 and CUDA engineer.<|im_end|>\n<|im_start|>user\n";
+            for (int sec = 0; sec < 85; ++sec) {
+                long_text += "Section " + std::to_string(sec) + ": kernel tile " + std::to_string(sec * 17 + 3)
+                    + " processes warp group " + std::to_string(sec % 8)
+                    + " with stride " + std::to_string(128 + sec * 4)
+                    + " and L2 budget " + std::to_string(32 - (sec % 15)) + " MiB.\n";
+            }
+            long_text += "Summarize the primary GPU memory bottleneck in 3 concise bullet points.<|im_end|>\n"
+                         "<|im_start|>assistant\n<think>\n</think>\n";
+            std::vector<int32_t> long_p = tok.encode(long_text, true);
+            const int n_gen_long = 24;
+
+            // Single-stream sparse QSA reference on slot 0
+            runner.reset_slot(0);
+            runner.bind_slot(0);
+            int32_t r0 = 0;
+            if (!runner.forward_tokens(long_p.data(), static_cast<int>(long_p.size()), r0, nullptr, false, &err)) {
+                std::cerr << "[FAIL] long-ctx ref prefill: " << err << "\n";
+                return 1;
+            }
+            std::vector<int32_t> lref = {r0};
+            for (int t = 0; t < n_gen_long; ++t) {
+                int32_t nxt = 0;
+                if (!runner.forward_tokens(&lref.back(), 1, nxt, nullptr, false, &err)) {
+                    std::cerr << "[FAIL] long-ctx ref decode: " << err << "\n";
+                    return 1;
+                }
+                lref.push_back(nxt);
+            }
+
+            // Mixed 2-way batch: slot 0 at >2,048 tokens (sparse QSA) + slot 1 at short prompt (<2,048)!
+            runner.reset_slot(0);
+            runner.reset_slot(1);
+            int32_t cur2[2] = {}, nxt2[2] = {};
+            runner.bind_slot(0);
+            runner.forward_tokens(long_p.data(), static_cast<int>(long_p.size()), cur2[0], nullptr, false, &err, true);
+            runner.bind_slot(1);
+            runner.forward_tokens(pids[1].data(), static_cast<int>(pids[1].size()), cur2[1], nullptr, false, &err, true);
+            const int sids2[2] = {0, 1};
+            std::vector<int32_t> lplain = {cur2[0]};
+            for (int t = 0; t < n_gen_long; ++t) {
+                if (!runner.forward_batch_plain_w(sids2, cur2, 2, nxt2, nullptr, &err)) {
+                    std::cerr << "[FAIL] long-ctx plain_w: " << err << "\n";
+                    return 1;
+                }
+                cur2[0] = nxt2[0];
+                cur2[1] = nxt2[1];
+                lplain.push_back(nxt2[0]);
+            }
+            int eq_lp = 0;
+            for (size_t i = 0; i < lref.size(); ++i) { if (lplain[i] == lref[i]) ++eq_lp; else break; }
+
+            // Mixed 2-way Fused MTP K=3 at >2,048 tokens!
+            runner.reset_slot(0);
+            runner.reset_slot(1);
+            runner.bind_slot(0);
+            runner.forward_tokens(long_p.data(), static_cast<int>(long_p.size()), cur2[0], nullptr, false, &err, true);
+            runner.bind_slot(1);
+            runner.forward_tokens(pids[1].data(), static_cast<int>(pids[1].size()), cur2[1], nullptr, false, &err, true);
+            std::vector<int32_t> lmtp = {cur2[0]};
+            std::vector<int32_t> em2[2];
+            int acc2[2] = {};
+            while (static_cast<int>(lmtp.size()) < n_gen_long + 1) {
+                if (!runner.decode_mtp_batch_w_round(sids2, cur2, 2, em2, acc2, &err)) {
+                    std::cerr << "[FAIL] long-ctx mtp_w: " << err << "\n";
+                    return 1;
+                }
+                for (int32_t x : em2[0]) lmtp.push_back(x);
+                cur2[0] = lmtp.back();
+                cur2[1] = em2[1].back();
+            }
+            int eq_lm = 0;
+            const int cmp_lm = std::min(static_cast<int>(lref.size()), static_cast<int>(lmtp.size()));
+            for (int i = 0; i < cmp_lm; ++i) { if (lmtp[i] == lref[i]) ++eq_lm; else break; }
+
+            for (int s = 0; s < runner.max_slots(); ++s) runner.reset_slot(s);
+            std::printf("[LONG-CTX >2K SPARSE QSA] pos=%zu | plain_w2 exact=%d/%zu | mtp_w2 exact=%d/%d | free_pages=%d/%d\n",
+                        long_p.size(), eq_lp, lref.size(), eq_lm, cmp_lm,
+                        runner.kv_pool().free_page_count(), runner.kv_pool().num_pages());
+            if (eq_lp < static_cast<int>(lref.size()) || eq_lm < cmp_lm) {
+                std::printf("  ref[:6]: %d %d %d %d %d %d | plain[:6]: %d %d %d %d %d %d | mtp[:6]: %d %d %d %d %d %d\n",
+                            lref[0], lref[1], lref[2], lref[3], lref[4], lref[5],
+                            lplain[0], lplain[1], lplain[2], lplain[3], lplain[4], lplain[5],
+                            lmtp[0], lmtp[1], lmtp[2], lmtp[3], lmtp[4], lmtp[5]);
+            }
+        }
+        return 0;
     }
 
     if (run_suite) {

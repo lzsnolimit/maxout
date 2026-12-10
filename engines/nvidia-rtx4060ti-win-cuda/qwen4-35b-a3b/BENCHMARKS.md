@@ -102,3 +102,28 @@ All `[M]` measurements below were collected on the target host:
    - Lossless Speculative Parity: **`exact = 129/129 [M]`** vs Plain 1W on ALL 3 prompts across ALL modes (`K=4, 5, 6, 8`, `TREE T=9`, `ADAPT-TREE`)
 4. **Runtime Kernel Counters (`B1` full suite + prefill)**:
    - `gemv_fast = 40,771`, `gemm_recon_cublas = 0`, `moe_fused = 2,457`, `ref_fallbacks = 0` (`100%` native EXL3 kernels, zero fallback).
+
+---
+
+## 5. Wave S1: 4-Way Fused Concurrent Serving, Win32 OpenAI HTTP SSE Server & CoW Prefix Cache (`[M]`)
+
+Measured on the exact same fixed hardware (`RTX 4060 Ti 16 GB`, `15.9 GB` RAM, `C:` GALAX 250 GB NVMe, `0 MiB` weight offload) with `max_slots = 4` (auto-sized full-VRAM KV pool `267,776` trunk + `4,096` = `4 x 1,024` isolated MTP rings -> `total_vram_used = 15,492.4 - 15,494.5 MiB [M]`, `0/0` register spills across all 9 new multi-slot kernels):
+
+### 5.1 4-Way CLI Exactness & Aggregate Throughput (`qwen4_cuda_bench.exe --bench-4way --gen 128`, `[M]`)
+
+| Mode (`max_slots=4`, `267,776 + 4,096` KV) | Aggregate (`tok/s`) | Per-Stream (`tok/s`) | Avg `tok/rd/stream` | Exact Parity vs 1-Way Ref | Notes |
+|---|---:|---:|---:|---|---|
+| **Fused Plain `W=2` (`M=2`)** | `147.84` | `73.92` | `1.00` | **`258/258` (`100%`)** | `13.53 ms/step`, 2-Graph CUDA Graph |
+| **Fused Plain `W=4` (`M=4`)** | **`233.26`** | `58.31` | `1.00` | **`516/516` (`100%`)** | `17.15 ms/step`, `2.70x` Plain 1W |
+| **Fused Lossless `1207` MTP `K=3` (`W=1`, `M=4`)** | `176.72` | `176.72` | `2.91` (`63.6%`) | **`129/129` (`100%`)** | Single-slot multi-W path |
+| **Fused Lossless `1207` MTP `K=3` (`W=2`, `M=8`)** | **`286.60`** | **`143.30`** | `3.19` (`73.1%`) | **`258/258` (`100%`)** | 3-Graph (`draft` + `verify_a/b`) |
+| **Fused Lossless `1207` MTP `K=3` (`W=3`, `M=12`)** | **`328.24`** | `109.41` | `3.06` (`68.8%`) | **`387/387` (`100%`)** | Zero-spill `m16` TC verify |
+| **Fused Lossless `1207` MTP `K=3` (`W=4`, `M=16`)** | **`342.53`** | **`85.63`** | `2.83` (`61.0%`) | **`516/516` (`100%`)** | **`3.97x` Plain 1W** (`2.75x` ExL3 MTP4) |
+| **CoW Hybrid Prefix Checkpoint (`59` tok prefix)** | `export 20.20 ms` | `restore 13.31 ms` | `61.6 MiB/ckpt` | **`49/49` (`100%`)** | `free_pages = 16,736/16,736` (`0` leak) |
+
+### 5.2 Live Win32 OpenAI HTTP SSE Server (`qwen4_cuda_server.exe --max-slots 4 --prefix-ram-mib 1536`, `[M]`)
+
+- **Memory Footprint**: Startup `VRAM = 15,492.4 / 16,379.4 MiB`, `Host RSS = 290.3 MiB`; after 14 requests & 5 cached checkpoints (`307.9 MiB` prefix RAM), steady `VRAM = 15,572.4 MiB` (`< 15,639 MiB` WDDM cliff), `Host RSS = 1,017.3 MiB` (`< 1.0 GiB` on 16 GB host).
+- **`C=1` Streaming SSE (`ADAPT-TREE` + Warm CoW Prefix Hit `125/130`)**: **`TTFT = 34.0 ms [M]`**, `decode = 145.95 tok/s [M]`, `e2e = 140.51 tok/s [M]`, `finish = length`.
+- **`C=4` Concurrent Streaming SSE (Fused `4x4` MTP `K=3` + Warm Prefix Hits `[125, 125, 131, 121]`)**: **`agg_decode = 282.82 tok/s [M]`**, **`agg_e2e = 253.53 tok/s [M]`** (`512` tok in `2.019 s`), **`avg_ttft = 132.3 ms [M]`**, **`stream0_exact_vs_c1 = True`** (bit-exact parity between `C=1` ADAPT-TREE and `C=4` Fused MTP `K=3`).
+- **`C=4` Concurrent Sampled SSE (`temperature = 0.7`, `32` tok x 4)**: **`agg_e2e = 158.06 tok/s [M]`** (`128` tok in `0.810 s`, `14/14` completed, `0` failed).

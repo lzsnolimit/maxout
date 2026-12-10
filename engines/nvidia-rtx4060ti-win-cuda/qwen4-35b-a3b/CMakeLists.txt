@@ -56,3 +56,9 @@ target_link_libraries(test_exl3_dq_parity PRIVATE qwen4_cuda_runtime)
 
 add_executable(qwen4_cuda_bench tools/qwen4_cuda_bench.cpp)
 target_link_libraries(qwen4_cuda_bench PRIVATE qwen4_cuda_runtime)
+
+add_executable(qwen4_cuda_server tools/qwen4_cuda_server.cpp)
+target_link_libraries(qwen4_cuda_server PRIVATE qwen4_cuda_runtime)
+if (WIN32)
+    target_link_libraries(qwen4_cuda_server PRIVATE ws2_32)
+endif()
