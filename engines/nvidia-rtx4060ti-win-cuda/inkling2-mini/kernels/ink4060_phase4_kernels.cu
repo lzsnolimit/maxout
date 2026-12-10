@@ -9380,7 +9380,7 @@ static std::atomic<int> g_attn_fast_override{-1};
 static std::atomic<uint64_t> g_attn_fast_launches{0};
 // Master switch: INK4060_REFERENCE_KERNELS=1 forces the reference kernel of every path that has one of the
 // switches INK4060_ATTN_FAST, INK4060_PREFILL_REFERENCE, INK4060_LOCAL_PF_STAGED, INK4060_MOE_PF_TR, INK4060_DECFIX (with
-// INK4060_MOE_M16_TAB, INK4060_LOCAL_SPLIT), INK4060_DENSE_PF, INK4060_PREFILL_ATTN_IL, INK4060_MOE_PF_WIDE,
+// INK4060_MOE_M16_TAB, INK4060_LOCAL_SPLIT, INK4060_LOCAL_NARROW), INK4060_DENSE_PF, INK4060_PREFILL_ATTN_IL, INK4060_MOE_PF_WIDE,
 // INK4060_D10, INK4060_MOE2, the INK4060_DSPARK_* fast paths and INK4060_DSPARK_INGEST_BATCH (docs/PERF_SWITCHES.md has the
 // table). It wins over the individual switches and over their run-time overrides.
 // set_reference_kernels_override: -1 = environment, 0 = not forced, 1 = forced (tests).
@@ -10646,6 +10646,373 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     }
 }
 
+// ---- Narrow layouts and full-tile paths of the wide kernel V2 (perf/w4-lattn) ----
+// Same stages, barriers, shared-memory tiles and arithmetic as attn_local_k4v4_verify_wide_kernel<true>. A launch of the
+// wide kernel takes the time of ONE block (the serial walk over the window), and a block has an SM to itself, so the time
+// does not go down when the launch has few rows: the other SMs are idle. Two changes, each with the same output bits:
+//  1. Block shape by rows. The warp counts follow the rows of the block (chain warps ceil(3 R / 2), dot warps
+//     ceil(3 R / CPW) * (8 / KPW), softmax warps ceil(24 R / 32)); a dot warp has 8 lane groups of 4 lanes = CPW chains x
+//     KPW keys (the wide kernel: 4 chains = the rows of one head, 2 keys). The launcher gives a block 1 or 2 rows when
+//     each block still gets an SM: more blocks, less work in each. A (row, head) chain does not depend on the block that
+//     holds it (the wide kernel is already tested for 1, 2 and 3 rows for each block).
+//  2. Full-tile paths (FT mask; a tile is "full" when its 8 keys are valid for every row of the block: all tiles but
+//     the first and the last one or two):
+//     bit 0: chain of a full tile in which no running maximum of the chains of the warp moved: al == 1.0f for each key
+//            (the softmax warp stores e0 = expf(0.0f) = 1.0f), so o = fma(b, v, o) and l = l + b are the bits of
+//            fma(b, v, o * al) and fma(l, al, b); no per-key predicates. The softmax warp writes the flag "no maximum of
+//            the chain moved in the tile" (maximum after the tile == maximum before it); the warp votes;
+//     bit 1: softmax of a full tile: the prefix maximum of the 8 keys of a chain by shuffles in its 8 lanes. fmaxf gives
+//            the value of the serial fold for every input; only the sign of a zero maximum can differ, and no output
+//            depends on it (the maximum is used in mp != mn, mp - mn, sv - mn, and in the epilogue in fmaxf, m - mf);
+//     bit 2: dot of a full tile: no validity tests, the bias pointer of the lane is made before the loop.
+static int ln_threads(int rows, int cpw, int kpw) {
+    const int nq = 3 * rows;
+    return 32 * ((nq + 1) / 2 + ((nq + cpw - 1) / cpw) * (8 / kpw) + (nq * kLfT + 31) / 32 + 1 + 4);
+}
+
+static size_t ln_smem_bytes(int rows) { return lf_smem_bytes(rows, kLwKsV2) + 8ULL * rows * 3; }
+template <int CPW, int KPW, int FT>
+__global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_narrow_kernel(
+    AttnLocalMultiArgs a, const __nv_bfloat16* __restrict__ q_scale,
+    int visit_sub_idx, int window, int heads, int kv_heads, int rel_extent, float qk_clip, int rpb) {
+    constexpr int G = 3;
+    constexpr int T = kLfT;
+    constexpr int KS = kLwKsV2;
+    constexpr int KG = 8 / KPW;   // key groups of a tile = dot warps per chain group
+    static_assert(CPW * KPW == 8 && T == 8, "8 lane groups of 4 lanes per dot warp");
+    extern __shared__ __align__(16) uint8_t ln_sm[];
+
+    const int s = static_cast<int>(blockIdx.z);
+    const int row_base = static_cast<int>(blockIdx.y) * rpb;
+    if (row_base >= a.rows[s]) return;
+    const int rows = min(rpb, a.rows[s] - row_base);
+    const int lane = threadIdx.x & 31;
+    const int kvh = static_cast<int>(blockIdx.x);
+    const int NQ = rows * G;
+    const int n_chain = (NQ + 1) / 2;
+    const int n_dot = ((NQ + CPW - 1) / CPW) * KG;
+    const int n_soft = (NQ * T + 31) / 32;
+    const int warp = threadIdx.x >> 5;
+    const int w_soft = n_chain + n_dot;
+    const int w_fetch = w_soft + n_soft;
+    const int w_dk = w_fetch + 1;
+    const bool is_acc = warp < n_chain;
+    const bool is_dot = warp >= n_chain && warp < w_soft;
+    const int li = lane & 15;
+    const int c_chain = 2 * warp + (lane >> 4);
+    const int dw = warp - n_chain;
+    const int cw = dw / KG;
+    const int kg = dw % KG;
+    const int grp = lane >> 2;
+    const int j = lane & 3;
+    const int slot = grp / KPW;
+    const int tk = grp % KPW;
+    const int c_own = is_acc ? c_chain : cw * CPW + slot;
+    const int row = c_own / G;
+    const int g_own = c_own % G;
+    const bool row_ok = (is_acc || is_dot) && c_own < NQ;
+
+    const __nv_bfloat16* const q_raw = a.q_raw[s];
+    const __nv_bfloat16* const rel_tab = a.rel_tab[s];
+    const uint8_t* const ring = a.ring[s];
+    const uint8_t* const chunk = a.chunk[s];
+    const int stream_pos0 = a.meta[s] ? a.meta[s]->pos : a.pos0[s];
+    const int eff_pos0 = stream_pos0 + row_base;
+    const int k_lo = max(0, eff_pos0 - window + 1);
+    const int k_hi = eff_pos0 + rows;
+    const int ntiles = (k_hi - k_lo + T - 1) / T;
+    const int pos = eff_pos0 + row;
+    const int row_lo = max(0, pos - window + 1);
+    // tile n is full: its 8 keys are valid for every row of the block
+    const int full_lo = max(0, eff_pos0 + rows - window);
+    const int n_full_lo = (full_lo - k_lo + T - 1) / T;        // first full tile
+    const int n_full_hi = (eff_pos0 + 1 - k_lo) / T;           // one after the last full tile
+
+    float* const sKV = reinterpret_cast<float*>(ln_sm);
+    uint8_t* const sRaw = reinterpret_cast<uint8_t*>(sKV + 4 * T * KS);
+    float* const sS = reinterpret_cast<float*>(sRaw + kLfRing * T * kLfRawTok);
+    float2* const sAB = reinterpret_cast<float2*>(sS + 2 * T * NQ);
+    float* const sMc = reinterpret_cast<float*>(sAB + 2 * T * NQ);
+    float* const sMF = sMc + 2 * NQ;
+    int* const sFl = reinterpret_cast<int*>(sMF + NQ);                  // 1: no maximum of the chain moved in the tile [tile parity][NQ]
+
+    const size_t H = static_cast<size_t>(kv_heads);
+    const size_t tok_bytes = H * 144;
+    const float e0 = expf(0.0f);
+    if (static_cast<int>(threadIdx.x) < NQ) sMF[threadIdx.x] = -INFINITY;
+
+    float qd[8][4];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qd[u][i] = 0.0f;
+    }
+    if (is_dot) {
+        const float attn_scale = rsqrtf(128.0f);
+#pragma unroll 1
+        for (int sl = 0; sl < CPW; ++sl) {
+            const int c = cw * CPW + sl;
+            if (c >= NQ) break;
+            const int h = kvh * G + c % G;
+            const __nv_bfloat16* qr = q_raw + (static_cast<size_t>(row_base + c / G) * heads + h) * 128;
+            float qv[4];
+            float q_ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qv[i] = bf_f(__ldg(qr + lane * 4 + i)) * bf_f(__ldg(q_scale + h * 128 + lane * 4 + i));
+                q_ss = __fmaf_rn(qv[i], qv[i], q_ss);
+            }
+            const float q_fac = fminf(qk_clip / (sqrtf(warp_sum(q_ss)) + 1e-6f), 1.0f);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float qc = bf_round(qv[i] * q_fac);
+                qv[i] = qc * attn_scale;
+            }
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float x = __shfl_sync(0xffffffffu, qv[i], j + 4 * u);
+                    if (slot == sl) qd[u][i] = x;
+                }
+            }
+        }
+    }
+
+    float l_w = 0.0f;
+    // dot lanes: bias of key t of tile 0 (the bias of tile n is 8 n entries before it); a full tile has
+    // 0 <= pos - kp < window, so every key has a bias entry when rel_extent >= window
+    // (lanes of an unused chain slot take the entries of chain 0, so the warp does not diverge; they store nothing)
+    const float* const k_q = sKV + (KPW * kg + tk) * KS + j * 4;      // K row of the key of the lane, tile parity 0
+    float* const s_q = sS + (KPW * kg + tk) * NQ + (row_ok ? c_own : 0);   // score slot of the lane, tile parity 0
+    const int c_rel = row_ok ? c_own : 0;
+    const __nv_bfloat16* const rel_q =
+        (is_dot && rel_tab && rel_extent >= window)
+            ? rel_tab + (static_cast<size_t>(row_base + c_rel / G) * heads + kvh * G + c_rel % G) * rel_extent +
+                  (eff_pos0 + c_rel / G - k_lo - (KPW * kg + tk))
+            : nullptr;
+
+    const int fq = lane & 3;
+    auto fetch = [&](int n, int rs) {
+        const int t = lane >> 2;
+        const int kp = k_lo + n * T + t;
+        if (kp < k_hi) {
+            const uint8_t* tok = (kp >= stream_pos0)
+                                     ? chunk + static_cast<size_t>(kp - stream_pos0) * tok_bytes
+                                     : ring + (static_cast<size_t>(visit_sub_idx) * window + (kp % window)) * tok_bytes;
+            const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sRaw + (rs * T + t) * kLfRawTok));
+            const uint8_t* src_k = tok + kvh * 64 + fq * 16;
+            const uint8_t* src_v = tok + H * 72 + kvh * 64 + fq * 16;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa + fq * 16), "l"(src_k) : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa + 64 + fq * 16), "l"(src_v) : "memory");
+            if (fq < 2) {
+                const uint8_t* src_s = tok + H * (64 + 72 * fq) + kvh * 8;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(sa + 128 + fq * 8), "l"(src_s) : "memory");
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    const int g_idx = lane >> 3;
+    auto decode = [&](int n, int rs, int which, int t0) {
+        if (n < 0) return;
+        for (int t = t0; t < t0 + 4; ++t) {
+            if (k_lo + n * T + t >= k_hi) break;
+            const uint8_t* raw = sRaw + (rs * T + t) * kLfRawTok;
+            const float sc = __half2float(*reinterpret_cast<const __half*>(raw + 128 + which * 8 + g_idx * 2));
+            const uint32_t pack = *reinterpret_cast<const uint16_t*>(raw + which * 64 + lane * 2);
+            float x[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x[i] = static_cast<float>(static_cast<int>((pack >> (4 * i)) & 0xfu) - 8) * sc;
+            }
+            *reinterpret_cast<float4*>(sKV + (((n & 1) * 2 + which) * T + t) * KS + lane * 4) = make_float4(x[0], x[1], x[2], x[3]);
+        }
+    };
+
+    if (warp == w_fetch) {
+        fetch(0, 0);
+        fetch(1, 1);
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+    }
+    __syncthreads();
+
+    int rs_k = 0, rs_v = kLfRing - 2, rs_f = kLfLead;
+    for (int k = 0; k < ntiles + 3; ++k) {
+        if (is_acc) {
+            const int n = k - 3;
+            if (n >= 0 && n < ntiles) {
+                const int kt = k_lo + n * T;
+                const int t_beg = row_ok ? max(0, row_lo - kt) : T;
+                const int t_end = row_ok ? min(min(T, k_hi - kt), pos - kt + 1) : 0;
+                const float* vrow = sKV + ((n & 1) * 2 + 1) * T * KS + li * 4;
+                const float2* ab = sAB + (n & 1) * T * NQ + (row_ok ? c_chain : 0);
+                bool plain = false;
+                if ((FT & 1) && n >= n_full_lo && n < n_full_hi) {
+                    const int fl = sFl[(n & 1) * NQ + (row_ok ? c_chain : 0)];
+                    plain = __all_sync(0xffffffffu, !row_ok || (fl != 0 && l_w > 0.0f)) != 0;
+                }
+                if (plain) {
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const float4 v0 = *reinterpret_cast<const float4*>(vrow + t * KS);
+                        const float4 v1 = *reinterpret_cast<const float4*>(vrow + t * KS + 64);
+                        const float b = ab[t * NQ].y;
+                        l_w = l_w + b;
+                        qd[0][0] = __fmaf_rn(b, v0.x, qd[0][0]);
+                        qd[0][1] = __fmaf_rn(b, v0.y, qd[0][1]);
+                        qd[0][2] = __fmaf_rn(b, v0.z, qd[0][2]);
+                        qd[0][3] = __fmaf_rn(b, v0.w, qd[0][3]);
+                        qd[1][0] = __fmaf_rn(b, v1.x, qd[1][0]);
+                        qd[1][1] = __fmaf_rn(b, v1.y, qd[1][1]);
+                        qd[1][2] = __fmaf_rn(b, v1.z, qd[1][2]);
+                        qd[1][3] = __fmaf_rn(b, v1.w, qd[1][3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const float4 v0 = *reinterpret_cast<const float4*>(vrow + t * KS);
+                        const float4 v1 = *reinterpret_cast<const float4*>(vrow + t * KS + 64);
+                        const float2 e = ab[t * NQ];
+                        if (t >= t_beg && t < t_end) {
+                            const float al = (l_w > 0.0f) ? e.x : 0.0f;
+                            const float b = e.y;
+                            l_w = l_w * al + b;
+                            qd[0][0] = __fmaf_rn(b, v0.x, qd[0][0] * al);
+                            qd[0][1] = __fmaf_rn(b, v0.y, qd[0][1] * al);
+                            qd[0][2] = __fmaf_rn(b, v0.z, qd[0][2] * al);
+                            qd[0][3] = __fmaf_rn(b, v0.w, qd[0][3] * al);
+                            qd[1][0] = __fmaf_rn(b, v1.x, qd[1][0] * al);
+                            qd[1][1] = __fmaf_rn(b, v1.y, qd[1][1] * al);
+                            qd[1][2] = __fmaf_rn(b, v1.z, qd[1][2] * al);
+                            qd[1][3] = __fmaf_rn(b, v1.w, qd[1][3] * al);
+                        }
+                    }
+                }
+            }
+        } else if (is_dot) {
+            const int n = k - 1;
+            if (n >= 0 && n < ntiles) {
+                const int kt = k_lo + n * T;
+                const int t = KPW * kg + tk;
+                const int kp = kt + t;
+                const bool valid = row_ok && kp < k_hi && kp <= pos && kp >= row_lo;
+                const float* krow = (FT & 4) ? k_q + (n & 1) * (2 * T * KS) : sKV + ((n & 1) * 2 * T + t) * KS + j * 4;
+                float x[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const float4 kk = *reinterpret_cast<const float4*>(krow + u * 16);
+                    x[u] = __fmaf_rn(qd[u][0], kk.x, __fmaf_rn(qd[u][1], kk.y, __fmaf_rn(qd[u][2], kk.z, qd[u][3] * kk.w)));
+                }
+                const float y0 = x[0] + x[4], y1 = x[1] + x[5], y2 = x[2] + x[6], y3 = x[3] + x[7];
+                const float z0 = y0 + y2, z1 = y1 + y3;
+                float score = z0 + z1;
+                score += __shfl_xor_sync(0xffffffffu, score, 2);
+                score += __shfl_xor_sync(0xffffffffu, score, 1);
+                if ((FT & 4) && rel_q && n >= n_full_lo && n < n_full_hi) {
+                    score += bf_f(__ldg(rel_q - n * T));
+                    if (row_ok && j == 0) s_q[(n & 1) * (T * NQ)] = score;
+                } else {
+                    const int dist = pos - kp;
+                    if (valid && rel_tab && dist < rel_extent) {
+                        const size_t rh = static_cast<size_t>(row_base + row) * heads + kvh * G + g_own;
+                        score += bf_f(__ldg(rel_tab + rh * rel_extent + dist));
+                    }
+                    if (valid && j == 0) sS[((n & 1) * T + t) * NQ + c_own] = score;
+                }
+            }
+        } else if (warp < w_fetch) {
+            const int n = k - 2;
+            if (n >= 0 && n < ntiles) {
+                const int kt = k_lo + n * T;
+                const int idx = (warp - w_soft) * 32 + lane;
+                const int t = idx & (T - 1);
+                const int qi = idx / T;
+                if ((FT & 2) && n >= n_full_lo && n < n_full_hi) {
+                    // 8 lanes = the 8 keys of chain qi: prefix maximum by shuffles (fmaxf gives the value of the
+                    // serial fold; only the sign of a zero maximum can differ, and no output depends on it)
+                    const int qs = (qi < NQ) ? qi : 0;
+                    const float sv = sS[((n & 1) * T + t) * NQ + qs];
+                    const float m0 = (n == 0) ? -INFINITY : sMc[((n - 1) & 1) * NQ + qs];
+                    float p = sv;
+                    float x = __shfl_up_sync(0xffffffffu, p, 1);
+                    if (t >= 1) p = fmaxf(p, x);
+                    x = __shfl_up_sync(0xffffffffu, p, 2);
+                    if (t >= 2) p = fmaxf(p, x);
+                    x = __shfl_up_sync(0xffffffffu, p, 4);
+                    if (t >= 4) p = fmaxf(p, x);
+                    x = __shfl_up_sync(0xffffffffu, p, 1);
+                    const float mp = (t >= 1) ? fmaxf(m0, x) : m0;
+                    const float mn = fmaxf(mp, sv);
+                    float ea = e0;
+                    if (mp != mn) ea = expf(mp - mn);
+                    const float b = expf(sv - mn);
+                    if (qi < NQ) {
+                        sAB[((n & 1) * T + t) * NQ + qi] = make_float2(ea, b);
+                        if (t == T - 1) {
+                            sMc[(n & 1) * NQ + qi] = mn;
+                            sMF[qi] = mn;
+                            if (FT & 1) sFl[(n & 1) * NQ + qi] = (m0 == mn) ? 1 : 0;
+                        }
+                    }
+                } else if (qi < NQ) {
+                    const int pos_q = eff_pos0 + qi / G;
+                    const int t_beg = max(0, max(0, pos_q - window + 1) - kt);
+                    const int t_end = min(min(T, k_hi - kt), pos_q - kt + 1);
+                    if (t >= t_beg && t < t_end) {
+                        const float* sc = sS + (n & 1) * T * NQ + qi;
+                        float mp = (n == 0) ? -INFINITY : sMc[((n - 1) & 1) * NQ + qi];
+                        const float m0 = mp;
+                        for (int jj = t_beg; jj < t; ++jj) mp = fmaxf(mp, sc[jj * NQ]);
+                        const float sv = sc[t * NQ];
+                        const float mn = fmaxf(mp, sv);
+                        float ea = e0;
+                        if (mp != mn) ea = expf(mp - mn);
+                        const float b = expf(sv - mn);
+                        sAB[((n & 1) * T + t) * NQ + qi] = make_float2(ea, b);
+                        if (t + 1 == t_end) {
+                            sMc[(n & 1) * NQ + qi] = mn;
+                            sMF[qi] = mn;
+                            if (FT & 1) sFl[(n & 1) * NQ + qi] = (m0 == mn) ? 1 : 0;
+                        }
+                    }
+                }
+            }
+        } else if (warp == w_fetch) {
+            fetch(k + kLfLead, rs_f);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else if (warp < w_dk + 4) {
+            const int dwi = warp - w_dk;
+            if (dwi < 2) decode(k < ntiles ? k : -1, rs_k, 0, dwi * 4);
+            else decode((k - 2 < ntiles) ? k - 2 : -1, rs_v, 1, (dwi - 2) * 4);
+        }
+        __syncthreads();
+        rs_k = (rs_k == kLfRing - 1) ? 0 : rs_k + 1;
+        rs_v = (rs_v == kLfRing - 1) ? 0 : rs_v + 1;
+        rs_f = (rs_f == kLfRing - 1) ? 0 : rs_f + 1;
+    }
+    if (warp == w_fetch) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    if (!is_acc || !row_ok) return;
+
+    {
+        const int h = kvh * G + g_own;
+        const size_t rh = static_cast<size_t>(row_base + row) * heads + h;
+        const float m_f = sMF[c_chain];
+        const float sk = bf_f(__ldg(a.sink[s] + rh));
+        const float mf = (l_w > 0.0f) ? fmaxf(m_f, sk) : sk;
+        const float al = (l_w > 0.0f) ? expf(m_f - mf) : 0.0f;
+        const float denom = l_w * al + expf(sk - mf);
+        const __nv_bfloat16* gr = a.gate[s] + rh * 128;
+        __nv_bfloat16* dst = a.out[s] + rh * 128;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = li * 4 + (i >> 2) * 64 + (i & 3);
+            const float y = (qd[i >> 2][i & 3] * al) / denom;
+            const float gv = bf_f(__ldg(gr + d));
+            dst[d] = to_bf(y * (1.0f / (1.0f + expf(-gv))));
+        }
+    }
+}
+
 // Rows per block (1..8). Default 4 (INK4060_LOCAL_RPB at start); the test hook selects it at run time (0 = default).
 static std::atomic<int> g_lf_rpb_override{0};
 static std::atomic<int> g_lf_split_override{-1};
@@ -10662,6 +11029,52 @@ static int lf_rows_per_block() {
     }();
     const int ov = g_lf_rpb_override.load(std::memory_order_relaxed);
     return (ov >= 1 && ov <= 8) ? ov : env_v;
+}
+// Narrow kernel selection (perf/w4-lattn). Mask: bit 0 = rows for each block by the SM count (decfix_local_plan_rpb),
+// bit 1 = the full-tile paths. 0 = the wide kernel V2 for each launch. Default 3 (INK4060_LOCAL_NARROW at start); the test
+// hook selects it at run time (-1 = default). Used only with layout 3 and the default rows for each block (no
+// INK4060_LOCAL_RPB, no test hook): each other selection keeps its kernel.
+static std::atomic<int> g_lf_narrow_override{-1};
+void set_decfix_local_narrow(int mask) { g_lf_narrow_override.store(mask); }
+static std::atomic<uint64_t> g_local_narrow_launches{0};
+static std::atomic<uint64_t> g_local_rowfit_launches{0};
+uint64_t decfix_local_narrow_launches() { return g_local_narrow_launches.load(); }
+uint64_t decfix_local_rowfit_launches() { return g_local_rowfit_launches.load(); }
+static int lf_narrow_mask() {
+    static const int env_v = decfix_env_int("INK4060_LOCAL_NARROW", 3) & 3;
+    const int ov = g_lf_narrow_override.load(std::memory_order_relaxed);
+    return (ov < 0) ? env_v : (ov & 3);
+}
+static int lf_sm_count() {
+    static const int n = [] {
+        int dev = 0, v = 0;
+        return (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) ? v : 0;
+    }();
+    return n;
+}
+// Rows for each block of the row-adaptive rule: the smallest of 1 and 2 with which the blocks that have rows are not
+// more than the SMs of the device (then each block has an SM to itself, as the blocks of the wide kernel); 0 = none
+// (the launch keeps min(4, rows) rows for each block).
+int decfix_local_plan_rpb(const int* rows, int num_streams, int kv_heads) {
+    for (int rpb = 1; rpb <= 2; ++rpb) {
+        int blocks = 0;
+        for (int s = 0; s < num_streams; ++s) blocks += kv_heads * ((rows[s] + rpb - 1) / rpb);
+        if (blocks <= lf_sm_count()) return rpb;
+    }
+    return 0;
+}
+template <int CPW, int KPW>
+static void lf_launch_narrow(dim3 grid, int nr, bool ft, cudaStream_t stream, const AttnLocalMultiArgs& a,
+                             const __nv_bfloat16* q_scale, int visit_sub_idx, int window, int heads, int kv_heads,
+                             int rel_extent, float qk_clip) {
+    if (ft) {
+        attn_local_k4v4_verify_narrow_kernel<CPW, KPW, 7><<<grid, ln_threads(nr, CPW, KPW), ln_smem_bytes(nr), stream>>>(
+            a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, nr);
+    } else {
+        attn_local_k4v4_verify_narrow_kernel<CPW, KPW, 0><<<grid, ln_threads(nr, CPW, KPW), ln_smem_bytes(nr), stream>>>(
+            a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, nr);
+    }
 }
 
 // Fast local attention of the fused verify round. Returns false when the configuration is outside the verified
@@ -10690,7 +11103,24 @@ static bool launch_attn_local_k4v4_verify_fast(
     const int split_ov = g_lf_split_override.load(std::memory_order_relaxed);
     const int layout = (rpb <= 4) ? (split_ov < 0 ? split_env : split_ov) : 0;
     const bool split = layout == 1;
-    if (layout == 3) {
+    const int rpb_ov = g_lf_rpb_override.load(std::memory_order_relaxed);
+    const int nmask = (layout == 3 && !(rpb_ov >= 1 && rpb_ov <= 8) && lf_rows_per_block() == 4) ? lf_narrow_mask() : 0;
+    const int fit = (nmask & 1) ? decfix_local_plan_rpb(a.rows, num_streams, kv_heads) : 0;
+    if (fit != 0 || (nmask & 2) != 0) {
+        const int nr = fit ? fit : rpb;   // rows for each block (<= 4)
+        const bool ft = (nmask & 2) != 0;
+        dim3 ngrid(static_cast<unsigned>(kv_heads), static_cast<unsigned>((max_rows + nr - 1) / nr),
+                   static_cast<unsigned>(num_streams));
+        g_local_narrow_launches.fetch_add(1, std::memory_order_relaxed);
+        if (fit) g_local_rowfit_launches.fetch_add(1, std::memory_order_relaxed);
+        if (nr == 1) {
+            lf_launch_narrow<1, 8>(ngrid, nr, ft, stream, a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip);
+        } else if (nr == 2) {
+            lf_launch_narrow<2, 4>(ngrid, nr, ft, stream, a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip);
+        } else {
+            lf_launch_narrow<4, 2>(ngrid, nr, ft, stream, a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip);
+        }
+    } else if (layout == 3) {
         g_local_wide2_launches.fetch_add(1, std::memory_order_relaxed);
         attn_local_k4v4_verify_wide_kernel<true><<<grid, lw_threads(rpb), lf_smem_bytes(rpb, kLwKsV2), stream>>>(
             a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, rpb);
