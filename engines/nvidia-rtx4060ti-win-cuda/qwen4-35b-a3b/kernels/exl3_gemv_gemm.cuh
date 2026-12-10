@@ -19,6 +19,7 @@ struct Exl3KernelCounters {
 
 Exl3KernelCounters& exl3_counters();
 bool exl3_force_reference();
+void exl3_set_force_reference(bool force);
 
 // 128-wide orthonormal Walsh-Hadamard transform with pre-scale `suh`:
 //   out[r, i] = WHT128(in[r, ...] * suh[...])[i]
@@ -62,7 +63,30 @@ void launch_exl3_linear_f16(
     half* y,                // [rows, N]
     half* scratch_xh,       // [rows, K]
     half* scratch_yh,       // [rows, N]
-    half* scratch_w_recon,  // at least K * min(N, 4096) halfs for prefill/ref
+    half* scratch_w_recon,  // at least K * min(N, 128) halfs for ref fallback
+    int rows,
+    cudaStream_t stream
+);
+
+// Active-vocab-chunk masked M=1 EXL3 lm_head for lossless MTP draft speedup:
+// Only evaluates 4K-row chunks whose bit in *d_active_chunks_mask is 1 (3.6x fewer DRAM reads!).
+// Trunk verify always uses the full unmasked launch_exl3_linear_f16 -> 100% lossless greedy parity.
+void launch_exl3_lm_head_masked_m1(
+    const Exl3Matrix& w,
+    const half* x,
+    half* y,
+    half* scratch_xh,
+    const uint64_t* d_active_chunks_mask,
+    cudaStream_t stream
+);
+
+// Wave D8: Batched M=1..16 active-vocab-block masked EXL3 lm_head (BM=16 TC MMA -> M=3 beams at M=1 cost!).
+void launch_exl3_lm_head_masked_m16(
+    const Exl3Matrix& w,
+    const half* x,
+    half* y,
+    half* scratch_xh,
+    const uint64_t* d_active_blocks_mask,
     int rows,
     cudaStream_t stream
 );

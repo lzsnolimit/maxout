@@ -1,8 +1,8 @@
 # Benchmarks: Qwen4-35B-A3B on RTX 4060 Ti 16 GB (Windows CUDA `sm_89`)
 
 All `[M]` measurements below were collected on the target host:
-- **GPU**: NVIDIA GeForce RTX 4060 Ti 16 GB (`sm_89`, `34` SMs, `288 GB/s [C]` GDDR6, `32 MiB` L2, `16,379.4 MiB [M]` total VRAM, WDDM eviction cliff `~15,639 MiB [C]`)
-- **Host**: Windows 10/11, `15.9 GB [M]` system RAM, local NVMe SSD (`C:\`)
+- **GPU**: NVIDIA GeForce RTX 4060 Ti 16 GB (`sm_89`, `34` SMs, `288 GB/s [C]` GDDR6 nominal / `~250-255 GB/s [M]` sustained streaming, `48.6 TFLOPS [C]` FP16->FP32 MMA / `97.2 TFLOPS [C]` FP16->FP16 MMA, `32 MiB` L2, `16,379.4 MiB [M]` total VRAM, WDDM eviction cliff `~15,639 MiB [C]`)
+- **Host**: Windows 10/11, `15.9 GB [M]` system RAM, local NVMe SSD (`C:\`, `~64K` random 4KB IOPS ceiling)
 - **Model**: `turboderp/Qwen4-35B-A3B-exl3 @ 2.65bpw_h4_ng8` (40 layers = 30 GDN + 10 QSA, 256 MoE experts Top-8, `1207` MTP head, `19.37 GiB` NG8 PLE N-gram table)
 - **Toolchain**: CUDA `13.2`, MSVC VS2022 `17.14`, Ninja, `-DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89`
 
@@ -10,95 +10,95 @@ All `[M]` measurements below were collected on the target host:
 
 ## 1. Strict Interleaved `A B B A A B` End-to-End A/B (Single GPU Window)
 
-- **A**: Generic ExLlamaV3 `v1.7.1` with `EXL3_NGRAM_STREAM=1` and its maximum safe full-VRAM `k4v4` KV pool (**`65,536` tokens**, `14,805.0 MiB [M]`).
-- **B**: `maxout` native CUDA `sm_89` Wave 4i with **`300,032` trunk + `4,096` MTP full-VRAM `k4v4` KV pool** (`15,448.4-15,450.5 MiB [M]`, `0 MiB` weight offload, `Host RSS = 257.8 MiB [M]` at load).
-- **Workload**: Identical 3-prompt greedy suite (`code_edit`, `json_tool`, `prose_tech`, `tg128` each) in both Plain 1-way Decode and `1207` MTP `K=4` Decode.
+- **A**: Generic ExLlamaV3 `v1.7.1` with `EXL3_NGRAM_STREAM=1` and its maximum safe full-VRAM `k4v4` KV pool (**`65,536` tokens**, `14,753.0 MiB [M]`).
+- **B**: `maxout` native CUDA `sm_89` Wave P20 with **`300,032` trunk + `4,096` MTP full-VRAM `k4v4` KV pool** (`15,502.4-15,504.5 MiB [M]`, `0 MiB` weight offload, `0 MiB` PLE RAM/VRAM cache, `Host RSS = 258.5 MiB [M]` at load).
+- **Workloads**:
+  - **Prefill (`pp2048`, `pp16384`)**: Identical synthetic prompt IDs `2610 + (i % 500)` after a 256-token warmup.
+  - **Decode (`tg128`)**: Identical 3-prompt greedy suite (`code_edit`, `json_tool`, `prose_tech`) comparing Plain 1-way, `1207` MTP `K=4`, and `maxout` lossless `ADAPT-TREE` (`T in {5, 7, 9}`).
 
 ### Raw Interleaved Trials (`[M]`)
 
-| Trial | Engine (KV Pool) | Plain `code_edit` | Plain `json_tool` | Plain `prose_tech` | **Plain AVG** | MTP4 `code_edit` | MTP4 `json_tool` | MTP4 `prose_tech` | **MTP4 AVG** |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `A1` | ExLlamaV3 (`64K`) | `77.76` | `78.15` | `78.85` | **`78.25`** | `122.72` | `154.18` | `110.61` | **`129.17`** |
-| `B1` | maxout (`300K`) | `81.06` | `81.62` | `81.78` | **`81.49`** | `120.11` | `168.40` | `118.27` | **`135.59`** |
-| `B2` | maxout (`300K`) | `81.15` | `81.59` | `81.78` | **`81.51`** | `134.64` | `168.40` | `110.94` | **`138.00`** |
-| `A2` | ExLlamaV3 (`64K`) | `77.78` | `78.33` | `78.91` | **`78.34`** | `122.43` | `154.65` | `110.46` | **`129.18`** |
-| `A3` | ExLlamaV3 (`64K`) | `77.86` | `78.19` | `78.62` | **`78.22`** | `122.53` | `152.73` | `110.52` | **`128.59`** |
-| `B3` | maxout (`300K`) | `81.13` | `81.46` | `81.67` | **`81.42`** | `137.80` | `168.35` | `112.91` | **`139.69`** |
+| Trial | Engine (KV Pool) | `pp2048` (`tok/s`) | `pp16384` (`tok/s`) | Plain AVG (`tok/s`) | MTP `K=4` AVG (`tok/s`) | Lossless `ADAPT-TREE` (`code` / `json` / `prose` -> **AVG**) |
+|---|---|---:|---:|---:|---:|---:|
+| `A1` | ExLlamaV3 (`64K`) | `2,662.16` (`wall 2,473`) | `3,136.35` | `78.26` | `125.47` (`126.2 / 154.0 / 96.2`) | - |
+| `B1` | maxout (`300K`) | **`3,536.91`** (`prof 3,578.9`) | **`3,417.92`** | **`86.36`** | **`182.83`** (`171.4 / 215.1 / 162.0`) | **`181.77 / 229.22 / 167.94` -> `192.98`** (`exact=129/129`) |
+| `B2` | maxout (`300K`) | **`3,512.96`** | **`3,415.74`** | **`86.47`** | **`182.23`** (`170.9 / 214.8 / 161.0`) | **`181.23 / 228.22 / 167.77` -> `192.41`** (`exact=129/129`) |
+| `A2` | ExLlamaV3 (`64K`) | `2,686.96` (`wall 2,491`) | `3,130.24` | `77.46` | `124.26` (`124.9 / 152.8 / 95.1`) | - |
+| `A3` | ExLlamaV3 (`64K`) | `2,581.62` (`wall 2,398`) | `3,128.63` | `77.69` | `123.64` (`123.2 / 151.9 / 95.8`) | - |
+| `B3` | maxout (`300K`) | **`3,427.77`** | **`3,418.10`** | **`86.06`** | **`182.49`** (`170.7 / 215.1 / 161.7`) | **`180.73 / 228.72 / 167.99` -> `192.48`** (`exact=129/129`) |
 
 ### Summary (`[M]`)
 
 | Mode | ExLlamaV3 (`64K` KV) Mean / Median | **maxout (`300K` KV) Mean / Median** | Delta (Mean / Median) | Overlap? |
 |---|---:|---:|---:|---|
-| **Plain 1W (`tg128` avg)** | `78.27` / `78.25 tok/s` | **`81.47` / `81.49 tok/s`** | **`+4.09%` / `+4.14%`** | None (`min B = 81.42 > max A = 78.34`) |
-| **`1207` MTP `K=4` (`tg128` avg)** | `128.98` / `129.17 tok/s` | **`137.76` / `138.00 tok/s`** | **`+6.81%` / `+6.84%`** | None (`min B = 135.59 > max A = 129.18`) |
-| **Full-VRAM KV Capacity** | `65,536` tokens (`14,805 MiB`) | **`300,032 + 4,096` (`15,450 MiB`)** | **`4.58x` larger** | ExLlamaV3 cannot fit `300K` |
-
-Notes on additional standalone measurements (`[M]`):
-- **Wave 4i standalone `--suite` peak**: `MTP K=4` avg `140.80 tok/s [M]` (`code_edit 137.95`, `json_tool 170.46` `exact=129/129`, `prose_tech 113.99`).
-- **Prefill (`pp2048`)**: Currently `150.64 tok/s [M]` (uses `step=8` chunking, unoptimized for prefill; ExLlamaV3 `chunk=2048` achieves `1,886.3 tok/s [M]`). High-throughput Tensor-Core chunked prefill (`chunk=64+`) is tracked as a future optimization wave without increasing decode peak VRAM.
-
----
-
-## 2. Wave-by-Wave HLO Progression (`[M]`, `300,032` Full-VRAM KV)
-
-| Wave | Key Change | Plain 1W (`tok/s`) | `1207` MTP `K=4` (`tok/s`) | `T=5` Verify (`ms/rd`) | VRAM (`MiB`) |
-|---|---|---:|---:|---:|---:|
-| `v0` | Initial native CUDA port | `40.44` | - | - | `15,450` |
-| `Wave 1` | Streaming `__ldcs` EXL3 GEMV + custom HC | `65.70` | - | - | `15,450` |
-| `Wave 2` | 2-Graph WDDM CUDA Graph + async NVMe PLE overlap | `72.29` | - | - | `15,450` |
-| `Wave 3b` | Exact midpoint `H32-k4v4` parity + `lm_head` fused WHT128 | `73.37` | - | - | `15,450` |
-| `Wave 4a` | 5-launch fused `M=1` MoE & Shared + MTP prompt KV prefill | `79.81` | `78.69` (`K=3` eager) | - | `15,451` |
-| `Wave 4b` | 1024-thread `float4` GDN + 3-Graph CUDA-Graphed MTP | `80.20` | `92.25` (`K=3`) | `~26.0` | `15,451` |
-| `Wave 4c` | Multi-row `M=1..5` fused MoE/Shared/HC/batched `lm_head` | `79.31` | `102.99` | `~28.5` | `15,453` |
-| `Wave 4d` | Remove `32 KiB` `s_x` bloat + unique-expert dedup + 2-launch GDN commit + drift-free MTP KV | `78.89` | `112.57` | `24.86` | `15,453` |
-| `Wave 4e` | Fix `64 B` stack-frame spill in grouped MoE + `N<=1024` split-K + `N>=8192` fused WHT | `78.89` | `125.45` | `22.11` | `15,451` |
-| `Wave 4g` | 4x4 Coalesced `320 B` burst grouped MoE (`M=1` & `M=2..5`, zero `atomicAdd`) | `79.71` | `134.51` | `20.40` | `15,448` |
-| **`Wave 4i`** | **4x4 Coalesced `512 B`/`768 B` burst EXL3 (`gdn_proj`/`qsa_proj`/`moe_shared`) + Wave 4g MoE** | **`81.47`** | **`137.76` (peak `140.80`)** | **`20.03`** | **`15,450`** |
+| **Prefill `pp2048` (wall)** | `2,643.58` / `2,662.16 tok/s` (`wall 2,454`) | **`3,492.55` / `3,512.96 tok/s`** (profile `3,578.9`, pure GPU `4,575.5`) | **`+32.1%` / `+32.0%`** (`1.42x` wall) | None (`min B = 3,428 > max A = 2,687`) |
+| **Prefill `pp16384` (wall)** | `3,131.74` / `3,130.24 tok/s` | **`3,417.25` / `3,417.92 tok/s`** | **`+9.1%` / `+9.2%`** | None (`min B = 3,416 > max A = 3,136`) |
+| **Plain 1W (`tg128` avg)** | `77.80` / `77.69 tok/s` | **`86.30` / `86.36 tok/s`** | **`+10.9%` / `+11.2%`** | None (`min B = 86.06 > max A = 78.26`) |
+| **`1207` MTP `K=4` (`tg128` avg)** | `124.46` / `124.26 tok/s` | **`182.52` / `182.49 tok/s`** | **`+46.6%` / `+46.9%`** | None (`min B = 182.23 > max A = 125.47`) |
+| **Lossless Best (`ADAPT-TREE` `T in {5,7,9}`)** | `124.46` / `124.26 tok/s` (ExL3 MTP4) | **`192.62` / `192.48 tok/s`** (`229.2` JSON peak) | **`+54.8%` / `+54.9%`** (`2.48x` vs ExL3 Plain) | None (`min B = 192.41 > max A = 125.47`) |
+| **Full-VRAM KV Capacity** | `65,536` tokens (`14,753 MiB`) | **`300,032 + 4,096` (`15,502 MiB`)** | **`4.58x` larger** | ExLlamaV3 cannot fit `300K` |
 
 ---
 
-## 3. Final Per-Phase & Per-Node GPU Profile (`[M]`, Wave 4i)
+## 2. Wave-by-Wave HLO Progression (`[M]`, `300,032` Full-VRAM KV, `0 MiB` Offload)
 
-### `1207` MTP `K=4` Per-Phase Breakdown (16-round avg, `3.69 tok/rd`)
+| Wave | Key Architectural / Kernel Change | `pp2048` (`tok/s`) | Plain 1W (`tok/s`) | Best Lossless Decode (`tok/s`) | 40L `cos_sim` / `KL_div` | VRAM (`MiB`) |
+|---|---|---:|---:|---:|---:|---:|
+| `v0` | Initial native CUDA port | - | `40.44` | - | - | `15,450` |
+| `Wave 4i` | 4x4 coalesced burst EXL3 + unique-expert MoE + 3-graph MTP `K=4` | `150.6` (`step=8`) | `81.47` | `137.76` (`K=4`) | `0.951` / `0.110` | `15,450` |
+| `Wave P1-P13` | Native `sm_89` EXL3 `128x128` TC GEMM + `NC=4` Batched-128 WY-GDN + `BQ=8` QSA FA2 + `C=1024` MoE MMA + async NVMe PLE | `3,493` (prof `3,576`) | `85.8` | `164.0` (`K=4`) | `0.983` / `0.040` | `15,511` |
+| `Wave P14+D7b` | Lossless Dynamic Tree Verify (`TREE T=9`) + 3-stage overlapped Direct-NVMe PLE prefetch | `3,493` (prof `3,576`) | `86.2` | `172.32` (`TREE T=9`) | `0.983` / `0.040` | `15,511` |
+| `Wave P15+D8` | Alias `d_spec_gdn_qkv/conv` into `d_pf_streams_` (`-8.4 MiB`) + unified `m16` TC HC/Router + masked `lm_head` + `M=2/3` batched MTP beam | `3,539` (prof `3,620`*) | `86.4` | `175.55` (`TREE T=9`) | `0.983` / `0.040` | `15,502` |
+| `Wave P17-P19` | `128x128` exact FP32 on `K=4096` + QSA `ldmatrix` & Split-K + GDN WY `ldmatrix` + `ADAPT-TREE` (`T in {5,7,9}`) | `3,433` (prof `3,582`) | `86.28` | `185.58 - 193.31` | **`0.985` / `0.016`** | `15,502` |
+| **`Wave P20`** | **Hierarchical `K=128` FP16->FP32 fused `hc_down_silu_mma_prefill_kernel` + full `A B B A A B` verification** | **`3,513` (prof `3,579`, GPU `4,576`)** | **`86.36`** | **`192.62` (`229.2` JSON, `exact=129/129`)** | **`0.983` / `0.037`** (`greedy32=32/32`) | **`15,502`** |
 
-| Phase | Measured `ms/round [M]` | Share |
-|---|---:|---:|
-| `draft (4x MTP, CUDA Graph)` | `5.375 ms` | `20.5%` (`~3.85 ms` is 4x `lm_head` GDDR6 floor!) |
-| `verify (T=5, 2-Graph + async PLE)` | `20.031 ms` | `76.5%` |
-| `mtp_kv refresh (batched trunk states)` | `0.311 ms` | `1.2%` |
-| `commit (PLE + all 30 GDN layers, 3 launches)` | `0.475 ms` | `1.8%` |
-| **TOTAL / round** | **`26.192 ms`** | **`140.79 tok/s [M]`** |
+---
 
-### Per-Node `T=5` Verify Profile (Eager CUDA Events, 8-step avg `[M]`)
+## 3. Final Per-Node Prefill & Decode Roofline Profiles (`[M]`, Wave P20)
 
-| Node | `T=5` Eager `ms [M]` | Notes |
+### 3.1 `pp2048` Per-Node Prefill Profile (`1024 + 1024` Chunks, `B1 [M]`)
+
+| Node | Measured `ms [M]` | Share | Notes |
+|---|---:|---:|---|
+| `moe_routed` | `144.83 ms` | `25.3%` | 40 layers, `C=1024` grouped EXL3 `K=2.5` Tensor Core MMA |
+| `ple_nvme` (wait) | `124.64 ms` | `21.8%` | Exposed Chunk-0 NVMe read (budget GALAX C: SSD `64K` IOPS ceiling); Chunk-1+ `100%` hidden |
+| `hc` | `85.11 ms` | `14.9%` | 81 mixers: `hc_down_silu_mma_prefill` (hierarchical `K=128` FP16->FP32) + `hc_up_collapse_mma_prefill` (FP32) |
+| `gdn_proj` | `82.91 ms` | `14.5%` | 30 layers: `128x128` EXL3 TC GEMM (FP16 `K<=2048`, exact FP32 `K=4096`) |
+| `gdn_rec` | `52.98 ms` | `9.3%` | 30 layers: `NC=4` Batched-128 WY-GDN + `ldmatrix.x4` FP32 state loop |
+| `qsa_attn` | `30.15 ms` | `5.3%` | 10 layers: `BQ=8` GQA 8:1 dense FA2 (`ldmatrix.x4` + Split-K across `dh=0/1`) |
+| `qsa_proj` | `26.27 ms` | `4.6%` | 10 layers: `128x128` EXL3 TC GEMM + fused Q/K/V prep & H32 `k4v4` KV write |
+| `moe_shared` | `17.00 ms` | `3.0%` | 40 layers `K=6.0` `C=1024` EXL3 TC GEMM |
+| `moe_router` + `ple_gpu` + `lm_head` + `embed` | `8.34 ms` | `1.5%` | `3.62 + 3.49 + 0.91 + 0.32 ms` |
+| **TOTAL (`pp2048` incl. Chunk-0 NVMe)** | **`572.24 ms`** | **`100%`** | **`3,578.92 tok/s [M]`** (Pure GPU **`447.60 ms = 4,575.5 tok/s [M]`**) |
+
+### 3.2 Lossless `ADAPT-TREE` (`T in {5,7,9}`) Phase Breakdown & GDDR6 Roofline (`B1 [M]`)
+
+| Phase / Metric | Measured `ms/round [M]` | Hardware Roofline Notes |
 |---|---:|---|
-| `moe_routed` | `6.147 ms` | 40 layers, unique-expert deduplicated 4x4 `320 B` burst (`K=2.5`) |
-| `gdn_proj` | `4.260 ms` | 30 layers, 4x4 `512 B`/`768 B` burst + `N>=8192` fused WHT + `gdn_proj_ab_m_fast` |
-| `hc` | `3.559 ms` | 81 dense FP16 mixers (`654 MiB` -> `184 GB/s [C]`) |
-| `ple_nvme` | `1.710 ms` | Hidden asynchronously behind Layer 0 inside Verify CUDA Graph (`~0 ms` stall) |
-| `moe_shared` | `1.450 ms` | 40 layers `K=6.0`, 4x4 `768 B` burst (`91 MiB`) |
-| `qsa_proj` | `1.344 ms` | 10 layers, 4x4 burst + `N<=1024` split-K=4 |
-| `gdn_rec` | `1.293 ms` | 30 layers, 1024-thread `float4` FP32 SSM recurrence (`0` register spill) |
-| `qsa_attn` | `1.154 ms` | 10 layers, 8-warp split-KV H32 `k4v4` FlashAttention |
-| `lm_head` | `0.963 ms` | `243 MiB` `K=4.0` fused WHT128 -> **`253 GB/s [C]` (`88%` of `288 GB/s` peak!)** |
-| `moe_router` | `0.418 ms` | 40 layers, custom FP32 GEMV + warp-parallel Top-8 (zero cuBLAS) |
-| `ple_gpu` + `embed` | `0.191 ms` | NG8 dequant + dilated causal Conv1D (`d=3`) |
-| **TOTAL (`T=5` eager)** | **`22.489 ms`** | **(`20.031 ms` inside CUDA Graph with hidden `ple_nvme`!)** |
+| `draft (adapt MTP, active-vocab masked)` | `2.651 ms` | `L1=3` primary + confidence-gated Phase-2 (`T=5`: `0` steps, `T=7`: `1x M=2` beam, `T=9`: `4-5` linear) |
+| `verify (T in {5, 7, 9}, 2-Graph + async PLE)` | `16.635 ms` | Real GDDR6 traffic: `T=5` `3.53 GB` (`14.1 ms` @ `250 GB/s`), `T=7` `3.96 GB` (`15.8 ms`), `T=9` `4.35 GB` (`17.4 ms`) -> **`~99%` of sustained GDDR6 peak [C]** |
+| `mtp_kv refresh` | `0.195 ms` | Batched trunk-state refresh (`index_qk_proj` elided for 4K MTP ring) |
+| `commit (GDN + PLE)` | `0.414 ms` | 3-launch all-30-layer GDN + PLE state commit |
+| **TOTAL / round (`code_edit` profile)** | **`19.896 ms`** | **3-prompt suite mean: `192.62 tok/s [M]` (`json_tool` `229.22 tok/s [M]`, `exact = 129/129`)** |
+
+*Roofline note*: With Verify already at `~99%` of RTX 4060 Ti's sustained `250 GB/s` GDDR6 bandwidth (`288 GB/s` nominal), `192.62 tok/s` AVG (`229.22 tok/s` JSON) is bounded by the physical GDDR6 weight traffic (`~4.0 GB/round`) and the lossless acceptance entropy of the `1207` MTP drafter (`3.20 - 4.85 tok/rd`).
 
 ---
 
-## 4. Quality, Parity & Fallback Verification (`[M]`)
+## 4. Quality, Parity, Spill & Fallback Verification (`[M]`)
 
-1. **Unit EXL3 Parity (`test_exl3_dq_parity.exe`)**: `[PASS]`
-   - `layer0.in_proj_qkv (K=6.0, 2048x8192)`: `max_abs = 6.10e-5`, `rel_rms = 5.95e-5`
-   - `layer3.q_proj (K=6.0, 2048x8192)`: `max_abs = 6.10e-5`, `rel_rms = 6.82e-5`
-   - `mtp.fc_hidden (K=4.0, 2048x2048)`: `max_abs = 6.10e-5`, `rel_rms = 3.31e-4`
-   - `layer0.expert0.gate_proj (K=2.5, 2048x512)`: `max_abs = 1.22e-4`, `rel_rms = 3.36e-4`
-2. **40-Layer End-to-End Parity vs ExLlamaV3 (`exl3_ref_code_edit.bin`)**:
-   - `top1`: `ref = 760`, `ours = 760` (**MATCH**)
-   - First 10 greedy tokens: **`ref[:10] == ours[:10]`** (`760 1156 6587 264 1985 519 2922 351 992 9761`)
-   - Logits: `cos_sim = 0.951360`, `KL_div = 0.109766` (layer-by-layer `L3_qsa_out` vs ExLlamaV3 `sim_kvq=(4,4)` matches to `0.00004` RMS!)
-3. **Kernel Counters & Fallback Switch**:
-   - Fast path (`--suite`): `gemv_fast=68946`, `gemm_recon_cublas=125`, `moe_fused=9367`, `ref_fallbacks=0`
-   - Reference fallback (`QWEN4_CUDA_REF=1`): `gemv_fast=0`, `gemm_recon_cublas=0`, `ref_fallbacks=261`
+1. **Zero Register Spills (`ptxas_check.cmd`)**: **`0 bytes spill stores, 0 bytes spill loads`** across every kernel in `exl3_gemv_gemm.cu` and `qwen4_ops.cu` (`hc_down_silu_mma_prefill_kernel`: `68 regs`, `27,648 B` smem -> `3 blocks/SM`; `gdn_wy_state_loop_chunks_kernel`: `168 regs`, `31,744 B` smem -> `3 blocks/SM`).
+2. **Unit Parity Suite (`test_exl3_dq_parity.exe`)**: **`[PASS]`**
+   - EXL3 `M=1..128` (`K=2.5, 4.0, 6.0`): `max_abs <= 9.77e-4`, `rel_rms <= 2.38e-3`
+   - EXL3 `K=4096` (`layer0.gdn.out_proj`, `layer3.qsa.o_proj`, `M=128, 207`): `max_abs = 2.44e-4`, `rel_rms = 4.35e-4`
+   - Hyper-Connection (`M=1, 5, 40, 207`, incl. Wave P20 `hc_down_silu`): `mixed_max_abs <= 3.91e-3`, `post_max_abs <= 8.87e-4`
+   - Dense QSA Prefill TC (`T=207` vs exact `T=1` scalar): `max_abs = 4.88e-4`
+   - MoE Prefill (`T=40`) & Verify Grouped (`M=5`) vs `M=1`: `prefill_max_abs = 2.43e-5`, `verify_max_abs = 0`
+   - Direct-NVMe PLE (`FILE_FLAG_NO_BUFFERING`) & `300,032`-token `k4v4` KV pool (`1,841 MiB`): `[OK]`
+3. **40-Layer End-to-End Parity vs ExLlamaV3 (`exl3_ref_code_edit.bin`, `T=207`)**:
+   - `top1`: `ref = 760 (18.406)`, `ours = 760 (18.156)` (**MATCH**)
+   - Logits: **`cos_sim = 0.982715 [M]`**, **`KL_div = 0.037442 [M]`**, `max_abs = 2.1504`
+   - Greedy 32-token rollout: **`greedy32 = 32/32 [M]`** (`ref[:10] == ours[:10]`)
+   - Lossless Speculative Parity: **`exact = 129/129 [M]`** vs Plain 1W on ALL 3 prompts across ALL modes (`K=4, 5, 6, 8`, `TREE T=9`, `ADAPT-TREE`)
+4. **Runtime Kernel Counters (`B1` full suite + prefill)**:
+   - `gemv_fast = 40,771`, `gemm_recon_cublas = 0`, `moe_fused = 2,457`, `ref_fallbacks = 0` (`100%` native EXL3 kernels, zero fallback).

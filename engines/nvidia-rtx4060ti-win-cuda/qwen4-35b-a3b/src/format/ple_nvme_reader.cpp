@@ -2,11 +2,14 @@
 #include "core/json_lite.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <unordered_map>
+#include <mutex>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -49,19 +52,94 @@ void free_aligned_4k(void* p) {
 
 }  // namespace
 
+struct PleNvmeReader::WorkerPool {
+    std::mutex mtx;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    std::vector<std::thread> threads;
+    std::function<void(int)> task_fn;
+    int active_workers = 0;
+    int remaining = 0;
+    uint64_t generation = 0;
+    bool stop = false;
+
+    explicit WorkerPool(int num_bg) {
+        threads.reserve(static_cast<size_t>(num_bg));
+        for (int w = 0; w < num_bg; ++w) {
+            threads.emplace_back([this, w]() {
+                uint64_t my_gen = 0;
+                while (true) {
+                    std::function<void(int)> fn;
+                    bool run_me = false;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_start.wait(lk, [&]() { return stop || generation != my_gen; });
+                        if (stop) return;
+                        my_gen = generation;
+                        if (w < active_workers - 1) {
+                            fn = task_fn;
+                            run_me = true;
+                        }
+                    }
+                    if (run_me && fn) {
+                        fn(w);
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (--remaining == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_start.notify_all();
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void run(int n_workers, const std::function<void(int)>& fn) {
+        if (n_workers <= 1) {
+            fn(0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            task_fn = fn;
+            active_workers = n_workers;
+            remaining = n_workers - 1;
+            ++generation;
+        }
+        cv_start.notify_all();
+        fn(n_workers - 1);
+        std::unique_lock<std::mutex> lk(mtx);
+        cv_done.wait(lk, [&]() { return remaining == 0; });
+        task_fn = nullptr;
+    }
+};
+
+PleNvmeReader::PleNvmeReader() = default;
+
 PleNvmeReader::~PleNvmeReader() {
     close();
 }
 
 void PleNvmeReader::close() {
+    pool_.reset();
 #ifdef _WIN32
-    if (win_iocp_handle_) {
-        CloseHandle(static_cast<HANDLE>(win_iocp_handle_));
-        win_iocp_handle_ = nullptr;
-    }
-    if (win_file_handle_ && win_file_handle_ != INVALID_HANDLE_VALUE) {
-        CloseHandle(static_cast<HANDLE>(win_file_handle_));
-        win_file_handle_ = nullptr;
+    for (int w = 0; w < kNumIoWorkers; ++w) {
+        if (win_iocp_handles_[w]) {
+            CloseHandle(static_cast<HANDLE>(win_iocp_handles_[w]));
+            win_iocp_handles_[w] = nullptr;
+        }
+        if (win_file_handles_[w] && win_file_handles_[w] != INVALID_HANDLE_VALUE) {
+            CloseHandle(static_cast<HANDLE>(win_file_handles_[w]));
+            win_file_handles_[w] = nullptr;
+        }
     }
 #else
     if (posix_fd_ >= 0) {
@@ -69,8 +147,10 @@ void PleNvmeReader::close() {
         posix_fd_ = -1;
     }
 #endif
-    free_aligned_4k(aligned_buf_);
-    aligned_buf_ = nullptr;
+    for (int w = 0; w < kNumIoWorkers; ++w) {
+        free_aligned_4k(aligned_bufs_[w]);
+        aligned_bufs_[w] = nullptr;
+    }
     aligned_buf_bytes_ = 0;
     opened_ = false;
 }
@@ -201,13 +281,16 @@ bool PleNvmeReader::open(const std::string& ngram_safetensors_path, int64_t eos_
         }
     }
 
-    // Allocate 4KB-aligned bounce buffer for up to 64 concurrent reads x 8 KiB
+    // Allocate 4KB-aligned bounce buffers for 4 parallel NVMe workers x 64 slots x 8 KiB (2 MiB host RAM, 0 VRAM!)
     // (8 KiB handles any 130-byte row that straddles a 4096-byte sector boundary!).
-    aligned_buf_bytes_ = 64ULL * (2ULL * kSectorBytes);
-    aligned_buf_ = alloc_aligned_4k(aligned_buf_bytes_);
-    if (!aligned_buf_) {
-        if (err) *err = "failed to allocate 4KB-aligned NVMe bounce buffer";
-        return false;
+    aligned_buf_bytes_ = static_cast<size_t>(kSlotsPerWorker) * (2ULL * kSectorBytes);
+    for (int w = 0; w < kNumIoWorkers; ++w) {
+        aligned_bufs_[w] = alloc_aligned_4k(aligned_buf_bytes_);
+        if (!aligned_bufs_[w]) {
+            if (err) *err = "failed to allocate 4KB-aligned NVMe bounce buffer";
+            close();
+            return false;
+        }
     }
 
 #ifdef _WIN32
@@ -215,29 +298,33 @@ bool PleNvmeReader::open(const std::string& ngram_safetensors_path, int64_t eos_
     std::wstring wpath(static_cast<size_t>(wlen), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, ngram_safetensors_path.c_str(), -1, wpath.data(), wlen);
 
-    HANDLE hf = CreateFileW(
-        wpath.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
-        nullptr
-    );
-    if (hf == INVALID_HANDLE_VALUE) {
-        if (err) *err = "CreateFileW(NO_BUFFERING|OVERLAPPED) failed for " + ngram_safetensors_path;
-        close();
-        return false;
+    for (int w = 0; w < kNumIoWorkers; ++w) {
+        HANDLE hf = CreateFileW(
+            wpath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+            nullptr
+        );
+        if (hf == INVALID_HANDLE_VALUE) {
+            if (err) *err = "CreateFileW(NO_BUFFERING|OVERLAPPED) failed for " + ngram_safetensors_path;
+            close();
+            return false;
+        }
+        SetFileCompletionNotificationModes(hf, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
+        HANDLE iocp = CreateIoCompletionPort(hf, nullptr, 1, 1);
+        if (!iocp) {
+            CloseHandle(hf);
+            if (err) *err = "CreateIoCompletionPort failed";
+            close();
+            return false;
+        }
+        win_file_handles_[w] = hf;
+        win_iocp_handles_[w] = iocp;
     }
-    HANDLE iocp = CreateIoCompletionPort(hf, nullptr, 1, 1);
-    if (!iocp) {
-        CloseHandle(hf);
-        if (err) *err = "CreateIoCompletionPort failed";
-        close();
-        return false;
-    }
-    win_file_handle_ = hf;
-    win_iocp_handle_ = iocp;
+    pool_ = std::make_unique<WorkerPool>(kNumIoWorkers - 1);
 #else
     posix_fd_ = ::open(ngram_safetensors_path.c_str(), O_RDONLY);
     if (posix_fd_ < 0) {
@@ -335,19 +422,30 @@ bool PleNvmeReader::gather_unique_rows(
         out_unique_heads = head_ids;
         for (int i = 0; i < kNumHeads; ++i) out_inverse[i] = i;
     } else {
-        std::unordered_map<int64_t, int32_t> seen;
-        seen.reserve(n * 2);
+        // Zero-heap-node flat open-addressed power-of-2 hash table (~10x faster than std::unordered_map on MSVC!)
+        size_t cap = 64;
+        while (cap < n * 2) cap <<= 1;
+        const size_t mask = cap - 1;
+        std::vector<int64_t> ht_keys(cap, -1);
+        std::vector<int32_t> ht_vals(cap, -1);
         for (size_t i = 0; i < n; ++i) {
-            int64_t rid = row_ids[i];
-            auto it = seen.find(rid);
-            if (it == seen.end()) {
-                int32_t u = static_cast<int32_t>(unique_rows.size());
-                seen.emplace(rid, u);
-                unique_rows.push_back(rid);
-                out_unique_heads.push_back(head_ids[i]);
-                out_inverse[i] = u;
-            } else {
-                out_inverse[i] = it->second;
+            const int64_t rid = row_ids[i];
+            size_t slot = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) & mask;
+            while (true) {
+                if (ht_keys[slot] == -1) {
+                    const int32_t u = static_cast<int32_t>(unique_rows.size());
+                    ht_keys[slot] = rid;
+                    ht_vals[slot] = u;
+                    unique_rows.push_back(rid);
+                    out_unique_heads.push_back(head_ids[i]);
+                    out_inverse[i] = u;
+                    break;
+                }
+                if (ht_keys[slot] == rid) {
+                    out_inverse[i] = ht_vals[slot];
+                    break;
+                }
+                slot = (slot + 1) & mask;
             }
         }
     }
@@ -355,74 +453,156 @@ bool PleNvmeReader::gather_unique_rows(
     const size_t U = unique_rows.size();
     out_packed_rows.resize(U * kPackedWordsPerRow);
 
-    const int qd = std::clamp(max_queue_depth, 1, 64);
+    const int qd_per_worker = std::clamp(max_queue_depth, 1, kSlotsPerWorker);
+
+    // Sort issue order by ascending NVMe file offset (LBA) & coalesce rows sharing the same 4KB sector!
+    std::vector<std::pair<uint64_t, size_t>> issue_order(U);
+    for (size_t u = 0; u < U; ++u) {
+        issue_order[u] = {row_file_offset(unique_rows[u]), u};
+    }
+    if (U > 16) {
+        std::sort(issue_order.begin(), issue_order.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+
+    struct SectorJob {
+        uint64_t aligned_off;
+        uint32_t read_len;
+        uint32_t first_row;
+        uint32_t row_count;
+    };
+    std::vector<SectorJob> jobs;
+    jobs.reserve(U);
+    for (size_t i = 0; i < U; ) {
+        const uint64_t foff0 = issue_order[i].first;
+        const uint64_t aoff = foff0 & ~(static_cast<uint64_t>(kSectorBytes) - 1ULL);
+        uint32_t rlen = ((foff0 - aoff) + kPackedRowBytes > kSectorBytes)
+                            ? static_cast<uint32_t>(2 * kSectorBytes)
+                            : static_cast<uint32_t>(kSectorBytes);
+        size_t j = i + 1;
+        while (j < U) {
+            const uint64_t foff_j = issue_order[j].first;
+            if (foff_j >= aoff + rlen) break;
+            if (foff_j + kPackedRowBytes <= aoff + rlen) {
+                ++j;
+            } else if (rlen == kSectorBytes && foff_j + kPackedRowBytes <= aoff + 2 * kSectorBytes) {
+                rlen = static_cast<uint32_t>(2 * kSectorBytes);
+                ++j;
+            } else {
+                break;
+            }
+        }
+        jobs.push_back(SectorJob{aoff, rlen, static_cast<uint32_t>(i), static_cast<uint32_t>(j - i)});
+        i = j;
+    }
+    const size_t num_jobs = jobs.size();
 
 #ifdef _WIN32
     struct SlotOp {
         OVERLAPPED ov;
-        size_t unique_idx;
-        size_t intra_offset;
+        size_t job_idx;
         uint8_t* buf;
     };
-    std::vector<SlotOp> slots(static_cast<size_t>(qd));
-    HANDLE hf = static_cast<HANDLE>(win_file_handle_);
-    HANDLE iocp = static_cast<HANDLE>(win_iocp_handle_);
-    uint8_t* base_buf = static_cast<uint8_t*>(aligned_buf_);
 
-    auto issue_slot = [&](int s, size_t u_idx) -> bool {
-        const uint64_t foff = row_file_offset(unique_rows[u_idx]);
-        const uint64_t aligned_off = foff & ~(static_cast<uint64_t>(kSectorBytes) - 1ULL);
-        const size_t intra = static_cast<size_t>(foff - aligned_off);
-        const DWORD read_len = (intra + kPackedRowBytes > kSectorBytes)
-                                   ? static_cast<DWORD>(2 * kSectorBytes)
-                                   : static_cast<DWORD>(kSectorBytes);
+    auto run_worker_range = [&](int w, size_t j_begin, size_t j_end, int worker_qd, std::string* w_err) -> bool {
+        if (j_begin >= j_end) return true;
+        SlotOp slots[kSlotsPerWorker];
+        HANDLE hf = static_cast<HANDLE>(win_file_handles_[w]);
+        HANDLE iocp = static_cast<HANDLE>(win_iocp_handles_[w]);
+        uint8_t* base_buf = static_cast<uint8_t*>(aligned_bufs_[w]);
 
-        SlotOp& op = slots[static_cast<size_t>(s)];
-        std::memset(&op.ov, 0, sizeof(OVERLAPPED));
-        op.ov.Offset = static_cast<DWORD>(aligned_off & 0xFFFFFFFFULL);
-        op.ov.OffsetHigh = static_cast<DWORD>(aligned_off >> 32);
-        op.unique_idx = u_idx;
-        op.intra_offset = intra;
-        op.buf = base_buf + static_cast<size_t>(s) * (2ULL * kSectorBytes);
+        auto complete_slot = [&](SlotOp* op) {
+            const SectorJob& jb = jobs[op->job_idx];
+            for (uint32_t k = 0; k < jb.row_count; ++k) {
+                const auto& ord = issue_order[jb.first_row + k];
+                const size_t intra = static_cast<size_t>(ord.first - jb.aligned_off);
+                std::memcpy(
+                    out_packed_rows.data() + ord.second * kPackedWordsPerRow,
+                    op->buf + intra,
+                    kPackedRowBytes
+                );
+            }
+        };
 
-        BOOL ok = ReadFile(hf, op.buf, read_len, nullptr, &op.ov);
-        if (!ok) {
+        // Returns 1 if pending on IOCP, 0 if completed synchronously, -1 on error.
+        auto issue_slot = [&](int s, size_t j_idx) -> int {
+            const SectorJob& jb = jobs[j_idx];
+            SlotOp& op = slots[s];
+            std::memset(&op.ov, 0, sizeof(OVERLAPPED));
+            op.ov.Offset = static_cast<DWORD>(jb.aligned_off & 0xFFFFFFFFULL);
+            op.ov.OffsetHigh = static_cast<DWORD>(jb.aligned_off >> 32);
+            op.job_idx = j_idx;
+            op.buf = base_buf + static_cast<size_t>(s) * (2ULL * kSectorBytes);
+
+            BOOL ok = ReadFile(hf, op.buf, static_cast<DWORD>(jb.read_len), nullptr, &op.ov);
+            if (ok) {
+                complete_slot(&op);
+                return 0;
+            }
             DWORD gle = GetLastError();
             if (gle != ERROR_IO_PENDING) {
-                if (err) *err = "ReadFile(OVERLAPPED) failed with error " + std::to_string(gle);
+                if (w_err) *w_err = "ReadFile(OVERLAPPED) failed with error " + std::to_string(gle);
+                return -1;
+            }
+            return 1;
+        };
+
+        size_t next_j = j_begin;
+        int in_flight = 0;
+        for (int s = 0; s < worker_qd && next_j < j_end; ) {
+            int rc = issue_slot(s, next_j++);
+            if (rc < 0) return false;
+            if (rc == 1) { ++in_flight; ++s; }
+        }
+
+        OVERLAPPED_ENTRY entries[64];
+        while (in_flight > 0) {
+            ULONG n_done = 0;
+            BOOL gq = GetQueuedCompletionStatusEx(iocp, entries, 64, &n_done, INFINITE, FALSE);
+            if (!gq || n_done == 0) {
+                if (w_err) *w_err = "GetQueuedCompletionStatusEx failed";
                 return false;
+            }
+            for (ULONG i = 0; i < n_done; ++i) {
+                LPOVERLAPPED pov = entries[i].lpOverlapped;
+                if (!pov) {
+                    if (w_err) *w_err = "GetQueuedCompletionStatusEx returned null OVERLAPPED";
+                    return false;
+                }
+                SlotOp* op = reinterpret_cast<SlotOp*>(pov);
+                complete_slot(op);
+                --in_flight;
+                int s = static_cast<int>(op - slots);
+                while (next_j < j_end) {
+                    int rc = issue_slot(s, next_j++);
+                    if (rc < 0) return false;
+                    if (rc == 1) { ++in_flight; break; }
+                }
             }
         }
         return true;
     };
 
-    size_t next_issue = 0;
-    int in_flight = 0;
-    for (int s = 0; s < qd && next_issue < U; ++s) {
-        if (!issue_slot(s, next_issue++)) return false;
-        ++in_flight;
-    }
-
-    while (in_flight > 0) {
-        DWORD bytes_xfer = 0;
-        ULONG_PTR comp_key = 0;
-        LPOVERLAPPED pov = nullptr;
-        BOOL gq = GetQueuedCompletionStatus(iocp, &bytes_xfer, &comp_key, &pov, INFINITE);
-        if (!gq || !pov) {
-            if (err) *err = "GetQueuedCompletionStatus failed";
+    // Persistent worker pool with contiguous LBA slices -> zero thread spawn AND preserved SSD LBA locality!
+    if (num_jobs < 24 || !pool_) {
+        if (!run_worker_range(0, 0, num_jobs, qd_per_worker, err)) return false;
+    } else {
+        const int active_workers = (num_jobs < 256) ? std::min(4, kNumIoWorkers) : kNumIoWorkers;
+        const int worker_qd = (active_workers > 4) ? std::min(qd_per_worker, 32) : qd_per_worker;
+        std::atomic<bool> all_ok{true};
+        std::string w_errs[kNumIoWorkers];
+        pool_->run(active_workers, [&](int w) {
+            const size_t jb = (static_cast<size_t>(w) * num_jobs) / static_cast<size_t>(active_workers);
+            const size_t je = (static_cast<size_t>(w + 1) * num_jobs) / static_cast<size_t>(active_workers);
+            if (!run_worker_range(w, jb, je, worker_qd, &w_errs[w])) all_ok.store(false, std::memory_order_relaxed);
+        });
+        if (!all_ok.load(std::memory_order_relaxed)) {
+            if (err) {
+                for (int w = 0; w < active_workers; ++w) {
+                    if (!w_errs[w].empty()) { *err = w_errs[w]; break; }
+                }
+            }
             return false;
-        }
-        SlotOp* op = reinterpret_cast<SlotOp*>(pov);
-        std::memcpy(
-            out_packed_rows.data() + op->unique_idx * kPackedWordsPerRow,
-            op->buf + op->intra_offset,
-            kPackedRowBytes
-        );
-        --in_flight;
-        if (next_issue < U) {
-            int s = static_cast<int>(op - slots.data());
-            if (!issue_slot(s, next_issue++)) return false;
-            ++in_flight;
         }
     }
 #else

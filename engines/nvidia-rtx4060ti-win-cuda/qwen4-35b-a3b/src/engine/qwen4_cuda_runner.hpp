@@ -5,11 +5,14 @@
 #include "engine/cuda_graph.hpp"
 #include "format/exl3_loader.hpp"
 #include "format/ple_nvme_reader.hpp"
+#include "maxout/spec_draft.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -22,6 +25,7 @@ struct MtpPhaseTimingMs {
     double commit = 0.0;
     int rounds = 0;
     int emitted = 0;
+    int suffix_rounds = 0;
 };
 
 struct NodeTimingMs {
@@ -95,6 +99,23 @@ public:
         std::string* err = nullptr
     );
 
+    // Wave D9: 100% Lossless Adaptive Confidence-Gated T in {5, 7, 9} Batched-Beam Tree (0 extra VRAM!)
+    bool decode_mtp_adapt_tree_round(
+        int32_t current_token,
+        std::vector<int32_t>& out_emitted,
+        int& accepted_drafts,
+        std::string* err = nullptr
+    );
+
+    // Wave D8: 100% Lossless Adaptive Parallel-Beam Speculative Tree Verify (T=13 or T=9, 0 extra VRAM!)
+    bool decode_mtp_tree_round(
+        int32_t current_token,
+        std::vector<int32_t>& out_emitted,
+        int& accepted_drafts,
+        std::string* err = nullptr,
+        int tree_t = 13
+    );
+
     // Diagnostic: run a short prompt and print per-checkpoint RMS/first-4 values for layer-by-layer parity.
     bool debug_dump_layers(const int32_t* tokens, int T, std::string* err = nullptr);
 
@@ -111,6 +132,27 @@ public:
 private:
     bool alloc_state_and_scratch(std::string* err);
     bool ensure_pages_for(int target_len, std::string* err);
+    struct PleBatch {
+        std::vector<uint16_t> packed;
+        std::vector<uint8_t> uheads;
+        std::vector<int32_t> inv;
+        double io_ms = 0.0;
+        std::string err;
+        bool ok = false;
+    };
+
+    bool forward_prefill_chunk(
+        const int32_t* tokens,
+        int T,
+        std::future<PleBatch>* cur_ple_fut,
+        const std::function<void()>& on_ple_done,
+        bool compute_logits,
+        int32_t& out_next_token,
+        std::vector<uint16_t>* out_last_logits_f16,
+        bool profile_nodes,
+        std::string* err,
+        bool fill_mtp_kv = false
+    );
     bool forward_chunk(
         const int32_t* tokens,
         int T,
@@ -132,8 +174,13 @@ private:
         std::string* err
     );
     void emit_mtp_draft_chain(int K);
+    void emit_mtp_tree_phase1(int L1);
+    void emit_mtp_tree_phase2(int n_steps);
+    void emit_mtp_tree_phase2_beam(int num_beams, int n_steps);
     void emit_verify_embed_and_layer0(int T);
     void emit_verify_layers1_to_end(int T);
+    void emit_verify_tree_embed_and_layer0(int T);
+    void emit_verify_tree_layers1_to_end(int T);
     bool forward_mtp_draft_step(
         int32_t token_id,
         int mtp_pos,
@@ -160,9 +207,22 @@ private:
     ink4060::DecodeCudaGraph decode_graph_a_;
     ink4060::DecodeCudaGraph decode_graph_b_;
     ink4060::DecodeCudaGraph mtp_draft_graph_;
+    ink4060::DecodeCudaGraph mtp_tree_p1_graph_;
+    ink4060::DecodeCudaGraph mtp_tree_p2_graphs_[3];   // 1, 2, or 3 linear Phase-2 steps (for T=9)
+    ink4060::DecodeCudaGraph mtp_tree_p2_lin6_graph_;  // 6 linear Phase-2 steps (high-confidence T=13)
+    ink4060::DecodeCudaGraph mtp_tree_beam3_graph_;    // 2 batched M=3 parallel-beam Phase-2 steps (T=13)
+    ink4060::DecodeCudaGraph mtp_adapt_p1_graph_;      // L1=3 Phase-1 graph (Wave D9)
+    ink4060::DecodeCudaGraph mtp_adapt_beam2_graph_;   // 1 batched M=2 step (T=7)
+    ink4060::DecodeCudaGraph mtp_adapt_lin4_graph_;    // 4 linear steps (T=9 + 1 leaf)
+    ink4060::DecodeCudaGraph mtp_adapt_lin5_graph_;    // 5 linear steps (T=9 depth 8)
     ink4060::DecodeCudaGraph verify_graph_a_;
     ink4060::DecodeCudaGraph verify_graph_b_;
+    ink4060::DecodeCudaGraph verify_tree_graph_a_;
+    ink4060::DecodeCudaGraph verify_tree_graph_b_;
+    ink4060::DecodeCudaGraph verify_adapt_a_[3];       // T=5, 7, 9 static verify graphs (Wave D9)
+    ink4060::DecodeCudaGraph verify_adapt_b_[3];
     int captured_mtp_k_ = 0;
+    int captured_tree_t_ = 0;
     bool use_cuda_graph_ = true;
 
     int max_chunk_ = 128;
@@ -174,6 +234,7 @@ private:
     int32_t* d_seq_pos_ = nullptr;
     int32_t* d_mtp_pos_ = nullptr;
     int32_t* d_mtp_draft_tokens_ = nullptr;
+    uint64_t* d_active_vocab_mask_ = nullptr;
     int max_pages_bt_ = 0;
 
     // Sequence recurrent states (GDN: 30 layers, PLE: 1 layer, QSA raw_k tail: 10+1 layers)
@@ -242,27 +303,51 @@ private:
     half* d_shared_gate_ = nullptr;       // [max_chunk, 1]
     half* d_logits_ = nullptr;            // [vocab_size] FP16
 
-    // MTP + Speculative Verify-K compact buffers (~2.5 MiB total, zero 60 MiB SSM backup!)
-    static constexpr int kMaxSpecT = 5;   // anchor + up to K=4 drafts
+    // MTP + Speculative Verify-K compact buffers (supports up to K=12 drafts -> T=13!)
+    static constexpr int kMaxSpecT = 13;  // anchor + up to K=12 drafts
     float* d_mtp_prev_streams_ = nullptr; // [8192] FP32 (pre-mixer trunk/MTP stream stack)
-    float* d_mtp_streams_ = nullptr;      // [8192] FP32
-    half* d_mtp_hid_norm_ = nullptr;      // [8192] FP16
-    half* d_mtp_proj_h_ = nullptr;        // [8192] FP16
-    half* d_mtp_proj_e_ = nullptr;        // [2048] FP16
+    float* d_mtp_streams_ = nullptr;      // [kMaxSpecT, 8192] FP32
+    half* d_mtp_hid_norm_ = nullptr;      // [kMaxSpecT, 8192] FP16
+    half* d_mtp_proj_h_ = nullptr;        // [kMaxSpecT, 8192] FP16
+    half* d_mtp_proj_e_ = nullptr;        // [kMaxSpecT, 2048] FP16
     int32_t* d_mtp_bt_ = nullptr;         // [1024] modular 16K page table for MTP layer
-    half* d_spec_gdn_qkv_ = nullptr;      // [30, kMaxSpecT, 8192] saved conv_in for accepted commit
-    half* d_spec_gdn_conv_ = nullptr;     // [30, kMaxSpecT, 8192] saved conv_out for accepted commit
+    half* d_spec_gdn_qkv_ = nullptr;      // [30, kMaxSpecT, 8192] aliased in d_pf_streams_ [1..7.1 MiB)
+    half* d_spec_gdn_conv_ = nullptr;     // [30, kMaxSpecT, 8192] aliased in d_pf_streams_ [8..14.1 MiB)
     half* d_spec_gdn_a_ = nullptr;        // [30, kMaxSpecT, 32]
     half* d_spec_gdn_b_ = nullptr;        // [30, kMaxSpecT, 32]
     half* d_spec_ple_gval_ = nullptr;     // [kMaxSpecT, 8192]
     half* d_spec_ple_nconv_ = nullptr;    // [kMaxSpecT, 8192]
     half* d_spec_qsa_tail_bak_ = nullptr; // [11, 4, 128] (11 KiB)
     int32_t* d_spec_argmax_ = nullptr;    // [kMaxSpecT]
-    int32_t* d_moe_u_buf_ = nullptr;      // [280] unique-expert dedup scratch (1.1 KiB)
+    int32_t* d_moe_u_buf_ = nullptr;      // [2304] unique-expert dedup scratch for M<=16 (9 KiB)
     void* d_gdn_commit_entries_ = nullptr;// [30] GdnCommitLayerEntry (2.1 KiB)
+    void* d_spec_tree_meta_ = nullptr;    // SpecTreeMeta (160 B)
+    void* d_mtp_beam_meta_ = nullptr;     // MtpBeamMeta (32 B)
+    void* d_qsa_compact_entries_ = nullptr; // [10] QsaCompactLayerEntry (160 B)
+    int8_t* d_win_nodes_ = nullptr;       // [16] winning tree node indices for commit
+    int32_t* d_mtp_top2_tokens_ = nullptr;// [kMaxSpecT] runner-up tokens per primary step
+    float* d_mtp_margins_ = nullptr;      // [kMaxSpecT] top1 - top2 logit margin per step
+    int32_t* d_mtp_p2_tokens_ = nullptr;  // [16] Phase-2 draft tokens (linear or 3x3 batched beam)
     bool has_mtp_prev_streams_ = false;
     int mtp_seq_pos_ = 0;
     bool profile_mtp_ = false;
+    bool use_suffix_draft_ = true;
+    maxout::SuffixDraftIndex suffix_idx_;
+
+    // Compact phase-aliased prefill slab (C=1024 MoE with 512-sliced non-MoE phases; 24 MiB union!)
+    static constexpr int kPrefillChunk = 1024;
+    void* prefill_slab_ = nullptr;
+    size_t prefill_slab_bytes_ = 0;
+    int32_t* d_pf_token_ids_ = nullptr;    // [1024]
+    float* d_pf_streams_ = nullptr;        // [1024, 8192] FP32 (32 MiB)
+    half* d_pf_mixed_ = nullptr;           // [1024, 2048] FP16 (4 MiB)
+    half* d_pf_branch_ = nullptr;          // [1024, 2048] FP16 (4 MiB)
+    float* d_pf_post_ = nullptr;           // [1024, 4] FP32
+    float* d_pf_router_logits_ = nullptr;  // [1024, 256] FP32
+    int32_t* d_pf_top8_ids_ = nullptr;     // [1024, 8]
+    float* d_pf_top8_w_ = nullptr;         // [1024, 8]
+    void* d_pf_moe_meta_ = nullptr;        // 128 KiB
+    uint8_t* d_pf_union_ = nullptr;        // 24 MiB disjoint phase-aliased workspace
 
     NodeTimingMs timing_;
     MtpPhaseTimingMs mtp_timing_;

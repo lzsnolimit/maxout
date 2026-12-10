@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,7 +27,7 @@ public:
     static constexpr int kPackedRowBytes = 130;     // 65 * 2 bytes
     static constexpr size_t kSectorBytes = 4096;
 
-    PleNvmeReader() = default;
+    PleNvmeReader();
     ~PleNvmeReader();
 
     PleNvmeReader(const PleNvmeReader&) = delete;
@@ -100,14 +102,21 @@ private:
     std::vector<int64_t> layer_multipliers_;   // [3]
     std::vector<ShardSpan> shards_;            // [128]
 
+    static constexpr int kNumIoWorkers = 8;
+    static constexpr int kSlotsPerWorker = 64;
+
     // Platform handles (opaque pointers to avoid pulling <windows.h> into headers)
-    void* win_file_handle_ = nullptr;
-    void* win_iocp_handle_ = nullptr;
+    void* win_file_handles_[kNumIoWorkers] = {};
+    void* win_iocp_handles_[kNumIoWorkers] = {};
     int posix_fd_ = -1;
 
-    // Reusable 4KB-aligned bounce buffer (64 slots x 8192 bytes = 512 KiB max)
-    void* aligned_buf_ = nullptr;
+    // Reusable 4KB-aligned bounce buffers (8 workers x 32 slots x 8192 bytes = 2 MiB host RAM, 0 VRAM)
+    void* aligned_bufs_[kNumIoWorkers] = {};
     size_t aligned_buf_bytes_ = 0;
+
+    // Persistent background I/O worker pool (zero per-call thread creation overhead!)
+    struct WorkerPool;
+    std::unique_ptr<WorkerPool> pool_;
 
     Stats stats_;
 };

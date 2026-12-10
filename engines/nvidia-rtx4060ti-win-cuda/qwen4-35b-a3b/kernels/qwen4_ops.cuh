@@ -97,7 +97,7 @@ void launch_gdn_proj_ab_m1_fast(
 );
 
 // Depthwise causal conv1d (K=4) + SiLU on [T, 8192] FP16 with rolling state [8192, 3] FP16.
-// Fused M=1..5 GDN in_proj_a + in_proj_b GEMV (reads weights ONCE for all M rows, zero cuBLAS!).
+// Fused M=1..9 GDN in_proj_a + in_proj_b GEMV (reads weights ONCE for all M rows, bit-identical M=1..9, zero cuBLAS!).
 void launch_gdn_proj_ab_m_fast(
     const half* x_in,          // [M, 2048]
     const half* w_a,           // [32, 2048]
@@ -129,6 +129,23 @@ void launch_gdn_recurrence_f32(
     half* y_out,               // [T, 4096] FP16
     int T,
     cudaStream_t stream
+);
+
+// Exact Chunkwise Parallel WY-Form GDN (BT=64, Ada FP16->FP32 Tensor Cores):
+// When T >= 256 and scratch_small_64kb != nullptr, batches NC=4 chunks (batchCount=128) in 16 MiB scratch!
+void launch_gdn_recurrence_chunk64_wy(
+    cublasHandle_t cublas,
+    const half* conv_qkv,      // [T, 8192]
+    const half* in_a,          // [T, 32]
+    const half* in_b,          // [T, 32]
+    const uint16_t* A_log_bf16,// [32]
+    const uint16_t* dt_bias_bf16, // [32]
+    float* ssm_state_io,       // [32, 128, 128] FP32
+    half* y_out,               // [T, 4096] FP16
+    void* scratch_workspace,   // >= 8 MiB (or >= 16 MiB when scratch_small_64kb != nullptr)
+    int T,
+    cudaStream_t stream,
+    void* scratch_small_64kb = nullptr
 );
 
 // Sigmoid-gated RMSNorm (add_one=false) on GDN output [M, 32, 128]:
@@ -164,6 +181,25 @@ void launch_qsa_prep_and_write_k4v4(
     uint16_t* pk_pool_layer,     // [num_pages, 4, 128] BF16
     half* raw_k_tail_io,         // [4, 128] FP16 per stream (ONLY 1 KiB per layer!)
     const int32_t* block_table,  // [num_pages_seq]
+    int T,
+    int pos_offset,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+);
+
+// Lean KV-only write for MTP KV cache refresh (skips dead 12.58 MB q_proj, q_norm, and iq_norm!).
+void launch_qsa_kv_only_write_k4v4(
+    const half* k_proj_in,
+    const half* v_proj_in,
+    const half* idx_qk_in,
+    const uint16_t* k_norm_bf16,
+    const uint16_t* ik_norm_bf16,
+    uint8_t* k_pool_layer,
+    uint8_t* v_pool_layer,
+    uint16_t* pk_pool_layer,
+    half* raw_k_tail_io,
+    const int32_t* block_table,
     int T,
     int pos_offset,
     float rope_theta,
@@ -379,6 +415,28 @@ void launch_moe_router_top8_f16(
     cudaStream_t stream
 );
 
+struct MoeWorkTile {
+    int32_t eid;
+    int32_t row_start;
+    int32_t row_cnt;
+};
+
+// GPU-driven Bucketed Tensor-Core (mma.sync.m16n8k16) Top-8 MoE for prefill (T up to 512, 0 host syncs!):
+// Fuses on-the-fly Pre-WHT128 (Gate/Up) & Epilogue Post-WHT128+ScatterAdd (Down):
+//   scratch_meta: >= 64 KiB (holds num_tiles[1] + MoeWorkTile[512] + sorted_tok/w/eid[4096])
+//   scratch_act : >= 16 MiB (holds yh_g[4M] + yh_u[4M] + xh_d[4M] + out_f32[4M])
+void launch_moe_top8_prefill_mma(
+    const MoeWeights& moe,
+    const half* x_in,            // [T, 2048]
+    const int32_t* top8_ids,     // [T, 8]
+    const float* top8_weights,   // [T, 8]
+    half* out_f16,               // [T, 2048]
+    void* scratch_meta,          // >= 64 KiB
+    void* scratch_act,           // >= 22 MiB
+    int T,
+    cudaStream_t stream
+);
+
 // Fused Top-8 MoE experts forward for small M (1..8), with optional GPU unique-expert deduplication (M=2..5):
 //   out[m, :] = sum_{k=0..7} w[m, k] * down_e(silu(gate_e(x[m])) * up_e(x[m]))
 //   When M in [2..5] and scratch_u_buf != nullptr (>= 280 int32s), deduplicates shared experts across M tokens
@@ -449,6 +507,17 @@ void launch_ple_scatter_f16(
     const int32_t* inverse,      // [T * 16]
     half* ple_emb_out,           // [T, 2048]
     int T,
+    cudaStream_t stream
+);
+
+// Fused deterministic M=1..9 PLE key_proj [8192, 2048] + value_proj [2048, 2048] GEMV (bit-identical M=1..9!).
+void launch_ple_kv_proj_m_fast(
+    const half* ple_emb,       // [M, 2048]
+    const half* key_w,         // [8192, 2048]
+    const half* val_w,         // [2048, 2048]
+    half* keys_out,            // [M, 8192]
+    half* vals_out,            // [M, 2048]
+    int M,
     cudaStream_t stream
 );
 
@@ -579,6 +648,155 @@ void launch_argmax_f16(
     int32_t* out_ids,            // [M]
     int M,
     int vocab_size,
+    cudaStream_t stream
+);
+
+// Wave D8: Zero-Extra-VRAM Lossless Dynamic 1-Fork / 2-Fork Speculative Tree Verify (T <= 13)!
+struct SpecTreeMeta {
+    int8_t   parent[13];          // parent[0] = -1, parent[t] in 0..t-1
+    int8_t   depth[13];           // depth[0] = 0, depth[t] = depth[parent[t]] + 1
+    uint16_t anc_mask[13];        // bit j set iff node j is ancestor of t (including j == t)
+    int8_t   gdn_anc[13][3];      // [3-ago, 2-ago, 1-ago]: >=0 -> in_qkv row, <0 -> state_io[3 + val]
+    int8_t   ple_anc[13][3];      // [9-ago, 6-ago, 3-ago]: >=0 -> normed_conv row, <0 -> conv_state[9 + val]
+    int8_t   fork_save_at[2];     // save GDN SSM state into s_fork[s] after t == fork_save_at[s] (-1 if unused)
+    int8_t   fork_load_at[2];     // restore GDN SSM state before t == fork_load_at[f] (-1 if unused)
+    int8_t   fork_load_slot[2];   // save slot (0 or 1) restored at fork_load_at[f]
+    int8_t   pad[2];
+};
+
+// Wave D8: Parallel Batched M=3 MTP Phase-2 Beam Metadata (32 bytes, static CUDA-Graph compatible!)
+struct MtpBeamMeta {
+    int32_t prefix_len[3];        // MTP KV prefix length before step 0 for beams 0, 1, 2
+    int32_t base_write_pos;       // step s writes beam b to (base_write_pos + s*3 + b) % mod_cap
+    int32_t pad[4];
+};
+
+struct QsaCompactLayerEntry {
+    uint8_t* k_pool_layer;
+    uint8_t* v_pool_layer;
+};
+
+void launch_gdn_conv1d_silu_verify_tree_f16(
+    const half* in_qkv,
+    const uint16_t* conv_w_bf16,
+    half* conv_state_io,
+    half* out_qkv,
+    const SpecTreeMeta* d_meta,
+    int T,
+    int channels,
+    cudaStream_t stream
+);
+
+void launch_gdn_recurrence_verify_tree_f32(
+    const half* conv_qkv,
+    const half* in_a,
+    const half* in_b,
+    const uint16_t* A_log_bf16,
+    const uint16_t* dt_bias_bf16,
+    float* ssm_state_io,
+    half* y_out,
+    const SpecTreeMeta* d_meta,
+    int T,
+    cudaStream_t stream
+);
+
+void launch_ple_dilated_conv_verify_tree_f32(
+    float* streams_f32_io,
+    half* conv_state_io,
+    const half* gated_val,
+    const half* normed_conv,
+    const uint16_t* conv_w_f16,
+    const SpecTreeMeta* d_meta,
+    int T,
+    cudaStream_t stream
+);
+
+void launch_qsa_prep_and_write_k4v4_batch_tree(
+    const half* q_proj_in, const half* k_proj_in, const half* v_proj_in, const half* idx_qk_in,
+    const uint16_t* q_norm_bf16, const uint16_t* k_norm_bf16,
+    const uint16_t* iq_norm_bf16, const uint16_t* ik_norm_bf16,
+    half* q_out, half* gate_out, half* idx_q_out,
+    uint8_t* k_pool_layer, uint8_t* v_pool_layer, uint16_t* pk_pool_layer, half* raw_k_tail_io,
+    const int32_t* block_table, int T, const int32_t* d_pos_offset, const SpecTreeMeta* d_meta,
+    float rope_theta, float eps, cudaStream_t stream
+);
+
+void launch_qsa_attn_k4v4_paged_batch_tree(
+    const half* q_in, const half* gate_in, const uint8_t* k_pool_layer, const uint8_t* v_pool_layer,
+    const int32_t* block_table, half* out_f16, int T, const int32_t* d_pos_offset, const SpecTreeMeta* d_meta,
+    cudaStream_t stream
+);
+
+// Wave D8/D9: Batched M=2/3 Parallel-Beam MTP QSA Prep/Write & Causal Ring Attention (skips dead idx_qk!)
+void launch_qsa_prep_and_write_k4v4_mtp_beam(
+    const half* q_proj_in, const half* k_proj_in, const half* v_proj_in, const half* idx_qk_in,
+    const uint16_t* q_norm_bf16, const uint16_t* k_norm_bf16,
+    const uint16_t* iq_norm_bf16,
+    half* q_out, half* gate_out, half* idx_q_out,
+    uint8_t* k_pool_layer, uint8_t* v_pool_layer,
+    const int32_t* block_table, const MtpBeamMeta* d_beam, int step_idx, int mod_cap,
+    float rope_theta, float eps, cudaStream_t stream, int num_beams = 3
+);
+
+void launch_qsa_attn_k4v4_paged_mtp_beam(
+    const half* q_in, const half* gate_in, const uint8_t* k_pool_layer, const uint8_t* v_pool_layer,
+    const int32_t* block_table, half* out_f16, const MtpBeamMeta* d_beam, int step_idx, int mod_cap,
+    cudaStream_t stream, int num_beams = 3
+);
+
+// Wave D8: Batched M-row active-vocab-block masked argmax (for parallel M=3 MTP drafting!)
+void launch_argmax_f16_masked_batch(
+    const half* logits,                    // [M, vocab_size]
+    int32_t* out_ids,                      // [M]
+    int M,
+    int vocab_size,
+    const uint64_t* d_active_blocks_mask,
+    cudaStream_t stream
+);
+
+void launch_gdn_commit_all30_tree_f32(
+    const GdnCommitLayerEntry* entries_dev,
+    const int8_t* d_win_nodes,
+    int num_gdn_layers,
+    int n_acc,
+    cudaStream_t stream
+);
+
+void launch_ple_dilated_conv_commit_tree_f32(
+    half* conv_state_io,
+    const half* spec_normed_conv,
+    const int8_t* d_win_nodes,
+    int n_acc,
+    cudaStream_t stream
+);
+
+void launch_qsa_kv_compact_tree(
+    const QsaCompactLayerEntry* entries_dev,
+    const int32_t* block_table,
+    const int8_t* d_win_nodes,
+    int num_qsa_layers,
+    int base_pos,
+    int n_acc,
+    cudaStream_t stream
+);
+
+// Active-vocab-block masked M=1 Top-2 argmax + margin (0.000 ms extra cost over Top-1!)
+void launch_argmax_f16_masked_top2(
+    const half* logits,                    // [1, vocab_size]
+    int32_t* out_top1_id,                  // [1]
+    int32_t* out_top2_id,                  // [1]
+    float* out_margin,                     // [1] (top1_val - top2_val)
+    int vocab_size,
+    const uint64_t* d_active_blocks_mask,
+    cudaStream_t stream
+);
+
+// Active-vocab-chunk masked M=1 argmax for 3.6x faster MTP draft (100% lossless; Trunk verify stays unmasked!).
+void launch_argmax_f16_masked(
+    const half* logits,                    // [1, vocab_size]
+    int32_t* out_ids,                      // [1]
+    int vocab_size,
+    const uint64_t* d_active_chunks_mask,  // 64-bit mask of 4K-row chunks
     cudaStream_t stream
 );
 

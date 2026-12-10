@@ -217,6 +217,16 @@ int main(int argc, char** argv) {
     if (prefill_tokens > 0) {
         std::vector<int32_t> pp_ids(static_cast<size_t>(prefill_tokens));
         for (int i = 0; i < prefill_tokens; ++i) pp_ids[static_cast<size_t>(i)] = 2610 + (i % 500);
+        // Warmup once on 256 tokens so CUDA context & cuBLAS handles are warm
+        {
+            runner.reset_sequence();
+            int32_t wtok = 0;
+            int wlen = std::min(prefill_tokens, 256);
+            if (!runner.forward_tokens(pp_ids.data(), wlen, wtok, nullptr, false, &err)) {
+                std::cerr << "[FAIL] prefill warmup: " << err << "\n";
+                return 1;
+            }
+        }
         runner.reset_sequence();
         int32_t ptok = 0;
         auto tp0 = std::chrono::steady_clock::now();
@@ -226,8 +236,39 @@ int main(int argc, char** argv) {
         }
         auto tp1 = std::chrono::steady_clock::now();
         double ps = std::chrono::duration<double>(tp1 - tp0).count();
-        std::printf("[PREFILL pp%d] %d tok in %.3f s -> %.2f tok/s (Host RSS=%.1f MiB)\n",
-                    prefill_tokens, prefill_tokens, ps, prefill_tokens / std::max(ps, 1e-6), get_process_rss_mib());
+        std::printf("[PREFILL pp%d] %d tok in %.3f s -> %.2f tok/s (next_tok=%d, Host RSS=%.1f MiB)\n",
+                    prefill_tokens, prefill_tokens, ps, prefill_tokens / std::max(ps, 1e-6), ptok, get_process_rss_mib());
+
+        if (profile) {
+            runner.reset_sequence();
+            runner.reset_node_timing();
+            int32_t ptok2 = 0;
+            if (runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok2, nullptr, true, &err)) {
+                const auto& nt = runner.node_timing();
+                std::printf("\n=== Per-Node Prefill Profile (pp%d) ===\n", prefill_tokens);
+                std::printf("  embed      : %7.2f ms\n", nt.embed);
+                std::printf("  ple_nvme   : %7.2f ms (wait)\n", nt.ple_nvme);
+                std::printf("  ple_gpu    : %7.2f ms\n", nt.ple_gpu);
+                std::printf("  hc         : %7.2f ms\n", nt.hc);
+                std::printf("  gdn_proj   : %7.2f ms\n", nt.gdn_proj);
+                std::printf("  gdn_rec    : %7.2f ms\n", nt.gdn_rec);
+                std::printf("  qsa_proj   : %7.2f ms\n", nt.qsa_proj);
+                std::printf("  qsa_attn   : %7.2f ms\n", nt.qsa_attn);
+                std::printf("  moe_router : %7.2f ms\n", nt.moe_router);
+                std::printf("  moe_routed : %7.2f ms\n", nt.moe_routed);
+                std::printf("  moe_shared : %7.2f ms\n", nt.moe_shared);
+                std::printf("  lm_head    : %7.2f ms\n", nt.lm_head);
+                std::printf("  TOTAL      : %7.2f ms (%.2f tok/s)\n", nt.total(),
+                            1000.0 * prefill_tokens / std::max(nt.total(), 1e-6));
+            }
+        }
+        const auto& cnt = qwen4::exl3_counters();
+        std::printf("[COUNTERS] gemv_fast=%llu gemm_recon_cublas=%llu moe_fused=%llu ref_fallbacks=%llu\n",
+                    static_cast<unsigned long long>(cnt.gemv_fast),
+                    static_cast<unsigned long long>(cnt.gemm_recon_cublas),
+                    static_cast<unsigned long long>(cnt.moe_fused),
+                    static_cast<unsigned long long>(cnt.ref_fallbacks));
+        if (!run_suite && gen_tokens <= 0) return 0;
     }
 
     qwen4::Qwen4Tokenizer tok;
@@ -297,9 +338,9 @@ int main(int argc, char** argv) {
         }
         std::printf("  [PLAIN AVG       ] %.2f tok/s\n", plain_sum / suite.size());
 
-        for (int k_cfg : {3, 4}) {
+        for (int k_cfg : {4, 5, 6, 8}) {
             double mtp_sum = 0.0;
-            std::printf("\n=== SUITE 1207 MTP K=%d CUDA-GRAPH (tg%d) ===\n", k_cfg, gen_tokens);
+            std::printf("\n=== SUITE HYBRID 1207 MTP+SUFFIX K=%d CUDA-GRAPH (tg%d) ===\n", k_cfg, gen_tokens);
             for (size_t si = 0; si < suite.size(); ++si) {
                 auto pids = tok.encode(suite[si].second, true);
                 if (si == 0) {
@@ -329,40 +370,211 @@ int main(int argc, char** argv) {
                 int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
                 int eq = 0;
                 for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }
-                std::printf("  [MTP K=%d %-10s] %d tok in %.3f s -> %.2f tok/s | acc=%.1f%% | %.2f tok/rd | exact=%d/%d\n",
-                            k_cfg, suite[si].first.c_str(), n_new, sec, tps,
-                            100.0 * tot_acc / std::max(tot_prop, 1),
-                            static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp);
+                if (eq < cmp) {
+                    std::printf("  [MTP K=%d %-10s] %d tok in %.3f s -> %.2f tok/s | acc=%.1f%% | %.2f tok/rd | exact=%d/%d (plain=%d vs mtp=%d)\n",
+                                k_cfg, suite[si].first.c_str(), n_new, sec, tps,
+                                100.0 * tot_acc / std::max(tot_prop, 1),
+                                static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp,
+                                plain_outs[si][eq], mgen[eq]);
+                } else {
+                    std::printf("  [MTP K=%d %-10s] %d tok in %.3f s -> %.2f tok/s | acc=%.1f%% | %.2f tok/rd | exact=%d/%d\n",
+                                k_cfg, suite[si].first.c_str(), n_new, sec, tps,
+                                100.0 * tot_acc / std::max(tot_prop, 1),
+                                static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp);
+                }
             }
             std::printf("  [MTP K=%d AVG       ] %.2f tok/s\n", k_cfg, mtp_sum / suite.size());
         }
+
+        // Wave D7b: 100% Lossless Adaptive 1-Fork / 2-Fork Speculative Tree Verify (T=9, 0 extra VRAM!)
+        {
+            double adapt_sum = 0.0;
+            std::printf("\n=== SUITE HYBRID 1207 ADAPT-TREE (T in {5,7,9}, 100%% LOSSLESS) CUDA-GRAPH (tg%d) ===\n", gen_tokens);
+            // Warmup all 3 tiers (T=5, 7, 9) across suite[0] and suite[1] outside timed runs!
+            for (size_t wi = 0; wi < std::min<size_t>(2, suite.size()); ++wi) {
+                auto wpids = tok.encode(suite[wi].second, true);
+                runner.reset_sequence();
+                int32_t wt = 0;
+                runner.forward_tokens(wpids.data(), static_cast<int>(wpids.size()), wt, nullptr, false, &err, true);
+                std::vector<int32_t> wgen = {wt};
+                for (int r = 0; r < 12; ++r) {
+                    std::vector<int32_t> we; int wa = 0;
+                    if (!runner.decode_mtp_adapt_tree_round(wgen.back(), we, wa, &err)) break;
+                    for (int32_t x : we) wgen.push_back(x);
+                }
+            }
+            for (size_t si = 0; si < suite.size(); ++si) {
+                auto pids = tok.encode(suite[si].second, true);
+                runner.reset_sequence();
+                int32_t nt = 0;
+                runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
+                std::vector<int32_t> mgen = {nt};
+                int tot_acc = 0, rounds = 0;
+                auto t0 = std::chrono::steady_clock::now();
+                while (static_cast<int>(mgen.size()) < gen_tokens + 1) {
+                    std::vector<int32_t> em; int acc = 0;
+                    if (!runner.decode_mtp_adapt_tree_round(mgen.back(), em, acc, &err)) break;
+                    for (int32_t x : em) mgen.push_back(x);
+                    tot_acc += acc; ++rounds;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                double sec = std::chrono::duration<double>(t1 - t0).count();
+                int n_new = static_cast<int>(mgen.size()) - 1;
+                double tps = n_new / std::max(sec, 1e-6);
+                adapt_sum += tps;
+                int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
+                int eq = 0;
+                for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }
+                if (eq < cmp) {
+                    std::printf("  [ADAPT     %-10s] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d (plain=%d vs adapt=%d)\n",
+                                suite[si].first.c_str(), n_new, sec, tps,
+                                static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp,
+                                plain_outs[si][eq], mgen[eq]);
+                } else {
+                    std::printf("  [ADAPT     %-10s] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d\n",
+                                suite[si].first.c_str(), n_new, sec, tps,
+                                static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp);
+                }
+            }
+            std::printf("  [ADAPT     AVG       ] %.2f tok/s\n", adapt_sum / suite.size());
+        }
+        for (int tree_t : {9}) {
+            double tree_sum = 0.0;
+            std::printf("\n=== SUITE HYBRID 1207 MTP+SUFFIX+TREE (T=%d, 100%% LOSSLESS) CUDA-GRAPH (tg%d) ===\n", tree_t, gen_tokens);
+            // Warmup all graph variants (branching + high-confidence) outside timed runs!
+            for (size_t wi = 0; wi < std::min<size_t>(2, suite.size()); ++wi) {
+                auto wpids = tok.encode(suite[wi].second, true);
+                runner.reset_sequence();
+                int32_t wt = 0;
+                runner.forward_tokens(wpids.data(), static_cast<int>(wpids.size()), wt, nullptr, false, &err, true);
+                std::vector<int32_t> wgen = {wt};
+                for (int r = 0; r < 4; ++r) {
+                    std::vector<int32_t> we; int wa = 0;
+                    if (!runner.decode_mtp_tree_round(wgen.back(), we, wa, &err, tree_t)) break;
+                    for (int32_t x : we) wgen.push_back(x);
+                }
+            }
+            for (size_t si = 0; si < suite.size(); ++si) {
+                auto pids = tok.encode(suite[si].second, true);
+                runner.reset_sequence();
+                int32_t nt = 0;
+                runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
+                std::vector<int32_t> mgen = {nt};
+                int tot_acc = 0, rounds = 0;
+                auto t0 = std::chrono::steady_clock::now();
+                while (static_cast<int>(mgen.size()) < gen_tokens + 1) {
+                    std::vector<int32_t> em; int acc = 0;
+                    if (!runner.decode_mtp_tree_round(mgen.back(), em, acc, &err, tree_t)) break;
+                    for (int32_t x : em) mgen.push_back(x);
+                    tot_acc += acc; ++rounds;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                double sec = std::chrono::duration<double>(t1 - t0).count();
+                int n_new = static_cast<int>(mgen.size()) - 1;
+                double tps = n_new / std::max(sec, 1e-6);
+                tree_sum += tps;
+                int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
+                int eq = 0;
+                for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }
+                if (eq < cmp) {
+                    std::printf("  [TREE T=%-2d %-10s] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d (plain=%d vs tree=%d)\n",
+                                tree_t, suite[si].first.c_str(), n_new, sec, tps,
+                                static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp,
+                                plain_outs[si][eq], mgen[eq]);
+                } else {
+                    std::printf("  [TREE T=%-2d %-10s] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d\n",
+                                tree_t, suite[si].first.c_str(), n_new, sec, tps,
+                                static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp);
+                }
+            }
+            std::printf("  [TREE T=%-2d AVG       ] %.2f tok/s\n", tree_t, tree_sum / suite.size());
+        }
         if (profile) {
             auto pids = tok.encode(suite[0].second, true);
-            runner.reset_sequence();
-            runner.reset_mtp_timing();
-            runner.set_profile_mtp(true);
-            int32_t nt = 0;
-            runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
-            std::vector<int32_t> mgen = {nt};
-            for (int r = 0; r < 16; ++r) {
-                std::vector<int32_t> em; int acc = 0;
-                if (!runner.decode_mtp_round(mgen.back(), 4, em, acc, &err)) break;
-                for (int32_t x : em) mgen.push_back(x);
+            {
+                runner.reset_sequence();
+                runner.reset_mtp_timing();
+                runner.set_profile_mtp(true);
+                int32_t nt = 0;
+                runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
+                std::vector<int32_t> mgen = {nt};
+                for (int r = 0; r < 16; ++r) {
+                    std::vector<int32_t> em; int acc = 0;
+                    if (!runner.decode_mtp_adapt_tree_round(mgen.back(), em, acc, &err)) break;
+                    for (int32_t x : em) mgen.push_back(x);
+                }
+                runner.set_profile_mtp(false);
+                const auto& mp = runner.mtp_timing();
+                if (mp.rounds > 0) {
+                    const double inv = 1.0 / mp.rounds;
+                    const double tot = (mp.draft + mp.verify + mp.mtp_kv + mp.commit) * inv;
+                    std::printf("\n=== HYBRID ADAPT-TREE T={5,7,9} Phase Breakdown (avg over %d rounds, %d suffix-skips, %.2f tok/rd) ===\n",
+                                mp.rounds, mp.suffix_rounds, static_cast<double>(mp.emitted) * inv);
+                    std::printf("  draft  (adapt MTP): %6.3f ms\n", mp.draft * inv);
+                    std::printf("  verify (T=5/7/9)  : %6.3f ms\n", mp.verify * inv);
+                    std::printf("  mtp_kv refresh    : %6.3f ms\n", mp.mtp_kv * inv);
+                    std::printf("  commit (GDN+PLE)  : %6.3f ms\n", mp.commit * inv);
+                    std::printf("  TOTAL / round     : %6.3f ms (%.2f tok/s)\n",
+                                tot, 1000.0 * (static_cast<double>(mp.emitted) * inv) / std::max(tot, 1e-6));
+                }
             }
-            runner.set_profile_mtp(false);
-            const auto& mp = runner.mtp_timing();
-            if (mp.rounds > 0) {
-                const double inv = 1.0 / mp.rounds;
-                const double tot = (mp.draft + mp.verify + mp.mtp_kv + mp.commit) * inv;
-                std::printf("\n=== MTP K=4 Phase Breakdown (avg over %d rounds, %.2f tok/rd) ===\n",
-                            mp.rounds, static_cast<double>(mp.emitted) * inv);
-                std::printf("  draft  (4x MTP) : %6.3f ms\n", mp.draft * inv);
-                std::printf("  verify (T=5)    : %6.3f ms\n", mp.verify * inv);
-                std::printf("  mtp_kv refresh  : %6.3f ms\n", mp.mtp_kv * inv);
-                std::printf("  commit (GDN+PLE): %6.3f ms\n", mp.commit * inv);
-                std::printf("  TOTAL / round   : %6.3f ms (%.2f tok/s)\n",
-                            tot, 1000.0 * (static_cast<double>(mp.emitted) * inv) / std::max(tot, 1e-6));
+            for (int tree_t : {9}) {
+                runner.reset_sequence();
+                runner.reset_mtp_timing();
+                runner.set_profile_mtp(true);
+                int32_t nt = 0;
+                runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
+                std::vector<int32_t> mgen = {nt};
+                for (int r = 0; r < 16; ++r) {
+                    std::vector<int32_t> em; int acc = 0;
+                    if (!runner.decode_mtp_tree_round(mgen.back(), em, acc, &err, tree_t)) break;
+                    for (int32_t x : em) mgen.push_back(x);
+                }
+                runner.set_profile_mtp(false);
+                const auto& mp = runner.mtp_timing();
+                if (mp.rounds > 0) {
+                    const double inv = 1.0 / mp.rounds;
+                    const double tot = (mp.draft + mp.verify + mp.mtp_kv + mp.commit) * inv;
+                    std::printf("\n=== HYBRID TREE T=%d Phase Breakdown (avg over %d rounds, %d suffix-skips, %.2f tok/rd) ===\n",
+                                tree_t, mp.rounds, mp.suffix_rounds, static_cast<double>(mp.emitted) * inv);
+                    std::printf("  draft  (tree MTP): %6.3f ms\n", mp.draft * inv);
+                    std::printf("  verify (T=%-2d)    : %6.3f ms\n", tree_t, mp.verify * inv);
+                    std::printf("  mtp_kv refresh   : %6.3f ms\n", mp.mtp_kv * inv);
+                    std::printf("  commit (GDN+PLE) : %6.3f ms\n", mp.commit * inv);
+                    std::printf("  TOTAL / round    : %6.3f ms (%.2f tok/s)\n",
+                                tot, 1000.0 * (static_cast<double>(mp.emitted) * inv) / std::max(tot, 1e-6));
+                }
             }
+            std::vector<int32_t> mgen_last;
+            for (int k_prof : {4, 6}) {
+                runner.reset_sequence();
+                runner.reset_mtp_timing();
+                runner.set_profile_mtp(true);
+                int32_t nt = 0;
+                runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
+                std::vector<int32_t> mgen = {nt};
+                for (int r = 0; r < 16; ++r) {
+                    std::vector<int32_t> em; int acc = 0;
+                    if (!runner.decode_mtp_round(mgen.back(), k_prof, em, acc, &err)) break;
+                    for (int32_t x : em) mgen.push_back(x);
+                }
+                runner.set_profile_mtp(false);
+                if (k_prof == 4) mgen_last = mgen;
+                const auto& mp = runner.mtp_timing();
+                if (mp.rounds > 0) {
+                    const double inv = 1.0 / mp.rounds;
+                    const double tot = (mp.draft + mp.verify + mp.mtp_kv + mp.commit) * inv;
+                    std::printf("\n=== HYBRID MTP K=%d Phase Breakdown (avg over %d rounds, %d suffix-skips, %.2f tok/rd) ===\n",
+                                k_prof, mp.rounds, mp.suffix_rounds, static_cast<double>(mp.emitted) * inv);
+                    std::printf("  draft  (%dx MTP) : %6.3f ms\n", k_prof, mp.draft * inv);
+                    std::printf("  verify (T=%d)    : %6.3f ms\n", k_prof + 1, mp.verify * inv);
+                    std::printf("  mtp_kv refresh  : %6.3f ms\n", mp.mtp_kv * inv);
+                    std::printf("  commit (GDN+PLE): %6.3f ms\n", mp.commit * inv);
+                    std::printf("  TOTAL / round   : %6.3f ms (%.2f tok/s)\n",
+                                tot, 1000.0 * (static_cast<double>(mp.emitted) * inv) / std::max(tot, 1e-6));
+                }
+            }
+            const auto& mgen = mgen_last;
             // Per-node T=5 forward breakdown (eager events)
             runner.reset_sequence();
             runner.reset_node_timing();

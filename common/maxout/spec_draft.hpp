@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -15,6 +16,10 @@ class SuffixDraftIndex {
 public:
     static constexpr int kMaxIndexedTokens = 131072;
 
+    static constexpr int kVocabBlockWords = 32;  // 2048 x 128-row WHT blocks = 262,144 vocab rows
+
+    SuffixDraftIndex() { init_default_blocks_mask(); }
+
     void reset() {
         tokens_.clear();
         tbl6_.clear();
@@ -22,21 +27,30 @@ public:
         tbl3_.clear();
         tbl2_.clear();
         active_chunks_mask_ = kDefaultActiveChunksMask;
+        init_default_blocks_mask();
         short_ngram_cooldown_ = 0;
     }
 
-    // Default active 4K-row lm_head chunks for MTP draft:
-    //   chunks 0..15  -> token IDs 0..65535 (core BPE English/code/ASCII/JSON/punctuation, >99.5% coverage)
-    //   chunk  60     -> token IDs 245760..248319 (special tokens: <|im_end|>, </think>, <tool_call>)
-    static constexpr uint64_t kDefaultActiveChunksMask = 0xFFFFULL | (1ULL << 60);
+    void set_default_core_blocks(int n_blocks) {
+        default_core_blocks_ = std::clamp(n_blocks, 64, 1940);
+        init_default_blocks_mask();
+    }
+
+    // Legacy 4K-chunk mask (kept for compatibility).
+    static constexpr uint64_t kDefaultActiveChunksMask = 0x1FFFFFF000FFFFFFULL;
 
     uint64_t active_vocab_chunks() const { return active_chunks_mask_; }
+    const uint64_t* active_vocab_blocks() const { return active_blocks_mask_.data(); }
 
     void mark_vocab_token(int32_t tok) {
         if (tok >= 0) {
             const uint32_t c = static_cast<uint32_t>(tok) >> 12;
             if (c < 64u) {
                 active_chunks_mask_ |= (1ULL << c);
+            }
+            const uint32_t b = static_cast<uint32_t>(tok) >> 7;
+            if (b < 2048u) {
+                active_blocks_mask_[b >> 6] |= (1ULL << (b & 63u));
             }
         }
     }
@@ -255,6 +269,18 @@ private:
     std::unordered_map<uint64_t, PosPair> tbl4_;
     std::unordered_map<uint64_t, PosPair> tbl3_;
     std::unordered_map<uint64_t, PosPair> tbl2_;
+    void init_default_blocks_mask() {
+        active_blocks_mask_.fill(0ULL);
+        for (int b = 0; b < default_core_blocks_; ++b) {
+            active_blocks_mask_[static_cast<size_t>(b >> 6)] |= (1ULL << (b & 63));
+        }
+        // Always include Qwen4 special tokens (151552..151807 -> blocks 1184..1185)
+        active_blocks_mask_[1184 >> 6] |= (1ULL << (1184 & 63));
+        active_blocks_mask_[1185 >> 6] |= (1ULL << (1185 & 63));
+    }
+
+    int default_core_blocks_ = 256;  // top 32,768 BPE tokens (13.2% of vocab -> ~0.12 ms MTP lm_head + all prompt/gen tokens!)
+    std::array<uint64_t, kVocabBlockWords> active_blocks_mask_{};
     uint64_t active_chunks_mask_ = kDefaultActiveChunksMask;
     int short_ngram_cooldown_ = 0;
 };
