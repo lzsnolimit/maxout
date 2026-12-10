@@ -9,7 +9,8 @@
 //   loop gate     launch_loop_gate with 1 row (batch kernels) against the rows of a 16-row launch
 //   MoE           NVFP4 and NF3 m16 kernels (W13, W2) and the combine, rows 1..15 against the 16-row round
 //   local attn    launch_attn_k8v4_local_multi with one stream (the call of the single-stream verify launch)
-//                 against launch_attn_k8v4_prefill, 1..8 rows
+//                 against launch_attn_k8v4_prefill, 1..8 rows; the 1-row layout (INK4060_ROW1 bit 0) against both,
+//                 with 1 and 3 streams; switch, master switch and counter of INK4060_ROW1
 //
 //   ink4060_test_rowclass            all suites (CTest)
 //   ink4060_test_rowclass --bench    adds isolated timings of the kernels of today's path and of the switch path
@@ -291,6 +292,21 @@ int test_dense_q6(cudaStream_t stream) {
                 CHECK(rows_match(out_f, ref_f, perm, static_cast<size_t>(N)));
                 CHECK(rowclass16_launches() == c0 + (n == 1 ? 1u : 0u));   // only the 1-row route is in this launcher
                 ++n_cmp;
+                if (n <= 2) {
+                    // INK4060_ROW1 bit 1: a 1-row launch of the unembed shape (N > 16384) runs on the m16 smem kernel
+                    // (off: the 64x64-tile kernel); other shapes and 2 rows are not moved and are not counted
+                    for (int m = 0; m < 2; ++m) {
+                        set_row1_override(m ? kRow1Unembed : 0);
+                        const uint64_t r0 = row1_launches();
+                        if (clear()) return 1;
+                        launch_gemm_q6_g32_prefill(d_x, w.lo, w.hi, w.sc, d_ob, d_of, n, N, K, stream);
+                        if (fetch(out_b, d_ob, on, stream) || fetch(out_f, d_of, on, stream)) return 1;
+                        CHECK(rows_match(out_b, ref_b, perm, static_cast<size_t>(N)));
+                        CHECK(rows_match(out_f, ref_f, perm, static_cast<size_t>(N)));
+                        CHECK(row1_launches() == r0 + ((m == 1 && n == 1 && N > 16384) ? 1u : 0u));
+                    }
+                    set_row1_override(-1);
+                }
                 // switch on: the grouped launch (two descriptors of the same matrix, as the engine groups q/k/v/rel/gate)
                 if (group_ok) {
                     __nv_bfloat16* d_ob2 = nullptr;
@@ -346,10 +362,14 @@ int test_dense_q6(cudaStream_t stream) {
                 set_reference_kernels_override(mode == 1);
                 const bool prev_scope = set_rowclass16_decode_scope(mode != 2);
                 const uint64_t c0 = rowclass16_launches();
+                set_row1_override(kRow1Unembed);   // INK4060_ROW1 does not act when the row class is off
+                const uint64_t r1 = row1_launches();
                 if (clear()) return 1;
                 launch_gemm_q6_g32_prefill(d_x, w.lo, w.hi, w.sc, d_ob, d_of, 1, N, K, stream);
                 if (fetch(a_b, d_ob, on, stream) || fetch(a_f, d_of, on, stream)) return 1;
                 CHECK(rowclass16_launches() == c0);
+                CHECK(row1_launches() == r1);
+                set_row1_override(-1);
                 if (clear()) return 1;
                 launch_gemv_q6_g32(d_x, w.lo, w.hi, w.sc, d_ob, d_of, N, K, stream);
                 if (fetch(g_b, d_ob, on, stream) || fetch(g_f, d_of, on, stream)) return 1;
@@ -717,12 +737,32 @@ int test_local_solo(cudaStream_t stream) {
     set_reference_kernels_override(0);
     set_decfix_override(-1);
     const int pos_list[] = {0, 1, 7, 8, 300, 1016, 1020, 1023, 1024, 1025, 2047, 4093, 72000, 74999, 299990};
-    int n_cmp = 0;
+    int n_cmp = 0, n_one = 0, n_one_multi = 0;
     uint64_t fast = 0;
     std::vector<__nv_bfloat16> o_ref, o_new;
+    set_row1_override(0);   // first the layout for all rows; the 1-row layout is compared below
     for (int mode = 0; mode < 2; ++mode) {
         LocalRig rig;
         if (rig.init(rng, mode == 1)) return 1;
+        // 3 streams of 1 row each (rows s of the rig buffers; outputs in a buffer of 3 rows for each setting)
+        __nv_bfloat16* d_o3[2] = {};
+        for (int k = 0; k < 2; ++k) CUDA_CHECK(cudaMalloc(&d_o3[k], 3 * static_cast<size_t>(QW) * sizeof(__nv_bfloat16)));
+        auto launch3 = [&](int pos0, const int* rows3, int visit, int which) {
+            AttnLocalMultiArgs la{};
+            for (int s = 0; s < 3; ++s) {
+                la.q_raw[s] = rig.d_q + static_cast<size_t>(s) * QW;
+                la.rel_tab[s] = rig.d_rel + static_cast<size_t>(s) * H * REXT;
+                la.sink[s] = rig.d_sink + static_cast<size_t>(s) * H;
+                la.gate[s] = rig.d_gate + static_cast<size_t>(s) * QW;
+                la.ring[s] = rig.d_ring;
+                la.chunk[s] = rig.d_chunk + static_cast<size_t>(s) * TOK;
+                la.out[s] = d_o3[which] + static_cast<size_t>(s) * QW;
+                la.meta[s] = nullptr;
+                la.pos0[s] = pos0 + 37 * s;
+                la.rows[s] = rows3[s];
+            }
+            launch_attn_k8v4_local_multi(la, 3, rig.d_qs, visit, 8, WIN, H, KVH, REXT, QK_CLIP, FLOOR_POS, ALPHA, 3, stream);
+        };
         for (int pos0 : pos_list) {
             for (int rows = 1; rows <= 8; ++rows) {
                 const bool use_meta = ((pos0 + rows) & 1) != 0;
@@ -742,16 +782,90 @@ int test_local_solo(cudaStream_t stream) {
                     return 1;
                 }
                 ++n_cmp;
+                if (rows <= 2) {
+                    // INK4060_ROW1 bit 0. 1 row: the 1-row layout, against the reference kernel (the layout for all
+                    // rows gave the same bytes above). 2 rows: the switch does not act and the counter does not move.
+                    set_row1_override(kRow1Local);
+                    const uint64_t r0 = row1_launches();
+                    CUDA_CHECK(cudaMemsetAsync(rig.d_out[1], 0xA5, rig.out_n * sizeof(__nv_bfloat16), stream));
+                    rig.launch_multi(pos0, rows, use_meta, visit, 1, stream);
+                    CUDA_CHECK(cudaGetLastError());
+                    if (fetch(o_new, rig.d_out[1], rig.out_n, stream)) return 1;
+                    set_row1_override(0);
+                    CHECK(row1_launches() == r0 + (rows == 1 ? 1u : 0u));
+                    if (std::memcmp(o_ref.data(), o_new.data(), rig.out_n * sizeof(__nv_bfloat16)) != 0) {
+                        std::fprintf(stderr, "FAIL local attention 1-row layout: pos0 %d rows %d meta %d visit %d mode %d: %zu words differ\n",
+                                     pos0, rows, use_meta ? 1 : 0, visit, mode, count_diff(o_ref, o_new, rig.out_n));
+                        return 1;
+                    }
+                    n_one += (rows == 1) ? 1 : 0;
+                }
+            }
+            // 3 streams with 1 row each, and with a stream that has no row: the 1-row layout against the layout for all rows
+            const int shapes[2][3] = {{1, 1, 1}, {1, 0, 1}};
+            for (const auto& rows3 : shapes) {
+                std::vector<__nv_bfloat16> o3[2];
+                uint64_t took[2] = {};
+                for (int k = 0; k < 2; ++k) {
+                    set_row1_override(k ? kRow1Local : 0);
+                    const uint64_t r0 = row1_launches();
+                    CUDA_CHECK(cudaMemsetAsync(d_o3[k], 0xA5, 3 * static_cast<size_t>(QW) * sizeof(__nv_bfloat16), stream));
+                    launch3(pos0, rows3, 1, k);
+                    CUDA_CHECK(cudaGetLastError());
+                    if (fetch(o3[k], d_o3[k], 3 * static_cast<size_t>(QW), stream)) return 1;
+                    took[k] = row1_launches() - r0;
+                }
+                set_row1_override(0);
+                CHECK(took[0] == 0 && took[1] == 1);
+                if (std::memcmp(o3[0].data(), o3[1].data(), o3[0].size() * sizeof(__nv_bfloat16)) != 0) {
+                    std::fprintf(stderr, "FAIL local attention 1-row layout, 3 streams (%d, %d, %d rows): pos0 %d mode %d: %zu words differ\n",
+                                 rows3[0], rows3[1], rows3[2], pos0, mode, count_diff(o3[0], o3[1], o3[0].size()));
+                    return 1;
+                }
+                // the launch wrote the rows of the streams that have a row (guards against an empty comparison)
+                size_t fill = 0;
+                for (size_t i = 0; i < static_cast<size_t>(QW); ++i) {
+                    uint16_t w;
+                    std::memcpy(&w, &o3[1][i], 2);
+                    fill += (w == 0xA5A5u);
+                }
+                CHECK(fill < static_cast<size_t>(QW) / 64);
+                ++n_one_multi;
             }
         }
+        {   // switch: the layouts other than wide V2 and the master switch keep their kernels; the counter does not move
+            const DecodeStepMeta hm{300, 301};
+            CUDA_CHECK(cudaMemcpy(rig.d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice));
+            set_row1_override(kRow1Local);
+            uint64_t r0 = row1_launches();
+            set_decfix_local_split(2);
+            rig.launch_multi(300, 1, true, 0, 1, stream);
+            set_decfix_local_split(-1);
+            CHECK(row1_launches() == r0);
+            set_reference_kernels_override(1);
+            rig.launch_multi(300, 1, true, 0, 1, stream);
+            set_reference_kernels_override(0);
+            CHECK(row1_launches() == r0);
+            set_row1_override(-1);   // the environment value: on unless INK4060_ROW1 has no bit 0
+            const char* e1 = std::getenv("INK4060_ROW1");
+            rig.launch_multi(300, 1, true, 0, 1, stream);
+            CHECK(row1_launches() == r0 + (((e1 ? std::atoi(e1) : kRow1Default) & kRow1Local) ? 1u : 0u));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaGetLastError());
+            set_row1_override(0);
+        }
+        for (int k = 0; k < 2; ++k) cudaFree(d_o3[k]);
         rig.free_all();
     }
+    set_row1_override(-1);
     set_reference_kernels_override(-1);
+    CHECK(n_one == 2 * 15 && n_one_multi == 2 * 15 * 2);
     CHECK(fast > 0);   // the comparison is not reference against reference
     std::printf("[PASS] local attention of a single-stream verify launch: launch_attn_k8v4_local_multi (1 stream) bit-identical "
                 "to launch_attn_k8v4_prefill | %d cases (1..8 rows, 15 positions, device and host position, 2 scale ranges), "
-                "%llu of them on the decode-round fast kernel\n",
-                n_cmp, static_cast<unsigned long long>(fast));
+                "%llu of them on the decode-round fast kernel | 1-row layout (INK4060_ROW1): %d one-stream cases bit-identical "
+                "to the reference kernel, %d launches of 3 streams bit-identical to the layout for all rows\n",
+                n_cmp, static_cast<unsigned long long>(fast), n_one, n_one_multi);
     return 0;
 }
 

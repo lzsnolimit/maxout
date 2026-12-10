@@ -10341,7 +10341,14 @@ __global__ void __launch_bounds__(NT, 1) attn_local_k4v4_verify_fast_kernel(
 static int lw_threads(int rows) { return 32 * ((3 * rows + 1) / 2 + 12 + 3 + 1 + 4); }
 constexpr int kLwKsV2 = 144;   // V2 row stride of the K / V tiles (floats)
 
-template <bool V2>
+// ONE (perf/w4-row1, INK4060_ROW1 bit 0): layout for a launch in which each stream has 1 row (the plain decode step
+// in the row class). With 1 row a dot warp of the layout above has 2 of its 8 lane groups in use. Here a dot warp
+// owns one head and the 8 keys of the tile (lane group = key), so the block has 3 dot warps and 1 softmax warp
+// (11 warps, not 22). Each score, each softmax term and each chain step is made by the same operations in the same
+// order, from the same shared-memory tiles.
+static int lw_threads_one() { return 32 * (2 + 3 + 1 + 1 + 4); }
+
+template <bool V2, bool ONE = false>
 __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     AttnLocalMultiArgs a, const __nv_bfloat16* __restrict__ q_scale,
     int visit_sub_idx, int window, int heads, int kv_heads, int rel_extent, float qk_clip, int rpb) {
@@ -10359,8 +10366,8 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     const int kvh = static_cast<int>(blockIdx.x);
     const int NQ = rows * G;
     const int n_chain = (NQ + 1) / 2;                   // chain warps
-    const int w_soft = n_chain + 12;                    // first softmax warp
-    const int w_fetch = w_soft + 3;                     // fetch warp
+    const int w_soft = n_chain + (ONE ? 3 : 12);        // first softmax warp
+    const int w_fetch = w_soft + (ONE ? 1 : 3);         // fetch warp
     const int w_dk = w_fetch + 1;                       // decode warps: K keys 0..3, K keys 4..7, V keys 0..3, V keys 4..7
     const bool is_acc = warp < n_chain;
     const bool is_dot = warp >= n_chain && warp < w_soft;
@@ -10369,11 +10376,11 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     const int c_chain = 2 * warp + (lane >> 4);
     // dot warps: head g_dot, keys 2 * p_dot and 2 * p_dot + 1, lane group grp = (row, key), lane j of the group
     const int dw = warp - n_chain;
-    const int g_dot = dw >> 2;
+    const int g_dot = ONE ? dw : (dw >> 2);
     const int p_dot = dw & 3;
     const int grp = lane >> 2;
     const int j = lane & 3;
-    const int row = is_acc ? c_chain / G : (grp >> 1);
+    const int row = is_acc ? c_chain / G : (ONE ? 0 : (grp >> 1));
     const int g_own = is_acc ? c_chain % G : g_dot;
     const bool row_ok = is_acc ? (c_chain < NQ) : (is_dot && row < rows);
 
@@ -10557,7 +10564,7 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
             const int n = k - 1;
             if (n >= 0 && n < ntiles) {
                 const int kt = k_lo + n * T;
-                const int t = 2 * p_dot + (grp & 1);
+                const int t = ONE ? grp : (2 * p_dot + (grp & 1));
                 const int kp = kt + t;
                 const bool valid = row_ok && kp < k_hi && kp <= pos && kp >= row_lo;
                 const float* krow = sKV + ((n & 1) * 2 * T + t) * KS + j * 4;
@@ -10646,6 +10653,25 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_wide_kernel(
     }
 }
 
+// perf/w4-row1: kernels for a decode launch in which each stream has 1 row (the plain decode step), with the output
+// bits of the kernels of the row class. INK4060_ROW1=<mask> (default kRow1Default; 0 = off): bit 0 = the 1-row
+// layout of the wide local attention kernel; bit 1 = the unembed of a 1-row launch on the m16 shared-memory kernel
+// (launch_gemm_q6_g32_prefill). Off under INK4060_REFERENCE_KERNELS=1. set_row1_override: -1 =
+// environment, else the mask. row1_launches() counts the launches that took a 1-row kernel (a graph capture
+// counts once).
+static std::atomic<int> g_row1_override{-1};
+static std::atomic<uint64_t> g_row1_launches{0};
+void set_row1_override(int mask) { g_row1_override.store(mask); }
+uint64_t row1_launches() { return g_row1_launches.load(); }
+static bool row1_route(int bit) {
+    static const int env_mask = decfix_env_int("INK4060_ROW1", kRow1Default);
+    if (reference_kernels_forced()) return false;
+    const int ov = g_row1_override.load(std::memory_order_relaxed);
+    if (!((ov < 0 ? env_mask : ov) & bit)) return false;
+    g_row1_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 // Rows per block (1..8). Default 4 (INK4060_LOCAL_RPB at start); the test hook selects it at run time (0 = default).
 static std::atomic<int> g_lf_rpb_override{0};
 static std::atomic<int> g_lf_split_override{-1};
@@ -10690,7 +10716,11 @@ static bool launch_attn_local_k4v4_verify_fast(
     const int split_ov = g_lf_split_override.load(std::memory_order_relaxed);
     const int layout = (rpb <= 4) ? (split_ov < 0 ? split_env : split_ov) : 0;
     const bool split = layout == 1;
-    if (layout == 3) {
+    if (layout == 3 && max_rows == 1 && row1_route(kRow1Local)) {
+        g_local_wide2_launches.fetch_add(1, std::memory_order_relaxed);
+        attn_local_k4v4_verify_wide_kernel<true, true><<<grid, lw_threads_one(), lf_smem_bytes(rpb, kLwKsV2), stream>>>(
+            a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, rpb);
+    } else if (layout == 3) {
         g_local_wide2_launches.fetch_add(1, std::memory_order_relaxed);
         attn_local_k4v4_verify_wide_kernel<true><<<grid, lw_threads(rpb), lf_smem_bytes(rpb, kLwKsV2), stream>>>(
             a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, rpb);
@@ -11481,6 +11511,15 @@ void launch_gemm_q6_g32_prefill(
     // Row-class switch: 1 row uses the tensor-core kernels below, as 2..16 rows do.
     if (rows == 1 && !rowclass16_route()) {
         launch_gemv_q6_g32(x, lo4, hi2, scales, out_bf16, out_fp32, N, K, stream);
+        return;
+    }
+    // perf/w4-row1 (INK4060_ROW1 bit 1): the unembed (N > 16384) of a 1-row decode launch on the m16 shared-memory
+    // kernel. Same output bits as the 64x64-tile kernel below (tests/test_rowclass.cu). Measured isolated, half of
+    // the unembed (N 100,029, K 2304), 1 row: 713..750 us on the 64x64 kernel, 618..619 us here. At 16 rows this
+    // kernel is slower (919..950 us), so the route is for 1 row only.
+    if (rows == 1 && N > 16384 && dense_m16_enabled() && (K & 31) == 0 && q6_m16_smem_ok(lo4, hi2, scales, K) &&
+        row1_route(kRow1Unembed)) {
+        gemm_q6_g32_m16_smem_kernel<1><<<(N + 7) / 8, 32, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
         return;
     }
     if (dense_m16_enabled() && rows <= 16 && N <= 16384 && (K & 31) == 0) {
