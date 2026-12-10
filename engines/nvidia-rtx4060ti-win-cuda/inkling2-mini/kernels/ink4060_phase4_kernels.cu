@@ -11013,6 +11013,26 @@ __global__ void __launch_bounds__(832, 1) attn_local_k4v4_verify_narrow_kernel(
     }
 }
 
+// perf/w4-row1: kernels for a decode launch in which each stream has 1 row (the plain decode step), with the output
+// bits of the kernels of the row class. INK4060_ROW1=<mask> (default kRow1Default; 0 = off): bit 1 = the unembed of a
+// 1-row launch on the m16 shared-memory kernel (launch_gemm_q6_g32_prefill). Bit 0 (a 1-row layout of the wide local
+// attention kernel) is not in this tree: the narrow kernel of INK4060_LOCAL_NARROW serves the 1-row launch.
+// Off under INK4060_REFERENCE_KERNELS=1. set_row1_override: -1 =
+// environment, else the mask. row1_launches() counts the launches that took a 1-row kernel (a graph capture
+// counts once).
+static std::atomic<int> g_row1_override{-1};
+static std::atomic<uint64_t> g_row1_launches{0};
+void set_row1_override(int mask) { g_row1_override.store(mask); }
+uint64_t row1_launches() { return g_row1_launches.load(); }
+static bool row1_route(int bit) {
+    static const int env_mask = decfix_env_int("INK4060_ROW1", kRow1Default);
+    if (reference_kernels_forced()) return false;
+    const int ov = g_row1_override.load(std::memory_order_relaxed);
+    if (!((ov < 0 ? env_mask : ov) & bit)) return false;
+    g_row1_launches.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 // Rows per block (1..8). Default 4 (INK4060_LOCAL_RPB at start); the test hook selects it at run time (0 = default).
 static std::atomic<int> g_lf_rpb_override{0};
 static std::atomic<int> g_lf_split_override{-1};
@@ -11911,6 +11931,15 @@ void launch_gemm_q6_g32_prefill(
     // Row-class switch: 1 row uses the tensor-core kernels below, as 2..16 rows do.
     if (rows == 1 && !rowclass16_route()) {
         launch_gemv_q6_g32(x, lo4, hi2, scales, out_bf16, out_fp32, N, K, stream);
+        return;
+    }
+    // perf/w4-row1 (INK4060_ROW1 bit 1): the unembed (N > 16384) of a 1-row decode launch on the m16 shared-memory
+    // kernel. Same output bits as the 64x64-tile kernel below (tests/test_rowclass.cu). Measured isolated, half of
+    // the unembed (N 100,029, K 2304), 1 row: 713..750 us on the 64x64 kernel, 618..619 us here. At 16 rows this
+    // kernel is slower (919..950 us), so the route is for 1 row only.
+    if (rows == 1 && N > 16384 && dense_m16_enabled() && (K & 31) == 0 && q6_m16_smem_ok(lo4, hi2, scales, K) &&
+        row1_route(kRow1Unembed)) {
+        gemm_q6_g32_m16_smem_kernel<1><<<(N + 7) / 8, 32, 0, stream>>>(x, lo4, hi2, scales, out_bf16, out_fp32, rows, N, K);
         return;
     }
     if (dense_m16_enabled() && rows <= 16 && N <= 16384 && (K & 31) == 0) {

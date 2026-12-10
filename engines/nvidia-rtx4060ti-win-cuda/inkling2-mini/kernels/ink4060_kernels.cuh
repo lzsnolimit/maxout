@@ -621,6 +621,15 @@ inline bool rowclass16_from_text(const char* text) { return !(text && text[0] ==
 bool set_rowclass16_decode_scope(bool decode);
 bool rowclass16_on();
 bool rowclass16_route();
+// perf/w4-row1 (INK4060_ROW1=<mask>, default kRow1Default, 0 = off): kernels for a decode launch in which each
+// stream has 1 row (the plain decode step), with the output bits of the kernels of the row class. Bit 0: not used
+// (the narrow kernel of INK4060_LOCAL_NARROW serves the 1-row local attention launch). Bit 1: the unembed (a Q6 linear
+// with N > 16384) of a 1-row launch on the m16 shared-memory kernel, not on the 64x64-tile kernel. set_row1_override: -1 = environment, else the mask. Off under
+// INK4060_REFERENCE_KERNELS=1. row1_launches(): launches that took a 1-row kernel (a graph capture counts once).
+constexpr int kRow1Unembed = 2;
+constexpr int kRow1Default = kRow1Unembed;
+void set_row1_override(int mask);
+uint64_t row1_launches();
 uint64_t rowclass16_launches();
 
 // Local (SWA) attention of a single-stream verify launch (step meta, 1..8 rows) through the launcher of the fused

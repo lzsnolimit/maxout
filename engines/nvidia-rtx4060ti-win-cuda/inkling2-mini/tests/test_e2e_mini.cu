@@ -2097,8 +2097,9 @@ int main() {
         for (const LaunchCounter& c : launch_counters()) {
             if (std::string(c.name) == "rowclass16") listed += (c.value == rowclass16_launches()) ? 1 : 0;
             if (std::string(c.name) == "solo_local_fast") listed += (c.value == solo_local_fast_launches()) ? 1 : 0;
+            if (std::string(c.name) == "row1") listed += (c.value == row1_launches()) ? 1 : 0;   // INK4060_ROW1
         }
-        CHECK(listed == 2);
+        CHECK(listed == 3);
         std::printf("[GATE 3d] single-stream local attention launcher off against on: %zu token values and %zu tap bytes "
                     "identical; %llu launches counted\n",
                     lf_toks[0].size(), lf_taps[0].size(), static_cast<unsigned long long>(lf_count[1]));

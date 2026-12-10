@@ -291,6 +291,21 @@ int test_dense_q6(cudaStream_t stream) {
                 CHECK(rows_match(out_f, ref_f, perm, static_cast<size_t>(N)));
                 CHECK(rowclass16_launches() == c0 + (n == 1 ? 1u : 0u));   // only the 1-row route is in this launcher
                 ++n_cmp;
+                if (n <= 2) {
+                    // INK4060_ROW1 bit 1: a 1-row launch of the unembed shape (N > 16384) runs on the m16 smem kernel
+                    // (off: the 64x64-tile kernel); other shapes and 2 rows are not moved and are not counted
+                    for (int m = 0; m < 2; ++m) {
+                        set_row1_override(m ? kRow1Unembed : 0);
+                        const uint64_t r0 = row1_launches();
+                        if (clear()) return 1;
+                        launch_gemm_q6_g32_prefill(d_x, w.lo, w.hi, w.sc, d_ob, d_of, n, N, K, stream);
+                        if (fetch(out_b, d_ob, on, stream) || fetch(out_f, d_of, on, stream)) return 1;
+                        CHECK(rows_match(out_b, ref_b, perm, static_cast<size_t>(N)));
+                        CHECK(rows_match(out_f, ref_f, perm, static_cast<size_t>(N)));
+                        CHECK(row1_launches() == r0 + ((m == 1 && n == 1 && N > 16384) ? 1u : 0u));
+                    }
+                    set_row1_override(-1);
+                }
                 // switch on: the grouped launch (two descriptors of the same matrix, as the engine groups q/k/v/rel/gate)
                 if (group_ok) {
                     __nv_bfloat16* d_ob2 = nullptr;
@@ -346,10 +361,14 @@ int test_dense_q6(cudaStream_t stream) {
                 set_reference_kernels_override(mode == 1);
                 const bool prev_scope = set_rowclass16_decode_scope(mode != 2);
                 const uint64_t c0 = rowclass16_launches();
+                set_row1_override(kRow1Unembed);   // INK4060_ROW1 does not act when the row class is off
+                const uint64_t r1 = row1_launches();
                 if (clear()) return 1;
                 launch_gemm_q6_g32_prefill(d_x, w.lo, w.hi, w.sc, d_ob, d_of, 1, N, K, stream);
                 if (fetch(a_b, d_ob, on, stream) || fetch(a_f, d_of, on, stream)) return 1;
                 CHECK(rowclass16_launches() == c0);
+                CHECK(row1_launches() == r1);
+                set_row1_override(-1);
                 if (clear()) return 1;
                 launch_gemv_q6_g32(d_x, w.lo, w.hi, w.sc, d_ob, d_of, N, K, stream);
                 if (fetch(g_b, d_ob, on, stream) || fetch(g_f, d_of, on, stream)) return 1;
