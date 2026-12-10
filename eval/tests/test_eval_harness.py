@@ -791,6 +791,46 @@ class QuantAndRenderTest(Base):
             self.assertEqual(render_scorecards.main(), 0)
         text = (self.dir / "scorecards" / "README.md").read_text()
         self.assertIn("`70.00` C=1 / `170.0` C=4 HTTP", text)
+        self.assertIn("| Plain 1-Way decode |", text)
+        self.assertIn("\n\nSpeed cells: all engines show the CLI measure of before 2026-12-10", text)
+
+    HM = {"prefill_summary": "P", "plain_summary": "D", "spec_summary": "S", "multi_summary": "M", "cells": []}
+
+    def test_render_speed_cells(self):
+        # A card with the full block, a card with a partly filled block, a card without it (the old CLI fields).
+        self.assertEqual(render_scorecards.speed_cells({"http_measure": self.HM, "pp_tps": {"2048": 1.0}}), ("P", "D", "S", "M"))
+        self.assertEqual(render_scorecards.speed_cells({"http_measure": {"plain_summary": "D", "spec_summary": ""}}),
+                         ("--", "D", "--", "--"))
+        old = {"pp_tps": {"2048": 3012.2, "65536": 2389.7, "300000": 796.6}, "tg_tps": {"1way_d512": 59.93, "1way_d65536": 51.39},
+               "spec": {"eff_tps": 80.0}, "http": {"total_tps": 150.0}}
+        want = ("`3012.2 -> 2389.7` (`796.6` @ 300K)", "`59.93 -> 51.39`", "80.00 tok/s", "150.0 tok/s")
+        self.assertEqual(render_scorecards.speed_cells(old), want)
+        self.assertEqual(render_scorecards.speed_cells(dict(old, http_measure=None)), want)
+        self.assertEqual(render_scorecards.speed_cells({"spec": {"summary": "s"}}), ("`-- -> --`", "`-- -> --`", "s", "--"))
+
+    def test_render_measure_note(self):
+        a, b = {"engine_id": "h/a", "speed": {"http_measure": {}}}, {"engine_id": "h/b", "speed": {}}
+        self.assertEqual(render_scorecards.measure_note([b]),
+                         "Speed cells: all engines show the CLI measure of before 2026-12-10, not comparable with the HTTP measure.")
+        self.assertEqual(render_scorecards.measure_note([a]),
+                         "Speed cells: `h/a` use the HTTP measure (Protocol H, `docs/BENCHMARK_STANDARD.md` section 1).")
+        self.assertEqual(render_scorecards.measure_note([a, b]),
+                         "Speed cells: `h/a` use the HTTP measure (Protocol H, `docs/BENCHMARK_STANDARD.md` section 1). "
+                         "The other engines show the CLI measure of before 2026-12-10, not comparable with the HTTP measure.")
+
+    def test_render_main_http_measure(self):
+        card = eval_common.load_scorecard(CUDA)
+        for name, extra in (("a", {"http_measure": self.HM}), ("b", {})):
+            d = self.dir / "scorecards" / "h" / name
+            d.mkdir(parents=True)
+            c = dict(card, engine_id=f"h/{name}", speed=dict(card["speed"], **extra))
+            (d / "latest.json").write_text(json.dumps(c))
+        with mock.patch.object(render_scorecards, "SCORECARDS_DIR", self.dir / "scorecards"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(render_scorecards.main(), 0)
+        text = (self.dir / "scorecards" / "README.md").read_text()
+        self.assertIn(" | P | D | S | M | ", text)
+        self.assertIn("Speed cells: `h/a` use the HTTP measure", text)
+        self.assertIn("The other engines show the CLI measure", text)
 
 
 if __name__ == "__main__":
