@@ -1,0 +1,12 @@
+# Queue of the card, ordered by value (the runner starts the first item whose needs are met; see runner.py).
+# name | script [args] (relative to tools/queue) | timeout s | needs (bootstrap jobs or items, "-" = none) | gpu
+# Copied to $MX_ROOT/queue/queue.txt by start.sh when that file is not there; edit or append THAT file on the VM.
+q01 | items/q01_probes.sh         | 2400 | unpack                  | exclusive
+q02 | items/q02_card_test.sh      | 1800 | eng,dl,data             | exclusive
+q03 | items/q03_hidden.sh         | 3600 | unpack,dl,data,vllm     | exclusive
+q04 | items/q04_hf_ref.sh         | 6000 | tf,dl,data              | exclusive
+q05 | items/q05_b_dspark.sh       | 7200 | unpack,vllm,dl,data     | exclusive
+q06 | items/q06_c_actfmt.sh       | 7200 | unpack,vllm,dl,data     | exclusive
+q07 | items/q07_stage2.sh         | 3600 | eng,dl,data             | exclusive
+q08 | items/q08_spec.sh           | 3600 | eng,dl,data             | exclusive
+q09 | items/q09_dspark_repeat.sh  | 5400 | unpack,vllm,dl,data     | exclusive
