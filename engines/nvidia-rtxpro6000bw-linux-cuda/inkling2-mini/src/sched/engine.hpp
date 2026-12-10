@@ -60,7 +60,14 @@ public:
     // rewind: the slot goes back to its checkpoint (position = prompt length) for a new stream with the same
     // prompt; its reservation becomes reserve_tokens. False: not possible (the caller releases the slot).
     virtual bool rewind(int /*slot*/, int64_t /*reserve_tokens*/) { return false; }
+    // first_token (worker A6, review R7-N2): the first generated token (index 0) that a NEW request with `sp` gets
+    // from a cold prefill of the prompt of the checkpoint of `slot`, drawn from what the engine kept at that
+    // checkpoint (RealEngine: the last logit row of the prompt) exactly as the cold prefill draws it. So a parked
+    // slot serves an equal prompt with any sampling rule and seed. -1: the engine kept nothing for the slot (the
+    // scheduler then uses the stored first token only for an equal sampling rule).
+    virtual int32_t first_token(int /*slot*/, const SamplingParams& /*sp*/) { return -1; }
 };
+#define MX_ENGINE_HAS_FIRST_TOKEN 1   // A6: Engine::first_token
 
 // KV pool as the scheduler sees it: a promise of tokens per slot. The engine pool (cache/kv_pool.hpp) gives
 // the same rule with pages: pages_needed <= free pages - promised pages.

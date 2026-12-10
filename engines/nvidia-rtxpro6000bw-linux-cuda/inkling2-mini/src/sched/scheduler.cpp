@@ -214,17 +214,28 @@ bool Scheduler::step() {
         const int64_t need = static_cast<int64_t>(head.first->prompt.size()) + head.first->max_tokens;
         int slot = -1;
         bool hit = false, extend = false;
+        int32_t hit_first = -1;   // exact hit: the first token of this request
         if (cfg_.prefix_cache) {
-            // Prefix cache: a parked slot with the same prompt and a valid first token; else (prefix_extend) the
-            // parked slot with the longest prompt that is a prefix of this prompt.
+            // Prefix cache: a parked slot with the same prompt and a first token for the sampling rule of this
+            // request (the stored one for an equal rule; else Engine::first_token, which draws it from the kept
+            // logit row as a cold prefill does: any rule and seed, worker A6); else (prefix_extend) the parked slot
+            // with the longest prompt that is a prefix of this prompt.
             const std::vector<int32_t>& pr = head.first->prompt;
             int ext = -1;
             size_t ext_len = 0;
             for (size_t i = 0; i < parked_.size() && slot < 0; ++i) {
                 if (!parked_[i].valid || slots_[i].req) continue;
                 const std::vector<int32_t>& pp = parked_[i].prompt;
-                if (pp == pr && same_first(parked_[i].sp, head.first->sp)) slot = static_cast<int>(i);
-                else if (cfg_.prefix_extend && pp.size() < pr.size() && pp.size() > ext_len && std::equal(pp.begin(), pp.end(), pr.begin())) {
+                if (pp == pr) {
+                    const int32_t f = same_first(parked_[i].sp, head.first->sp) ? parked_[i].first
+                                                                                : engine_.first_token(static_cast<int>(i), head.first->sp);
+                    if (f >= 0) {
+                        slot = static_cast<int>(i);
+                        hit_first = f;
+                        continue;
+                    }
+                }
+                if (cfg_.prefix_extend && pp.size() < pr.size() && pp.size() > ext_len && std::equal(pp.begin(), pp.end(), pr.begin())) {
                     ext = static_cast<int>(i);
                     ext_len = pp.size();
                 }
@@ -256,7 +267,26 @@ bool Scheduler::step() {
                 if (!slots_[i].req && !parked_[i].valid && !lost_[i]) slot = static_cast<int>(i);
             if (slot < 0) {
                 slot = oldest_parked();
-                if (slot < 0) break;
+                if (slot < 0) {
+                    if (std::count(lost_.begin(), lost_.end(), 1) == static_cast<long>(lost_.size())) {
+                        // Every slot is lost (review R7-N5): no slot can come free, so the head ends with an error
+                        // instead of waiting forever; the requests behind it follow in this loop.
+                        auto req = std::move(head.first);
+                        const int64_t submitted = head.second;
+                        queue_.pop_front();
+                        ++c_.errors;
+                        work = true;
+                        FinishInfo fi;
+                        fi.reason = FinishReason::Error;
+                        fi.prompt_tokens = static_cast<int64_t>(req->prompt.size());
+                        fi.times.submit = submitted;
+                        fi.times.finish = now_ns();
+                        fi.error = "no usable slot: every slot was taken out of use after an engine fault";
+                        if (req->on_finish) req->on_finish(fi);
+                        continue;
+                    }
+                    break;
+                }
                 evict(slot);
             }
             bool ok = pool_.reserve(slot, need);
@@ -291,7 +321,7 @@ bool Scheduler::step() {
             Parked& p = parked_[static_cast<size_t>(slot)];
             a.prefilled = a.cached = static_cast<int64_t>(a.req->prompt.size());
             a.decoding = a.checkpointed = true;
-            a.first = p.first;
+            a.first = hit_first;
             p = Parked{};
             ++c_.cache_hits;
             c_.cache_hit_tokens += a.cached;

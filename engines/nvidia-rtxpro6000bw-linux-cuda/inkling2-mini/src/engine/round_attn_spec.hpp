@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace mx {
 
@@ -20,6 +21,11 @@ struct AttnSpecSwitches {
     bool stats = false;   // MX_FAST_STATS=1: one JSON line with the counters when the engine is destroyed
     int ns = 0;           // MX_ATTN_SPEC_NS: stripes (CTAs per run and key group) of the logit launch, 1..32; 0 = by run count
     int ds = 0;           // MX_ATTN_SPEC_DS: parts of the 128 dimensions per CTA of the value launch (1, 2, 4); 0 = by run count
+    // Node D7 (docs/idea-log-D4.md part 2): the compile-time instance of the kernels for a global layer.
+    int glob = 1;         // MX_ATTN_SPEC_GLOBAL: 0 = the general instance for each layer; 1 = the global layers take their instance; 2 = measurement aid (see `alt`)
+    int alt = 8;          // MX_ATTN_SPEC_ALT (1..4096), used with MX_ATTN_SPEC_GLOBAL=2: the calls for a global layer change between the
+                          // general instance and the instance for global layers after each `alt` calls (8 = the global layer applications of a
+                          // verify round), so ONE process gives both round times. Needs MX_SPEC_GRAPH=0 (a recorded graph keeps its kernels).
 };
 
 // Reads the switches. `get(name)` returns the value of an environment variable or nullptr. A bad value is an error.
@@ -49,6 +55,14 @@ AttnSpecSwitches read_attn_spec_switches(Get get) {
     s.ns = static_cast<int>(num("MX_ATTN_SPEC_NS", 0, 32));
     s.ds = static_cast<int>(num("MX_ATTN_SPEC_DS", 0, 4));
     if (s.ds == 3) throw std::runtime_error("MX_ATTN_SPEC_DS must be 0, 1, 2 or 4");
+    {
+        const char* v = get("MX_ATTN_SPEC_GLOBAL");
+        if (v && *v) {
+            if (v[1] != 0 || v[0] < '0' || v[0] > '2') throw std::runtime_error("MX_ATTN_SPEC_GLOBAL must be 0, 1 or 2");
+            s.glob = v[0] - '0';
+        }
+    }
+    if (const int64_t x = num("MX_ATTN_SPEC_ALT", 1, 4096); x > 0) s.alt = static_cast<int>(x);
     return s;
 }
 
@@ -100,21 +114,46 @@ constexpr int attn_spec_decide(const AttnSpecSwitches& sw, bool global, bool is_
     return 0;
 }
 
+// Node D7: true when a call that the launch code takes runs on the instance of the kernels for a global layer
+// (GLOB = 1 of kernels/decode_attn_spec.cuh). The choice depends on the layer kind only, so a recorded launch
+// graph (recorded per row count and context form) always holds the instance of its rounds.
+// Not built, with numbers (docs/idea-log-D4.md part 2): an instance with the run length 8 at compile time too
+// (5.79 against 5.62 ms at 16 runs x 83,000 keys: not faster, and it needs the rows of the round from the engine).
+constexpr bool attn_spec_global_inst(const AttnSpecSwitches& sw, bool global) { return sw.glob != 0 && global; }
+
 struct AttnSpecCounters {
     uint64_t calls = 0;                  // calls that ran on the kernels of this node
     uint64_t launches = 0;
     uint64_t fallback[kAsCount] = {};    // calls that went to the present kernels, by reason
+    // Node D7.
+    uint64_t calls_global = 0;           // calls that ran on the instance for a global layer
+    std::vector<double> alt_ms[2];       // MX_ATTN_SPEC_GLOBAL=2: ms from the first call of a group of `alt` calls to the first call of the
+                                         // next group ([0] groups on the general instance, [1] groups on the instance for a global layer)
 };
 
 // One JSON line.
 inline std::string attn_spec_counters_json(const AttnSpecSwitches& sw, const AttnSpecCounters& c) {
-    char buf[320];
+    char buf[512];
     std::snprintf(buf, sizeof(buf),
                   "{\"mx_attn_spec_stats\": 1, \"on\": %d, \"local\": %d, \"short\": %d, \"ns\": %d, \"ds\": %d, \"calls\": %llu, \"launches\": %llu, "
-                  "\"fallback_switch\": %llu, \"fallback_shape\": %llu}",
+                  "\"fallback_switch\": %llu, \"fallback_shape\": %llu, \"global\": %d, \"alt\": %d, \"calls_global\": %llu",
                   sw.on ? 1 : 0, sw.local ? 1 : 0, sw.shrt ? 1 : 0, sw.ns, sw.ds, static_cast<unsigned long long>(c.calls), static_cast<unsigned long long>(c.launches),
-                  static_cast<unsigned long long>(c.fallback[kAsSwitch]), static_cast<unsigned long long>(c.fallback[kAsShape]));
-    return buf;
+                  static_cast<unsigned long long>(c.fallback[kAsSwitch]), static_cast<unsigned long long>(c.fallback[kAsShape]), sw.glob, sw.alt, static_cast<unsigned long long>(c.calls_global));
+    std::string out = buf;
+    if (sw.glob == 2) {
+        // The group times of the measurement aid, in order (the first groups are the warm rounds of a tool).
+        const char* names[2] = {"alt_ms_general", "alt_ms_global"};
+        for (int k = 0; k < 2; ++k) {
+            out += std::string(", \"") + names[k] + "\": [";
+            for (size_t i = 0; i < c.alt_ms[k].size(); ++i) {
+                std::snprintf(buf, sizeof(buf), i ? ", %.3f" : "%.3f", c.alt_ms[k][i]);
+                out += buf;
+            }
+            out += "]";
+        }
+    }
+    out += "}";
+    return out;
 }
 
 }  // namespace mx

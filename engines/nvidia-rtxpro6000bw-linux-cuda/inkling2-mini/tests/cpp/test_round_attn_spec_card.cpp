@@ -1,7 +1,7 @@
 // Card test and isolated benchmark of the verify-round attention kernels of node D4
 // (kernels/decode_attn_spec.cuh) against the present verify kernels (mxd::k_spec_attn_blk<3>,
 // mxd::k_spec_attn_run<3, 4 / 8>), on synthetic inputs (no checkpoint). Compiled as CUDA (cmake/d4.cmake).
-// Usage: test_round_attn_spec_card [--runs S] [--ctx N] [--cap C] [--reps K] [--no-check] [--no-bench] [--full] [--local] [--local-only]
+// Usage: test_round_attn_spec_card [--runs S] [--ctx N] [--cap C] [--reps K] [--no-check] [--no-bench] [--full] [--local] [--local-only] [--short K]
 //   check  the two launches against k_spec_attn_blk<3>, bit for bit, for several run sets, stripe counts and
 //          dimension splits, and the launch code. Exit code 1 when a value is different.
 //   bench  time of one launch (K launches queued, one synchronisation; 1 warm-up before). S runs of 8 rows; the
@@ -11,6 +11,10 @@
 //   --full   the ablations and the geometry sweep.
 //   --local  also a local layer (window 1,024) for S runs: the present kernels and the new launches.
 //   --local-only  the local layer only.
+//   --short K  (node D7) the last K runs of the bench have 5 rows (a round near the end of K requests): the
+//          general instance and the instance for a global layer.
+// Node D7: the lines with "global" are the instance of the kernels for a global layer (GLOB = 1 of
+// kernels/decode_attn_spec.cuh), in the same batch as the general instance.
 // Memory: 2 x S x C x 2,048 B + scratch S x 8 x 24 x (C + 1) x 4 B.
 #include <cuda_runtime.h>
 
@@ -191,21 +195,22 @@ void launch_present(const Case& c, int nr, uint16_t* out) {
         mxd::k_spec_attn_run<HG, 4><<<dim3(KH, static_cast<unsigned>(c.n_sub4)), 4 * 128>>>(a, c.d_pos, c.d_off, c.d_sub4, c.d_sub4 + c.n_sub4, c.d_sub4 + 2 * c.n_sub4);
     else mxd::k_spec_attn_run<HG, 8><<<dim3(KH, static_cast<unsigned>(c.runs)), 8 * 128>>>(a, c.d_pos, c.d_off, c.d_t0, c.d_j0, c.d_len);
 }
-template <int ABL = 0>
+template <int ABL = 0, int GLOB = 0>
 void launch_logits(const Case& c, int ns) {
-    mxsl::k_spec_long_logits<HG, ABL><<<dim3(static_cast<unsigned>(KH * ns), static_cast<unsigned>(c.runs)), static_cast<unsigned>(mxsl::kSpecThreads)>>>(
+    mxsl::k_spec_long_logits<HG, ABL, GLOB><<<dim3(static_cast<unsigned>(KH * ns), static_cast<unsigned>(c.runs)), static_cast<unsigned>(mxsl::kSpecThreads)>>>(
         c.a, c.d_pos, c.d_off, c.d_t0, c.d_len, c.segmax, ns);
 }
-void launch_values(const Case& c, int ds, int ns, uint16_t* out) {
+// glob: the instance of the kernel for a global layer.
+void launch_values(const Case& c, int ds, int ns, uint16_t* out, bool glob = false) {
     mxk::AttnArgs a = c.a;
     a.out = out;
-    attn_spec_values(a, c.runs, c.d_pos, c.d_off, c.d_t0, c.d_len, c.segmax, ns, ds);
+    attn_spec_values(a, c.runs, c.d_pos, c.d_off, c.d_t0, c.d_len, c.segmax, ns, ds, glob);
 }
-template <int DS, int ABL>
+template <int DS, int ABL, int GLOB = 0>
 void launch_values_abl(const Case& c, int ns, uint16_t* out) {
     mxk::AttnArgs a = c.a;
     a.out = out;
-    mxsl::k_spec_long_values<HG, DS, ABL><<<dim3(static_cast<unsigned>(KH * DS), static_cast<unsigned>(c.runs)), static_cast<unsigned>(mxsl::kSpecThreads)>>>(
+    mxsl::k_spec_long_values<HG, DS, ABL, GLOB><<<dim3(static_cast<unsigned>(KH * DS), static_cast<unsigned>(c.runs)), static_cast<unsigned>(mxsl::kSpecThreads)>>>(
         a, c.d_pos, c.d_off, c.d_t0, c.d_len, c.segmax, ns);
 }
 
@@ -245,6 +250,39 @@ void check_one(Case& c, const std::vector<RunDef>& defs, const char* name) {
             compare("kernels", ns, ds);
         }
     }
+    // Node D7: the instance of the kernels for a global layer (each run length).
+    const bool global_set = c.a.window == 0;
+    if (global_set) {
+        for (int ns : {1, 2, 5, 32}) {
+            for (int ds : {1, 2, 4}) {
+                cu(cudaMemset(c.out1, 0xAA, n * 2), "memset");
+                cu(cudaMemset(c.a.scratch, 0x7f, static_cast<size_t>(c.R) * H * static_cast<size_t>(c.a.maxkeys) * 4), "memset");
+                launch_logits<0, 1>(c, ns);
+                launch_values(c, ds, ns, c.out1, true);
+                compare("global instance", ns, ds);
+            }
+        }
+    }
+    // The launch code with each value of the switch: the instance by the layer kind, the same bits.
+    for (int glob = 0; glob < 2; ++glob) {
+        for (int is_long = 0; is_long < (global_set ? 2 : 1); ++is_long) {
+            AttnSpecSwitches sw;
+            sw.glob = glob;
+            RoundAttnSpec d7(sw);
+            mxk::AttnArgs a = c.a;
+            a.out = c.out1;
+            cu(cudaMemset(c.out1, 0xAA, n * 2), "memset");
+            cu(cudaMemset(c.a.scratch, 0x7f, static_cast<size_t>(c.R) * H * static_cast<size_t>(c.a.maxkeys) * 4), "memset");
+            const int nl = d7.attn(a, global_set, is_long != 0, true, c.max_pos, c.d_pos, c.d_off, c.d_t0, c.d_len, c.runs);
+            const AttnSpecPlan p = attn_spec_plan(c.runs, KH, is_long != 0, sw);
+            compare("launch code by switch", p.ns, p.ds);
+            ++g_checks;
+            if (nl != 2 || d7.cnt.calls != 1 || d7.cnt.launches != 2 || d7.cnt.calls_global != ((glob && global_set) ? 1u : 0u)) {
+                ++g_bad;
+                std::printf("check %s launch code by switch: launches=%d switch=%d\n", name, nl, glob);
+            }
+        }
+    }
     // The launch code of the engine (RoundAttnSpec) with its default switches.
     {
         AttnSpecSwitches sw;
@@ -257,7 +295,7 @@ void check_one(Case& c, const std::vector<RunDef>& defs, const char* name) {
         const AttnSpecPlan p = attn_spec_plan(c.runs, KH, global, sw);
         compare("launch code", p.ns, p.ds);
         ++g_checks;
-        if (nl != 2 || d4.cnt.calls != 1 || d4.cnt.launches != 2) {
+        if (nl != 2 || d4.cnt.calls != 1 || d4.cnt.launches != 2 || d4.cnt.calls_global != (global ? 1u : 0u)) {
             ++g_bad;
             std::printf("check %s launch code: launches=%d\n", name, nl);
         }
@@ -307,11 +345,32 @@ std::string nm(const char* fmt, int a = 0, int b = 0) {
     return buf;
 }
 
-// S runs of 8 rows; the last row of a run has `keys` keys.
-void bench(Case& c, int S, int64_t keys, int reps, bool full) {
+// S runs of 8 rows; the last row of a run has `keys` keys. n_short: the last n_short runs have 5 rows.
+void bench(Case& c, int S, int64_t keys, int reps, bool full, int n_short) {
     std::vector<RunDef> defs;
-    for (int s = 0; s < S; ++s) defs.push_back(RunDef{S - 1 - s, keys - 8, 8});
+    for (int s = 0; s < S; ++s) defs.push_back(RunDef{S - 1 - s, keys - 8, s >= S - n_short ? 5 : 8});
     c.set_runs(defs);
+    if (n_short > 0) {
+        // Node D7: a round in which only some runs have 8 rows: the general instance, the instance for a global
+        // layer, the general instance again.
+        const AttnSpecSwitches sw0;
+        const AttnSpecPlan pl = attn_spec_plan(S, KH, keys >= 2048, sw0);
+        auto general = [&] {
+            launch_logits<0>(c, pl.ns);
+            launch_values(c, pl.ds, pl.ns, c.out1);
+        };
+        line(nm("short%d_general", n_short), c, keys, 2, time_ms(reps, general));
+        line(nm("short%d_general_logits", n_short), c, keys, 1, time_ms(reps, [&] { launch_logits<0>(c, pl.ns); }));
+        line(nm("short%d_general_values", n_short), c, keys, 1, time_ms(reps, [&] { launch_values(c, pl.ds, pl.ns, c.out1); }));
+        line(nm("short%d_global_logits", n_short), c, keys, 1, time_ms(reps, [&] { launch_logits<0, 1>(c, pl.ns); }));
+        line(nm("short%d_global_values", n_short), c, keys, 1, time_ms(reps, [&] { launch_values(c, pl.ds, pl.ns, c.out1, true); }));
+        line(nm("short%d_global", n_short), c, keys, 2, time_ms(reps, [&] {
+                 launch_logits<0, 1>(c, pl.ns);
+                 launch_values(c, pl.ds, pl.ns, c.out1, true);
+             }));
+        line(nm("short%d_general_again", n_short), c, keys, 2, time_ms(reps, general));
+        return;
+    }
     const AttnSpecSwitches sw;
     const bool is_long = keys >= 2048;   // the rule of the engine for the global layers
     const AttnSpecPlan plan = attn_spec_plan(S, KH, is_long, sw);
@@ -340,6 +399,31 @@ void bench(Case& c, int S, int64_t keys, int reps, bool full) {
         line("values_ds2_fma_registers", c, keys, 1, time_ms(reps, [&] { launch_values_abl<2, 3>(c, plan.ns, c.out1); }));
     }
     line(nm("spec_plan_ns%d_ds%d", plan.ns, plan.ds), c, keys, 2, time_ms(reps, [&] {
+             launch_logits<0>(c, plan.ns);
+             launch_values(c, plan.ds, plan.ns, c.out1);
+         }));
+    // Node D7: the instance for a global layer, same batch; then the general instance again.
+    line(nm("global_logits_ns%d", plan.ns), c, keys, 1, time_ms(reps, [&] { launch_logits<0, 1>(c, plan.ns); }));
+    line(nm("global_values_ds%d", plan.ds), c, keys, 1, time_ms(reps, [&] { launch_values(c, plan.ds, plan.ns, c.out1, true); }));
+    if (full) {
+        line(nm("global_logits_ns%d_stage_only", plan.ns), c, keys, 1, time_ms(reps, [&] { launch_logits<1, 1>(c, plan.ns); }));
+        line(nm("global_logits_ns%d_dots_only", plan.ns), c, keys, 1, time_ms(reps, [&] { launch_logits<2, 1>(c, plan.ns); }));
+        line("global_values_ds1_sums_only", c, keys, 1, time_ms(reps, [&] { launch_values_abl<1, 2, 1>(c, plan.ns, c.out1); }));
+        line("global_values_ds2_sums_only", c, keys, 1, time_ms(reps, [&] { launch_values_abl<2, 2, 1>(c, plan.ns, c.out1); }));
+        for (int ds : {1, 2, 4}) {
+            if (ds != plan.ds) line(nm("global_values_ds%d", ds), c, keys, 1, time_ms(reps, [&] { launch_values(c, ds, plan.ns, c.out1, true); }));
+        }
+        for (int ns : {4, 7, 8, 11, 16, 22}) {
+            if (ns != plan.ns && is_long) line(nm("global_logits_ns%d", ns), c, keys, 1, time_ms(reps, [&] { launch_logits<0, 1>(c, ns); }));
+        }
+        launch_logits<0, 1>(c, plan.ns);   // the stripe maxima of the plan again
+        cu(cudaDeviceSynchronize(), "logits");
+    }
+    line(nm("global_plan_ns%d_ds%d", plan.ns, plan.ds), c, keys, 2, time_ms(reps, [&] {
+             launch_logits<0, 1>(c, plan.ns);
+             launch_values(c, plan.ds, plan.ns, c.out1, true);
+         }));
+    line(nm("spec_plan_ns%d_ds%d_again", plan.ns, plan.ds), c, keys, 2, time_ms(reps, [&] {
              launch_logits<0>(c, plan.ns);
              launch_values(c, plan.ds, plan.ns, c.out1);
          }));
@@ -376,7 +460,7 @@ void bench_local(int S, int reps) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    int runs = 8, reps = 3;
+    int runs = 8, reps = 3, n_short = 0;
     int64_t ctx = 19000, cap = 19456;
     bool do_check = true, do_bench = true, full = false, local = false, local_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -394,19 +478,24 @@ int main(int argc, char** argv) {
         else if (k == "--full") full = true;
         else if (k == "--local") local = true;
         else if (k == "--local-only") local = local_only = true;
+        else if (k == "--short") n_short = std::atoi(val());
         else {
             std::fprintf(stderr, "unknown argument %s\n", k.c_str());
             return 2;
         }
     }
     try {
-        if (runs < 1 || runs > 64 || ctx < 9 || ctx > cap || reps < 1) throw std::runtime_error("bad number");
+        if (runs < 1 || runs > 64 || ctx < 9 || ctx > cap || reps < 1 || n_short < 0 || n_short > runs) throw std::runtime_error("bad number");
         if (do_check) {
             {
                 Case c = make_case(6, 40, 9000, 0);
                 check_one(c, {{0, 0, 8}, {1, 1, 1}, {2, 127, 8}, {3, 121, 8}, {4, 4500, 5}}, "small");
                 check_one(c, {{5, 129, 8}, {1, 248, 8}, {0, 256, 7}, {3, 8185, 8}, {2, 8192, 3}}, "edges");
                 check_one(c, {{2, 8992, 8}, {0, 4089, 8}, {4, 4096, 2}, {1, 300, 6}, {5, 0, 1}}, "cap");
+                // Node D7: more run sets for the instance of a global layer.
+                check_one(c, {{0, 0, 8}, {2, 127, 8}, {3, 121, 8}, {1, 8185, 8}, {5, 8992, 8}}, "full8");
+                check_one(c, {{4, 1, 8}, {0, 120, 8}, {1, 2040, 8}}, "full8 short context");
+                check_one(c, {{3, 700, 7}, {1, 5000, 1}, {2, 0, 4}}, "no run of 8");
                 c.free_all();
             }
             {
@@ -433,7 +522,7 @@ int main(int argc, char** argv) {
         if (do_bench) {
             if (!local_only) {
                 Case c = make_case(runs, runs * 8, cap, 0);
-                bench(c, runs, ctx, reps, full);
+                bench(c, runs, ctx, reps, full, n_short);
                 c.free_all();
             }
             if (local) bench_local(runs, 20);

@@ -1,9 +1,51 @@
 #include "server/protocol.hpp"
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
+#include <random>
 
 namespace mx {
+
+uint64_t draw_request_seed() {
+    static const uint64_t base = [] {
+        std::random_device rd;
+        const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        return splitmix64(r ^ static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    }();
+    static std::atomic<uint64_t> n{0};
+    // splitmix64 is a bijection, so distinct counter values give distinct seeds.
+    return splitmix64(base + 0x9E3779B97F4A7C15ULL * n.fetch_add(1, std::memory_order_relaxed));
+}
+
+bool parse_number_option(const char* text, double lo, double hi, double& out) {
+    if (text == nullptr || text[0] == 0) return false;
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(text, &end);
+    if (errno != 0 || end == text || *end != 0 || !std::isfinite(v) || v < lo || v > hi) return false;
+    out = v;
+    return true;
+}
+
+bool parse_seed_option(const char* text, bool& random, uint64_t& seed) {
+    if (text == nullptr || text[0] == 0) return false;
+    if (std::string(text) == "random") {
+        random = true;
+        return true;
+    }
+    if (text[0] < '0' || text[0] > '9') return false;   // no sign, no space
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(text, &end, 10);
+    if (errno != 0 || *end != 0) return false;
+    random = false;
+    seed = static_cast<uint64_t>(v);
+    return true;
+}
 
 namespace {
 
@@ -217,6 +259,8 @@ bool parse_chat_request(const std::string& body, const ProtocolLimits& lim, Chat
             return false;
         }
         out.sp.seed = static_cast<uint64_t>(s->as_int());
+    } else if (lim.random_seed) {
+        out.sp.seed = draw_request_seed();   // A6: no seed field: a new random seed (review R7-N2)
     }
 
     if (const Json* s = b.get("stop"); s && !s->is_null()) {

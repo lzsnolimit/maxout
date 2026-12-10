@@ -164,5 +164,60 @@ int main() {
         CHECK(!parse_http_head("GET / HTTP/1.1\r\nno colon", r));
         CHECK(std::string(http_reason(404)) == "Not Found");
     }
+    // Server defaults of the sampling fields (A4 hook; review R7-N6) and the seed rule (A6; review R7-N2).
+    {
+        const std::string none = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}";
+        ProtocolLimits lim;
+        lim.default_sp.temperature = 1.0f;
+        lim.default_sp.top_p = 0.95f;
+        ChatRequest r;
+        std::string err;
+        CHECK(parse_chat_request(none, lim, r, err));
+        CHECK(r.sp.temperature == 1.0f && r.sp.top_p == 0.95f && r.sp.top_k == 0 && !r.sp.has_penalties());
+        CHECK(parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":0,\"top_p\":0.5}", lim, r, err));
+        CHECK(r.sp.temperature == 0.0f && r.sp.top_p == 0.5f && r.sp.greedy());
+        // Default of the library: a random seed per request without a seed field; a seed field wins.
+        CHECK(ProtocolLimits{}.random_seed);
+        ChatRequest r2;
+        CHECK(parse_chat_request(none, lim, r, err) && parse_chat_request(none, lim, r2, err));
+        CHECK(r.sp.seed != r2.sp.seed);
+        CHECK(parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"seed\":5}", lim, r, err) && r.sp.seed == 5u);
+        CHECK(parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"seed\":null}", lim, r, err) && r.sp.seed != 5u);
+        // The switch for tests: the fixed default seed (0 = the old rule).
+        lim.random_seed = false;
+        CHECK(parse_chat_request(none, lim, r, err) && r.sp.seed == 0u);
+        lim.default_sp.seed = 77;
+        CHECK(parse_chat_request(none, lim, r, err) && r.sp.seed == 77u);
+        CHECK(parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"seed\":5}", lim, r, err) && r.sp.seed == 5u);
+        // draw_request_seed: no repeat in many calls.
+        uint64_t prev = draw_request_seed();
+        bool distinct = true;
+        for (int i = 0; i < 1000; ++i) {
+            const uint64_t s = draw_request_seed();
+            distinct = distinct && s != prev;
+            prev = s;
+        }
+        CHECK(distinct);
+    }
+    // Server options: --default-temperature (strict number; a bad value is refused, review R7-N6), --default-seed.
+    {
+        double d = -1.0;
+        CHECK(parse_number_option("1.0", 0.0, 2.0, d) && d == 1.0);
+        CHECK(parse_number_option("0", 0.0, 2.0, d) && d == 0.0);
+        CHECK(parse_number_option("2", 0.0, 2.0, d) && d == 2.0);
+        d = 0.5;
+        for (const char* bad : {"abc", "", "1.0x", " ", "nan", "inf", "2.01", "-0.1", "1e999"}) CHECK(!parse_number_option(bad, 0.0, 2.0, d));
+        CHECK(!parse_number_option(nullptr, 0.0, 2.0, d));
+        CHECK(d == 0.5);   // unchanged on a refusal
+        bool rnd = false;
+        uint64_t s = 9;
+        CHECK(parse_seed_option("random", rnd, s) && rnd && s == 9u);
+        CHECK(parse_seed_option("0", rnd, s) && !rnd && s == 0u);
+        CHECK(parse_seed_option("18446744073709551615", rnd, s) && !rnd && s == 18446744073709551615ULL);
+        rnd = true;
+        for (const char* bad : {"", "-1", "+1", " 5", "5 ", "1e3", "abc", "Random", "18446744073709551616"}) CHECK(!parse_seed_option(bad, rnd, s));
+        CHECK(!parse_seed_option(nullptr, rnd, s));
+        CHECK(rnd && s == 18446744073709551615ULL);   // unchanged on a refusal
+    }
     return test_result("srv_protocol");
 }

@@ -19,6 +19,7 @@
 #include "kernels/fast_nodes_attn2.cuh"
 #include "kernels/fast_nodes_attn3.cuh"
 #include "kernels/fast_nodes_attn3r.cuh"
+#include "engine/fast_nodes_attn4.cuh"   // N7 hook
 #include "kernels/fast_nodes_elem.cuh"
 #include "kernels/ref_kernels.cuh"
 
@@ -41,6 +42,7 @@ public:
         }
         if (d_diff_) cudaFree(d_diff_);
         if (d_rowmax_) cudaFree(d_rowmax_);
+        if (d_oacc_) cudaFree(d_oacc_);   // N7 hook
         if (chk_) cudaFree(chk_);
         if (chk_state_) cudaFree(chk_state_);
     }
@@ -119,6 +121,17 @@ public:
         const bool split = sw.attn3_reg && sw.attn3_split && d_rowmax_ && T <= max_rows_;
         const mxn::FastAttnArgs p{a, split ? d_rowmax_ : nullptr, T, 0, static_cast<int>(sw.attn_abl)};
         const dim3 grid(static_cast<unsigned>(a.KH), static_cast<unsigned>(attn3_blocks(a.pos0, T)));
+        // N7 hook begin: the far keys of a global layer at a long context on the far kernels (six launches).
+        if (const int l4 = attn4_try(a, T, split); l4 > 0) {
+            if (check_on(static_cast<int64_t>(T) * a.H * 128)) {
+                mxk::AttnArgs b = a;
+                b.out = chk_;
+                mxk::k_attn_v2<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(b);
+                compare(k, a.out, static_cast<int64_t>(T) * a.H * 128);
+            }
+            return ran(k, l4);
+        }
+        // N7 hook end
         int launches = 1;
         if (split) {
             mxn::k_fast_attn3r<1><<<grid, kA3Threads>>>(p);
@@ -303,6 +316,21 @@ private:
         cnt.check_runs[kernel]++;
     }
 
+    // N7 hook begin
+    // The six launches of kernels/fast_nodes_attn4.cuh when the chunk has far keys. 0: they did not run.
+    int attn4_try(const mxk::AttnArgs& a, int T, bool split) {
+        if (!sw.attn4 || !sw.attn3_reg || split || sw.attn_abl != 0 || !d_rowmax_ || T > max_rows_) return 0;
+        const int variant = sw.attn4_variant >= 0 ? static_cast<int>(sw.attn4_variant) : attn4_shape(T);
+        const int grid = attn4_grid(variant);
+        const int64_t nfar = attn4_far_keys(a.pos0, a.window, a.extent, kA4MinFar, grid);
+        if (nfar == 0 || !attn4_ok(a.pos0, T, a.cap, nfar, grid)) return 0;
+        // The value accumulators between the far and the near kernel: made at the first use (version 1 has no use).
+        if (!d_oacc_) d_oacc_ = static_cast<float*>(dev_alloc(static_cast<size_t>(max_rows_) * Model::kHeads * Model::kHeadDim * sizeof(float)));
+        const mxn::FastAttn4Args p{a, d_rowmax_, d_oacc_, T, static_cast<int>(nfar), 0};
+        return attn4_run(p, variant);
+    }
+    float* d_oacc_ = nullptr;     // [max_rows * heads * 128]
+    // N7 hook end
     int64_t max_rows_ = 0, chk_elems_ = 0;
     unsigned int* d_diff_ = nullptr;
     float* d_rowmax_ = nullptr;   // [2 * max_rows * heads]: maximum logit per (row, head) of the fast attention (version 1);

@@ -46,7 +46,7 @@ head of `tools/mx_server.cpp`.
 
 Device engine (a build with CUDA and `cmake/n1.cmake`): `mx_server --real-engine --model DIR --tokenizer
 DIR/tokenizer.json [--expert-weights hf] [--streams 16] [--stream-ctx 92160] [--mem-limit-gib 93] [--chunk 2048]
-[--chunks-per-step 8] [--first-burst 4] [--draft] [--prefix-cache [--prefix-extend]] [--default-temperature T]`.
+[--chunks-per-step 8] [--first-burst 4] [--draft] [--prefix-cache [--prefix-extend]] [--default-temperature T] [--default-seed random|N]`.
 The program prints one `memory:` line (weights, work buffers, slabs, pool in GiB and tokens, backend) before
 `listening`. Context limit: a request whose prompt + max_tokens is above min(`--stream-ctx`, pool tokens) gets
 HTTP 400 (the engine rounds its stream size up to a multiple of 1,024, so this limit is never above it). The options of section 2a are off by default. The protocol cells run with `tools/protocol/run_own_cells.sh` (one exclusive hold of the card
@@ -86,22 +86,26 @@ threads only call `submit()` and set the cancel flag of their request. One step:
    A callback that throws in a step ends every active stream with an engine error (the slots and the pool
    promises are released): a stream can have lost tokens that the engine made, so its position and last token
    no longer match the engine state.
-6. **Prefix cache** (`--prefix-cache`, off by default; exact prompts only). After the last prefill chunk of a
-   greedy request the scheduler asks the engine for a checkpoint (`Engine::checkpoint`). When such a stream
-   ends, its slot is parked: the engine state and the pool promise stay. A later greedy request with the same
-   prompt takes the slot (`KvPool::resize`, `Engine::rewind`), gets the stored first token at once (no prefill)
-   and joins the next round; its usage has `prompt_tokens_details.cached_tokens`. A parked slot is released,
-   oldest first, when a request needs a slot or pool tokens. Counters: `parked`, `cache_parks`, `cache_hits`,
-   `cache_hit_tokens`, `cache_evictions`. The device engine has `BatchEngine::checkpoint` and `rewind`
-   (`MX_BATCH_HAS_CHECKPOINT`), so the option works on the card. Details, `--prefix-extend` and the limits:
-   section 2a.
+6. **Prefix cache** (`--prefix-cache`, off by default; exact prompts, or prefixes with `--prefix-extend`). After
+   the last prefill chunk of EVERY request (greedy, sampled, with penalties) the scheduler asks the engine for a
+   checkpoint (`Engine::checkpoint`; a slab copy and two device syncs per request). When such a stream ends,
+   its slot is parked: the engine state and the pool promise stay. A later request with the same prompt takes
+   the slot (`KvPool::resize`, `Engine::rewind`), gets its first token at once (no prefill) and joins the next
+   round; its usage has `prompt_tokens_details.cached_tokens`. A parked slot is released, oldest first, when a
+   request needs a slot or pool tokens. Counters: `parked`, `cache_parks`, `cache_hits`, `cache_hit_tokens`,
+   `cache_evictions`. The device engine has `BatchEngine::checkpoint` and `rewind` (`MX_BATCH_HAS_CHECKPOINT`),
+   so the option works on the card. Details, `--prefix-extend` and the limits: section 2a.
 
 ### 2a. Options of the device server (all off by default)
 
-- `--prefix-cache`: rule 6. Cache key = the full prompt token ids AND the sampling rule of the stored first
-  token: a greedy request hits a parked greedy prompt; a sampled request hits only a parked prompt with equal
-  temperature, top_p, top_k, min_p and seed (the first token is the sample of index 0); a request with a
-  penalty never hits. A hit is visible to the client (cached_tokens, short TTFT); there is no per-user salt
+- `--prefix-cache`: rule 6. Cache key = the full prompt token ids only (worker A6, review R7-N2). The first
+  token of a hit: the stored one when the sampling rule is equal (both greedy, or both sampled with equal
+  temperature, top_p, top_k, min_p and seed, no penalties); else `Engine::first_token`: the device engine keeps
+  the last logit row of each prompt on the host (200,058 FP32 = 0.8 MB per slot, one copy per prompt) and draws
+  the token from it with the same call as the last prefill chunk (`sample_logits_host`, index 0). So a hit
+  gives the tokens of a cold prefill for every sampling rule, seed and penalty (the engine applies no
+  penalty counts, `real_engine.hpp`). An engine that keeps no row (the fake engine without the hook) hits only
+  with an equal rule. A hit is visible to the client (cached_tokens, short TTFT); there is no per-user salt
   (review R6-N3; as vLLM without cache_salt).
 - `--prefix-extend` (needs `--prefix-cache`): a request whose prompt STARTS with a parked prompt (the longest
   one wins) takes that slot; the engine rewinds to the end of the parked prompt and prefills only the new tokens
@@ -110,10 +114,12 @@ threads only call `submit()` and set the cancel flag of their request. One step:
   on the chunk bounds or the chunk row count (under H1 and the bit-identity claims of the fast kernel
   variants); card check: the bits of the last logit row and the 256 greedy tokens of an extended prompt were
   equal to a cold prefill for 3 conversations (2.8K, 22.0K, 17.3K tokens across 16,384), draft and plain
-  server. Default off until the task owner decides.
+  server. Default off until the task owner decides. The sampling rule is not compared: the first token comes
+  from the new prefill, so a request with a penalty or another seed also extends a parked slot (review R7-N7).
 - If `Engine::rewind` throws during admission (a driver fault), the slot is taken out of use until the restart
   (counter `slots_lost` of the scheduler) and the request runs as a miss on another slot; the other streams go
-  on (review R6-N1).
+  on (review R6-N1). When every slot is lost, queued and new requests end with an error (finish reason
+  `error`, counter `errors`) instead of waiting (review R7-N5).
 - `--draft`: speculative rounds with the draft model (`mtp.safetensors`): one draft step and one verify round
   per scheduler round; a row gets 1..8 tokens. Greedy rows and sampled rows without penalties run in the verify
   round (greedy accept rule, or exact rejection sampling on the device); rows with a penalty run in one plain
@@ -123,9 +129,14 @@ threads only call `submit()` and set the cancel flag of their request. One step:
   so a request that ends exactly at the context limit is served. Device memory of the draft model is outside
   the plan of `--mem-limit-gib` (`spec_extra_gib`; the `draft:` log line); give a limit that leaves it free.
   The counters of the rounds are in the `spec_stats:` line of the log when the server ends.
-- `--default-temperature T` (0..2, default 0): the temperature of a request without a temperature field. vLLM
-  applies `generation_config.json` of the checkpoint (temperature 1.0); give 1.0 for the same behaviour. A
-  request without a seed has seed 0, so equal requests give equal tokens.
+- `--default-temperature T` (a number in 0..2, default 0; a bad value is refused at the start, review R7-N6):
+  the temperature of a request without a temperature field. vLLM applies `generation_config.json` of the
+  checkpoint (temperature 1.0); give 1.0 for the same behaviour.
+- `--default-seed random|N` (default `random`, worker A6, review R7-N2): the seed of a request without a seed
+  field. `random`: a new seed per request (a counter mixed with a start value from the system random source;
+  never the same seed twice in one process), as vLLM does, so two equal requests without a seed give
+  different texts and the streams of a benchmark do not share one set of random values. `N` (for example 0,
+  the rule before A6): that seed for every such request (tests that need repeatable sampled texts).
 - Measurement aids (environment, default off): `MX_SPEC_RUN_FILE=PATH` (run length read again when the file
   changes), `MX_PREFILL_HASH=1` (one log line per prompt with a hash of the bits of the last logit row).
 
@@ -141,6 +152,8 @@ class Engine {
     virtual int32_t prefill_chunk(const PrefillChunk&) = 0;     // writes KV of positions pos0..pos0+n-1; returns the first token when last
     virtual void decode_round(const std::vector<DecodeRow>&, std::vector<std::vector<int32_t>>& out) = 0;  // 1..max_new tokens per row
     virtual void release(int slot) = 0;                          // the stream of the slot has ended
+    // optional (prefix cache): checkpoint(slot), rewind(slot, tokens), first_token(slot, sp) (A6: the first token of
+    // a new request on the kept checkpoint, drawn as a cold prefill draws it; -1 = not kept)
 };
 class KvPool {
     virtual int64_t tokens_total() const = 0;

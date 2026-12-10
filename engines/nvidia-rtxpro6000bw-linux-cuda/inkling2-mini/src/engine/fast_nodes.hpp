@@ -48,6 +48,13 @@ struct NodeSwitches {
                                   // launch (measured: 106.2 against 112.1 ms); same output
     int64_t logit_rows = 0;   // MX_LOGIT_ROWS=N: the logit buffer holds N rows (0: one row per chunk row, the
                               // reference size). A prefill needs the logits of the last row only.
+    // N7 hook begin
+    bool attn4 = true;            // MX_FAST_ATTN4: attention version 2, global layer with far keys (engine/fast_nodes_attn4.hpp):
+                                  // 1 = the far keys on the kernels of kernels/fast_nodes_attn4.cuh (six launches); 0 =
+                                  // k_fast_attn3r for all keys; same output
+    int64_t attn4_variant = -1;   // MX_FAST_ATTN4_VARIANT: shape of the far kernels, 0..4 (mx::attn4_part; same output);
+                                  // not set (-1): the shape for the row count of the chunk (mx::attn4_shape)
+    // N7 hook end
 };
 
 // Rows of the logit buffer for chunks of up to max_chunk rows.
@@ -95,6 +102,13 @@ NodeSwitches read_node_switches(Get get) {
         s.attn_rw = n;
     }
     if (const int64_t n = number("MX_FAST_ATTN_ABL"); n >= 0) s.attn_abl = n;
+    // N7 hook begin
+    s.attn4 = flag("MX_FAST_ATTN4", true);
+    if (const int64_t n = number("MX_FAST_ATTN4_VARIANT"); n >= 0) {
+        if (n > 4) throw std::runtime_error("MX_FAST_ATTN4_VARIANT must be 0..4");
+        s.attn4_variant = n;
+    }
+    // N7 hook end
     if (const int64_t n = number("MX_FAST_ATTN_WARPS"); n >= 0) {
         if (n < 1 || n > 32) throw std::runtime_error("MX_FAST_ATTN_WARPS must be 1..32");
         s.attn_warps = n;

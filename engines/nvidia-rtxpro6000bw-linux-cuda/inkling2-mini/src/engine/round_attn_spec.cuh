@@ -3,6 +3,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,26 +16,42 @@
 namespace mx {
 
 // The two launches for a plan. HG = mxd::kDecGroup. run_t0, run_len: [runs].
-inline void attn_spec_logits(const mxk::AttnArgs& a, int runs, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0, const int32_t* run_len,
-                             float* segmax, int ns) {
+// glob: the instance of the kernels for a global layer (GLOB = 1 of kernels/decode_attn_spec.cuh; a.window == 0).
+template <int GLOB>
+inline void attn_spec_logits_inst(const mxk::AttnArgs& a, int runs, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0,
+                                  const int32_t* run_len, float* segmax, int ns) {
     constexpr int HG = mxd::kDecGroup;
-    mxsl::k_spec_long_logits<HG><<<dim3(static_cast<unsigned>(a.KH * ns), static_cast<unsigned>(runs)), static_cast<unsigned>(mxsl::kSpecThreads)>>>(
+    mxsl::k_spec_long_logits<HG, 0, GLOB><<<dim3(static_cast<unsigned>(a.KH * ns), static_cast<unsigned>(runs)), static_cast<unsigned>(mxsl::kSpecThreads)>>>(
         a, d_pos, d_off, run_t0, run_len, segmax, ns);
 }
-inline void attn_spec_values(const mxk::AttnArgs& a, int runs, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0, const int32_t* run_len,
-                             const float* segmax, int ns, int ds) {
+template <int GLOB>
+inline void attn_spec_values_inst(const mxk::AttnArgs& a, int runs, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0,
+                                  const int32_t* run_len, const float* segmax, int ns, int ds) {
     constexpr int HG = mxd::kDecGroup;
     const dim3 grid(static_cast<unsigned>(a.KH * ds), static_cast<unsigned>(runs));
     const unsigned th = static_cast<unsigned>(mxsl::kSpecThreads);
-    if (ds == 1) mxsl::k_spec_long_values<HG, 1><<<grid, th>>>(a, d_pos, d_off, run_t0, run_len, segmax, ns);
-    else if (ds == 2) mxsl::k_spec_long_values<HG, 2><<<grid, th>>>(a, d_pos, d_off, run_t0, run_len, segmax, ns);
-    else mxsl::k_spec_long_values<HG, 4><<<grid, th>>>(a, d_pos, d_off, run_t0, run_len, segmax, ns);
+    if (ds == 1) mxsl::k_spec_long_values<HG, 1, 0, GLOB><<<grid, th>>>(a, d_pos, d_off, run_t0, run_len, segmax, ns);
+    else if (ds == 2) mxsl::k_spec_long_values<HG, 2, 0, GLOB><<<grid, th>>>(a, d_pos, d_off, run_t0, run_len, segmax, ns);
+    else mxsl::k_spec_long_values<HG, 4, 0, GLOB><<<grid, th>>>(a, d_pos, d_off, run_t0, run_len, segmax, ns);
+}
+inline void attn_spec_logits(const mxk::AttnArgs& a, int runs, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0, const int32_t* run_len,
+                             float* segmax, int ns, bool glob = false) {
+    if (glob) attn_spec_logits_inst<1>(a, runs, d_pos, d_off, run_t0, run_len, segmax, ns);
+    else attn_spec_logits_inst<0>(a, runs, d_pos, d_off, run_t0, run_len, segmax, ns);
+}
+inline void attn_spec_values(const mxk::AttnArgs& a, int runs, const int64_t* d_pos, const int64_t* d_off, const int32_t* run_t0, const int32_t* run_len,
+                             const float* segmax, int ns, int ds, bool glob = false) {
+    if (glob) attn_spec_values_inst<1>(a, runs, d_pos, d_off, run_t0, run_len, segmax, ns, ds);
+    else attn_spec_values_inst<0>(a, runs, d_pos, d_off, run_t0, run_len, segmax, ns, ds);
 }
 
 struct RoundAttnSpec {
     AttnSpecSwitches sw;
     AttnSpecCounters cnt;
     float* segmax = nullptr;   // [runs * 8 rows * heads * stripes]; allocated one time (a launch graph keeps the address)
+    // MX_ATTN_SPEC_GLOBAL=2 (measurement aid of node D7): calls for a global layer, and the start of the present group.
+    uint64_t alt_calls = 0;
+    std::chrono::steady_clock::time_point alt_t0{};
 
     RoundAttnSpec() : sw(read_attn_spec_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) {}
     explicit RoundAttnSpec(const AttnSpecSwitches& s) : sw(s) {}
@@ -51,7 +68,8 @@ struct RoundAttnSpec {
     // each of the `runs` runs (the rows of a run are adjacent round rows of one stream).
     // Returns the number of launches (2), or 0: the present kernel must run.
     // The grid depends on the run count, the layer kind and is_long only (a recorded launch graph of a run count
-    // stays valid when the positions grow; the engine drops its graphs when is_long changes).
+    // stays valid when the positions grow; the engine drops its graphs when is_long changes). The instance of the
+    // kernels depends on the layer kind only (attn_spec_global_inst).
     int attn(const mxk::AttnArgs& a, bool global, bool is_long, bool present_ok, int64_t max_pos, const int64_t* d_pos, const int64_t* d_off,
              const int32_t* run_t0, const int32_t* run_len, int runs) {
         const int why = attn_spec_decide(sw, global, is_long, present_ok, runs, a.H, a.KH, a.window, max_pos, a.cap, a.maxkeys);
@@ -67,9 +85,21 @@ struct RoundAttnSpec {
             segmax = static_cast<float*>(p);
         }
         const AttnSpecPlan p = attn_spec_plan(runs, a.KH, global && is_long, sw);
-        attn_spec_logits(a, runs, d_pos, d_off, run_t0, run_len, segmax, p.ns);
-        attn_spec_values(a, runs, d_pos, d_off, run_t0, run_len, segmax, p.ns, p.ds);
+        bool glob = attn_spec_global_inst(sw, global);
+        if (sw.glob == 2 && global) {
+            const uint64_t group = alt_calls / static_cast<uint64_t>(sw.alt);
+            if (alt_calls % static_cast<uint64_t>(sw.alt) == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (group > 0) cnt.alt_ms[(group - 1) & 1].push_back(std::chrono::duration<double, std::milli>(now - alt_t0).count());
+                alt_t0 = now;
+            }
+            ++alt_calls;
+            if ((group & 1) == 0) glob = false;
+        }
+        attn_spec_logits(a, runs, d_pos, d_off, run_t0, run_len, segmax, p.ns, glob);
+        attn_spec_values(a, runs, d_pos, d_off, run_t0, run_len, segmax, p.ns, p.ds, glob);
         ++cnt.calls;
+        if (glob) ++cnt.calls_global;
         cnt.launches += 2;
         return 2;
     }

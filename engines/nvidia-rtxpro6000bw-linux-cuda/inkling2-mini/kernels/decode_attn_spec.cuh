@@ -39,6 +39,15 @@
 // So the output is equal bit for bit. Conditions: those of k_spec_attn_blk (H = 3 * KH, n - 1 <= cap, key and
 // value rows 16-byte aligned), each row has at most maxkeys keys, nc < maxkeys, len <= 8, blockDim.x = kSpecThreads.
 // ABL (ablation, only for the benchmark tests/cpp/test_round_attn_spec_card.cpp): 0 = the kernel.
+// GLOB (node D7, docs/idea-log-D4.md part 2): compile-time case of both kernels.
+//   0  the general instance: each layer kind.
+//   1  the instance for a global layer: the window is 0 at compile time, so the compiler removes the code of the
+//      local layers (window start of each row, keys that a row skips) from the loops. The general value kernel
+//      had 49 loads and 42 stores of thread-local memory per block in its loader code (node D6). Measured
+//      (docs/idea-log-D4.md part 2): 8.54 -> 5.62 ms per launch pair at 16 runs x 8 rows x 83,000 keys, and
+//      10.77 -> 5.84 ms when one of the runs has 5 rows. The run length stays a run-time value (1 to 8 rows).
+//      The statements of a value are those of the general instance for window 0, so the bits are the same.
+//      The caller gives a global layer (a.window == 0).
 #pragma once
 #include <cuda_runtime.h>
 
@@ -108,23 +117,25 @@ MX_HD constexpr int64_t spec_l(int64_t t0, int len, int64_t g, int64_t u, int q,
 // A staged key row has a stride of 130 values (260 B): the 32 threads of a warp then read 32 different banks
 // (docs/idea-log-D3.md).
 // ABL 1: staging only (a worker reads one value per key). ABL 2: dot products only (no load after block 0).
-template <int HG, int ABL = 0>
+template <int HG, int ABL = 0, int GLOB = 0>
 __global__ void MXSL_BOUNDS k_spec_long_logits(mxk::AttnArgs a, const int64_t* row_pos, const int64_t* row_off, const int32_t* run_t0, const int32_t* run_len,
                                    float* segmax, int ns) {
     static_assert(HG == 3, "k_spec_long_logits: 3 heads per key group");
     constexpr int NR = kSpecNr, KB = kSpecKb, C = 8, NQ = NR * HG, NW = NQ / C * KB, NL = kSpecLoaders, RS = 130, LR = KB * 16 / NL;
     static_assert(NW == kSpecWorkers, "k_spec_long_logits: workers");
+    static_assert(GLOB == 0 || GLOB == 1, "k_spec_long_logits: GLOB");
     __shared__ __align__(16) uint16_t sk[2][KB * RS];
     __shared__ __align__(16) float qs[128][NQ];
     __shared__ float smax[NQ][KB];
     const int g = blockIdx.x % a.KH, sg = blockIdx.x / a.KH, tid = threadIdx.x;
     const int t0 = run_t0[blockIdx.y], len = run_len[blockIdx.y];
+    const int window = GLOB == 1 ? 0 : a.window;
     const int64_t pos0 = row_pos[t0];
-    const int64_t lo0 = mx::key_range(pos0, a.window).lo;
+    const int64_t lo0 = mx::key_range(pos0, window).lo;
     const int64_t nc = pos0 - lo0;    // cache keys of the union
     const int64_t nu = nc + len;      // all keys of the union
     const int64_t s0 = mx::cache_slot(lo0, a.cap);
-    auto skip_of = [&](int jq) { return mx::key_range(pos0 + jq, a.window).lo - lo0; };   // first union key of row jq
+    auto skip_of = [&](int jq) { return mx::key_range(pos0 + jq, window).lo - lo0; };   // first union key of row jq
     const bool loader = tid >= NW;
     const int li = tid - NW;
     const int p = loader ? 0 : tid / KB, i = loader ? 0 : tid % KB;   // worker: plane, key of the block
@@ -233,7 +244,7 @@ __global__ void MXSL_BOUNDS k_spec_long_logits(mxk::AttnArgs a, const int64_t* r
 // holds the weight sum of chain q.
 // ABL 2: sums only (no load after block 0). ABL 3: as 2, and a worker loads its operands one time per block
 // (the multiply-adds with operands from registers).
-template <int HG, int DS, int ABL = 0>
+template <int HG, int DS, int ABL = 0, int GLOB = 0>
 __global__ void MXSL_BOUNDS k_spec_long_values(mxk::AttnArgs a, const int64_t* row_pos, const int64_t* row_off, const int32_t* run_t0, const int32_t* run_len,
                                    const float* segmax, int ns) {
     static_assert(HG == 3, "k_spec_long_values: 3 heads per key group");
@@ -241,18 +252,20 @@ __global__ void MXSL_BOUNDS k_spec_long_values(mxk::AttnArgs a, const int64_t* r
     constexpr int NR = kSpecNr, KB = kSpecKb, NQ = NR * HG, C = 8 / DS, W = 128 / DS, NW = NQ / C * W, NL = kSpecLoaders;
     constexpr int NP = 16 / DS, LR = KB * NP / NL, WR = KB * (NQ / 4) / NL;   // pieces per value row part; value pieces and weight pieces of a loader per block
     static_assert(NW == kSpecWorkers, "k_spec_long_values: workers");
+    static_assert(GLOB == 0 || GLOB == 1, "k_spec_long_values: GLOB");
     __shared__ __align__(16) uint16_t sv[2][KB * W];
     __shared__ __align__(16) float sl[2][KB][NQ];
     __shared__ float sm[NQ];
     __shared__ float ss[NQ];
     const int g = blockIdx.x / DS, part = blockIdx.x % DS, tid = threadIdx.x;
     const int t0 = run_t0[blockIdx.y], len = run_len[blockIdx.y];
+    const int window = GLOB == 1 ? 0 : a.window;
     const int64_t pos0 = row_pos[t0];
-    const int64_t lo0 = mx::key_range(pos0, a.window).lo;
+    const int64_t lo0 = mx::key_range(pos0, window).lo;
     const int64_t nc = pos0 - lo0;
     const int64_t nu = nc + len;
     const int64_t s0 = mx::cache_slot(lo0, a.cap);
-    auto skip_of = [&](int jq) { return mx::key_range(pos0 + jq, a.window).lo - lo0; };   // first union key of row jq
+    auto skip_of = [&](int jq) { return mx::key_range(pos0 + jq, window).lo - lo0; };   // first union key of row jq
     const int64_t skip_all = skip_of(len - 1);   // each row of the run uses the union keys skip_all .. nc
     const bool loader = tid >= NW;
     const int li = tid - NW;

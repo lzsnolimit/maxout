@@ -14,11 +14,14 @@
 //      has fewer than B tokens, and the chunk loop of a step ends at the last chunk of a prompt.
 //   5. Decode round: every stream that has its first token (and has not ended) gives one row; rows in slot
 //      order. A stream whose prefill ended in this step joins this round. A stream that ends leaves at once.
-//   5a. Prefix cache (`prefix_cache`, off by default): after the last prefill chunk of a greedy request the
-//      engine is asked for a checkpoint. When such a stream ends, its slot is parked: the engine state and the
-//      pool promise stay. A later greedy request with the same prompt takes the slot (Engine::rewind), gets the
-//      stored first token at once and joins the next round. A parked slot is released (oldest first) when a
-//      request needs a slot or pool tokens.
+//   5a. Prefix cache (`prefix_cache`, off by default): after the last prefill chunk of every request the engine
+//      is asked for a checkpoint. When such a stream ends, its slot is parked: the engine state and the pool
+//      promise stay. A later request with the same prompt takes the slot (Engine::rewind), gets its first token
+//      at once and joins the next round. The first token is the stored one when the sampling rules are equal,
+//      else Engine::first_token (drawn from the kept last logit row as a cold prefill draws it; worker A6), so
+//      the key is the prompt alone for an engine that keeps the row. A parked slot is released (oldest first)
+//      when a request needs a slot or pool tokens. When every slot is lost (lose()), queued requests end with an
+//      error (review R7-N5).
 //   6. Timers: each step adds its time to one of intake, cancel, admit, prefill, decode, emit; the rest of the
 //      step is `other`; time waiting for work is `idle`. So the counters sum to the wall time of the loop.
 #pragma once
@@ -53,8 +56,9 @@ struct SchedConfig {
                                 // chunk (its first text is not held back by P chunks); 0: off
     bool prefix_cache = false;  // true: a stream that ends keeps its slot (parked) when the engine made a
                                 // checkpoint at the end of its prompt; a request with the same prompt takes the
-                                // slot and needs no prefill when the stored first token is valid for it (both
-                                // greedy, or both sampled with the same parameters and seed; no penalties)
+                                // slot and needs no prefill when it gets a first token: the stored one (both
+                                // greedy, or both sampled with the same parameters and seed; no penalties) or
+                                // Engine::first_token (any rule; A6)
     bool prefix_extend = false; // A4 hook. true (needs prefix_cache): a request whose prompt STARTS with the prompt
                                 // of a parked slot (and is longer) takes that slot, the engine rewinds it to its
                                 // checkpoint, and only the new tokens are prefilled (a growing conversation).

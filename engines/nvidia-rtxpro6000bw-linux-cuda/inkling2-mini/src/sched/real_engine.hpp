@@ -30,6 +30,12 @@ public:
     // the scheduler parks nothing.
     bool checkpoint(int slot) override;
     bool rewind(int slot, int64_t reserve_tokens) override;
+    // Worker A6: with BatchOptions::checkpoints the last prefill chunk of a prompt keeps its logit row on the host
+    // (Model::kVocab FP32 = 0.8 MB per slot, one copy per prompt), and first_token() draws from it with sample_logits_host and salt 0, the same call as the last
+    // prefill chunk makes: so an exact hit gives the first token of a cold prefill for every rule and seed (the
+    // same bits of the row as the cold prefill under the bit-equality of prefills that the stored greedy token
+    // already needs). -1 when the slot has no kept row.
+    int32_t first_token(int slot, const SamplingParams& sp) override;
 
     // The pool that the scheduler uses with this engine.
     KvPool& pool();
@@ -42,6 +48,10 @@ private:
     std::unique_ptr<Pool> pool_;
     std::vector<RoundRow> rows_;
     std::vector<int32_t> greedy_;
+    // A6: the last logit row of the last prompt of each slot (kept when the engine has checkpoints).
+    std::vector<std::vector<float>> first_row_;
+    std::vector<char> first_ok_;
+    bool keep_rows_ = false;
 };
 
 // True when the row is greedy and needs no logits on the host.

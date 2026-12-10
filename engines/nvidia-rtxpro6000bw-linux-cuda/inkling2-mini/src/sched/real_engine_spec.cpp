@@ -169,4 +169,9 @@ bool RealEngineSpec::rewind(int slot, int64_t reserve_tokens) {
     return impl_->re.rewind(slot, reserve_tokens);
 }
 
+int32_t RealEngineSpec::first_token(int slot, const SamplingParams& sp) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->re.first_token(slot, sp);
+}
+
 }  // namespace mx

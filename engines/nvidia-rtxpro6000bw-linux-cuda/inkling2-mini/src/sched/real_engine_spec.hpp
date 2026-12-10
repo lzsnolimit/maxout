@@ -328,6 +328,7 @@ public:
     void release(int slot) override;
     bool checkpoint(int slot) override;
     bool rewind(int slot, int64_t reserve_tokens) override;
+    int32_t first_token(int slot, const SamplingParams& sp) override;   // A6: RealEngine::first_token
 
     KvPool& pool();
     BatchEngine& batch();

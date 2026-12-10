@@ -256,6 +256,18 @@ std::vector<int32_t> sampled_chain(const std::vector<int32_t>& prompt, uint64_t 
     return o;
 }
 
+// The same with the first token sampled too (index 0 with the seed; FakeSpecEngine::seeded_first).
+std::vector<int32_t> seeded_chain(const std::vector<int32_t>& prompt, uint64_t seed, int n) {
+    uint64_t h = 7;
+    for (int32_t t : prompt) h = mixh(h, t);
+    std::vector<int32_t> o{FakeCore::sampled_of(h, seed, 0)};
+    for (int g = 1; g < n; ++g) {
+        h = mixh(h, o.back());
+        o.push_back(FakeCore::sampled_of(h, seed, g));
+    }
+    return o;
+}
+
 // Engine of the scheduler on the fake core, with the round logic under test.
 class FakeSpecEngine : public Engine {
 public:
@@ -267,8 +279,25 @@ public:
         }
         if (c.pos0 != core.position(c.slot)) throw std::logic_error("prefill_chunk: position gap");
         const int32_t t = core.prefill(c.slot, c.ids, c.n);
-        return c.last ? t : -1;
+        if (!c.last) return -1;
+        if (c.sample_salt != 0) throw std::logic_error("prefill_chunk: the first token has index 0");
+        return seeded_first && c.sp ? first_of(core.at(c.slot).h, *c.sp) : t;
     }
+    // Worker A6: with seeded_first the first token of a sampled request (no penalties) is the sample of index 0
+    // after the prompt (as on the device: the host sampler draws it from the last logit row with the seed), else
+    // the greedy token. With redraw, first_token() gives it for the checkpoint of a slot (the kept row).
+    static int32_t first_of(uint64_t h, const SamplingParams& sp) {
+        return !sp.greedy() && !sp.has_penalties() ? FakeCore::sampled_of(h, sp.seed, 0) : next_of(h);
+    }
+    int32_t first_token(int slot, const SamplingParams& sp) override {
+        if (!redraw) return -1;
+        auto it = ck.find(slot);
+        if (it == ck.end()) return -1;
+        ++redraws;
+        return first_of(it->second.h, sp);
+    }
+    bool seeded_first = false, redraw = false;
+    int redraws = 0;
     void decode_round(const std::vector<DecodeRow>& rows, std::vector<std::vector<int32_t>>& out) override { rounds.decode_round(rows, out); }
     void release(int slot) override {
         core.close(slot);
@@ -1056,6 +1085,122 @@ int main() {
         CHECK(b.toks == chain(pb, 80) && b.fi.reason == FinishReason::Length);
         CHECK(d.toks == chain(pd, 6) && e.toks == chain(pe, 6));
         CHECK(eng.opens[0] == 1 && s.counters().errors == 0 && !eng.core.pending);   // slot 0 was never used again
+    }
+
+    // Worker A6 (review R7-N2): an engine that keeps the first-token row (Engine::first_token) serves an equal
+    // prompt with ANY sampling rule and seed: the hit gives the tokens of a cold run of that request (no prefix
+    // cache, fresh engine), with no prefill. The fake draws the first token with the seed (seeded_first).
+    {
+        SamplingParams s9, s10, pen, grd;
+        s9.temperature = 1.0f;
+        s9.seed = 9;
+        s10 = s9;
+        s10.seed = 10;
+        pen.temperature = 1.0f;
+        pen.frequency_penalty = 0.3f;
+        const std::vector<int32_t> A = prompt_of(11, 4);
+        std::vector<int32_t> AB = A;
+        for (int i = 0; i < 9; ++i) AB.push_back((i * 3 + 1) % kV);
+        auto cold = [](const std::vector<int32_t>& pr, const SamplingParams& sp, int n) {
+            FakeSpecEngine e(1);
+            e.seeded_first = true;
+            CountingKvPool pool(100000);
+            Scheduler s(spec_cfg(1, 8), e, pool);
+            Probe p;
+            auto r = req(p, pr, n);
+            r->sp = sp;
+            s.submit(r);
+            while (!p.finished) s.step();
+            CHECK(p.fi.cached_tokens == 0 && p.fi.reason == FinishReason::Length);
+            return p.toks;
+        };
+        CHECK(cold(A, s9, 12) == seeded_chain(A, 9, 12) && cold(A, s10, 12) == seeded_chain(A, 10, 12) && cold(A, grd, 12) == chain(A, 12));
+        CHECK(seeded_chain(A, 9, 12) != seeded_chain(A, 10, 12));
+        for (int ext = 0; ext < 2; ++ext) {
+            FakeSpecEngine eng(4);
+            eng.checkpoints = eng.seeded_first = eng.redraw = true;
+            CountingKvPool pool(100000);
+            SchedConfig sc = spec_cfg(4, 8);
+            sc.prefix_cache = true;
+            sc.prefix_extend = ext == 1;
+            Scheduler s(sc, eng, pool);
+            auto run = [&](const std::vector<int32_t>& pr, const SamplingParams& sp, int n, Probe& pb) {
+                auto r = req(pb, pr, n);
+                r->sp = sp;
+                s.submit(r);
+                while (!pb.finished) s.step();
+            };
+            Probe p1, p2, p3, p4, p5, p6;
+            run(A, s9, 12, p1);   // miss
+            CHECK(p1.toks == cold(A, s9, 12) && p1.fi.cached_tokens == 0);
+            const int64_t pf = s.counters().prefill_tokens;
+            run(A, s10, 12, p2);   // other seed: hit, first token drawn from the kept row
+            CHECK(p2.fi.cached_tokens == 11 && p2.toks == cold(A, s10, 12) && p2.toks != p1.toks);
+            run(A, grd, 12, p3);   // greedy after sampled: hit, the greedy chain
+            CHECK(p3.fi.cached_tokens == 11 && p3.toks == chain(A, 12));
+            run(A, pen, 6, p4);    // penalty: hit with the token of a cold run
+            CHECK(p4.fi.cached_tokens == 11 && p4.toks == cold(A, pen, 6));
+            run(A, s9, 12, p5);    // back to seed 9: the tokens of the first miss
+            CHECK(p5.fi.cached_tokens == 11 && p5.toks == p1.toks);
+            CHECK(s.counters().prefill_tokens == pf && eng.redraws == 4 && s.counters().cache_hits == 4);
+            run(AB, s10, 10, p6);  // a longer prompt: extend (first token from the new prefill) or miss
+            CHECK(p6.toks == cold(AB, s10, 10) && p6.fi.cached_tokens == (ext == 1 ? 11 : 0));
+            CHECK(!eng.core.pending && s.counters().errors == 0);
+        }
+        // Equal sampling rule: the stored first token, no call of first_token.
+        FakeSpecEngine eng(2);
+        eng.checkpoints = eng.seeded_first = eng.redraw = true;
+        CountingKvPool pool(100000);
+        SchedConfig sc = spec_cfg(2, 8);
+        sc.prefix_cache = true;
+        Scheduler s(sc, eng, pool);
+        Probe q1, q2;
+        auto r1 = req(q1, A, 12);
+        r1->sp = s9;
+        s.submit(r1);
+        while (!q1.finished) s.step();
+        auto r2 = req(q2, A, 12);
+        r2->sp = s9;
+        s.submit(r2);
+        while (!q2.finished) s.step();
+        CHECK(q2.toks == q1.toks && q2.fi.cached_tokens == 11 && eng.redraws == 0);
+    }
+
+    // Review R7-N5 (worker A6): when every slot is lost, a queued request ends with an error (before: it waited
+    // forever), and so does a later one.
+    {
+        FakeSpecEngine eng(1);
+        eng.checkpoints = true;
+        CountingKvPool pool(100000);
+        SchedConfig sc = spec_cfg(1, 8);
+        sc.prefix_cache = true;
+        Scheduler s(sc, eng, pool);
+        const std::vector<int32_t> pa = prompt_of(10, 2);
+        Probe a1, a2, a3;
+        s.submit(req(a1, pa, 10));
+        while (!a1.finished) s.step();   // parked on slot 0
+        eng.rewind_throws = true;
+        s.submit(req(a2, pa, 10));       // hit on slot 0; the rewind throws; no other slot
+        for (int i = 0; i < 3 && !a2.finished; ++i) s.step();
+        CHECK(a2.finished && a2.fi.reason == FinishReason::Error && a2.toks.empty() && !a2.fi.error.empty());
+        s.submit(req(a3, prompt_of(4, 1), 5));
+        for (int i = 0; i < 3 && !a3.finished; ++i) s.step();
+        CHECK(a3.finished && a3.fi.reason == FinishReason::Error && a3.fi.prompt_tokens == 4);
+        CHECK(s.counters().slots_lost == 1 && s.counters().errors == 2 && s.counters().queued == 0);
+        // Two slots, one lost: the request waits for the other slot (no error).
+        FakeSpecEngine e2(2);
+        e2.checkpoints = true;
+        CountingKvPool pool2(100000);
+        SchedConfig sc2 = spec_cfg(2, 8);
+        sc2.prefix_cache = true;
+        Scheduler s2(sc2, e2, pool2);
+        Probe b1, b2;
+        s2.submit(req(b1, pa, 10));
+        while (!b1.finished) s2.step();
+        e2.rewind_throws = true;
+        s2.submit(req(b2, pa, 10));
+        while (!b2.finished) s2.step();
+        CHECK(b2.fi.reason == FinishReason::Length && b2.toks == chain(pa, 10) && s2.counters().slots_lost == 1 && s2.counters().errors == 0);
     }
 
     // The hash of the prefill-hash line (MX_PREFILL_HASH): FNV-1a 64 of the bytes.

@@ -21,8 +21,20 @@ struct ProtocolLimits {
     int default_max_tokens = 1024;   // when the request has no max_tokens
     SamplingParams default_sp;       // A4 hook: sampling fields that the request leaves out (server defaults, as the
                                      // generation_config.json of a checkpoint for vLLM); default: greedy
+    bool random_seed = true;         // A6 (review R7-N2): a request without a seed gets a new random seed (as vLLM
+                                     // does); false: it gets default_sp.seed (0: the old rule, for tests)
     int max_stop_strings = 16;
 };
+#define MX_PROTOCOL_HAS_RANDOM_SEED 1   // A6: ProtocolLimits::random_seed
+
+// A new random seed per call (thread-safe): a counter mixed with a start value from std::random_device and the
+// clock, so two calls never give the same seed in one process.
+uint64_t draw_request_seed();
+
+// Server options (tools/mx_server.cpp; review R7-N6): a strict number (the whole text, finite, lo..hi), and a
+// seed option "random" or an unsigned integer. false on a bad value.
+bool parse_number_option(const char* text, double lo, double hi, double& out);
+bool parse_seed_option(const char* text, bool& random, uint64_t& seed);
 
 struct ChatRequest {
     std::string model;

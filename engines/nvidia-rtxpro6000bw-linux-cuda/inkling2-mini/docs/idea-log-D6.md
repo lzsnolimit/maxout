@@ -92,6 +92,15 @@ recurrent steps are chains of about 40 and 35 small launches (about 25 to 30 us 
   (dot products only 2.17 against 2.34 ms; sums only 2.73 against 2.75 ms; staging only 2.53 against 2.61 ms).
   So the verify launches lose about 2.9 ms per global layer application in the full kernel, not in their
   arithmetic and not in their staging alone.
+- Cause and test [M, experiment with a private copy of the D4 kernels, isolated, clean, bit check on the card]:
+  the D4 kernels hold the code of all cases (local window, runs of 1 to 8 rows) in their loops: the value
+  kernel has 49 loads and 42 stores of thread-local memory in the staging code of its loaders (machine code).
+  A compile-time case "global layer, each run has 8 rows" (a template parameter that sets the window to 0 and
+  the run length to 8) gives 8.53 -> 5.80 ms per launch at 16 x 8 x 83,000 and 1.126 -> 0.867 ms at
+  8 x 8 x 19,000, with the same bits. Block-level fast paths at run time give less (6.71 ms) and do not add to
+  the compile-time case (5.98 ms with both). Rule: when a kernel serves several cases and the device has no
+  free registers (640 threads per CTA), make the common case a compile-time instance; a run-time fast path
+  leaves the spills of the general path in the loop.
 - A/B in one process: MX_DRAFT_LONG=2 alternates the two forms per draft step. At 16 x 83K the prefill is 277 s,
   so two processes do not fit in one hold of 8 minutes; one process gave both times (the values agree with the
   separate processes at 8 x 19K: 5.664 / 4.247 against 5.658 / 4.253 ms).

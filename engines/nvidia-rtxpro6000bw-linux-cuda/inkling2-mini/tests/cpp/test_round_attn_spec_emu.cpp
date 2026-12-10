@@ -48,11 +48,24 @@ std::vector<uint16_t> rnd_bf16(size_t n, float scale) {
     return v;
 }
 
-template <int DS>
+// GLOB: the instance of the kernel (node D7): 0 general, 1 a global layer.
+template <int DS, int GLOB = 0>
 void run_values(const mxk::AttnArgs& a, int runs, const int64_t* pos, const int64_t* off, const int32_t* t0, const int32_t* len, const float* segmax,
                 int ns) {
     mx_emu::launch(dim3(static_cast<unsigned>(a.KH * DS), static_cast<unsigned>(runs)), static_cast<unsigned>(mxsl::kSpecThreads),
-                   [&] { mxsl::k_spec_long_values<3, DS>(a, pos, off, t0, len, segmax, ns); });
+                   [&] { mxsl::k_spec_long_values<3, DS, 0, GLOB>(a, pos, off, t0, len, segmax, ns); });
+}
+template <int GLOB>
+void run_logits(const mxk::AttnArgs& a, int runs, const int64_t* pos, const int64_t* off, const int32_t* t0, const int32_t* len, float* segmax, int ns) {
+    mx_emu::launch(dim3(static_cast<unsigned>(a.KH * ns), static_cast<unsigned>(runs)), static_cast<unsigned>(mxsl::kSpecThreads),
+                   [&] { mxsl::k_spec_long_logits<3, 0, GLOB>(a, pos, off, t0, len, segmax, ns); });
+}
+template <int GLOB>
+void run_values_ds(int v, const mxk::AttnArgs& a, int runs, const int64_t* pos, const int64_t* off, const int32_t* t0, const int32_t* len,
+                   const float* segmax, int ns) {
+    if (v == 0) run_values<1, GLOB>(a, runs, pos, off, t0, len, segmax, ns);
+    else if (v == 1) run_values<2, GLOB>(a, runs, pos, off, t0, len, segmax, ns);
+    else run_values<4, GLOB>(a, runs, pos, off, t0, len, segmax, ns);
 }
 
 struct RunDef {
@@ -133,6 +146,18 @@ void attn_case(const std::vector<RunDef>& runs, int S, int64_t cap, const std::v
             for (size_t i = 0; i < out.size(); ++i) diff += out[i] != ref_out[i];
             std::fprintf(stderr, "attn_case runs=%d R=%d cap=%lld ns=%d ds=%d differs in %zu values\n", nruns, R, static_cast<long long>(cap), ns, 1 << v, diff);
         }
+        if (window != 0) continue;
+        // Node D7, a global layer: the instance of the kernels for a global layer gives the bits of the reference.
+        std::fill(scratch.begin(), scratch.end(), -7.0f);
+        std::fill(out.begin(), out.end(), uint16_t{0x7fc1u});
+        std::fill(segmax.begin(), segmax.end(), 1e30f);
+        run_logits<1>(a, nruns, pos.data(), off.data(), t0s.data(), lens.data(), segmax.data(), ns);
+        run_values_ds<1>(v, a, nruns, pos.data(), off.data(), t0s.data(), lens.data(), segmax.data(), ns);
+        const bool same_global = out == ref_out;
+        CHECK(same_global);
+        if (!same_global)
+            std::fprintf(stderr, "attn_case (instance for a global layer) runs=%d R=%d cap=%lld ns=%d ds=%d differs\n", nruns, R,
+                         static_cast<long long>(cap), ns, 1 << v);
     }
 }
 
@@ -146,6 +171,8 @@ void test_attn() {
     attn_case({{0, 376, 8}, {1, 383, 2}, {2, 504, 8}, {3, 63, 6}}, 4, 600, {1, 2, 5});   // edges of the piece loads
     attn_case({{0, 200, 8}, {1, 3, 4}}, 2, 300, {2, 1, 3}, true);                   // zero logits: a zero maximum
     attn_case({{0, 291, 8}}, 1, 299, {1, 2, 3});                                    // last position of the cache
+    attn_case({{2, 0, 8}, {0, 120, 8}, {1, 249, 8}, {3, 391, 8}}, 4, 400, {2, 3, 1});   // node D7: each run has 8 rows (empty cache, block edges)
+    attn_case({{1, 30, 7}, {0, 200, 1}, {2, 0, 4}}, 3, 300, {1, 2, 3});              // node D7: no run of 8 rows
     // Local layers: window 160, ring of 160 slots.
     attn_case({{0, 0, 8}, {1, 100, 5}, {2, 151, 8}}, 3, 160, {1, 2, 3}, false, 160);              // window not full
     attn_case({{1, 152, 8}, {0, 155, 8}, {2, 159, 8}, {3, 160, 3}}, 4, 160, {1, 2, 3}, false, 160);   // the window gets full inside the run
@@ -163,6 +190,16 @@ void test_rules() {
     CHECK(mxsl::spec_l(3, 8, 0, 0, 0, 3, 24, 1000) % 4 == 0 && mxsl::spec_l(3, 8, 5, 77, 4, 3, 24, 1001) % 4 == 0);   // 16-byte pieces of a full run
     AttnSpecSwitches sw;
     CHECK(sw.on && sw.local && sw.shrt && !sw.ref && !sw.stats && sw.ns == 0 && sw.ds == 0);
+    CHECK(sw.glob == 1 && sw.alt == 8);
+    {
+        // Node D7: the instance of the kernels by the layer kind.
+        CHECK(attn_spec_global_inst(sw, true) && !attn_spec_global_inst(sw, false));
+        AttnSpecSwitches f = sw;
+        f.glob = 0;
+        CHECK(!attn_spec_global_inst(f, true) && !attn_spec_global_inst(f, false));
+        f.glob = 2;
+        CHECK(attn_spec_global_inst(f, true) && !attn_spec_global_inst(f, false));
+    }
     {
         // Stripes: waves / stripes within 10 % of the best count (188 SMs).
         CHECK(attn_spec_cost(64, 1) == 1000 && attn_spec_cost(64, 2) == 500 && attn_spec_cost(64, 3) == 666 && attn_spec_cost(64, 8) == 375);
@@ -231,8 +268,20 @@ void test_rules() {
     env = {{"MX_ATTN_SPEC", "1"}, {"MX_ATTN_SPEC_NS", "4"}, {"MX_ATTN_SPEC_DS", "4"}, {"MX_REF", ""}};
     s = read_attn_spec_switches(get);
     CHECK(s.on && s.ns == 4 && s.ds == 4);
+    CHECK(s.glob == 1 && s.alt == 8);
+    env = {{"MX_ATTN_SPEC_GLOBAL", "0"}};
+    s = read_attn_spec_switches(get);
+    CHECK(s.on && s.glob == 0 && s.alt == 8);
+    env = {{"MX_ATTN_SPEC_GLOBAL", "2"}, {"MX_ATTN_SPEC_ALT", "16"}};
+    s = read_attn_spec_switches(get);
+    CHECK(s.glob == 2 && s.alt == 16);
+    env = {{"MX_ATTN_SPEC_GLOBAL", "1"}, {"MX_ATTN_SPEC_ALT", ""}};
+    s = read_attn_spec_switches(get);
+    CHECK(s.glob == 1 && s.alt == 8);
     for (const char* bad : {"MX_ATTN_SPEC=2", "MX_ATTN_SPEC=x", "MX_REF=11", "MX_ATTN_SPEC_NS=33", "MX_ATTN_SPEC_NS=2k", "MX_ATTN_SPEC_NS=-1",
-                            "MX_ATTN_SPEC_DS=3", "MX_ATTN_SPEC_DS=5", "MX_ATTN_SPEC_LOCAL=2", "MX_ATTN_SPEC_SHORT=y"}) {
+                            "MX_ATTN_SPEC_DS=3", "MX_ATTN_SPEC_DS=5", "MX_ATTN_SPEC_LOCAL=2", "MX_ATTN_SPEC_SHORT=y", "MX_ATTN_SPEC_GLOBAL=3",
+                            "MX_ATTN_SPEC_GLOBAL=10", "MX_ATTN_SPEC_GLOBAL=x", "MX_ATTN_SPEC_ALT=0", "MX_ATTN_SPEC_ALT=4097",
+                            "MX_ATTN_SPEC_ALT=8x"}) {
         const std::string kv = bad;
         const size_t eq = kv.find('=');
         env = {{kv.substr(0, eq), kv.substr(eq + 1)}};
@@ -245,6 +294,14 @@ void test_rules() {
     const std::string j = attn_spec_counters_json(sw, c);
     CHECK(j.find("\"mx_attn_spec_stats\": 1") != std::string::npos && j.find("\"calls\": 3") != std::string::npos &&
           j.find("\"launches\": 6") != std::string::npos && j.find("\"fallback_shape\": 2") != std::string::npos && j.back() == '}');
+    CHECK(j.find("\"global\": 1, \"alt\": 8, \"calls_global\": 0}") != std::string::npos && j.find("alt_ms") == std::string::npos);
+    c.calls_global = 5;
+    c.alt_ms[0] = {1.5, 2.25};
+    c.alt_ms[1] = {0.5};
+    AttnSpecSwitches a2 = sw;
+    a2.glob = 2;
+    const std::string j2 = attn_spec_counters_json(a2, c);
+    CHECK(j2.find("\"global\": 2, \"alt\": 8, \"calls_global\": 5, \"alt_ms_general\": [1.500, 2.250], \"alt_ms_global\": [0.500]}") != std::string::npos);
 }
 
 }  // namespace

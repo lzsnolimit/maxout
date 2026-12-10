@@ -142,3 +142,66 @@ limits (sums only + dot products only) is 0.449 + 0.392 = 0.84 ms at 8 x 8 x 19,
   of 4 rows at 64 rows [M, isolated]: 0.197 ms against 0.125 ms per launch (40 launches per round).
 - Read the logits of a row group with 16-byte loads from adjacent places. Scattered 4-byte loads of 12 B in each
   96 B cost more than the value bytes.
+
+# Part 2 (node D7, 2026-12-10): a compile-time instance of the kernels for a global layer
+
+Source of the idea: node D6 (docs/idea-log-D6.md and its result file): the launches of this node took 8.53 ms
+where the launches of the draft model took 5.68 ms for the same count of multiply-adds, because the kernels of
+this node keep the code of all cases in their loops.
+
+## 5. Limiting factor (part 2)
+
+Machine code of the general kernels [M, cuobjdump of the card test binary]: the value kernel (1 part) has 49
+loads and 42 stores of thread-local memory (LDL / STL), the value kernel with 2 parts 21 + 21, the logit kernel
+8 + 8. They come from the code of the local layers (the window start of each row, the keys that a row skips),
+which stays in the loops when the window is a run-time value. With the window 0 at compile time: 12 + 12
+(value kernel, 1 part), 0 (2 parts), 0 (logit kernel). The run length as a compile-time value adds nothing.
+After the change the launches are near their own arithmetic [M, 16 runs x 8 rows x 83,000 keys]: logit launch
+2.689 ms (staging only 2.562, dot products only 2.357), value launch 2.933 ms (sums only 2.721).
+
+## 6. Idea table (part 2)
+
+Isolated numbers: one launch pair of a global layer application, exclusive card lock, card empty, 3 timed launches
+(20 at short context), the general instance timed before and after in the same process. "Short run" = a run of 5
+rows (a stream with fewer than 8 tokens left).
+
+| # | idea | result | numbers [M, isolated, clean] |
+|---|---|---|---|
+| 1 | Instance "global layer and each run has 8 rows" (window 0 and run length 8 at compile time; the proposal of node D6). It needs the rows of the round from the engine (a hook argument) and runs only in rounds in which each run has 8 rows. | REPLACED by idea 4 | 16 x 8 x 83,000: 8.537 -> 5.795 ms; 8 x 8 x 19,000: 1.084 -> 0.839; 16 x 8 x 650: 0.111 -> 0.080. In situ (private build): 8 x 19K round p50 46.648 -> 44.831 ms; 16 x 83K round 124.87 -> 103.38 ms (direct launches, both forms in turn in one process). Card check equal. |
+| 2 | Rounds with a short run: the instance of idea 1 for the runs of 8 rows and the general code for the other runs, as 4 launches (a CTA of a run of the other kind returns at once). | REJECTED, removed | 16 runs x 83,000 with 1 short run: 12.881 ms against 10.719 for the general instance alone; 8 short runs: 13.273 against 10.884; 8 x 19,000: 1.700 against 1.274. A launch takes the time of its slowest CTA and the launches run in sequence. |
+| 3 | One kernel in which each CTA takes the code of its run (the code of idea 1 for a run of 8 rows, else the general code). | REPLACED by idea 4 | Each run 8 rows: 5.864 ms (idea 1: 5.801). 1 short run of 16: 9.550 against 10.777 (the CTAs of the short run stay slow: value launch 6.549). With the code of idea 4 for the short runs: 6.029. |
+| 4 | Instance "global layer" (GLOB = 1): the window 0 at compile time, the run length a run-time value. No argument from the engine; serves each round of a global layer. | KEPT | 16 x 8 x 83,000: 8.540 -> 5.607 ms (general again 8.546); 8 x 8 x 19,000: 1.077 -> 0.823 (1.080); 16 x 8 x 650: 0.111 -> 0.080; 8 x 8 x 842: 0.077 -> 0.060; 2 x 8 x 83,000: 2.454 -> 2.290. With 1 short run: 16 x 83,000: 10.736 -> 5.849 (10.721); 8 x 19,000: 1.253 -> 0.826; 16 x 650: 0.121 -> 0.080. With 8 short runs of 16 at 83,000: 10.882 -> 5.751. |
+| 5 | Idea 4 + a path in the loader code for the weights of a short run (cache keys: one test per weight in place of three). | REJECTED, not in the tree | Each run 8 rows: 6.089 ms (idea 4: 5.617); 1 short run: 6.034 (5.842). More code in the loop makes the common path slower. |
+
+New fact found with idea 2 [M]: with the general instance ONE short run makes the launch pair slower for the whole
+round (16 runs x 83,000 keys: 10.74 ms against 8.54 ms; the value launch 7.19 against 4.94 ms), because the CTAs
+of the short run take the slow weight path and a launch takes the time of its slowest CTA. The instance of idea 4
+removes this (5.85 ms). Share of such rounds [C from measured kept-draft histograms, continuous load]: 20 % (8
+streams) to 35 % (16 streams) of the verify rounds for max_tokens 256; 5 to 10 % for 1,024; about 2 % for 4,096.
+
+A case "all runs have the same length below 8" was not built: the streams end in different rounds, so 86 to 94 %
+of the runs of a round with a short run have 8 rows [C], and idea 4 serves those rounds at the time of a full round.
+
+## 7. Before and after (part 2)
+
+Percent of the one-read byte floor, one launch pair: 16 x 8 x 83,000: 241 -> 158; 8 x 8 x 19,000: 267 -> 203;
+16 x 8 x 650: 399 -> 289; 2 x 8 x 83,000: 554 -> 517.
+In situ: see the result file of node D7 (round time at 8 x 19K, 16 x 0.65K and 16 x 83K).
+
+Switches: MX_ATTN_SPEC_GLOBAL (1 default; 0 = the general instance for each layer; 2 = measurement aid: the calls
+for a global layer change between the two instances after each MX_ATTN_SPEC_ALT calls (default 8 = one verify
+round), and the counter line gives the time of each group; use it with MX_SPEC_GRAPH=0, because a recorded launch
+graph keeps its kernels). The aid gives the same difference as two processes [M, 8 x 19K: -1.84 against -1.82 ms].
+Launch graphs: the instance depends on the layer kind only, so each recorded graph holds the right kernels.
+Counter: "calls_global" in the line "mx_attn_spec_stats".
+
+## 8. Not built (part 2), with bounds
+
+- A compile-time case for the LOCAL layers (40 of the 48 launches of a round; 0.092 ms at 8 runs, 0.157 ms at 16
+  runs [M, part 1]): a window value at compile time does not remove the code of the local case (the window start
+  of each row and the keys that a row skips stay run-time values), so the expected gain is the one that node D6
+  measured with the run length at compile time: -4 to -5 % = -0.15 ms per round at 8 runs, -0.3 ms at 16 runs
+  [E from M]: at or below the stop value (0.5 % of the round). Not built.
+- Stripes of the logit launch for the new instance at 16 runs x 83,000: 22 stripes 2.655 ms against 2.689 ms with
+  the 7 of the plan (-0.03 ms per launch, -0.3 ms per round): below the stop value.
+- Items 1a and 1b of part 1 (section 3, "What remains" of the result file of node D4) are open as before.

@@ -16,6 +16,9 @@
 // which vLLM applies by default). --prefix-extend (a build with the scheduler hook MX_SCHED_HAS_PREFIX_EXTEND;
 // needs --prefix-cache; default off): a request whose prompt starts with the prompt of a parked slot prefills
 // only its new tokens. With --draft a sampled request (no penalties) also runs speculative rounds.
+// A6: --default-seed random|N (default random): the seed of a request that has no seed field; random = a new
+// seed per request (as vLLM); N (for example 0, the old rule) = that seed for every such request (tests).
+// --default-temperature takes a strict number (a bad value is refused).
 // A3 hook: --draft (default off; a build with cmake/a3.cmake and the CUDA engine): speculative decode rounds with
 // the bundled draft model (src/sched/real_engine_spec.hpp). A greedy request gets 1 to 8 tokens per round; other
 // requests run plain rounds. The memory of the draft model is not in the plan of --mem-limit-gib.
@@ -72,6 +75,8 @@ int main(int argc, char** argv) {
     bool draft = false;   // A3 hook
     double default_temperature = 0.0;   // A4
     bool prefix_extend = false;         // A4
+    bool random_seed = true;            // A6: --default-seed random (default) or N
+    uint64_t default_seed = 0;
     std::string model_dir, expert_weights = "hf", kv_backend = "auto";
     int64_t stream_ctx = 32768;
     double mem_limit_gib = 30.0;
@@ -93,7 +98,11 @@ int main(int argc, char** argv) {
         else if (a == "--fake-engine") fake = true;
         else if (a == "--real-engine") real = true;
         else if (a == "--draft") draft = true;   // A3 hook
-        else if (a == "--default-temperature") default_temperature = std::atof(val());   // A4
+        else if (a == "--default-temperature") {   // A4; strict number since A6 (review R7-N6)
+            if (!mx::parse_number_option(val(), 0.0, 2.0, default_temperature)) usage("--default-temperature must be a number in 0..2");
+        } else if (a == "--default-seed") {        // A6
+            if (!mx::parse_seed_option(val(), random_seed, default_seed)) usage("--default-seed must be 'random' or an unsigned integer");
+        }
         else if (a == "--prefix-extend") prefix_extend = true;                           // A4
         else if (a == "--model") model_dir = val();
         else if (a == "--expert-weights") expert_weights = val();
@@ -236,6 +245,8 @@ int main(int argc, char** argv) {
 #ifdef MX_PROTOCOL_HAS_DEFAULT_SP
     ac.limits.default_sp.temperature = static_cast<float>(default_temperature);   // A4
 #endif
+    ac.limits.random_seed = random_seed;   // A6
+    ac.limits.default_sp.seed = default_seed;
     ac.max_context = real ? std::min<int64_t>(stream_ctx, kv_tokens) : kv_tokens;
     mx::ApiServer api(ac, tok, sched);
     mx::HttpServer http([&](mx::HttpRequest& r, mx::HttpConn& c) { api.handle(r, c); });
@@ -257,9 +268,9 @@ int main(int argc, char** argv) {
         f.close();
         std::rename((port_file + ".tmp").c_str(), port_file.c_str());
     }
-    std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld, default temperature %g, prefix extend %d)\n", host.c_str(),
-                http.port(), real ? "cuda" : "fake", sc.max_streams, sc.chunk_tokens, static_cast<long long>(kv_tokens), default_temperature,
-                prefix_extend ? 1 : 0);
+    std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld, default temperature %g, prefix extend %d, default seed %s)\n",
+                host.c_str(), http.port(), real ? "cuda" : "fake", sc.max_streams, sc.chunk_tokens, static_cast<long long>(kv_tokens), default_temperature,
+                prefix_extend ? 1 : 0, random_seed ? "random" : std::to_string(default_seed).c_str());
     std::fflush(stdout);
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     sched.stop();   // ends all requests; their connection threads then end

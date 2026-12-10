@@ -48,6 +48,11 @@ private:
 
 RealEngine::RealEngine(const BatchOptions& opt) : eng_(std::make_unique<BatchEngine>(opt)), pool_(std::make_unique<Pool>(*this)) {
     greedy_.resize(static_cast<size_t>(eng_->streams()));
+#ifdef MX_BATCH_HAS_CHECKPOINT
+    keep_rows_ = opt.checkpoints;
+#endif
+    first_row_.resize(static_cast<size_t>(eng_->streams()));
+    first_ok_.assign(static_cast<size_t>(eng_->streams()), 0);
 }
 RealEngine::~RealEngine() = default;
 KvPool& RealEngine::pool() { return *pool_; }
@@ -57,10 +62,16 @@ int32_t RealEngine::prefill_chunk(const PrefillChunk& c) {
     std::lock_guard<std::mutex> lk(mu_);
     if (c.n < 1 || c.ids == nullptr) throw std::logic_error("prefill_chunk: empty chunk");
     if (c.pos0 != eng_->position(c.slot)) throw std::logic_error("prefill_chunk: position gap");
+    first_ok_[static_cast<size_t>(c.slot)] = 0;   // A6: the kept row belongs to the prompt that ends at a checkpoint
     const float* lg = eng_->prefill_chunk(c.slot, c.ids, c.n, c.last);
     if (!c.last) return -1;
     static const SamplingParams greedy_sp{};
     const int32_t tok = sample_logits_host(lg, Model::kVocab, c.sp ? *c.sp : greedy_sp, c.sample_salt);
+    if (keep_rows_ && c.sample_salt == 0) {   // A6: the row of the first token, for first_token()
+        std::vector<float>& row = first_row_[static_cast<size_t>(c.slot)];
+        row.assign(lg, lg + Model::kVocab);
+        first_ok_[static_cast<size_t>(c.slot)] = 1;
+    }
     // Measurement aid (default off), MX_PREFILL_HASH=1: one line with a hash of the bits of the last logit row of
     // each prompt (the check of prefix extension against a cold prefill, worker A5).
     static const bool hash_on = [] {
@@ -122,9 +133,19 @@ bool RealEngine::rewind(int slot, int64_t reserve_tokens) {
 #endif
 }
 
+int32_t RealEngine::first_token(int slot, const SamplingParams& sp) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= eng_->streams() || !first_ok_[static_cast<size_t>(slot)]) return -1;
+    // The same call as prefill_chunk makes for the last chunk (salt 0 = generated-token index 0).
+    return sample_logits_host(first_row_[static_cast<size_t>(slot)].data(), Model::kVocab, sp, 0);
+}
+
 void RealEngine::release(int slot) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (slot >= 0 && slot < eng_->streams()) eng_->release(slot);
+    if (slot >= 0 && slot < eng_->streams()) {
+        eng_->release(slot);
+        first_ok_[static_cast<size_t>(slot)] = 0;
+    }
 }
 
 }  // namespace mx
