@@ -26,6 +26,38 @@ def http_cell(http: dict) -> str:
     return (" / ".join(parts) + " HTTP") if parts else "--"
 
 
+HTTP_MEASURE_KEYS = ("prefill_summary", "plain_summary", "spec_summary", "multi_summary")
+CLI_NOTE = "the CLI measure of before 2026-12-10, not comparable with the HTTP measure"
+
+
+def speed_cells(speed: dict) -> tuple:
+    """Prefill, plain, speculative and multi-way cells: the HTTP measure strings, or the old CLI fields."""
+    hm = speed.get("http_measure")
+    if isinstance(hm, dict):
+        return tuple(hm.get(k) or "--" for k in HTTP_MEASURE_KEYS)
+    pp = speed.get("pp_tps") or {}
+    pp_str = f"`{fmt(pp.get('2048'))} -> {fmt(pp.get('65536'))}`"
+    if pp.get("300000"):
+        pp_str += f" (`{fmt(pp.get('300000'))}` @ 300K)"
+    tg = speed.get("tg_tps") or {}
+    tg_str = f"`{fmt(tg.get('1way_d512'))} -> {fmt(tg.get('1way_d65536'))}`"
+    spec = speed.get("spec") or {}
+    spec_str = spec.get("summary") or fmt(spec.get("eff_tps"), " tok/s")
+    return pp_str, tg_str, spec_str, http_cell(speed.get("http") or {})
+
+
+def measure_note(cards: list) -> str:
+    """The line under the table: which engines use the HTTP measure, and that the others show the CLI measure."""
+    http = [c["engine_id"] for c in cards if isinstance(c["speed"].get("http_measure"), dict)]
+    std = "the HTTP measure (Protocol H, `docs/BENCHMARK_STANDARD.md` section 1)"
+    if not http:
+        return f"Speed cells: all engines show {CLI_NOTE}."
+    names = ", ".join(f"`{e}`" for e in http)
+    if len(http) == len(cards):
+        return f"Speed cells: {names} use {std}."
+    return f"Speed cells: {names} use {std}. The other engines show {CLI_NOTE}."
+
+
 def quality_cell(card: dict) -> str:
     q = card["quality"]
     gate = q.get("gate_pass")
@@ -59,7 +91,7 @@ def main() -> int:
         "",
         "## Cross-Engine Performance, Quality & Quantization Matrix",
         "",
-        "| Engine | Hardware | Quant / KV | Prefill (`2K -> 64K`) | Plain 1-Way (`tg128`) | Speculative 1-Way | Multi-Way / HTTP SSE | Quality Gate | Quant Fidelity |",
+        "| Engine | Hardware | Quant / KV | Prefill (`2K -> 64K`) | Plain 1-Way decode | Speculative 1-Way | Multi-Way / HTTP SSE | Quality Gate | Quant Fidelity |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for c in cards:
@@ -67,16 +99,7 @@ def main() -> int:
         hw_id = c["hardware"]["device"]
         hw_name = hw_map.get(hw_id, {}).get("name", hw_id)
         qprof = c["artifact"].get("quant_profile") or "--"
-        pp = c["speed"].get("pp_tps") or {}
-        pp_str = f"`{fmt(pp.get('2048'))} -> {fmt(pp.get('65536'))}`"
-        if pp.get("300000"):
-            pp_str += f" (`{fmt(pp.get('300000'))}` @ 300K)"
-        tg = c["speed"].get("tg_tps") or {}
-        tg_str = f"`{fmt(tg.get('1way_d512'))} -> {fmt(tg.get('1way_d65536'))}`"
-        spec = c["speed"].get("spec") or {}
-        spec_str = spec.get("summary") or fmt(spec.get("eff_tps"), " tok/s")
-        http = c["speed"].get("http") or {}
-        multi_str = http_cell(http)
+        pp_str, tg_str, spec_str, multi_str = speed_cells(c["speed"])
         q_str = quality_cell(c)
         qn = c["quant"]
         qf_parts = []
@@ -92,6 +115,8 @@ def main() -> int:
         )
 
     lines.extend([
+        "",
+        measure_note(cards),
         "",
         "## History & Schema",
         "",
