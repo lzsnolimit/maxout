@@ -175,6 +175,123 @@ int main() {
         b.pf_burst = 0;
         CHECK(sched_prefill_passes(b, true, 2) == 1);
     }
+    // INK4060_SCHED_PF_WIDTH and INK4060_SCHED_QUEUE_ROUNDS: switch texts
+    {
+        const SchedPolicy d = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        CHECK(d.pf_width == 0 && d.queue_rounds == 1 && !d.any());
+        const SchedPolicy w = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, "0", "2", nullptr);
+        CHECK(w.pf_width == 2 && w.queue_rounds == 1 && w.any() && !w.gated());
+        CHECK(sched_policy_text(w) == "rounds=1 pct=0 short=0 burst=1 width=2");
+        const SchedPolicy q = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, "", "8");
+        CHECK(q.pf_width == 0 && q.queue_rounds == 8 && q.any() && !q.gated());
+        CHECK(sched_policy_text(q) == "rounds=1 pct=0 short=0 burst=1 qrounds=8");
+        const SchedPolicy lim = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, "9", "999");
+        CHECK(lim.pf_width == 4 && lim.queue_rounds == 64);
+        CHECK(sched_policy_text(lim) == "rounds=1 pct=0 short=0 burst=1 width=4 qrounds=64");
+        const SchedPolicy low = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, "-1", "0");
+        CHECK(low.pf_width == 0 && low.queue_rounds == 1 && !low.any());
+        // the master switch gives the defaults
+        const SchedPolicy r = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, "1", "2", "8");
+        CHECK(r.pf_width == 0 && r.queue_rounds == 1 && !r.any());
+        // policy line
+        const SchedPolicy t = sched_policy_from_text("width=2 qrounds=16 rounds=3", nullptr);
+        CHECK(t.pf_width == 2 && t.queue_rounds == 16 && t.decode_rounds == 3 && t.pf_burst == 1);
+        CHECK(sched_policy_text(t) == "rounds=3 pct=0 short=0 burst=1 width=2 qrounds=16");
+        const SchedPolicy t0 = sched_policy_from_text("rounds=2", nullptr);
+        CHECK(t0.pf_width == 0 && t0.queue_rounds == 1);
+        const SchedPolicy tr = sched_policy_from_text("width=2 qrounds=16", "1");
+        CHECK(!tr.any());
+    }
+    // INK4060_SCHED_QUEUE_ROUNDS: the gate
+    {
+        SchedPolicy q{};
+        q.queue_rounds = 4;
+        CHECK(sched_gate_rounds(q, false) == 1);
+        CHECK(sched_gate_rounds(q, true) == 4);
+        SchedGateState g{};
+        // no request waits: the loop of today
+        CHECK(sched_prefill_gate_open(q, g, 1, 40.0));
+        CHECK(sched_prefill_gate_open(q, g, 1, 40.0, false));
+        // a request waits and a stream decodes: 4 rounds for each pass
+        CHECK(!sched_prefill_gate_open(q, g, 1, 40.0, true));
+        CHECK(sched_prefill_gate_open(q, g, 0, 40.0, true));   // no decoder: nothing to wait for
+        int passes = 0, gap = 0, max_gap = 0;
+        for (int i = 0; i < 40; ++i) {
+            const bool open = sched_prefill_gate_open(q, g, 1, 40.0, true);
+            ++gap;
+            if (open) {
+                ++passes;
+                if (gap > max_gap) max_gap = gap;
+                gap = 0;
+            }
+            sched_gate_after_iteration(g, open, open ? 400.0 : 0.0, true, 40.0);
+        }
+        CHECK(passes == 10 && max_gap == 4);
+        // the wait ends: the next iteration is a prefill pass again
+        CHECK(sched_prefill_gate_open(q, g, 1, 40.0, false));
+        // the larger of the two round counts applies while a request waits
+        SchedPolicy both{};
+        both.decode_rounds = 6;
+        both.queue_rounds = 4;
+        CHECK(sched_gate_rounds(both, true) == 6 && sched_gate_rounds(both, false) == 6);
+        both.queue_rounds = 9;
+        CHECK(sched_gate_rounds(both, true) == 9 && sched_gate_rounds(both, false) == 6);
+        // with the share rule: the rounds first, then the share
+        SchedPolicy mix{};
+        mix.queue_rounds = 2;
+        mix.decode_pct = 50;
+        SchedGateState h{};
+        h.last_pf_pass_ms = 400.0;
+        h.rounds_since_pf = 1;
+        h.decode_ms_since_pf = 40.0;
+        CHECK(!sched_prefill_gate_open(mix, h, 1, 40.0, true));   // 80 ms of 400 ms
+        h.decode_ms_since_pf = 380.0;
+        CHECK(sched_prefill_gate_open(mix, h, 1, 40.0, true));
+    }
+    // INK4060_SCHED_PF_WIDTH: the jobs of a pass
+    {
+        typedef std::vector<char> V;
+        SchedPolicy w{};
+        // off: each job in prefill runs
+        CHECK(sched_pf_width_pick(w, {}, {}) == V{});
+        CHECK(sched_pf_width_pick(w, {30000, 0, 800, -4}, {}) == (V{1, 0, 1, 0}));
+        w.pf_width = 2;
+        // not more jobs than the width: all run
+        CHECK(sched_pf_width_pick(w, {30000, 0, 800}, {0, 0, 0}) == (V{1, 0, 1}));
+        CHECK(sched_pf_width_pick(w, {0, 0}, {}) == (V{0, 0}));
+        // 4 long prompts: the two with the least tokens left
+        CHECK(sched_pf_width_pick(w, {30000, 29000, 31000, 28000}, {0, 0, 0, 0}) == (V{0, 1, 0, 1}));
+        // a tie: the lower index
+        CHECK(sched_pf_width_pick(w, {30000, 30000, 30000}, {}) == (V{1, 1, 0}));
+        // a short turn goes before the long prompts; a decoder (0) takes no part
+        CHECK(sched_pf_width_pick(w, {30000, 0, 29000, 836}, {0, 0, 0, 0}) == (V{0, 0, 1, 1}));
+        // a job held for kPfWidthMaxHeld passes runs in addition; one pass less does not
+        CHECK(sched_pf_width_pick(w, {30000, 900, 800}, {kPfWidthMaxHeld - 1, 0, 0}) == (V{0, 1, 1}));
+        CHECK(sched_pf_width_pick(w, {30000, 900, 800}, {kPfWidthMaxHeld, 0, 0}) == (V{1, 1, 1}));
+        CHECK(sched_pf_width_pick(w, {30000, 900, 800, 0}, {kPfWidthMaxHeld + 3}) == (V{1, 1, 1, 0}));
+        w.pf_width = 1;
+        CHECK(sched_pf_width_pick(w, {500, 400, 0, 300}, {}) == (V{0, 0, 0, 1}));
+        w.pf_width = 4;
+        CHECK(sched_pf_width_pick(w, {5, 4, 3, 2, 1}, {}) == (V{0, 1, 1, 1, 1}));
+        // model of the loop: 3 long jobs and width 2; the held job gets a chunk each kPfWidthMaxHeld + 1 passes
+        // while the two others stay shorter, so it cannot wait without limit
+        w.pf_width = 2;
+        std::vector<int> rem = {400000, 300000, 300000}, held = {0, 0, 0};
+        int chunks0 = 0;
+        for (int pass = 0; pass < 90; ++pass) {
+            const V take = sched_pf_width_pick(w, rem, held);
+            for (size_t i = 0; i < rem.size(); ++i) {
+                if (take[i]) {
+                    held[i] = 0;
+                    rem[i] -= 1024;
+                    chunks0 += (i == 0) ? 1 : 0;
+                } else {
+                    ++held[i];
+                }
+            }
+        }
+        CHECK(chunks0 == 10);
+    }
     std::printf("[PASS] scheduler interleave policy\n");
     return 0;
 }

@@ -756,6 +756,8 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"gate_holds\":" << p.gate_holds
       << ",\"short_first_steps\":" << p.short_first_steps
       << ",\"pf_burst_steps\":" << p.pf_burst_steps
+      << ",\"pf_width_holds\":" << p.pf_width_holds
+      << ",\"queue_gate_holds\":" << p.queue_gate_holds
       << ",\"policy\":\"" << sched_policy_text(p.policy) << "\""
       << ",\"admit_ms_sum\":" << p.admit_ms
       << ",\"finish_ms_sum\":" << p.finish_ms
@@ -841,7 +843,8 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
     {
         const char* ref = std::getenv("INK4060_REFERENCE_KERNELS");
         policy_ = sched_policy_parse(std::getenv("INK4060_SCHED_DECODE_ROUNDS"), std::getenv("INK4060_SCHED_DECODE_PCT"),
-                                     std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_BURST"), ref);
+                                     std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_BURST"), ref,
+                                     std::getenv("INK4060_SCHED_PF_WIDTH"), std::getenv("INK4060_SCHED_QUEUE_ROUNDS"));
         if (const char* e = std::getenv("INK4060_SCHED_CTL"); e && *e && !(ref && std::string(ref) == "1")) {
             sched_ctl_path_ = e;
         }
@@ -2096,6 +2099,8 @@ void ContinuousScheduler::worker_loop() {
     double trace_pump_ms = 0.0;  // host_times_.pump_ms at the last trace line
     uint64_t it_emitted = 0, it_prefill_steps = 0, it_single_steps = 0, it_finishes = 0, it_single_tokens = 0, it_fused_tokens = 0;
     uint64_t it_short_steps = 0, it_burst_steps = 0;   // interleave policy (src/server/sched_policy.hpp)
+    uint64_t it_width_holds = 0;
+    bool it_queue_held = false;
     double it_short_ms = 0.0;
     bool it_gate_held = false;
     size_t it_active = 0, it_prefilling = 0, it_ctx = 0;
@@ -2231,6 +2236,8 @@ void ContinuousScheduler::worker_loop() {
                 sp.gate_holds += it_gate_held ? 1 : 0;
                 sp.short_first_steps += it_short_steps;
                 sp.pf_burst_steps += it_burst_steps;
+                sp.pf_width_holds += it_width_holds;
+                sp.queue_gate_holds += it_queue_held ? 1 : 0;
             }
             sched_.host = host_times_;
         }
@@ -2239,6 +2246,8 @@ void ContinuousScheduler::worker_loop() {
         it_gpu_ms = it_post_ms = it_prefill_ms = it_finish_ms = it_single_ms = 0.0;
         it_emitted = it_prefill_steps = it_single_steps = it_finishes = it_single_tokens = it_fused_tokens = 0;
         it_short_steps = it_burst_steps = 0;
+        it_width_holds = 0;
+        it_queue_held = false;
         it_short_ms = 0.0;
         it_gate_held = false;
         it_rr_reason = 0;
@@ -2390,10 +2399,18 @@ void ContinuousScheduler::worker_loop() {
         // one time and no job is passed over: the loop of before.
         size_t decoders_now = 0, prefilling_now = 0;
         for (const auto& j : active) (is_prefilling(*j) ? prefilling_now : decoders_now) += 1;
-        const bool gate_open = sched_prefill_gate_open(policy_, gate_, decoders_now,
-                                                       (it_kind == 'F') ? it_gpu_ms : last_single_ms_);
+        // INK4060_SCHED_QUEUE_ROUNDS: a request is in the queue after the admission of this iteration, so it has no
+        // place (or no KV blocks) now. A cache restore in progress is not such a wait: it ends on its own.
+        bool queue_waits = false;
+        if (policy_.queue_rounds > 1 && decoders_now > 0 && !restoring_job_) {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_waits = !pending_.empty();
+        }
+        const double gate_round_ms = (it_kind == 'F') ? it_gpu_ms : last_single_ms_;
+        const bool gate_open = sched_prefill_gate_open(policy_, gate_, decoders_now, gate_round_ms, queue_waits);
         const int pf_passes = sched_prefill_passes(policy_, gate_open, decoders_now);
         it_gate_held = !gate_open && prefilling_now > 0;
+        it_queue_held = it_gate_held && queue_waits && sched_prefill_gate_open(policy_, gate_, decoders_now, gate_round_ms, false);
         // Short-turn-first: a job with a short rest of its prompt runs all its chunks now. It takes no other
         // action in this iteration (it joins the decode round of the next one).
         std::vector<const ActiveJob*> short_done;
@@ -2450,6 +2467,39 @@ void ContinuousScheduler::worker_loop() {
                 }
             }
         }
+        // INK4060_SCHED_PF_WIDTH: the jobs in prefill that this pass holds back (rule in src/server/sched_policy.hpp).
+        // Empty with the switch off, with the gate closed (no job in prefill runs then) and in the quantum mode. A
+        // cancelled job is not held: its end frees its KV blocks and its place.
+        std::vector<const ActiveJob*> width_hold;
+        auto pick_width_hold = [&]() {
+            width_hold.clear();
+            if (policy_.pf_width <= 0 || !gate_open || quantum != 1) return;
+            std::vector<int> rem, held;
+            rem.reserve(active.size());
+            held.reserve(active.size());
+            for (const auto& j : active) {
+                const bool acts = is_prefilling(*j) && !j->req->cancelled.load() &&
+                                  std::find(short_done.begin(), short_done.end(), j.get()) == short_done.end();
+                const int total = j->resuming_prefill
+                                      ? ((j->all_tokens.size() > 1) ? static_cast<int>(j->all_tokens.size() - 1) : 0)
+                                      : static_cast<int>(j->req->prompt_ids.size());
+                // A job in prefill with no token left to count (a restart) still takes its action: count 1.
+                rem.push_back(acts ? std::max(1, total - j->prefill_cursor) : 0);
+                held.push_back(j->pf_width_held);
+            }
+            const std::vector<char> take = sched_pf_width_pick(policy_, rem, held);
+            for (size_t k = 0; k < active.size(); ++k) {
+                if (rem[k] <= 0) continue;
+                if (take[k]) {
+                    active[k]->pf_width_held = 0;
+                } else {
+                    ++active[k]->pf_width_held;
+                    ++it_width_holds;
+                    width_hold.push_back(active[k].get());
+                }
+            }
+        };
+        pick_width_hold();
         int pf_pass = 0;
         for (size_t i = 0; running_.load();) {
             if (i >= active.size()) {
@@ -2460,6 +2510,7 @@ void ContinuousScheduler::worker_loop() {
                 }
                 if (!more) break;
                 i = 0;
+                pick_width_hold();
                 continue;
             }
             if (rest_only && std::find(fused_set.begin(), fused_set.end(), active[i].get()) != fused_set.end()) {
@@ -2471,7 +2522,8 @@ void ContinuousScheduler::worker_loop() {
                 const bool pf = is_prefilling(*pj);
                 // A cancelled job is not held by the gate: its end frees its KV blocks and its place.
                 if ((pf && !gate_open && !pj->req->cancelled.load()) || (!pf && pf_pass > 0) ||
-                    std::find(short_done.begin(), short_done.end(), pj) != short_done.end()) {
+                    std::find(short_done.begin(), short_done.end(), pj) != short_done.end() ||
+                    std::find(width_hold.begin(), width_hold.end(), pj) != width_hold.end()) {
                     ++i;
                     continue;
                 }
@@ -2487,7 +2539,8 @@ void ContinuousScheduler::worker_loop() {
                     const bool no_action =
                         (rest_only && std::find(fused_set.begin(), fused_set.end(), j.get()) != fused_set.end()) ||
                         (policy_.any() && ((pf_pass > 0 && !is_prefilling(*j)) ||
-                                           std::find(short_done.begin(), short_done.end(), j.get()) != short_done.end()));
+                                           std::find(short_done.begin(), short_done.end(), j.get()) != short_done.end() ||
+                                           std::find(width_hold.begin(), width_hold.end(), j.get()) != width_hold.end()));
                     peeks.push_back(peek_prefill(*j, no_action));
                 }
                 const size_t k = prefill_pair_partner(peeks, i, scfg_.prefill_chunk_tokens, true,
@@ -3272,6 +3325,8 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_gate_holds_total " << m.sched.gate_holds << "\n"
         << "ink4060_sched_short_first_steps_total " << m.sched.short_first_steps << "\n"
         << "ink4060_sched_pf_burst_steps_total " << m.sched.pf_burst_steps << "\n"
+        << "ink4060_sched_pf_width_holds_total " << m.sched.pf_width_holds << "\n"
+        << "ink4060_sched_queue_gate_holds_total " << m.sched.queue_gate_holds << "\n"
         << "ink4060_sched_graph_captures_total " << m.sched.graph_captures << "\n"
         << launch_counter_lines
         << "ink4060_virtual_slots_active " << m.kv_stats.active_virtual_slots << "\n"

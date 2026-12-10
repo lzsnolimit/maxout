@@ -14,6 +14,11 @@
 //                                                      its chunks first, before the chunks of the other jobs and
 //                                                      without a wait for the decode gate
 //   INK4060_SCHED_PF_BURST=n       (1..64, default 1)  prefill passes for each decode round
+//   INK4060_SCHED_PF_WIDTH=n       (0..4, default 0)   0: each job in prefill gets a chunk in a pass. n: only the n
+//                                                      jobs with the least prompt tokens left get one (2 = one
+//                                                      pair); a job that was held for 8 passes gets one too
+//   INK4060_SCHED_QUEUE_ROUNDS=k   (1..64, default 1)  k decode rounds for each prefill pass while a request waits
+//                                                      in the queue for a place and a stream decodes
 // All are off (defaults) under INK4060_REFERENCE_KERNELS=1.
 #include <algorithm>
 #include <cstddef>
@@ -29,10 +34,12 @@ struct SchedPolicy {
     int decode_pct = 0;
     int short_first = 0;
     int pf_burst = 1;
+    int pf_width = 0;
+    int queue_rounds = 1;
     // The decode gate can hold a prefill pass back.
     bool gated() const { return decode_rounds > 1 || decode_pct > 0; }
     // A value differs from the loop of today.
-    bool any() const { return gated() || short_first > 0 || pf_burst > 1; }
+    bool any() const { return gated() || short_first > 0 || pf_burst > 1 || pf_width > 0 || queue_rounds > 1; }
 };
 
 // Integer value of a switch text: `def` for a null, empty or non-numeric text, else the value limited to lo..hi.
@@ -47,37 +54,44 @@ inline int sched_policy_int(const char* text, int def, int lo, int hi) {
 // The policy from the switch texts (nullptr = not set). `reference` = text of INK4060_REFERENCE_KERNELS: the
 // value "1" gives the defaults.
 inline SchedPolicy sched_policy_parse(const char* rounds, const char* pct, const char* short_first,
-                                      const char* burst, const char* reference) {
+                                      const char* burst, const char* reference, const char* width = nullptr,
+                                      const char* queue_rounds = nullptr) {
     SchedPolicy p{};
     if (reference && std::string(reference) == "1") return p;
     p.decode_rounds = sched_policy_int(rounds, 1, 1, 64);
     p.decode_pct = sched_policy_int(pct, 0, 0, 95);
     p.short_first = sched_policy_int(short_first, 0, 0, 1 << 20);
     p.pf_burst = sched_policy_int(burst, 1, 1, 64);
+    p.pf_width = sched_policy_int(width, 0, 0, 4);
+    p.queue_rounds = sched_policy_int(queue_rounds, 1, 1, 64);
     return p;
 }
 
-// The policy from one line "rounds=<k> pct=<p> short=<n> burst=<n>" (file of INK4060_SCHED_CTL, a
+// The policy from one line "rounds=<k> pct=<p> short=<n> burst=<n> width=<n> qrounds=<k>" (file of INK4060_SCHED_CTL, a
 // measurement aid: one test server runs several policies). A key that is not in the line has its default.
 inline SchedPolicy sched_policy_from_text(const std::string& line, const char* reference) {
-    std::string v[4];
-    static const char* const kKeys[4] = {"rounds", "pct", "short", "burst"};
+    std::string v[6];
+    static const char* const kKeys[6] = {"rounds", "pct", "short", "burst", "width", "qrounds"};
     std::istringstream in(line);
     std::string word;
     while (in >> word) {
         const size_t eq = word.find('=');
         if (eq == std::string::npos) continue;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 6; ++k) {
             if (word.compare(0, eq, kKeys[k]) == 0) v[k] = word.substr(eq + 1);
         }
     }
-    return sched_policy_parse(v[0].c_str(), v[1].c_str(), v[2].c_str(), v[3].c_str(), reference);
+    return sched_policy_parse(v[0].c_str(), v[1].c_str(), v[2].c_str(), v[3].c_str(), reference, v[4].c_str(),
+                              v[5].c_str());
 }
 
 inline std::string sched_policy_text(const SchedPolicy& p) {
     std::ostringstream o;
     o << "rounds=" << p.decode_rounds << " pct=" << p.decode_pct << " short=" << p.short_first
       << " burst=" << p.pf_burst;
+    // The two later switches are in the text only when they are set: the text of the other policies stays.
+    if (p.pf_width > 0) o << " width=" << p.pf_width;
+    if (p.queue_rounds > 1) o << " qrounds=" << p.queue_rounds;
     return o.str();
 }
 
@@ -88,12 +102,19 @@ struct SchedGateState {
     double last_pf_pass_ms = 0.0;     // prefill time of the last iteration that ran a prefill step
 };
 
+// Decode rounds for each prefill pass. `queue_waits` = a request is in the queue and cannot start now (no free
+// place): INK4060_SCHED_QUEUE_ROUNDS applies, so that a decoding stream ends its turn and frees its place sooner.
+inline int sched_gate_rounds(const SchedPolicy& p, bool queue_waits) {
+    return (queue_waits && p.queue_rounds > p.decode_rounds) ? p.queue_rounds : p.decode_rounds;
+}
+
 // True when the prefill pass of this iteration can run. `decoders` = streams in decode now; `cur_round_ms` = time
 // of the decode round of this iteration (the fused round that ran, or the last single step as the estimate).
 inline bool sched_prefill_gate_open(const SchedPolicy& p, const SchedGateState& g, size_t decoders,
-                                    double cur_round_ms) {
-    if (!p.gated() || decoders == 0) return true;
-    if (g.rounds_since_pf + 1 < p.decode_rounds) return false;
+                                    double cur_round_ms, bool queue_waits = false) {
+    const int rounds = sched_gate_rounds(p, queue_waits);
+    if ((rounds <= 1 && p.decode_pct <= 0) || decoders == 0) return true;
+    if (g.rounds_since_pf + 1 < rounds) return false;
     if (p.decode_pct > 0) {
         const double need = g.last_pf_pass_ms * static_cast<double>(p.decode_pct) /
                             static_cast<double>(100 - p.decode_pct);
@@ -130,6 +151,36 @@ inline size_t sched_short_pick(const SchedPolicy& p, const std::vector<int>& rem
         if (best == kNoShortJob || r < remaining[best]) best = i;
     }
     return best;
+}
+
+// INK4060_SCHED_PF_WIDTH: the jobs in prefill that get a chunk in this pass. remaining[i] = prompt tokens that job
+// i has left to prefill (0 or less: the job is not in prefill or takes no prefill action in this pass). held[i] =
+// passes in a row in which this rule held job i back (a missing entry is 0). Result: take[i] != 0 for the jobs that
+// run. The pf_width jobs with the least tokens left run (the lower index wins a tie): short turns first, and long
+// prompts two at a time, so that the first of them decode sooner. A job held for kPfWidthMaxHeld passes runs too,
+// so no job waits without limit behind a flow of shorter jobs.
+constexpr int kPfWidthMaxHeld = 8;
+inline std::vector<char> sched_pf_width_pick(const SchedPolicy& p, const std::vector<int>& remaining,
+                                             const std::vector<int>& held) {
+    std::vector<char> take(remaining.size(), 0);
+    size_t in_prefill = 0;
+    for (const int r : remaining) in_prefill += (r > 0) ? 1 : 0;
+    if (p.pf_width <= 0 || in_prefill <= static_cast<size_t>(p.pf_width)) {
+        for (size_t i = 0; i < remaining.size(); ++i) take[i] = (remaining[i] > 0) ? 1 : 0;
+        return take;
+    }
+    for (int n = 0; n < p.pf_width; ++n) {
+        size_t best = remaining.size();
+        for (size_t i = 0; i < remaining.size(); ++i) {
+            if (remaining[i] <= 0 || take[i]) continue;
+            if (best == remaining.size() || remaining[i] < remaining[best]) best = i;
+        }
+        take[best] = 1;
+    }
+    for (size_t i = 0; i < remaining.size(); ++i) {
+        if (remaining[i] > 0 && !take[i] && i < held.size() && held[i] >= kPfWidthMaxHeld) take[i] = 1;
+    }
+    return take;
 }
 
 // Number of prefill passes of this iteration.
