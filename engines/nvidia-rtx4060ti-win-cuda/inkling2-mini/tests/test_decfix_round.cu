@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -538,6 +539,176 @@ int test_local_attention(cudaStream_t stream, bool bench) {
         cudaEventDestroy(e1);
     }
     rig.free_all();
+    return 0;
+}
+
+// Scores that production does not have (its scores are finite): NaN, -inf, and chains whose maximum is a zero of each
+// sign. The narrow kernel (INK4060_LOCAL_NARROW masks default, 1, 2, 3) against the wide kernel V2 (mask 0) and against
+// the reference kernel, bit for bit, for all launch shapes of the test above.
+//   - Zero maximum: each K nibble is 7 (a positive value) and the Q vector of a head is all -0 or all +0, so the dot of
+//     each key of the head is a zero of that sign. The bias then gives the score: -0 only for a -0 dot with a -0 bias,
+//     +0 for the other zeros, a negative value for a negative bias.
+//       kind 0: dots -0, bias -0 / -1 / -2: the maximum of each chain is -0;
+//       kind 1: dots +0, bias +0 / -0 / -1 / -2: the maximum is +0;
+//       kind 2: the sign of the dot by head, bias +0 / -0 / -1 / -2: zero maxima of both signs in one chain;
+//       kind 3: the sign of the dot by head, bias +0 / -0: each score is a zero.
+//   - Random data with special bias values: kind 4 NaN (1 of 64 keys); kind 5 -inf (1 of 8); kind 6 -inf (7 of 8);
+//     kind 7 the whole bias of 1 of 4 heads is -inf (each score of the chain is -inf) and 1 of 16 keys elsewhere;
+//     kind 8 NaN (1 of 128) and -inf (1 of 8).
+// Each difference is printed (kind, shape, position, mask, the pair, the first word). The test fails if one exists.
+int test_local_special(cudaStream_t stream) {
+    LocalRig rig;
+    if (rig.init()) return 1;
+    Rng rng;
+    rng.s = 0x243f6a8885a308d3ULL;
+    const size_t rel_n = static_cast<size_t>(LocalRig::kRowsTotal) * H * REXT;
+    std::vector<__nv_bfloat16> q(rig.out_n), rel(rel_n);
+    std::vector<uint8_t> ring(rig.ring_bytes * LocalRig::kMaxStreams), chunk(static_cast<size_t>(LocalRig::kRowsTotal) * TOK);
+    const float kNan = std::numeric_limits<float>::quiet_NaN(), kNinf = -std::numeric_limits<float>::infinity();
+    const __nv_bfloat16 bf_nan = __float2bfloat16_rn(kNan), bf_ninf = __float2bfloat16_rn(kNinf);
+    {
+        uint16_t b_nan, b_ninf, b_nz;
+        const __nv_bfloat16 bf_nz = __float2bfloat16_rn(-0.0f);
+        std::memcpy(&b_nan, &bf_nan, 2);
+        std::memcpy(&b_ninf, &bf_ninf, 2);
+        std::memcpy(&b_nz, &bf_nz, 2);
+        CHECK((b_nan & 0x7f80u) == 0x7f80u && (b_nan & 0x007fu) != 0);   // the table values are what the names say
+        CHECK(b_ninf == 0xff80u && b_nz == 0x8000u);
+    }
+    const int shapes[][5] = {{1, 1}, {1, 2}, {1, 3}, {1, 4}, {1, 5}, {1, 6}, {1, 7}, {1, 8}, {2, 1, 1}, {2, 2, 2}, {2, 3, 4},
+                             {2, 4, 4}, {2, 2, 1}, {2, 5, 3}, {2, 8, 8}, {3, 1, 1, 1}, {3, 1, 2, 1}, {3, 4, 4, 4},
+                             {3, 2, 2, 2}, {3, 5, 5, 6}, {4, 1, 1, 1, 1}, {4, 2, 2, 2, 2}, {4, 4, 4, 4, 4}, {4, 4, 4, 5, 3}};
+    const int spos[] = {5, 1021, 20000};   // window not full; first wrap of the ring; full window
+    const char* kind_name[] = {"zero max -0", "zero max +0", "zero max of both signs", "zero scores only", "NaN", "-inf (1 of 8)",
+                               "-inf (7 of 8)", "-inf chains", "NaN and -inf"};
+    const int n_kinds = 9;
+    const int nmask_list[] = {0, -1, 1, 2, 3};   // 0 = the wide kernel V2 (first), then the narrow kernel
+    std::vector<__nv_bfloat16> o_ref(rig.out_n), o_wide(rig.out_n), o_nar(rig.out_n);
+    int n_diff = 0, n_cmp = 0, idx = 0;
+    size_t nan_words[n_kinds] = {};
+    uint64_t narrow_launches = 0;
+    auto first_diff = [&](const std::vector<__nv_bfloat16>& x, const std::vector<__nv_bfloat16>& y, size_t* bad, uint16_t* wx, uint16_t* wy) {
+        size_t first = rig.out_n;
+        *bad = 0;
+        for (size_t i = 0; i < rig.out_n; ++i) {
+            if (std::memcmp(&x[i], &y[i], 2) != 0) {
+                if (first == rig.out_n) {
+                    first = i;
+                    std::memcpy(wx, &x[i], 2);
+                    std::memcpy(wy, &y[i], 2);
+                }
+                ++*bad;
+            }
+        }
+        return first;
+    };
+    for (int kind = 0; kind < n_kinds; ++kind) {
+        if (rig.fill(rng, kind % 3)) return 1;   // Q scale, sink, gate (and random Q, tokens, bias for the kinds from 4)
+        if (kind < 4) {
+            fill_tokens(rng, ring, 0);
+            fill_tokens(rng, chunk, 0);
+            for (size_t t = 0; t < ring.size() / TOK; ++t) std::memset(ring.data() + t * TOK, 0xFF, static_cast<size_t>(KVH) * 64);
+            for (size_t t = 0; t < chunk.size() / TOK; ++t) std::memset(chunk.data() + t * TOK, 0xFF, static_cast<size_t>(KVH) * 64);
+            for (size_t rh = 0; rh < rig.out_n / 128; ++rh) {
+                const bool neg = (kind == 0) || (kind >= 2 && (rng.next_u32() & 1u));
+                for (int d = 0; d < 128; ++d) q[rh * 128 + d] = __float2bfloat16_rn(neg ? -0.0f : 0.0f);
+            }
+            const float zv[4][4] = {{-0.0f, -1.0f, -2.0f, -0.0f}, {0.0f, -0.0f, -1.0f, -2.0f}, {0.0f, -0.0f, -1.0f, -2.0f},
+                                    {0.0f, -0.0f, 0.0f, -0.0f}};
+            for (auto& x : rel) x = __float2bfloat16_rn(zv[kind][rng.next_u32() & 3u]);
+            CUDA_CHECK(cudaMemcpy(rig.d_q, q.data(), q.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(rig.d_ring, ring.data(), ring.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(rig.d_chunk, chunk.data(), chunk.size(), cudaMemcpyHostToDevice));
+        } else {
+            for (size_t rh = 0; rh < rel_n / REXT; ++rh) {
+                const bool whole = (kind == 7) && (rng.next_u32() & 3u) == 0;
+                for (int d = 0; d < REXT; ++d) {
+                    const uint32_t r = rng.next_u32();
+                    __nv_bfloat16 v = __float2bfloat16_rn(rng.next_f32(-2.0f, 2.0f));
+                    if (kind == 4 && (r & 63u) == 0) v = bf_nan;
+                    if (kind == 5 && (r & 7u) == 0) v = bf_ninf;
+                    if (kind == 6 && (r & 7u) != 0) v = bf_ninf;
+                    if (kind == 7 && (whole || (r & 15u) == 0)) v = bf_ninf;
+                    if (kind == 8 && (r & 7u) == 0) v = bf_ninf;
+                    if (kind == 8 && ((r >> 8) & 127u) == 0) v = bf_nan;
+                    rel[rh * REXT + d] = v;
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(rig.d_rel, rel.data(), rel.size() * 2, cudaMemcpyHostToDevice));
+        for (const auto& sh : shapes) {
+            for (int sp : spos) {
+                LocalCase c{};
+                c.ns = sh[0];
+                DecodeStepMeta h_meta[4] = {};
+                int total_rows = 0;
+                for (int s = 0; s < c.ns; ++s) {
+                    c.rows[s] = sh[1 + s];
+                    c.pos0[s] = sp + 3 * s;
+                    h_meta[s] = {c.pos0[s], c.pos0[s] + c.rows[s]};
+                    total_rows += c.rows[s];
+                }
+                c.use_meta = (idx & 1) != 0;
+                c.use_rel = true;
+                c.visit = idx % LocalRig::kVisits;
+                ++idx;
+                CUDA_CHECK(cudaMemcpy(rig.d_meta, h_meta, sizeof(h_meta), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemset(rig.d_out[0], 0xA5, rig.out_n * sizeof(__nv_bfloat16)));
+                set_decfix_override(0);
+                if (rig.launch(c, 0, stream)) return 1;
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CUDA_CHECK(cudaMemcpy(o_ref.data(), rig.d_out[0], rig.out_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < static_cast<size_t>(total_rows) * QW; ++i) {
+                    uint16_t b;
+                    std::memcpy(&b, &o_ref[i], 2);
+                    nan_words[kind] += ((b & 0x7f80u) == 0x7f80u && (b & 0x007fu) != 0) ? 1 : 0;
+                }
+                for (int mi = 0; mi < 5; ++mi) {
+                    const int nmask = nmask_list[mi];
+                    std::vector<__nv_bfloat16>& o = (mi == 0) ? o_wide : o_nar;
+                    CUDA_CHECK(cudaMemset(rig.d_out[1], 0xA5, rig.out_n * sizeof(__nv_bfloat16)));
+                    set_decfix_override(kDecfixLocalAttn);
+                    set_decfix_local_narrow(nmask);
+                    const uint64_t n1 = decfix_launches(0), nn1 = decfix_local_narrow_launches(), w1 = decfix_local_wide2_launches();
+                    if (rig.launch(c, 1, stream)) return 1;
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    CHECK(decfix_launches(0) == n1 + 1);
+                    if (mi == 0) CHECK(decfix_local_wide2_launches() == w1 + 1 && decfix_local_narrow_launches() == nn1);
+                    narrow_launches += decfix_local_narrow_launches() - nn1;
+                    CUDA_CHECK(cudaMemcpy(o.data(), rig.d_out[1], rig.out_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                    for (int pair = 0; pair < (mi == 0 ? 1 : 2); ++pair) {
+                        // mask 0: wide against reference; a narrow mask: narrow against reference, narrow against wide
+                        const std::vector<__nv_bfloat16>& other = (pair == 0) ? o_ref : o_wide;
+                        ++n_cmp;
+                        size_t bad = 0;
+                        uint16_t wx = 0, wy = 0;
+                        const size_t first = first_diff(o, other, &bad, &wx, &wy);
+                        if (bad != 0) {
+                            ++n_diff;
+                            std::fprintf(stderr, "DIFF local attention special scores: kind %d (%s), %d streams, rows %d %d %d %d, position %d, "
+                                         "meta %d, visit %d: %s (narrow mask %d) against %s: %zu words differ, first at row %zu head %zu dim %zu "
+                                         "(0x%04x against 0x%04x)\n",
+                                         kind, kind_name[kind], c.ns, c.rows[0], c.rows[1], c.rows[2], c.rows[3], sp, c.use_meta ? 1 : 0,
+                                         c.visit, mi == 0 ? "wide kernel V2" : "narrow kernel", nmask, pair == 0 ? "the reference kernel" : "the wide kernel V2",
+                                         bad, first / QW, (first % QW) / 128, first % 128, wx, wy);
+                        }
+                    }
+                }
+                set_decfix_local_narrow(-1);
+            }
+        }
+    }
+    set_decfix_override(-1);
+    rig.free_all();
+    CHECK(narrow_launches > 1000);                       // the narrow kernel ran
+    CHECK(nan_words[4] > 0 && nan_words[8] > 0);         // the NaN kinds gave NaN outputs in the reference
+    std::printf("[%s] decfix local attention, special scores (zero maximum of each sign, NaN, -inf): %d comparisons of the narrow "
+                "kernel (masks default, 1, 2, 3) and the wide kernel V2 against the reference kernel and against each other, 24 "
+                "shapes x 3 positions x 9 kinds, %d differ | NaN words in the reference output by kind:",
+                n_diff == 0 ? "PASS" : "FAIL", n_cmp, n_diff);
+    for (int kind = 0; kind < n_kinds; ++kind) std::printf(" %zu", nan_words[kind]);
+    std::printf("\n");
+    CHECK(n_diff == 0);
     return 0;
 }
 
@@ -1076,6 +1247,7 @@ int main(int argc, char** argv) {
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreate(&stream));
     if (test_local_attention(stream, bench) != 0) return 1;
+    if (test_local_special(stream) != 0) return 1;
     if (test_kv_multi(stream) != 0) return 1;
     if (test_moe_scale_tables(stream, bench) != 0) return 1;
     if (test_moe2(stream) != 0) return 1;
