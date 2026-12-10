@@ -11138,7 +11138,10 @@ static bool launch_attn_local_k4v4_verify_fast(
         } else if (nr == 2) {
             lf_launch_narrow<2, 4>(ngrid, nr, ft, stream, a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip);
         } else {
-            lf_launch_narrow<4, 2>(ngrid, nr, ft, stream, a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip);
+            // 3 or 4 rows for each block: the row rule gives 1 or 2, so this launch always has the full-tile paths
+            // (ft). The instance <4, 2, 0> cannot be launched and is not made.
+            attn_local_k4v4_verify_narrow_kernel<4, 2, 7><<<ngrid, ln_threads(nr, 4, 2), ln_smem_bytes(nr), stream>>>(
+                a, q_scale, visit_sub_idx, window, heads, kv_heads, rel_extent, qk_clip, nr);
         }
     } else if (layout == 3) {
         g_local_wide2_launches.fetch_add(1, std::memory_order_relaxed);

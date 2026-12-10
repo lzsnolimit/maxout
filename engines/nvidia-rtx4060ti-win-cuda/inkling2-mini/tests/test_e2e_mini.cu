@@ -2098,8 +2098,11 @@ int main() {
             if (std::string(c.name) == "rowclass16") listed += (c.value == rowclass16_launches()) ? 1 : 0;
             if (std::string(c.name) == "solo_local_fast") listed += (c.value == solo_local_fast_launches()) ? 1 : 0;
             if (std::string(c.name) == "row1") listed += (c.value == row1_launches()) ? 1 : 0;   // INK4060_ROW1
+            // INK4060_LOCAL_NARROW
+            if (std::string(c.name) == "decfix_local_narrow") listed += (c.value == decfix_local_narrow_launches()) ? 1 : 0;
+            if (std::string(c.name) == "decfix_local_rowfit") listed += (c.value == decfix_local_rowfit_launches()) ? 1 : 0;
         }
-        CHECK(listed == 3);
+        CHECK(listed == 5);
         std::printf("[GATE 3d] single-stream local attention launcher off against on: %zu token values and %zu tap bytes "
                     "identical; %llu launches counted\n",
                     lf_toks[0].size(), lf_taps[0].size(), static_cast<unsigned long long>(lf_count[1]));

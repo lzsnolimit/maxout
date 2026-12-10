@@ -977,6 +977,15 @@ inline float draft_conf_from_blocks(const float* v, int n) {
     return sum >= 1.0f ? 1.0f / sum : 0.0f;   // a list with a NaN or without a finite largest value: 0
 }
 
+// Scratch layout of the confidence parts: draft position p writes one value for each block of 32 vocabulary rows to
+// part p of a buffer that holds `vocab` values. Returns the values of one part, or 0 when the rule is off or
+// `parts` parts do not fit in the buffer (then each position uses part 0 and there is no confidence value).
+inline size_t conf_part_step(bool on, int parts, int vocab) {
+    if (!on || parts <= 0 || vocab <= 0) return 0;
+    const size_t blocks = static_cast<size_t>((vocab + 31) / 32);
+    return static_cast<size_t>(parts) * blocks <= static_cast<size_t>(vocab) ? blocks : 0;
+}
+
 constexpr int kConfKnots = 9;
 constexpr int kConfMaxParts = 4 * kSpecMaxDrafts;   // draft positions of one round that can have a confidence value
 struct ConfRuleCfg {

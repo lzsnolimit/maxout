@@ -1685,6 +1685,15 @@ int test_small_rule() {
 
 // INK4060_DRAFT_CONF_RULE: confidence value, switch, calibration line, draft count of a step, rows of a round.
 int test_conf_rule() {
+    // scratch layout of the confidence parts: one value for each 32 vocabulary rows; 0 when the rule is off or the
+    // parts of the draft do not fit in a buffer of one value for each vocabulary row
+    CHECK(conf_part_step(true, 7, 200000) == 6250 && conf_part_step(true, 7, 200001) == 6251);
+    CHECK(conf_part_step(false, 7, 200000) == 0);
+    CHECK(conf_part_step(true, 1, 1) == 1 && conf_part_step(true, 2, 1) == 0);
+    CHECK(conf_part_step(true, 7, 6) == 0 && conf_part_step(true, 7, 1) == 0);   // 7 parts of 1 value need 7 values
+    CHECK(conf_part_step(true, 7, 7) == 1 && conf_part_step(true, 7, 8) == 1 && conf_part_step(true, 7, 32) == 1);
+    CHECK(conf_part_step(true, 7, 33) == 2 && conf_part_step(true, 3, 9) == 1);
+    CHECK(conf_part_step(true, 0, 100) == 0 && conf_part_step(true, -1, 100) == 0 && conf_part_step(true, 7, 0) == 0);
     // confidence from block maxima: 1 / sum of exp(v - max)
     CHECK(draft_conf_from_blocks(nullptr, 4) == 0.0f);
     {

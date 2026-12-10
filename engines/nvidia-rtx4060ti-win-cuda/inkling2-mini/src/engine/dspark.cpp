@@ -1340,9 +1340,10 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
     if (sp.temperature <= 0.0f) {
         // INK4060_DRAFT_CONF_RULE: step s writes its block maxima (and block ids) to part s of the two scratch
         // buffers, so all steps of the draft are still there after the graph. Each buffer holds one value for each
-        // vocabulary row, the parts need 7 values for each 32 rows. Without the rule every step uses part 0.
+        // vocabulary row, the parts need 7 values for each 32 rows. Without the rule, or when the parts of the
+        // draft do not fit in a buffer (a vocabulary of a few rows), every step uses part 0.
         const size_t conf_blocks = static_cast<size_t>((V + 31) / 32);
-        const size_t conf_step = (conf_cfg_.flags & 1) ? conf_blocks : 0;
+        const size_t conf_step = conf_part_step((conf_cfg_.flags & 1) != 0, NS, V);
         auto enqueue_greedy_all = [&](const DecodeStepMeta* meta_ptr) {
             enqueue_transformer_and_ctx(meta_ptr);
             for (int s = 0; s < NS; ++s) {
@@ -2328,7 +2329,15 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
             use_lk[s] = lookup_use(dseqs[s]->lk_acc, dseqs[s]->pos_acc, lk_k[s], ns_arr[s]);
         }
     }
-    note_round_shape(num_streams, ns_arr);
+    // INK4060_DRAFT_CONF_RULE bit 1, greedy rounds of 2 and 3 streams with the draft counts of the rules above (no
+    // fixed count, no lookup source): the verify gets, for each stream, the first drafts that pay for their rows
+    // (conf_trim_round). A measurement phase "o" or "r" keeps all drafts; a phase "c" uses the rule.
+    const bool conf_ready = (conf_cfg_.flags & 2) != 0 && all_greedy && (num_streams == 2 || num_streams == 3) && !spec_round &&
+                            fixed_ns == 0 && !s_adapt_rows && !s_ngram && !lookup_round;
+    const bool conf_trim = conf_ready && (small_override_ < 0 || small_override_ == 3);
+    const bool conf_read = conf_trim || (conf_ready && spec_trace_ != nullptr);
+    // The shape of the round is counted one time: here, or after the trim when the confidence rule sets the rows.
+    if (!conf_trim) note_round_shape(num_streams, ns_arr);
 
     RoundProfiler::Clock::time_point prof_round0{}, prof_t{};
     if (rprof_) {
