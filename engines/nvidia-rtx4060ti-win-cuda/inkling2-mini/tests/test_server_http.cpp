@@ -330,9 +330,18 @@ static int test_context_budget_rule(const std::string& cfg_path) {
         }
         // the limit in force: none at the default depth, 120 MiB with a depth above 3, the variable wins
         CHECK(graph_cache_mib_in_force(nullptr, 3) == 0 && graph_cache_mib_in_force(nullptr, 7) == 120 && graph_cache_mib_in_force("32", 7) == 32);
-        // the environment of this test has no depth switch: no budget for any chunk, and none without DSpark
+        // a draft rule in force and no variable: 120 MiB (the value that production sets by name); the variable wins
+        CHECK(graph_cache_mib_in_force(nullptr, 3, true, 3, kGraphCacheDeepMibDefault, nullptr, true) == 120 &&
+              graph_cache_mib_in_force("0", 3, true, 3, kGraphCacheDeepMibDefault, nullptr, true) == 0);
+        // The environment of this test has no depth switch and no budget variable: the limit follows the two draft
+        // rules by the process switches (the code default: both on with the row class, so 120 MiB), for each chunk.
         if (!std::getenv("INK4060_SPEC_DEPTH") && !std::getenv("INK4060_GRAPH_CACHE_MIB")) {
-            CHECK(ModelRunner::graph_cache_limit_bytes(1024, true) == 0 && ModelRunner::graph_cache_limit_bytes(8, true) == 0);
+            const size_t want = ModelRunner::draft_rules_env() ? 120 * MiB : 0;
+            CHECK(ModelRunner::graph_cache_limit_bytes(1024, true) == want && ModelRunner::graph_cache_limit_bytes(8, true) == want);
+            if (!std::getenv("INK4060_SPEC_SMALL") && !std::getenv("INK4060_DRAFT_CONF_RULE")) {
+                CHECK(ModelRunner::draft_rules_env() == ModelRunner::one_row_class_env());
+                CHECK(ModelRunner::draft_rules_env() == (ModelRunner::spec_small_env() == 16));
+            }
         }
         CHECK(ModelRunner::graph_cache_limit_bytes(1024, false) == 0);
         // the server has 2 shapes for a round of 4 streams with the bounded depth rule, 1 for fewer streams

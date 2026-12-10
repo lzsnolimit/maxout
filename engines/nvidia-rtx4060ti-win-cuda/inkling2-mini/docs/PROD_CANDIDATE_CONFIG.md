@@ -173,6 +173,16 @@ long72 gate limits of commit `fe713ae` (decode `92 tok/s`, round `107 ms`).
   (start command sha256 `1EE3E7FEA3491F1565366F67E8EC5202B06B05AC0AFF1127C0B763444CD3ADF4`). With both switches a decode
   row has the same bits in each launch shape, so speculative decode gives the tokens of plain greedy decode
   (`docs/PERF_SWITCHES.md`, "Paths that change output bits against the reference kernels").
+- `INK4060_SPEC_SMALL` (code default `16` since 2026-12-10, with the row class guard; off before) and
+  `INK4060_DRAFT_CONF_RULE` (code default `3` since 2026-12-10, with the row class guard; off before): the draft
+  counts of rounds of 2 and 3 streams and of 1-stream steps. Same output tokens as plain greedy decode while one row
+  class for decode launches of 1..16 rows is in force (the guard; the start line `[SCHED] draft rules in force: ...`
+  shows the values). Cost: 3.86 MiB of row buffers from the KV pool (about 624 pool tokens at `--chunk 1024`) and
+  about 3 times the graph captures of a pi session. Off values: `INK4060_SPEC_SMALL=0`, `INK4060_DRAFT_CONF_RULE=0`.
+  The production start command of today sets neither variable (`docs/PERF_SWITCHES.md`, "The two rules as
+  defaults").
+- `INK4060_GRAPH_CACHE_MIB` (code default since 2026-12-10: `120` while one of the two draft rules is in force;
+  none before at depth 3): production sets `120` by name since the second batch of 2026-12-08 (section below). So the code default is the production value. `0` = no budget.
 - TCP keepalive on client connections and the `[CONN]` log line: always on.
 
 See `docs/PERF_SWITCHES.md` for all switches and counters.

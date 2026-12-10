@@ -1321,6 +1321,43 @@ int test_graph_budget() {
         // a default below the floor is the choice of the caller: not raised
         CHECK(graph_cache_mib_in_force(nullptr, 7, true, 3, 8, &raised) == 8 && !raised);
     }
+    {
+        // A draft rule in force (INK4060_SPEC_SMALL or INK4060_DRAFT_CONF_RULE; the code default with the row class):
+        // the variable not set gives the 120 MiB that production sets by name. Each case of the variable:
+        auto mib = [](const char* text, int drafts, bool rules, bool fused = true) {
+            return graph_cache_mib_in_force(text, drafts, fused, 3, kGraphCacheDeepMibDefault, nullptr, rules);
+        };
+        // not set: rules on = 120 at each depth; rules off = the depth rule of before
+        CHECK(mib(nullptr, 3, true) == 120 && mib("", 3, true) == 120 && mib(nullptr, 7, true) == 120);
+        CHECK(mib(nullptr, 3, false) == 0 && mib("", 3, false) == 0 && mib(nullptr, 4, false) == 120 && mib(nullptr, 7, false) == 120);
+        // set to a number: the number, with the rules on and off (the floor of 30 as before)
+        CHECK(mib("96", 3, true) == 96 && mib("96", 3, false) == 96 && mib("200", 7, true) == 200 && mib("120", 3, true) == 120);
+        CHECK(mib("5", 3, true) == 30 && mib("29", 3, true) == 30 && mib("30", 3, true) == 30);
+        // set to 0: no budget, also with the rules on and with the depth
+        CHECK(mib("0", 3, true) == 0 && mib("0", 7, true) == 0 && mib("0", 3, false) == 0);
+        // text that is not a value of the variable: as not set
+        CHECK(mib("x", 3, true) == 120 && mib("-1", 3, true) == 120 && mib("99999", 3, true) == 120 && mib("x", 3, false) == 0);
+        // no fused-round graphs (DSpark off or CUDA graphs off): nothing to budget
+        CHECK(mib(nullptr, 3, true, false) == 0 && mib("96", 3, true, false) == 0);
+        // the default argument is "no rule" (callers of before), and the caller can give another default size
+        CHECK(graph_cache_mib_in_force(nullptr, 3, true, 3, 64, nullptr, true) == 64);
+        bool raised = true;
+        CHECK(graph_cache_mib_in_force(nullptr, 3, true, 3, kGraphCacheDeepMibDefault, &raised, true) == 120 && !raised);
+        CHECK(graph_cache_mib_in_force("7", 3, true, 3, kGraphCacheDeepMibDefault, &raised, true) == 30 && raised);
+        // which rule values count: each mode of INK4060_SPEC_SMALL and each bit of INK4060_DRAFT_CONF_RULE
+        CHECK(!draft_rules_in_force(0, 0) && draft_rules_in_force(16, 0) && draft_rules_in_force(1, 0));
+        CHECK(draft_rules_in_force(0, 1) && draft_rules_in_force(0, 2) && draft_rules_in_force(16, 3));
+        // the code defaults: both rules on with the row class (120 MiB), off without it or with the master switch (none)
+        auto default_mib = [&](bool row_class, const char* reference) {
+            return mib(nullptr, 3, draft_rules_in_force(spec_small_in_force(nullptr, reference, row_class),
+                                                        conf_rule_in_force(nullptr, reference, row_class)));
+        };
+        CHECK(default_mib(true, nullptr) == 120 && default_mib(false, nullptr) == 0 && default_mib(true, "1") == 0);
+        // both rules off by name: none; one rule alone: 120
+        CHECK(mib(nullptr, 3, draft_rules_in_force(spec_small_in_force("0", nullptr, true), conf_rule_in_force("0", nullptr, true))) == 0);
+        CHECK(mib(nullptr, 3, draft_rules_in_force(spec_small_in_force("0", nullptr, true), conf_rule_in_force(nullptr, nullptr, true))) == 120);
+        CHECK(mib(nullptr, 3, draft_rules_in_force(spec_small_in_force("1", nullptr, false), conf_rule_in_force("0", nullptr, false))) == 120);
+    }
     CHECK(graph_cache_floor_line("5", 7) ==
           "[GRAPH-CACHE] INK4060_GRAPH_CACHE_MIB=5 is below the floor of 30 MiB (4 graphs); the byte budget in force is 30 MiB");
     CHECK(graph_cache_floor_line("29", 3).find("INK4060_GRAPH_CACHE_MIB=29 ") != std::string::npos);
@@ -1486,8 +1523,29 @@ int test_small_rule() {
     // Not set: the default is the budget of 16 rows with the row class, off without it and with the master switch.
     CHECK(spec_small_in_force(nullptr, nullptr, true) == 16 && spec_small_in_force(nullptr, "0", true) == 16);
     CHECK(spec_small_in_force(nullptr, nullptr, false) == 0 && spec_small_in_force(nullptr, "1", true) == 0);
-    // The default and "1" need the row class for the same tokens; "16" is asked for by name.
-    CHECK(spec_small_needs_class(nullptr) && spec_small_needs_class("1") && spec_small_needs_class("0") && !spec_small_needs_class("16"));
+    // Row class guard of the mode in force (review 2, point S1): only the budget of 16 rows that came from the default
+    // or from the promotion of "1" needs the row class. "16" is asked for by name; mode 1 keeps its class by its own
+    // rule; mode 0 has nothing to guard.
+    CHECK(spec_small_needs_class(nullptr, 16) && spec_small_needs_class("1", 16) && !spec_small_needs_class("16", 16));
+    CHECK(!spec_small_needs_class("1", 1) && !spec_small_needs_class(nullptr, 0) && !spec_small_needs_class("0", 0) &&
+          !spec_small_needs_class("1", 0));
+    // Mode of a round without the row class: "1" has its class rule again, the default is off.
+    CHECK(spec_small_without_class("1") == 1 && spec_small_without_class(nullptr) == 0 && spec_small_without_class("0") == 0 &&
+          spec_small_without_class("16") == 0 && spec_small_without_class("x") == 0);
+    {
+        // The mode of a round for each text, process guard and runner guard (the logic of DSparkDrafter::spec_small_for).
+        auto round_mode = [](const char* text, bool process_class, bool runner_class) {
+            const int mode = spec_small_in_force(text, nullptr, process_class);
+            return row_class_rule(mode, spec_small_needs_class(text, mode), runner_class, spec_small_without_class(text));
+        };
+        // "1": 16 with the class; without the class on the runner or in the process: class kept (as on main without the class)
+        CHECK(round_mode("1", true, true) == 16 && round_mode("1", true, false) == 1 && round_mode("1", false, false) == 1 &&
+              round_mode("1", false, true) == 1);
+        // not set: 16 with the class, off without it
+        CHECK(round_mode(nullptr, true, true) == 16 && round_mode(nullptr, true, false) == 0 && round_mode(nullptr, false, false) == 0);
+        // "16" by name: no guard; "0": off
+        CHECK(round_mode("16", true, false) == 16 && round_mode("16", false, false) == 16 && round_mode("0", true, true) == 0);
+    }
     CHECK(spec_small_runner_drafts(0) == 3 && spec_small_runner_drafts(1) == 4 && spec_small_runner_drafts(16) == 7);
     CHECK(spec_small_markov_drafts(0) == 3 && spec_small_markov_drafts(1) == 3 && spec_small_markov_drafts(16) == 4);
 
@@ -1874,6 +1932,8 @@ int test_row_class_guard() {
     // value in force of a rule for one round
     CHECK(row_class_rule(16, true, true) == 16 && row_class_rule(16, true, false) == 0);
     CHECK(row_class_rule(16, false, false) == 16 && row_class_rule(3, false, true) == 3 && row_class_rule(0, true, true) == 0);
+    // with a value for rounds without the class (the class-kept mode of INK4060_SPEC_SMALL=1)
+    CHECK(row_class_rule(16, true, false, 1) == 1 && row_class_rule(16, true, true, 1) == 16 && row_class_rule(16, false, false, 1) == 16);
     // start line of the server
     CHECK(draft_rules_start_line(16, 3, nullptr) ==
           "[SCHED] draft rules in force: INK4060_SPEC_SMALL=16 INK4060_DRAFT_CONF_RULE=3 | one row class for decode launches of 1..16 rows: yes");

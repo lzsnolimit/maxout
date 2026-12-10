@@ -5,8 +5,12 @@
 //   shape counter    a round with the confidence rule counts its shape one time, after the trim (review point S3)
 //   rules            INK4060_DRAFT_CONF_RULE 0, 1, 2, 3 and the deep rounds of INK4060_SPEC_SMALL, 1..4 streams: the
 //                    output tokens equal plain greedy decode steps; counters; fixed shapes of the measurement tools
-//   default guard    a drafter with the rule values of the environment: on by default with the row class, off for
-//                    a runner without it (KV layout, CUDA graphs)
+//   rule effect      calibrations that make the confidence rule cut each draft but one, or none: the counters and
+//                    the draft counts must follow (a rule that does nothing fails), 1 and 3 streams, deep shapes
+//   default guard    a drafter with the rule values of the environment: on by default with the row class (deep rounds
+//                    occur), off for a runner without it (KV layout, CUDA graphs); INK4060_SPEC_SMALL=1 and =16 from
+//                    the environment; the byte budget of the graphs by default; the guard value after a failed init()
+//   restore + rules  rounds of 2 and 3 streams with both rules on after a prefix checkpoint restore of each stream
 //   trace            the "B" lines of INK4060_SPEC_TRACE
 //   checkpoints      save / restore of a prefix checkpoint with INK4060_TURN_FAST masks 0, 7 and 15: equal checkpoint
 //                    bytes, equal drafts after a restore, RAM list, SSD file and warm path, layer-1 window, counters
@@ -158,14 +162,17 @@ struct SpecRun {
 };
 
 // `rounds` speculative rounds of `n` streams (stream s has prompt s): 1 stream = speculative_step, more =
-// speculative_step_multi with all streams in each round.
-int run_spec(const Rig& rig, Run& run, DSparkDrafter& d, int n, int rounds, SpecRun& out) {
+// speculative_step_multi with all streams in each round. `after_prefill(s, state)`: called for each stream after its
+// prefill (it can replace the drafter state of the stream); it returns 0 when it has no failure.
+int run_spec(const Rig& rig, Run& run, DSparkDrafter& d, int n, int rounds, SpecRun& out,
+             const std::function<int(int, DSparkSeqState&)>& after_prefill = nullptr) {
     std::string err;
     SequenceKvState seqs[4]{};
     DSparkSeqState dseqs[4]{};
     int32_t anchors[4] = {-1, -1, -1, -1};
     for (int s = 0; s < n; ++s) {
         if (prefill_stream(run, d, rig.prompts[s], seqs[s], dseqs[s], &anchors[s]) != 0) return 1;
+        if (after_prefill && after_prefill(s, dseqs[s]) != 0) return 1;
         out.gen[s].assign(1, anchors[s]);
         out.st[s] = DSparkStats{};
     }
@@ -409,14 +416,162 @@ int test_deep_rounds(const Rig& rig, Run& run) {
     return 0;
 }
 
+// Review 2, point S4: a confidence rule that does nothing must fail. Calibration "0" = the acceptance of a draft is 0
+// at each confidence value, so the rule keeps 1 draft; calibration "1" = each draft is accepted, so the rule keeps
+// all drafts. The counters of the cut drafts and the draft counts of the verify must follow, for a 1-stream step,
+// for a round of 3 streams and for the deep shapes 7 + 7 and 5 + 4 + 4.
+int test_rule_effect(const Rig& rig, Run& run) {
+    size_t tokens = 0;
+    const char* kFreeRows = ",,,,,,0,0,,,0";
+    for (int cal = 0; cal <= 1; ++cal) {
+        const uint64_t R = kRounds;
+        set_env("INK4060_DRAFT_CONF_CAL", cal == 0 ? "0,0,0,0,0,0,0,0,0" : "1,1,1,1,1,1,1,1,1");
+        Box box, deep;
+        int rc = make_box(rig, box, [](DSparkDrafter& d) {
+            d.set_conf_rule(3);
+            d.set_spec_small(0);
+        });
+        set_env("INK4060_SPEC_SMALL_COST", kFreeRows);
+        if (rc == 0) {
+            rc = make_box(rig, deep, [](DSparkDrafter& d) {
+                d.set_conf_rule(3);
+                d.set_spec_small(16);
+            });
+        }
+        set_env("INK4060_SPEC_SMALL_COST", nullptr);
+        set_env("INK4060_DRAFT_CONF_CAL", nullptr);
+        if (rc != 0) return 1;
+        const char* what = cal == 0 ? "confidence rule that cuts to 1 draft" : "confidence rule that keeps all drafts";
+        {
+            // 1-stream steps: 7 drafts are made; the verify gets 1 (6 cut) or all 7 (none cut).
+            const DSparkSpecCounters c0 = dspark_spec_counters();
+            SpecRun r;
+            if (run_spec(rig, run, box.d, 1, kRounds, r) != 0 || same_as_plain(r, run, 1, what) != 0) return 1;
+            const DSparkSpecCounters c1 = dspark_spec_counters();
+            CHECK(c1.conf_steps == c0.conf_steps + R);
+            CHECK(c1.conf_cut == c0.conf_cut + (cal == 0 ? 6 * R : 0));
+            CHECK(r.st[0].total_drafted == (cal == 0 ? R : 7 * R));
+            if (cal == 0) CHECK(c1.conf_cut > c0.conf_cut && r.st[0].total_drafted < 7 * R);
+            tokens += tokens_of(r, 1);
+        }
+        {
+            // rounds of 3 streams, 3 + 3 + 3 drafts made: 1 + 1 + 1 (6 cut for each round) or all
+            const DSparkSpecCounters c0 = dspark_spec_counters();
+            SpecRun r;
+            if (run_spec(rig, run, box.d, 3, kRounds, r) != 0 || same_as_plain(r, run, 3, what) != 0) return 1;
+            const DSparkSpecCounters c1 = dspark_spec_counters();
+            CHECK(c1.conf_fused_streams == c0.conf_fused_streams + 3 * R);
+            CHECK(c1.conf_fused_cut == c0.conf_fused_cut + (cal == 0 ? 6 * R : 0));
+            if (cal == 0) CHECK(c1.conf_fused_cut > c0.conf_fused_cut);
+            for (int s = 0; s < 3; ++s) CHECK(r.st[s].total_drafted == (cal == 0 ? R : 3 * R));
+            tokens += tokens_of(r, 3);
+        }
+        for (int n = 2; n <= 3; ++n) {
+            // deep shapes with rule 3: 7 + 7 (12 cut for each round) and 5 + 4 + 4 (10 cut for each round), or all
+            const DSparkSpecCounters c0 = dspark_spec_counters();
+            SpecRun r;
+            if (run_spec(rig, run, deep.d, n, kRounds, r) != 0 || same_as_plain(r, run, n, what) != 0) return 1;
+            const DSparkSpecCounters c1 = dspark_spec_counters();
+            CHECK(c1.small_deep2 == c0.small_deep2 + (n == 2 ? R : 0) && c1.small_deep3 == c0.small_deep3 + (n == 3 ? R : 0));
+            CHECK(c1.conf_fused_streams == c0.conf_fused_streams + static_cast<uint64_t>(n) * R);
+            const uint64_t made = n == 2 ? 14 : 13;
+            CHECK(c1.conf_fused_cut == c0.conf_fused_cut + (cal == 0 ? (made - static_cast<uint64_t>(n)) * R : 0));
+            if (cal == 0) CHECK(c1.conf_fused_cut > c0.conf_fused_cut);
+            uint64_t drafted = 0;
+            for (int s = 0; s < n; ++s) drafted += r.st[s].total_drafted;
+            CHECK(drafted == (cal == 0 ? static_cast<uint64_t>(n) : made) * R);
+            tokens += tokens_of(r, n);
+        }
+    }
+    std::printf("[PASS] rule effect: the confidence rule cuts to 1 draft (1 stream: 6 of 7; 3 streams: 6 of 9; deep shapes: 12 of "
+                "14 and 10 of 13) or keeps all drafts by its calibration: %zu tokens equal to plain greedy decode\n", tokens);
+    return 0;
+}
+
+// Review 2, point S4: rounds of 2 and 3 streams with both rules on (deep shapes and the confidence trim) after a
+// prefix checkpoint restore of each stream: the drafter state of each stream is saved after the prefill, released
+// and restored from the RAM list, then the rounds run. The tokens must be those of plain greedy decode.
+int test_restore_rounds(const Rig& rig, Run& run) {
+    const char* kFreeRows = ",,,,,,0,0,,,0";
+    set_env("INK4060_SPEC_SMALL_COST", kFreeRows);
+    Box box;
+    const int rc = make_box(rig, box, [](DSparkDrafter& d) {
+        d.set_conf_rule(3);
+        d.set_spec_small(16);
+    });
+    set_env("INK4060_SPEC_SMALL_COST", nullptr);
+    if (rc != 0) return 1;
+    DSparkDrafter& d = box.d;
+    size_t tokens = 0;
+    uint64_t restores = 0;
+    for (int n = 2; n <= 3; ++n) {
+        const size_t entries0 = d.prefix_cache_entries();
+        auto restore = [&](int s, DSparkSeqState& ds) -> int {
+            const int P = static_cast<int>(rig.prompts[s].size());
+            const uint64_t hash = 0xE000ULL + static_cast<uint64_t>(n) * 16 + static_cast<uint64_t>(s);
+            CHECK(ds.ctx_len == P && ds.has_f_rnn);
+            CHECK(d.save_prefix_checkpoint(hash, ds, 512ULL * 1024 * 1024, P));
+            d.release_seq(ds);
+            ds = DSparkSeqState{};
+            CHECK(d.restore_prefix_checkpoint(hash, ds, P));
+            CHECK(ds.ctx_start == 0 && ds.ctx_len == P && ds.has_f_rnn && !ds.global_blocks.empty());
+            ++restores;
+            return 0;
+        };
+        const DSparkSpecCounters c0 = dspark_spec_counters();
+        SpecRun live, rest;
+        if (run_spec(rig, run, d, n, kRounds, live) != 0) return 1;
+        const DSparkSpecCounters c1 = dspark_spec_counters();
+        if (run_spec(rig, run, d, n, kRounds, rest, restore) != 0) return 1;
+        const DSparkSpecCounters c2 = dspark_spec_counters();
+        CHECK(d.prefix_cache_entries() == entries0 + static_cast<size_t>(n));
+        if (same_as_plain(live, run, n, "both rules on, live drafter state") != 0 ||
+            same_as_plain(rest, run, n, "both rules on, after a prefix checkpoint restore") != 0)
+            return 1;
+        // both rules were in use in the rounds after the restore: deep shape in each round, trim of each stream
+        CHECK((n == 2 ? c2.small_deep2 - c1.small_deep2 : c2.small_deep3 - c1.small_deep3) == static_cast<uint64_t>(kRounds));
+        CHECK(c2.conf_fused_streams == c1.conf_fused_streams + static_cast<uint64_t>(kRounds) * n);
+        CHECK((n == 2 ? c1.small_deep2 - c0.small_deep2 : c1.small_deep3 - c0.small_deep3) == static_cast<uint64_t>(kRounds));
+        for (int s = 0; s < n; ++s) {
+            // the restored state drafts as the live state does: accepted drafts in the known part of the text
+            CHECK(rest.st[s].total_accepted_drafts >= 8);
+            CHECK(rest.st[s].total_rounds == static_cast<uint64_t>(kRounds));
+        }
+        tokens += tokens_of(rest, n);
+    }
+    d.shutdown();
+    std::printf("[PASS] rounds of 2 and 3 streams with both rules on after %llu prefix checkpoint restores: %zu tokens equal to "
+                "plain greedy decode\n", static_cast<unsigned long long>(restores), tokens);
+    return 0;
+}
+
 // The rule values of the environment (no variable is set in the test): on by default with the row class, and the
 // guard of the runner turns them off for a runner without one row class.
 int test_default_guard(const Rig& rig, Run& run, Run& run_fp32) {
     CHECK(ModelRunner::one_row_class_env() && ModelRunner::spec_small_env() == 16);
     CHECK(run.runner.one_row_class() && !run_fp32.runner.one_row_class());
     CHECK(std::strcmp(row_class_split(run_fp32.runner.row_class_inputs()), "global KV layout (not k3v3)") == 0);
+    // The byte budget of the decode graphs by default (review 2, blocker B1): the two rules are in force by the
+    // process switches and INK4060_GRAPH_CACHE_MIB is not set, so the runners of this test have the 120 MiB that
+    // production sets by name, and the graphs of all rounds of this test stayed inside it.
+    CHECK(ModelRunner::draft_rules_env());
+    if (!std::getenv("INK4060_GRAPH_CACHE_MIB")) {
+        CHECK(ModelRunner::graph_cache_limit_bytes(kChunk, true) == 120ULL * 1024 * 1024);
+        CHECK(ModelRunner::graph_cache_limit_bytes(kChunk, false) == 0);
+        const DecodeCudaGraph::BudgetInfo bi = DecodeCudaGraph::budget_info();
+        CHECK(bi.limit_bytes == 120ULL * 1024 * 1024 && bi.used_bytes <= bi.limit_bytes);
+        CHECK(bi.graphs >= 1 && bi.graphs <= 16);
+        std::printf("[INFO] byte budget of the decode graphs by default: limit %.0f MiB, %zu graphs in the budget, peak %.1f MiB, "
+                    "%llu evictions, %zu graphs alive in the process\n", bi.limit_bytes / 1048576.0, bi.graphs,
+                    bi.peak_bytes / 1048576.0, static_cast<unsigned long long>(bi.evictions), bi.alive_graphs);
+    }
+    // Time model with rows that cost nothing: the deep shape is used at once when the mode is in force.
+    const char* kFreeRows = ",,,,,,0,0,,,0";
     Box def, off;
-    if (make_box(rig, def, nullptr) != 0) return 1;
+    set_env("INK4060_SPEC_SMALL_COST", kFreeRows);
+    const int rc_def = make_box(rig, def, nullptr);
+    set_env("INK4060_SPEC_SMALL_COST", nullptr);
+    if (rc_def != 0) return 1;
     if (make_box(rig, off, [](DSparkDrafter& d) {
             d.set_conf_rule(0);
             d.set_spec_small(0);
@@ -436,6 +591,9 @@ int test_default_guard(const Rig& rig, Run& run, Run& run_fp32) {
         const DSparkSpecCounters c1 = dspark_spec_counters();
         CHECK(c1.conf_steps == c0.conf_steps + (n == 1 ? kRounds : 0));
         CHECK(c1.conf_fused_streams == c0.conf_fused_streams + ((n == 2 || n == 3) ? static_cast<uint64_t>(kRounds) * n : 0));
+        // the default mode 16 is in use: each round of 2 and of 3 streams has the deep shape
+        CHECK(c1.small_deep2 == c0.small_deep2 + (n == 2 ? kRounds : 0));
+        CHECK(c1.small_deep3 == c0.small_deep3 + (n == 3 ? kRounds : 0));
         tokens += tokens_of(r, n);
     }
     // CUDA graphs off: verify launches with host positions, no row class, the rules are off for the rounds.
@@ -461,8 +619,87 @@ int test_default_guard(const Rig& rig, Run& run, Run& run_fp32) {
             if (n >= 2) CHECK(a.st[s].total_drafted == 3ULL * kRounds);
         }
     }
-    std::printf("[PASS] default rule values: 16 and 3 with the row class (%zu tokens equal to plain greedy decode), off for a "
-                "runner without it\n", tokens);
+    // INK4060_SPEC_SMALL=1 from the environment (review 2, point S1). The process has one row class, so the mode in
+    // force is the budget of 16 rows (the promotion). On a runner without the row class the round has the class rule
+    // of "1" again (3 streams: 4 + 4 + 4 drafts, 15 rows, the row class of the 12-row round; 2 streams: no change),
+    // not the round of before, and the tokens are those of the drafter with both rules off on that runner.
+    size_t kept_tokens = 0;
+    {
+        set_env("INK4060_SPEC_SMALL", "1");
+        set_env("INK4060_SPEC_SMALL_COST", kFreeRows);
+        Box one;
+        const int rc_one = make_box(rig, one, nullptr);
+        set_env("INK4060_SPEC_SMALL", "16");
+        Box by_name;
+        const int rc_name = make_box(rig, by_name, nullptr);
+        set_env("INK4060_SPEC_SMALL", nullptr);
+        set_env("INK4060_SPEC_SMALL_COST", nullptr);
+        if (rc_one != 0 || rc_name != 0) return 1;
+        // "16" by name: no guard for the mode (the confidence rule keeps its guard). Value only: no round is run.
+        CHECK(by_name.d.spec_small() == 16 && by_name.d.spec_small_for(run_fp32.runner) == 16 &&
+              by_name.d.spec_small_for(run.runner) == 16 && by_name.d.conf_rule_for(run_fp32.runner) == 0);
+        CHECK(one.d.spec_small() == 16 && one.d.conf_rule() == 3);
+        CHECK(one.d.spec_small_for(run.runner) == 16 && dspark_spec_counters().small_mode == 16);
+        CHECK(one.d.spec_small_for(run_fp32.runner) == 1 && dspark_spec_counters().small_mode == 1);
+        CHECK(one.d.conf_rule_for(run_fp32.runner) == 0);
+        for (int n = 2; n <= 3; ++n) {
+            const DSparkSpecCounters c0 = dspark_spec_counters();
+            SpecRun a, b;
+            if (run_spec(rig, run_fp32, one.d, n, kRounds, a) != 0) return 1;
+            const DSparkSpecCounters c1 = dspark_spec_counters();
+            if (run_spec(rig, run_fp32, off.d, n, kRounds, b) != 0) return 1;
+            CHECK(c1.small_mode == 1 && c1.conf_flags == 0);
+            CHECK(c1.conf_fused_streams == c0.conf_fused_streams && c1.small_deep2 == c0.small_deep2);
+            CHECK(c1.small_deep3 == c0.small_deep3 + (n == 3 ? kRounds : 0));
+            for (int s = 0; s < n; ++s) {
+                CHECK(a.st[s].total_drafted == (n == 3 ? 4ULL : 3ULL) * kRounds && b.st[s].total_drafted == 3ULL * kRounds);
+                const size_t common = std::min(a.gen[s].size(), b.gen[s].size());
+                CHECK(common > static_cast<size_t>(kRounds));
+                for (size_t i = 0; i < common; ++i) {
+                    if (a.gen[s][i] != b.gen[s][i]) {
+                        std::fprintf(stderr, "TOKEN DIFFERENCE: INK4060_SPEC_SMALL=1 class kept against the rules off, runner without "
+                                             "the row class, %d streams, stream %d, output token %zu: %d against %d\n", n, s, i,
+                                     a.gen[s][i], b.gen[s][i]);
+                        return 1;
+                    }
+                }
+                kept_tokens += common;
+            }
+        }
+        // With the row class on the runner the promoted mode has the shapes of "16": deep rounds, plain greedy tokens.
+        for (int n = 2; n <= 3; ++n) {
+            const DSparkSpecCounters c0 = dspark_spec_counters();
+            SpecRun r;
+            if (run_spec(rig, run, one.d, n, kRounds, r) != 0) return 1;
+            if (same_as_plain(r, run, n, "INK4060_SPEC_SMALL=1 from the environment, promoted to 16") != 0) return 1;
+            const DSparkSpecCounters c1 = dspark_spec_counters();
+            CHECK(c1.small_mode == 16 && c1.conf_flags == 3);
+            CHECK(c1.small_deep2 == c0.small_deep2 + (n == 2 ? kRounds : 0) && c1.small_deep3 == c0.small_deep3 + (n == 3 ? kRounds : 0));
+            tokens += tokens_of(r, n);
+        }
+    }
+    // Review 2, point S5: an init() that fails must not keep the guard value of the init() before it.
+    {
+        std::string err;
+        RunnerConfig rc{};
+        rc.max_prefill_chunk = kChunk;
+        rc.max_seq_len = 512;
+        rc.use_cuda_graph = true;
+        rc.use_l2_pinning = true;
+        rc.enable_dspark = true;
+        rc.spec_small = 16;
+        ModelRunner r2;
+        CHECK(r2.init(run.weights, *run.pool, rig.be, rc, &err));
+        CHECK(r2.one_row_class());
+        Ik4060ModelWeights no_tensors;   // not loaded: bind_weights() fails at the first tensor
+        CHECK(!r2.init(no_tensors, *run.pool, rig.be, rc, &err));
+        CHECK(err.find("Missing required tensor") != std::string::npos);
+        CHECK(!r2.one_row_class());
+        r2.shutdown();
+    }
+    std::printf("[PASS] default rule values: 16 and 3 with the row class (%zu tokens equal to plain greedy decode, deep rounds "
+                "in use), off for a runner without it; INK4060_SPEC_SMALL=1 without the row class keeps its class rule (%zu "
+                "tokens equal to the rules off); guard value reset by a failed init()\n", tokens, kept_tokens);
     return 0;
 }
 
@@ -858,6 +1095,8 @@ int main() {
     if (test_shape_counter(rig, run) != 0) return 1;
     if (test_rules(rig, run) != 0) return 1;
     if (test_deep_rounds(rig, run) != 0) return 1;
+    if (test_rule_effect(rig, run) != 0) return 1;
+    if (test_restore_rounds(rig, run) != 0) return 1;
     if (test_default_guard(rig, run, run_fp32) != 0) return 1;
     if (test_trace(rig, run) != 0) return 1;
     if (test_checkpoints(rig, run) != 0) return 1;

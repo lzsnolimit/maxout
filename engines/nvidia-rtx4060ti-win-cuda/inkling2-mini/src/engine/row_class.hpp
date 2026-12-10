@@ -8,8 +8,8 @@ namespace ink4060 {
 // =============================================================================
 // "One row class for decode launches of 1..16 rows is in force."
 //
-// The draft rules that change the row count of a decode launch (INK4060_SPEC_SMALL as a default and as the
-// promotion of "1", INK4060_DRAFT_CONF_RULE) keep the output tokens of plain greedy decode only when a row has the
+// The draft rules that change the row count of a decode launch (the budget of 16 rows of INK4060_SPEC_SMALL as a
+// default and as the promotion of "1", INK4060_DRAFT_CONF_RULE) keep the output tokens of plain greedy decode only when a row has the
 // same bits for each row count (1..16), each row index and each stream count of its launch. This header has the one
 // test of that property. Pure functions, no CUDA: ModelRunner fills the inputs (model_runner.cpp), and
 // tests/test_draft_policy.cpp covers each input.
@@ -81,7 +81,10 @@ inline bool row_class_moe16_m16(const char* text) {
 }
 inline int row_class_multi_verify_graph(const char* text) { return text ? std::atoi(text) : 1; }
 
-// Value in force of a draft rule for one round: a rule that needs the row class is off (0) without it.
-inline int row_class_rule(int value, bool needs_class, bool class_ok) { return (needs_class && !class_ok) ? 0 : value; }
+// Value in force of a draft rule for one round: a rule that needs the row class has the value `without_class`
+// without it (0 = off; INK4060_SPEC_SMALL=1 that was promoted to the budget of 16 rows: 1, its class rule).
+inline int row_class_rule(int value, bool needs_class, bool class_ok, int without_class = 0) {
+    return (needs_class && !class_ok) ? without_class : value;
+}
 
 }  // namespace ink4060

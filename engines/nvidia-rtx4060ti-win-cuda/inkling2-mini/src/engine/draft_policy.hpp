@@ -697,8 +697,9 @@ inline std::string lookup_summary_line(uint64_t lookup_rounds, uint64_t drafted,
 //   "16" = budget of 16 rows without the class rule (the output tokens of 2- and 3-stream rounds change to those
 //          of the 16-row class, the class of the 4-stream round): 2 streams use 7 drafts each, 3 streams
 //          5 + 4 + 4 drafts (16 rows).
-// With INK4060_ROWCLASS16=1 every decode launch of 1..16 rows is one class, so "1" then has the shapes of "16"
-// and changes the speed only. Greedy streams only; a round with a sampling stream keeps the rules of today.
+// With one row class for decode launches of 1..16 rows in force, "1" has the shapes of "16" (the promotion) and
+// changes the speed only. A promoted "1" on a runner without the row class has its own shape again for the round
+// (class kept); the default is then off for the round (spec_small_needs_class, spec_small_without_class). Greedy streams only; a round with a sampling stream keeps the rules of today.
 // 1-stream steps keep the rule of today: a rule from the acceptance estimate and the step time gave the same
 // rate in the replay of full-model traces (pi-wave depth result, 2026-12-09).
 // =============================================================================
@@ -724,10 +725,18 @@ inline int spec_small_in_force(const char* small_text, const char* reference_tex
     if (m == 0) return 0;
     return (m == 16 || row_class) ? 16 : 1;
 }
-// True when the mode in force of this text keeps the output tokens only with the row class (the default and the
-// promotion of "1"). "16" is asked for by name: it keeps its meaning without the class (other tokens for rounds of 2
-// and 3 streams).
-inline bool spec_small_needs_class(const char* small_text) { return parse_spec_small(small_text) != 16; }
+// True when the mode in force `mode` of this text keeps the output tokens only with the row class: the budget of 16
+// rows that came from the default or from the promotion of "1". "16" is asked for by name: it keeps its meaning
+// without the class (other tokens for rounds of 2 and 3 streams). Mode 1 keeps the row class of each round by its
+// own rule (spec_small_deep_shape), so it needs no guard.
+inline bool spec_small_needs_class(const char* small_text, int mode) { return mode == 16 && parse_spec_small(small_text) != 16; }
+// Mode of a round on a runner without the row class when spec_small_needs_class() is true: "1" keeps the meaning
+// that it has without the promotion (class kept, 3 streams with 4 + 4 + 4 drafts); the default is off.
+inline int spec_small_without_class(const char* small_text) { return parse_spec_small(small_text) == 1 ? 1 : 0; }
+// True when one of the two draft rules is in force (spec_small_in_force, conf_rule_in_force): the rounds of 2 and 3
+// streams then have more row count tuples, and the decode graphs get a byte budget by default
+// (engine/graph_budget.hpp).
+inline bool draft_rules_in_force(int spec_small, int conf_rule) { return spec_small != 0 || conf_rule != 0; }
 
 // Buffers that the mode needs. Runner: SWA backups of 5 or 8 rows for each stream (the depth of the runner).
 // Drafter: Markov head rows for all streams of a round together (12 at the default depth 3; 16 at depth 4 hold

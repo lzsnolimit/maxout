@@ -380,11 +380,16 @@ public:
     //     drafter asks it for each round.
     static RowClassInputs row_class_env_inputs();
     static bool one_row_class_env();
+    // True when INK4060_SPEC_SMALL or INK4060_DRAFT_CONF_RULE is in force by the process switches (the values that
+    // size the buffers; on by default with one_row_class_env()). The value of the first call stays.
+    static bool draft_rules_env();
     RowClassInputs row_class_inputs() const;
     bool one_row_class() const { return row_class_static_ok_ && rcfg_.use_cuda_graph && d_moe_trace_ == nullptr; }
     // Byte limit of the decode CUDA graphs, fused rounds and single-stream steps (engine/graph_budget.hpp): INK4060_GRAPH_CACHE_MIB, else
-    // 120 MiB when the depth in force is above 3, else 0 = no byte budget. The server takes it out of the KV pool
-    // only with INK4060_GRAPH_CACHE_CHARGE=1.
+    // 120 MiB when the depth in force is above 3 or a draft rule is in force by the process switches
+    // (draft_rules_env(): the code default), else 0 = no byte budget. The server takes it out of the KV pool
+    // only with INK4060_GRAPH_CACHE_CHARGE=1. The limit follows the process switches, as the row buffers do: it is
+    // also 120 MiB for a runner whose row class guard is false (its rounds then have the shapes of before).
     // The depth in force follows the chunk rule (a prefill chunk below 64 rows keeps depth 3); without DSpark or
     // without CUDA graphs there are no fused-round graphs and the limit is 0.
     static size_t graph_cache_limit_bytes(int max_prefill_chunk, bool fused_graphs);

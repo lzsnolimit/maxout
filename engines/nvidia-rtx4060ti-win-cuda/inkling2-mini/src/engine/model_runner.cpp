@@ -485,9 +485,17 @@ int ModelRunner::spec_small_env() {
     return v;
 }
 
+bool ModelRunner::draft_rules_env() {
+    static const bool v = draft_rules_in_force(
+        spec_small_env(), conf_rule_in_force(std::getenv("INK4060_DRAFT_CONF_RULE"), std::getenv("INK4060_REFERENCE_KERNELS"),
+                                             one_row_class_env()));
+    return v;
+}
+
 size_t ModelRunner::graph_cache_limit_bytes(int max_prefill_chunk, bool fused_graphs) {
     return graph_cache_mib_in_force(std::getenv("INK4060_GRAPH_CACHE_MIB"), spec_depth_for_chunk(spec_depth_env(), max_prefill_chunk),
-                                    fused_graphs) * 1024ULL * 1024ULL;
+                                    fused_graphs, kSpecDefaultDrafts, kGraphCacheDeepMibDefault, nullptr, draft_rules_env()) *
+           1024ULL * 1024ULL;
 }
 
 void ModelRunner::fused_row_class(int ref_rows, int* lo, int* hi) {
@@ -926,6 +934,8 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
                        const RunnerConfig& rcfg,
                        std::string* err) {
     shutdown();
+    // The guard value of an earlier init() must not stay when this one fails before it reads the configuration.
+    row_class_static_ok_ = false;
     weights_ = &weights;
     kv_pool_ = &kv_pool;
     cuda_backend_ = std::move(cuda_backend);

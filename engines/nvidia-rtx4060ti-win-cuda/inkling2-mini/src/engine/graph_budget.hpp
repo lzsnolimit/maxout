@@ -48,9 +48,14 @@ constexpr size_t kGraphCacheFloorMib = (kGraphCacheFloorGraphs * kGraphBytesFlat
 
 // Limit in force, MiB. INK4060_GRAPH_CACHE_MIB = 0..4096 sets it (0 = none; 1..kGraphCacheFloorMib - 1 is raised to
 // kGraphCacheFloorMib and *raised is set). Without the variable: `default_deep_mib` when
-// deeper speculation is on (`spec_drafts` above `default_drafts`), else 0 = no byte budget (the count limit of
-// each cache stays, the pool is not changed).
-// Default with the depth on: 16 graphs. The budget counts all decode graphs of the runner and of the drafter: the
+// deeper speculation is on (`spec_drafts` above `default_drafts`) or when a draft rule is in force (`draft_rules`:
+// INK4060_SPEC_SMALL or INK4060_DRAFT_CONF_RULE, which are on by default with the row class), else 0 = no byte
+// budget (the count limit of each cache stays, the pool is not changed).
+// The draft rules give a fused round of 2 or 3 streams many row count tuples (the confidence trim keeps 1, 3, 5 or 7
+// drafts for each stream), and each tuple is one verify graph for each slot tuple. Without a byte budget up to 40
+// fused verify graphs (about 290 MiB) can be alive, and no sizing counts them. So the code default is the value
+// that production sets by name (120 MiB).
+// Default with the depth or a draft rule on: 16 graphs. The budget counts all decode graphs of the runner and of the drafter: the
 // two shapes of a 4-stream round (2 verify + 2 draft graphs), the shapes of 3 and 2 streams, and the single-stream
 // graphs (1 decode graph for each slot, verify graphs for 2..8 rows and draft graphs for 1..7 drafts for each slot;
 // one stream uses about 11 of them when its draft count moves between 3 and 7).
@@ -58,7 +63,8 @@ constexpr size_t kGraphCacheDeepMibDefault = 120;
 // `fused_graphs` = the fused rounds exist and use CUDA graphs (DSpark on, graphs on); without them there is nothing
 // to budget and the pool keeps its size. `spec_drafts` = the depth in force (after the chunk rule).
 inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, bool fused_graphs = true, int default_drafts = 3,
-                                       size_t default_deep_mib = kGraphCacheDeepMibDefault, bool* raised = nullptr) {
+                                       size_t default_deep_mib = kGraphCacheDeepMibDefault, bool* raised = nullptr,
+                                       bool draft_rules = false) {
     if (raised) *raised = false;
     if (!fused_graphs) return 0;
     if (text && *text) {
@@ -70,7 +76,7 @@ inline size_t graph_cache_mib_in_force(const char* text, int spec_drafts, bool f
             return kGraphCacheFloorMib;
         }
     }
-    return spec_drafts > default_drafts ? default_deep_mib : 0;
+    return (spec_drafts > default_drafts || draft_rules) ? default_deep_mib : 0;
 }
 
 // Start line for a value of INK4060_GRAPH_CACHE_MIB that was raised to the floor; empty when it was not raised.

@@ -393,9 +393,12 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     // of 16 rows the Markov head rows of depth 4 (markov_drafts_). The depth of the depth rules stays multi_drafts_.
     int small_mode = spec_small_norm(spec_small_cfg_ >= 0 ? spec_small_cfg_ : ModelRunner::spec_small_env());
     if (max_prefill_chunk < kSpecMinChunk) small_mode = 0;
-    // The default and the promotion of "1" hold only with one row class for decode launches of 1..16 rows: the
-    // rounds ask the runner (spec_small_for). INK4060_SPEC_SMALL=16 and set_spec_small() have no guard.
-    small_needs_class_ = spec_small_cfg_ < 0 && spec_small_needs_class(std::getenv("INK4060_SPEC_SMALL"));
+    // The budget of 16 rows that came from the default or from the promotion of "1" holds only with one row class
+    // for decode launches of 1..16 rows: the rounds ask the runner (spec_small_for). Without the class a round has
+    // the mode small_without_class_: 1 for INK4060_SPEC_SMALL=1 (class kept, as without the promotion), else 0.
+    // INK4060_SPEC_SMALL=16, mode 1 and set_spec_small() have no guard.
+    small_needs_class_ = spec_small_cfg_ < 0 && spec_small_needs_class(std::getenv("INK4060_SPEC_SMALL"), small_mode);
+    small_without_class_ = small_needs_class_ ? spec_small_without_class(std::getenv("INK4060_SPEC_SMALL")) : 0;
     g_small_mode.store(small_mode, std::memory_order_relaxed);
     markov_drafts_ = std::max(multi_drafts_, spec_small_markov_drafts(small_mode));
     stream_cap_ = std::max(multi_drafts_, spec_small_runner_drafts(small_mode));
@@ -403,6 +406,8 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
     small_cfg_ = small_round_cfg(small_mode, ModelRunner::rowclass16_env(), static_cast<int>(kMaxMultiNS),
                                  std::getenv("INK4060_SPEC_SMALL_COST"), std::getenv("INK4060_SPEC_SMALL_FAIR"),
                                  ModelRunner::moe_tc_min_rows_in_force());
+    small_cfg_kept_ = small_cfg_;
+    small_cfg_kept_.mode = small_without_class_;
     for (SpecModeState& st : small_state_) st = SpecModeState{};
     accept_prior_num_ = accept_prior_den_ = 0.0f;
     // INK4060_DRAFT_CONF_RULE: draft count of a 1-stream step from the confidence of the drafter.
@@ -1473,7 +1478,7 @@ std::atomic<uint64_t> g_conf_fused_cut{0};
 }  // namespace
 
 int DSparkDrafter::spec_small_for(const ModelRunner& runner) const {
-    const int v = row_class_rule(small_cfg_.mode, small_needs_class_, runner.one_row_class());
+    const int v = row_class_rule(small_cfg_.mode, small_needs_class_, runner.one_row_class(), small_without_class_);
     g_small_mode.store(v, std::memory_order_relaxed);
     return v;
 }
@@ -1484,7 +1489,10 @@ int DSparkDrafter::conf_rule_for(const ModelRunner& runner) const {
     return v;
 }
 
-bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap, bool rule_ok) {
+bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap, int mode) {
+    // the mode of this round: the configuration, or the value of spec_small_for() (0 or the class-kept mode 1
+    // for a runner without the row class)
+    const SmallRoundCfg& cfg = (mode < 0 || mode == small_cfg_.mode) ? small_cfg_ : small_cfg_kept_;
     // a stream cannot have more drafts than the row buffers of the runner hold (a runner with another mode)
     const int cap = std::min(stream_cap_, runner_cap);
     const int markov_rows = static_cast<int>(dspark_markov_rows(markov_drafts_));
@@ -1504,13 +1512,13 @@ bool DSparkDrafter::small_round_plan(DSparkSeqState* const* dseqs, const int* po
         std::copy(fixed, fixed + n, ns);
         return true;
     }
-    if (small_cfg_.mode == 0 || !rule_ok || n < 2 || n > 3) return false;
+    if (cfg.mode == 0 || n < 2 || n > 3) return false;
     const PosAcceptEst* est[4] = {};
     for (int s = 0; s < n; ++s) est[s] = &dseqs[s]->pos_acc;
     SpecModeState& st = small_state_[n];
     const uint64_t sw0 = st.switches;
     int planned[4] = {};
-    const bool deep = spec_small_plan(small_cfg_, n, est, pos0s, &st, planned);
+    const bool deep = spec_small_plan(cfg, n, est, pos0s, &st, planned);
     g_small_switches.fetch_add(st.switches - sw0, std::memory_order_relaxed);
     if (!spec_small_fits(planned, n, cap, markov_rows)) return false;   // the round of today
     std::copy(planned, planned + n, ns);
@@ -2340,12 +2348,13 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
         spec_mode_.streak = 0;
     }
     // INK4060_SPEC_SMALL, greedy rounds of 2 and 3 streams outside the depth rules above: the round of today or the
-    // deep shape inside the 16-row budget (spec_small_plan). The verify still checks every drafted token. The mode
-    // and the confidence bits in force for this runner are 0 without the row class (row class guard).
+    // deep shape inside the 16-row budget (spec_small_plan). The verify still checks every drafted token. Without
+    // the row class the confidence bits in force for this runner are 0, and the mode is 0 or the class-kept mode 1
+    // of INK4060_SPEC_SMALL=1 (row class guard).
     const int small_in_force = spec_small_for(runner);
     const int conf_in_force = conf_rule_for(runner);
     if (all_greedy && !spec_round && fixed_ns == 0 && !s_adapt_rows && !s_ngram) {
-        small_round_plan(dseqs, pos0s, num_streams, ns_arr, runner.multi_rows_per_stream() - 1, small_in_force != 0);
+        small_round_plan(dseqs, pos0s, num_streams, ns_arr, runner.multi_rows_per_stream() - 1, small_in_force);
     }
     const auto small_t0 = std::chrono::steady_clock::now();
     if (lookup_round) {

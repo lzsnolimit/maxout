@@ -892,6 +892,11 @@ static int gate_spec_depth(const Ik4060ModelWeights& weights, const std::shared_
     if (need_taps) {
         RunnerConfig cb = c7;
         cb.graph_cache_bytes = 1LL << 40;   // budget on, no limit in practice: the sizes of the graphs
+        // The runners above have the default byte budget (120 MiB while a draft rule is in force by the process
+        // switches), and their graphs are in it. This gate counts its own graphs: a limit of 1 B drops each graph
+        // of the budget first (a runner captures a dropped graph again at its next use).
+        DecodeCudaGraph::set_budget_limit(1, 0);
+        CHECK(DecodeCudaGraph::budget_info().graphs == 0 && DecodeCudaGraph::budget_info().used_bytes == 0);
         ModelRunner rb;
         CHECK(rb.init(weights, pool, cuda_be, cb, &err));
         const DecodeCudaGraph::BudgetInfo i0 = DecodeCudaGraph::budget_info();

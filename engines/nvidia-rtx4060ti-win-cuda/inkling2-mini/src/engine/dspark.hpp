@@ -178,10 +178,12 @@ public:
     // guard; the caller must have one row class for decode launches of 1..16 rows in force).
     void set_conf_rule(int flags) { conf_rule_cfg_ = flags < 0 ? -1 : (flags & 3); }
     int conf_rule() const { return conf_cfg_.flags; }
-    // Values in force of the two rules for rounds on `runner`: a value that came from the environment (the default,
-    // "1" of INK4060_SPEC_SMALL, each value of INK4060_DRAFT_CONF_RULE) is 0 when the runner does not have one row
-    // class for decode launches of 1..16 rows (ModelRunner::one_row_class(): process switches, model, KV layout,
-    // device, CUDA graphs). INK4060_SPEC_SMALL=16 and the values of set_spec_small / set_conf_rule have no guard.
+    // Values in force of the two rules for rounds on `runner`. When the runner does not have one row class for
+    // decode launches of 1..16 rows (ModelRunner::one_row_class(): process switches, model, KV layout, device,
+    // CUDA graphs): each value of INK4060_DRAFT_CONF_RULE from the environment is 0; the budget of 16 rows of
+    // INK4060_SPEC_SMALL that came from the default is 0, and the one that came from the promotion of "1" is 1
+    // (class kept, the meaning of "1" without the promotion). INK4060_SPEC_SMALL=16, mode 1 and the values of
+    // set_spec_small / set_conf_rule have no guard.
     // Each call also sets the values that dspark_spec_counters() reports.
     int spec_small_for(const ModelRunner& runner) const;
     int conf_rule_for(const ModelRunner& runner) const;
@@ -272,7 +274,8 @@ public:
     // runner_cap = largest draft count of a stream that the runner of the round holds.
     // rule_ok = false: the rule of the mode is off for this round (no row class on the runner); a fixed shape of a
     // measurement tool still holds.
-    bool small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap, bool rule_ok = true);
+    // mode: -1 = the configuration (small_cfg_.mode), else the mode in force for the round (spec_small_for()).
+    bool small_round_plan(DSparkSeqState* const* dseqs, const int* pos0s, int n, int* ns, int runner_cap, int mode = -1);
     bool trace_draft_confidence(int32_t anchor_token, int pos0, const std::vector<int32_t>& drafts, std::string* err);
     // Estimate and trace of one greedy stream after a round (all stream counts).
     void small_round_note(DSparkSeqState& d, int n, int s, int pos0, int ns, int acc_drafts, bool score, double round_ms);
@@ -374,8 +377,10 @@ private:
     // INK4060_SPEC_SMALL (engine/draft_policy.hpp). markov_drafts_ sizes the Markov head (dspark_markov_rows),
     // stream_cap_ is the largest draft count of one stream in a fused round.
     int spec_small_cfg_ = -1;                                 // set_spec_small()
-    bool small_needs_class_ = false;                          // the mode in force came from the environment and is not "16"
+    bool small_needs_class_ = false;                          // mode 16 from the default or from the promotion of "1"
+    int small_without_class_ = 0;                             // mode of a round without the row class then (1 for "1", else 0)
     SmallRoundCfg small_cfg_;                                 // mode 0 = off
+    SmallRoundCfg small_cfg_kept_;                            // small_cfg_ with the mode small_without_class_
     int markov_drafts_ = kDefaultMultiDraftsPerStream;
     int stream_cap_ = kDefaultMultiDraftsPerStream;
     SpecModeState small_state_[4];                            // rule state of the rounds of 2 and of 3 streams
