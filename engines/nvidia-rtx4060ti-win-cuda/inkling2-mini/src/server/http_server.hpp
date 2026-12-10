@@ -163,6 +163,8 @@ struct SchedProfileStats {
     uint64_t gate_holds = 0;                  // iterations in which the decode gate held the prefill chunks back
     uint64_t short_first_steps = 0;           // prefill chunks run by the short-turn-first rule
     uint64_t pf_burst_steps = 0;              // prefill chunks run in the extra passes of INK4060_SCHED_PF_BURST
+    uint64_t pf_width_holds = 0;              // INK4060_SCHED_PF_WIDTH: chunks held back for one pass (job x pass)
+    uint64_t queue_gate_holds = 0;            // INK4060_SCHED_QUEUE_ROUNDS: iterations in which only this rule held the prefill chunks back
     SchedPolicy policy{};                     // policy in force
     double admit_ms = 0.0;             // try_admit + bookkeeping at the top of each iteration
     double finish_ms = 0.0;            // finish_job + re-admission after finished jobs
@@ -300,6 +302,7 @@ private:
         bool prefill_done = false;
         bool resuming_prefill = false;
         bool sys_ckpt_saved = false;
+        int pf_width_held = 0;          // INK4060_SCHED_PF_WIDTH: passes in a row in which the rule held this job back
         int prefill_cursor = 0;
         int32_t next_token = -1;
         std::vector<int32_t> all_tokens;
