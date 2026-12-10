@@ -21,12 +21,22 @@ struct BatchCoreView {
     using Row = RoundRow;
     BatchEngine& e;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    int64_t ctx = 0;   // BatchEngine::memory().stream_ctx, read once
     int64_t position(int slot) { return e.position(slot); }
+    int64_t stream_ctx() { return ctx; }
     int vocab() { return Model::kVocab; }
     void draft_step(const int32_t* slots, const int32_t* anchors, int S, int32_t* out) { e.draft_step(slots, anchors, S, out); }
     void verify_round(const Row* rows, int R, int32_t* greedy_out) { (void)e.verify_round(rows, R, greedy_out, false); }
     void commit_round(const int* keep, int runs) { e.commit_round(keep, runs); }
     const float* plain_round(const Row* rows, int R) { return e.decode_round(rows, R, nullptr, true); }
+    // Node S1 interface (worker A4): sampled runs in verify rounds.
+    void draft_step_sampled(const int32_t* slots, const int32_t* anchors, const SamplingParams* sp, const int64_t* gen0, int S, int32_t* out) {
+        e.draft_step_sampled(slots, anchors, sp, gen0, S, out);
+    }
+    void accept_sampled(const SamplingParams* sp, const int64_t* gen0, int runs, int32_t* accepted, int32_t* next_token) {
+        e.accept_sampled(sp, gen0, runs, accepted, next_token);
+    }
+    double take_sample_ms() { return e.take_sample_ms(); }
     double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
 };
 
@@ -77,6 +87,7 @@ struct RealEngineSpec::Impl {
 
     explicit Impl(const BatchOptions& opt) : re(with_spec(opt)), core{re.batch()}, rounds(core) {
         BatchEngine& e = re.batch();
+        core.ctx = e.memory().stream_ctx;
         DraftOptions d;
         d.model_dir = opt.model_dir;
         d.max_ctx = 16;   // the object is the loader only; the engine holds the context of the draft model

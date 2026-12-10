@@ -1,6 +1,9 @@
 // See real_engine.hpp.
 #include "sched/real_engine.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -57,7 +60,19 @@ int32_t RealEngine::prefill_chunk(const PrefillChunk& c) {
     const float* lg = eng_->prefill_chunk(c.slot, c.ids, c.n, c.last);
     if (!c.last) return -1;
     static const SamplingParams greedy_sp{};
-    return sample_logits_host(lg, Model::kVocab, c.sp ? *c.sp : greedy_sp, c.sample_salt);
+    const int32_t tok = sample_logits_host(lg, Model::kVocab, c.sp ? *c.sp : greedy_sp, c.sample_salt);
+    // Measurement aid (default off), MX_PREFILL_HASH=1: one line with a hash of the bits of the last logit row of
+    // each prompt (the check of prefix extension against a cold prefill, worker A5).
+    static const bool hash_on = [] {
+        const char* v = std::getenv("MX_PREFILL_HASH");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (hash_on) {
+        std::printf("prefill_hash: slot=%d end=%lld chunk=%d first=%d fnv1a=%016llx\n", c.slot, static_cast<long long>(c.pos0 + c.n), c.n, tok,
+                    static_cast<unsigned long long>(fnv1a_bytes(lg, sizeof(float) * static_cast<size_t>(Model::kVocab))));
+        std::fflush(stdout);
+    }
+    return tok;
 }
 
 void RealEngine::decode_round(const std::vector<DecodeRow>& rows, std::vector<std::vector<int32_t>>& out) {

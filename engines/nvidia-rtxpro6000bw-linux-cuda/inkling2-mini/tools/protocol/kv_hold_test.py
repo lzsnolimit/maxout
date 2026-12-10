@@ -18,7 +18,11 @@ first: no shared prefix), temperature 0, ignore_eos, max_tokens G. A step PASSES
 
 When a step fails on 2 only because the first streams finish before the last stream gets its first token
 (slow serial prefill, not a full pool), G is raised to the estimated need (up to --max-gen-tokens) and the step
-runs once more. The growth (x --growth) stops at the first failing step; then --refine bisection steps.
+runs once more; the raise holds for that step only (the next step starts with --gen-tokens again; the step
+records its gen_tokens). The growth (x --growth) stops at the first failing step; then --refine bisection steps.
+Rule 4 counts counters and the _sum series of a histogram: the _bucket, _count and _created series of a histogram
+grow with every finished request (vllm:request_num_preemptions) and are not read. With --out the result file is
+written again after each step ("complete": false until the end), so a time limit from outside keeps the steps.
 
 What a pass proves: during W the server produced tokens for all N streams, each without a pause long enough to
 prefill that stream again (when the step says reprefill_excluded true) and, with --metrics-url, without a
@@ -42,6 +46,7 @@ import argparse
 import http.client
 import json
 import math
+import os
 import re
 import statistics
 import sys
@@ -50,7 +55,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_VERSION = "kv_hold_test 1"
+TOOL_VERSION = "kv_hold_test 2"
 WORDS = ("table river module window signal market garden copper engine planet carbon vector letter shadow "
          "harbor rocket candle silver forest bridge castle pencil marble ladder violet orange thunder meadow "
          "button falcon tunnel lemon").split()
@@ -141,7 +146,10 @@ def read_counters(metrics_url, regex, timeout=10.0):
             continue
         parts = line.rsplit(None, 1)
         name = parts[0].split("{", 1)[0]
-        if len(parts) == 2 and pat.search(name):
+        # A histogram has _bucket and _count series that grow with every observation (for
+        # vllm:request_num_preemptions: every finished request, also with 0 preemptions) and a _created time
+        # stamp; only its _sum series counts events.
+        if len(parts) == 2 and pat.search(name) and not name.endswith(("_bucket", "_count", "_created")):
             try:
                 out[parts[0]] = float(parts[1])
             except ValueError:
@@ -242,11 +250,29 @@ def detect_model(url, timeout=10.0):
         return json.loads(r.read().decode("utf-8"))["data"][0]["id"]
 
 
-def hold(args, model, tag, log=print):
-    """Growth, gen raise and refine loop. Returns the result dict."""
+def summary(args, model, steps, last_ok, first_bad, complete):
+    """The result dict of the steps so far."""
+    return {"tool": TOOL_VERSION, "url": args.url, "model": model, "streams": args.streams, "complete": complete,
+            "settings": {k: getattr(args, k) for k in ("start_tokens", "growth", "refine", "gen_tokens",
+                                                       "max_gen_tokens", "min_window_chunks", "stall_factor",
+                                                       "prefill_bound_tps", "metrics_url", "counter_regex",
+                                                       "chars_per_token", "max_total")},
+            "held_prompt_tokens": last_ok["held_prompt_tokens"] if last_ok else 0,
+            "held_tokens_at_window_start": last_ok["held_tokens_at_window_start"] if last_ok else 0,
+            "token_source": last_ok["token_source"] if last_ok else None,
+            "reprefill_excluded": last_ok["reprefill_excluded"] if last_ok else None,
+            "counters_checked": bool(last_ok and last_ok["counters"] and "grew" in last_ok["counters"]),
+            "largest_passing_size": last_ok["size_tokens"] if last_ok else None,
+            "first_failing_size": first_bad["size_tokens"] if first_bad else None,
+            "stop_reason": first_bad["reason"] if first_bad else None,
+            "first_failure": {k: first_bad.get(k) for k in ("size_tokens", "reason", "detail")} if first_bad else None,
+            "steps": steps}
+
+
+def hold(args, model, tag, log=print, on_step=None):
+    """Growth, gen raise and refine loop. Returns the result dict. on_step(partial result) after each step."""
     steps, last_ok, first_bad = [], None, None
     t_start = time.monotonic()
-    gen = [args.gen_tokens]
 
     def do(size):
         if size * args.streams > args.max_total:
@@ -255,22 +281,27 @@ def hold(args, model, tag, log=print):
         if time.monotonic() - t_start > args.budget_s:
             return {"size_tokens": size, "ok": False, "reason": "budget", "measured": False,
                     "detail": "time budget %d s spent" % args.budget_s}
-        s = run_step(args, model, size, tag, gen[0])
+        s = run_step(args, model, size, tag, args.gen_tokens)
         if (not s["ok"] and s["reason"] in ("no_common_window", "thin_window") and s["gen_needed"]
-                and gen[0] < s["gen_needed"] <= args.max_gen_tokens):
-            log("size %d: %s with %d gen tokens; again with %d" % (size, s["reason"], gen[0], s["gen_needed"]))
+                and args.gen_tokens < s["gen_needed"] <= args.max_gen_tokens):
+            log("size %d: %s with %d gen tokens; again with %d" % (size, s["reason"], args.gen_tokens,
+                                                                     s["gen_needed"]))
             steps.append(dict(s, superseded=True))
-            gen[0] = s["gen_needed"]
-            s = run_step(args, model, size, tag, gen[0])
+            s = run_step(args, model, size, tag, s["gen_needed"])   # the raise holds for this step only
         s["measured"] = True
         log("size %d: %s held_prompt_tokens %d %s" % (size, "PASS" if s["ok"] else "FAIL(%s)" % s["reason"],
                                                       s["held_prompt_tokens"], s["detail"]))
         return s
 
+    def note(s):
+        steps.append(s)
+        if on_step:
+            on_step(summary(args, model, steps, last_ok if not s["ok"] else s, first_bad if s["ok"] else s, False))
+
     size = args.start_tokens
     while True:
         s = do(size)
-        steps.append(s)
+        note(s)
         if not s["ok"]:
             first_bad = s
             break
@@ -284,25 +315,14 @@ def hold(args, model, tag, log=print):
         if mid <= last_ok["size_tokens"]:
             break
         s = do(mid)
-        steps.append(s)
+        note(s)
         if s["ok"]:
             last_ok = s
         else:
             first_bad = s
-    return {"tool": TOOL_VERSION, "url": args.url, "model": model, "streams": args.streams,
-            "settings": {k: getattr(args, k) for k in ("start_tokens", "growth", "refine", "gen_tokens",
-                                                       "max_gen_tokens", "min_window_chunks", "stall_factor",
-                                                       "prefill_bound_tps", "metrics_url", "counter_regex",
-                                                       "chars_per_token", "max_total")},
-            "held_prompt_tokens": last_ok["held_prompt_tokens"] if last_ok else 0,
-            "held_tokens_at_window_start": last_ok["held_tokens_at_window_start"] if last_ok else 0,
-            "token_source": last_ok["token_source"] if last_ok else None,
-            "reprefill_excluded": last_ok["reprefill_excluded"] if last_ok else None,
-            "counters_checked": bool(last_ok and last_ok["counters"] and "grew" in last_ok["counters"]),
-            "largest_passing_size": last_ok["size_tokens"] if last_ok else None,
-            "first_failing_size": first_bad["size_tokens"], "stop_reason": stop_reason,
-            "first_failure": {k: first_bad.get(k) for k in ("size_tokens", "reason", "detail")},
-            "steps": steps}
+    res = summary(args, model, steps, last_ok, first_bad, True)
+    res["stop_reason"] = stop_reason   # the reason of the first failure of the growth (not of a refine step)
+    return res
 
 
 def main(argv=None):
@@ -340,11 +360,15 @@ def main(argv=None):
         ap.error("--extra-body must be a JSON object")
     model = args.model or detect_model(args.url)
     tag = args.tag or time.strftime("%Y%m%dT%H%M%S")
-    res = hold(args, model, tag)
-    res["tag"] = tag
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(res, f, indent=1)
+    def write(r):
+        if args.out:
+            r["tag"] = tag
+            with open(args.out + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(r, f, indent=1)
+            os.replace(args.out + ".tmp", args.out)
+
+    res = hold(args, model, tag, on_step=write)
+    write(res)
     print("held_prompt_tokens %d (%s), at window start %d, largest passing size %s, reprefill_excluded %s, "
           "counters_checked %s, stop %s at size %s" % (
               res["held_prompt_tokens"], res["token_source"], res["held_tokens_at_window_start"],

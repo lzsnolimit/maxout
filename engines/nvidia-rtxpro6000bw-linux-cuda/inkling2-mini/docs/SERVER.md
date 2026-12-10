@@ -1,7 +1,9 @@
 # Service periphery: tokenizer, chat template, HTTP service, scheduler
 
 State on 2026-12-09: host code complete and tested with a fake engine. The compute core attaches through the
-interface of section 3; no server work is needed for that. Labels: [M] measured, [C] computed, [E] estimate,
+interface of section 3; no server work is needed for that. State on 2026-12-10: `--real-engine` runs the device
+engine (`src/sched/real_engine.*`), `--draft` adds speculative rounds (`src/sched/real_engine_spec.*`), and the
+prefix cache works on the card (section 2, rule 6; section 2a). Labels: [M] measured, [C] computed, [E] estimate,
 [H] hypothesis, [F] read in a source file.
 
 Origin: ported and adapted from `engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/` (tokenizer, outbox, socket
@@ -44,9 +46,10 @@ head of `tools/mx_server.cpp`.
 
 Device engine (a build with CUDA and `cmake/n1.cmake`): `mx_server --real-engine --model DIR --tokenizer
 DIR/tokenizer.json [--expert-weights hf] [--streams 16] [--stream-ctx 92160] [--mem-limit-gib 93] [--chunk 2048]
-[--chunks-per-step 8] [--first-burst 4]`. The program prints one `memory:` line (weights, work buffers, slabs,
-pool in GiB and tokens, backend) before `listening`. A request whose prompt + max_tokens is above `--stream-ctx`
-gets HTTP 400. The protocol cells run with `tools/protocol/run_own_cells.sh` (one exclusive hold of the card
+[--chunks-per-step 8] [--first-burst 4] [--draft] [--prefix-cache [--prefix-extend]] [--default-temperature T]`.
+The program prints one `memory:` line (weights, work buffers, slabs, pool in GiB and tokens, backend) before
+`listening`. Context limit: a request whose prompt + max_tokens is above min(`--stream-ctx`, pool tokens) gets
+HTTP 400 (the engine rounds its stream size up to a multiple of 1,024, so this limit is never above it). The options of section 2a are off by default. The protocol cells run with `tools/protocol/run_own_cells.sh` (one exclusive hold of the card
 lock: start, smoke test, cells, stop). Measured memory and cells: `baselines/RESULTS.md`, own engine section.
 
 ## 2. Scheduler rules
@@ -89,9 +92,42 @@ threads only call `submit()` and set the cancel flag of their request. One step:
    prompt takes the slot (`KvPool::resize`, `Engine::rewind`), gets the stored first token at once (no prefill)
    and joins the next round; its usage has `prompt_tokens_details.cached_tokens`. A parked slot is released,
    oldest first, when a request needs a slot or pool tokens. Counters: `parked`, `cache_parks`, `cache_hits`,
-   `cache_hit_tokens`, `cache_evictions`. State 2026-12-10: tested with the fake engine; the device engine
-   needs `BatchEngine::checkpoint` and `rewind` (the adapter uses them when `MX_BATCH_HAS_CHECKPOINT` is
-   defined), so on the card the option changes nothing yet.
+   `cache_hit_tokens`, `cache_evictions`. The device engine has `BatchEngine::checkpoint` and `rewind`
+   (`MX_BATCH_HAS_CHECKPOINT`), so the option works on the card. Details, `--prefix-extend` and the limits:
+   section 2a.
+
+### 2a. Options of the device server (all off by default)
+
+- `--prefix-cache`: rule 6. Cache key = the full prompt token ids AND the sampling rule of the stored first
+  token: a greedy request hits a parked greedy prompt; a sampled request hits only a parked prompt with equal
+  temperature, top_p, top_k, min_p and seed (the first token is the sample of index 0); a request with a
+  penalty never hits. A hit is visible to the client (cached_tokens, short TTFT); there is no per-user salt
+  (review R6-N3; as vLLM without cache_salt).
+- `--prefix-extend` (needs `--prefix-cache`): a request whose prompt STARTS with a parked prompt (the longest
+  one wins) takes that slot; the engine rewinds to the end of the parked prompt and prefills only the new tokens
+  (the next turn of a conversation). The chunk grid of the new tokens starts at the parked length, not at 0.
+  Exactness against a cold prefill (worker A5, 2026-12-10): by analysis no stored value of the forward depends
+  on the chunk bounds or the chunk row count (under H1 and the bit-identity claims of the fast kernel
+  variants); card check: the bits of the last logit row and the 256 greedy tokens of an extended prompt were
+  equal to a cold prefill for 3 conversations (2.8K, 22.0K, 17.3K tokens across 16,384), draft and plain
+  server. Default off until the task owner decides.
+- If `Engine::rewind` throws during admission (a driver fault), the slot is taken out of use until the restart
+  (counter `slots_lost` of the scheduler) and the request runs as a miss on another slot; the other streams go
+  on (review R6-N1).
+- `--draft`: speculative rounds with the draft model (`mtp.safetensors`): one draft step and one verify round
+  per scheduler round; a row gets 1..8 tokens. Greedy rows and sampled rows without penalties run in the verify
+  round (greedy accept rule, or exact rejection sampling on the device); rows with a penalty run in one plain
+  round after it. Greedy output = the output of the server without `--draft`. Rows of a run: 8 per stream for up
+  to 16 streams (A5 measurement; `SpecRounds::run_for`; environment `MX_SPEC_RUN=1..8` sets one length). A stream within 8 positions of
+  `--stream-ctx` gets a run without drafts (the draft step needs 8 free positions; review R6-B1, fixed by A5),
+  so a request that ends exactly at the context limit is served. Device memory of the draft model is outside
+  the plan of `--mem-limit-gib` (`spec_extra_gib`; the `draft:` log line); give a limit that leaves it free.
+  The counters of the rounds are in the `spec_stats:` line of the log when the server ends.
+- `--default-temperature T` (0..2, default 0): the temperature of a request without a temperature field. vLLM
+  applies `generation_config.json` of the checkpoint (temperature 1.0); give 1.0 for the same behaviour. A
+  request without a seed has seed 0, so equal requests give equal tokens.
+- Measurement aids (environment, default off): `MX_SPEC_RUN_FILE=PATH` (run length read again when the file
+  changes), `MX_PREFILL_HASH=1` (one log line per prompt with a hash of the bits of the last logit row).
 
 Values of C and P for the card are not chosen yet: they trade the time to first token against the decode rate
 of the running streams, and depend on the chunk time of the real kernels (node table, section 4).
@@ -208,7 +244,7 @@ errors; the server ended with code 0 on SIGTERM. Not yet run on the Ubuntu 24.04
 - Anthropic `/v1/messages` protocol.
 - Tool calls are parsed only as whole calls at `<|end_message|>` (no streamed argument deltas); `tool_choice` and
   forced tools are ignored. `<|content_invoke_tool_text|>` is sent as content.
-- Prefix cache, request log, web UI, CLI test modes of the 4060 engine: not ported.
+- Request log, web UI, CLI test modes of the 4060 engine: not ported.
 - Keep-alive connections, chunked request bodies, TLS, API keys.
 - Logprobs, `n` > 1, response_format / grammar.
 - The choice of C and P for the card, and admission with a page pool that shares prefix pages (needs the real

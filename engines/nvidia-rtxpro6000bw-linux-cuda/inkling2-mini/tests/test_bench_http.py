@@ -356,6 +356,13 @@ def test_cell_requests_unique_headers_and_fields():
     assert len(heads) == 6
     plain = b.cell_requests(args_ns(no_stream_usage=True), DATA, "m", "chat", 1, 8, "h")[0][0][0]
     assert "stream_options" not in plain and "ignore_eos" not in plain and plain["seed"] == 7
+    # --client-sampling: no temperature and no seed field (the server default applies); the rest stays.
+    cs = b.cell_requests(args_ns(client_sampling=True, ignore_eos=True), DATA, "m", "chat", 2, 8, "h")
+    for bodies in cs:
+        body = bodies[0][0]
+        assert "temperature" not in body and "seed" not in body
+        assert body["ignore_eos"] is True and body["max_tokens"] == 8 and body["stream"] is True
+    assert b.main(["--client-sampling", "--list-workloads", "--workloads", "chat"]) == 0
 
 
 def test_slim_fmt_table_line():

@@ -3,6 +3,7 @@
 // implements it now for the tests and for mx_server --fake-engine. No device code here.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -12,6 +13,14 @@
 #include "core/sampling.hpp"
 
 namespace mx {
+
+// 64-bit FNV-1a of n bytes (the MX_PREFILL_HASH line of RealEngine::prefill_chunk, a measurement aid).
+inline uint64_t fnv1a_bytes(const void* p, size_t n) {
+    const unsigned char* c = static_cast<const unsigned char*>(p);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) h = (h ^ c[i]) * 1099511628211ULL;
+    return h;
+}
 
 // One prefill chunk of one stream: tokens ids[0..n) at positions pos0..pos0+n-1 of slot `slot`.
 struct PrefillChunk {

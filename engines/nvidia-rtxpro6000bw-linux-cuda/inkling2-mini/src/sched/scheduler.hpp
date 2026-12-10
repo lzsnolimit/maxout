@@ -22,6 +22,7 @@
 //   6. Timers: each step adds its time to one of intake, cancel, admit, prefill, decode, emit; the rest of the
 //      step is `other`; time waiting for work is `idle`. So the counters sum to the wall time of the loop.
 #pragma once
+#define MX_SCHED_HAS_PREFIX_EXTEND 1   // A4 hook: SchedConfig::prefix_extend, cache key = prompt + sampling rule
 
 #include <atomic>
 #include <chrono>
@@ -51,8 +52,14 @@ struct SchedConfig {
     int first_burst = 0;        // B > 0: while a decoding stream has fewer than B tokens, a round follows each
                                 // chunk (its first text is not held back by P chunks); 0: off
     bool prefix_cache = false;  // true: a stream that ends keeps its slot (parked) when the engine made a
-                                // checkpoint at the end of its prompt; a greedy request with the same prompt
-                                // takes the slot and needs no prefill
+                                // checkpoint at the end of its prompt; a request with the same prompt takes the
+                                // slot and needs no prefill when the stored first token is valid for it (both
+                                // greedy, or both sampled with the same parameters and seed; no penalties)
+    bool prefix_extend = false; // A4 hook. true (needs prefix_cache): a request whose prompt STARTS with the prompt
+                                // of a parked slot (and is longer) takes that slot, the engine rewinds it to its
+                                // checkpoint, and only the new tokens are prefilled (a growing conversation).
+                                // Default off: the chunk bounds of the prefill move, so the output is not proven
+                                // bit-equal to a cold prefill.
     void validate() const;
 };
 
@@ -91,6 +98,7 @@ struct SchedCounters {
     // Prefix cache: streams parked at their end, requests that took a parked slot, their prompt tokens, parked
     // slots released for other requests.
     int64_t cache_parks = 0, cache_hits = 0, cache_hit_tokens = 0, cache_evictions = 0;
+    int64_t slots_lost = 0;       // slots taken out of use after a throw of Engine::rewind (review R6-N1)
     int64_t rows_hist[kMaxStreams + 1] = {};  // decode rounds by row count
     // Phase timers, nanoseconds.
     int64_t ns_intake = 0, ns_cancel = 0, ns_admit = 0, ns_prefill = 0, ns_decode = 0, ns_emit = 0, ns_other = 0,
@@ -141,10 +149,12 @@ private:
     struct Parked {
         bool valid = false;
         std::vector<int32_t> prompt;
+        SamplingParams sp;             // A4 hook: the stored first token is valid for a request with the same rule
         int32_t first = -1;
         uint64_t seq = 0;
     };
     void evict(int slot);                  // releases a parked slot in the engine and in the pool
+    void lose(int slot);                   // after a throw of Engine::rewind: the slot is never used again
     int oldest_parked() const;             // -1: none
 
     SchedConfig cfg_;
@@ -163,6 +173,7 @@ private:
     std::deque<std::pair<std::shared_ptr<StreamRequest>, int64_t>> queue_;
     std::vector<Active> slots_;      // index = slot; req == nullptr when free
     std::vector<Parked> parked_;     // index = slot; valid only while the slot is free
+    std::vector<char> lost_;         // index = slot; 1: the engine state of the slot is unknown (lose())
     uint64_t park_seq_ = 0;
     uint64_t seq_ = 0;
     SchedCounters c_;

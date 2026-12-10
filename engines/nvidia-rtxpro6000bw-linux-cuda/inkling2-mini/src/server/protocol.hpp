@@ -16,8 +16,11 @@
 
 namespace mx {
 
+#define MX_PROTOCOL_HAS_DEFAULT_SP 1   // A4 hook: ProtocolLimits::default_sp
 struct ProtocolLimits {
     int default_max_tokens = 1024;   // when the request has no max_tokens
+    SamplingParams default_sp;       // A4 hook: sampling fields that the request leaves out (server defaults, as the
+                                     // generation_config.json of a checkpoint for vLLM); default: greedy
     int max_stop_strings = 16;
 };
 

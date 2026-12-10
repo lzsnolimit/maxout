@@ -599,6 +599,8 @@ def cell_requests(args, data, model, workload, conc, max_tokens, header_base):
                                "[%s s%d r%d]" % (header_base, si, ri))
             body = {"model": model, "messages": msgs, "stream": True, "max_tokens": max_tokens,
                     "temperature": args.temperature, "seed": args.seed}
+            if getattr(args, "client_sampling", False):   # the client sends no sampling field: server default
+                del body["temperature"], body["seed"]
             if not args.no_stream_usage:
                 body["stream_options"] = {"include_usage": True}
             if args.ignore_eos:
@@ -681,6 +683,9 @@ def main(argv=None):
     ap.add_argument("--warm", action="store_true", help="after the cold pass, send the same requests again")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=1234, help="'seed' field of each request")
+    ap.add_argument("--client-sampling", action="store_true",
+                    help="leave the 'temperature' and 'seed' fields out (a coding-agent client such as pi sends "
+                         "neither; the server applies its default, for this checkpoint temperature 1.0)")
     ap.add_argument("--ignore-eos", action="store_true", help="send ignore_eos true (vLLM / SGLang extension)")
     ap.add_argument("--no-stream-usage", action="store_true", help="do not send stream_options.include_usage")
     ap.add_argument("--extra-body", default="{}", help="JSON object merged into every request body")

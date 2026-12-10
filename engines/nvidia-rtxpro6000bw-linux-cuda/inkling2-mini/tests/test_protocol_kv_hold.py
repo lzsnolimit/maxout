@@ -36,10 +36,10 @@ class Fake:
 
     def __init__(self, **kw):
         self.st = dict(pool=None, prefill_s=0.0, gap_s=0.01, tpc=1, stall=None, preempt_at=None,
-                       http400_above=None, finish=True, usage=True, metrics_code=200)
+                       http400_above=None, finish=True, usage=True, metrics_code=200, hist=False)
         self.st.update(kw)
         self.used, self.cond, self.prefill_lock = 0, threading.Condition(), threading.Lock()
-        self.preemptions, self.bodies = 0, []
+        self.preemptions, self.bodies, self.finished = 0, [], 0
         fake = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -58,6 +58,10 @@ class Fake:
                             "sglang:num_retracted_reqs nan_value\n" % fake.preemptions).encode()
                     if fake.preemptions:
                         body += b"new_swap_total 1\n"
+                    if fake.st["hist"]:   # a vLLM histogram: _bucket and _count grow with every finished request
+                        body += ('vllm:request_num_preemptions_bucket{le="1.0"} %d\nvllm:request_num_preemptions_count %d\n'
+                                 'vllm:request_num_preemptions_sum %d\nvllm:request_num_preemptions_created %.1f\n' % (
+                                     fake.finished, fake.finished, fake.preemptions, time.time())).encode()
                 else:
                     body, code = b"{}", 404
                 self.send_response(code)
@@ -106,6 +110,7 @@ class Fake:
                     self.wfile.write(sse("[DONE]"))
                 finally:
                     with fake.cond:
+                        fake.finished += 1
                         fake.used -= size
                         fake.cond.notify_all()
 
@@ -188,6 +193,60 @@ def test_serial_prefill_raises_gen_tokens_and_passes(fake):
     assert first["superseded"] is True and first["reason"] in ("no_common_window", "thin_window")
     assert res["steps"][1]["ok"] is True and res["steps"][1]["gen_tokens"] == first["gen_needed"] > 8
     assert res["largest_passing_size"] == 100 and res["stop_reason"] == "max_total"
+
+
+def test_gen_raise_holds_for_one_step_only(fake):
+    # Defect 2 of res-a2.md: the raised gen_tokens stayed for all later steps. Now each step starts with
+    # --gen-tokens and records the value it ran with.
+    f = fake(prefill_s=0.15)
+    res = k.hold(ns(f.url, gen_tokens=8, max_gen_tokens=400, max_total=3 * 200), "fake", "t3b", log=quiet)
+    sizes = [(st["size_tokens"], st.get("gen_tokens"), st.get("superseded", False)) for st in res["steps"]]
+    assert sizes[0] == (100, 8, True) and sizes[1][0] == 100 and sizes[1][1] > 8
+    assert sizes[2] == (200, 8, True) and sizes[3][0] == 200 and sizes[3][1] > 8
+    assert res["largest_passing_size"] == 200 and res["complete"] is True and res["stop_reason"] == "max_total"
+    assert {b["max_tokens"] for b in f.bodies} == {8, sizes[1][1], sizes[3][1]}
+
+
+def test_histogram_series_do_not_fail_a_step(fake):
+    # Defect 1 of res-a2.md: the _bucket and _count series of vllm:request_num_preemptions grow with every finished
+    # request; they must not fail rule 4. Its _sum series (the preemptions) still does.
+    f = fake(hist=True)
+    res = k.hold(ns(f.url, metrics_url=f.url + "/metrics", max_total=3 * 200), "fake", "t5b", log=quiet)
+    assert [st["ok"] for st in res["steps"]] == [True, True, False] and res["stop_reason"] == "max_total"
+    assert res["counters_checked"] is True and res["steps"][1]["counters"] == {"grew": {}}
+    c = k.read_counters(f.url + "/metrics", k.COUNTER_RE)
+    assert "vllm:request_num_preemptions_sum" in c
+    assert not any(n.endswith(("_bucket", "_count", "_created")) or "_bucket{" in n for n in c)
+    f2 = fake(hist=True, preempt_at=200)
+    res = k.hold(ns(f2.url, metrics_url=f2.url + "/metrics"), "fake", "t5c", log=quiet)
+    assert "vllm:request_num_preemptions_sum" in res["steps"][1]["counters"]["grew"]
+
+
+def test_result_file_after_each_step(fake, tmp_path):
+    # Defect 3 of res-a2.md: the result file was written only at the end. Now on_step gets the partial result
+    # after each step, and main writes it to --out (complete false until the end).
+    f = fake(pool=3 * 100)
+    seen = []
+    res = k.hold(ns(f.url, refine=1), "fake", "t10", log=quiet, on_step=lambda r: seen.append(json.loads(json.dumps(r))))
+    assert [len(r["steps"]) for r in seen] == [1, 2, 3] and all(r["complete"] is False for r in seen)
+    assert seen[0]["largest_passing_size"] == 100 and seen[0]["first_failure"] is None
+    assert seen[1]["first_failing_size"] == 200 and res["complete"] is True and len(res["steps"]) == 3
+    out = tmp_path / "kv.json"
+    calls = []
+    real = k.json.dump
+
+    def spy(obj, fh, **kw):
+        calls.append(obj["complete"])
+        return real(obj, fh, **kw)
+    k.json.dump = spy
+    try:
+        rc, _ = run_main(["--url", f.url, "--streams", "3", "--start-tokens", "100", "--growth", "2", "--gen-tokens", "20",
+                          "--max-gen-tokens", "20", "--min-window-chunks", "5", "--prefill-bound-tps", "1000",
+                          "--refine", "0", "--out", str(out)])
+    finally:
+        k.json.dump = real
+    assert rc == 0 and calls == [False, False, True]
+    assert json.loads(out.read_text())["complete"] is True and not (tmp_path / "kv.json.tmp").exists()
 
 
 def test_stall_after_the_first_token_fails(fake):

@@ -425,7 +425,8 @@ int main() {
             s.submit(req(d, 5, 3, 900));
             run(s, d);
             CHECK(s.counters().cache_evictions == 1 && eng.releases == 1);
-            // Prompt C is still parked; a request that is not greedy does not take it and is not parked itself.
+            // Prompt C is still parked; a sampled request does not take it (the stored first token is a greedy
+            // token), but it is parked itself (A4 hook: the cache key holds the sampling rule).
             auto rs = req(e, 6, 3, 500);
             rs->sp.temperature = 1.0f;
             s.submit(rs);
@@ -438,7 +439,7 @@ int main() {
             run(s, f);
             CHECK(f.fi.cached_tokens == 0 && f.toks == eng.expected_output(prompt_of(5, 900), 4));
             CHECK(s.counters().cache_hits == 1 && s.counters().cache_evictions == 3);
-            CHECK(s.counters().parked == 1);
+            CHECK(s.counters().parked == 2);   // E and F
         }
         // The scheduler ended: the parked slot went back to the engine and the pool.
         CHECK(pool.tokens_free() == 1000 && !eng.slot_in_use(0) && !eng.slot_in_use(1));

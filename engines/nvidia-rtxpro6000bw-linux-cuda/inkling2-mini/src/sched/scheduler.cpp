@@ -6,8 +6,12 @@
 namespace mx {
 
 namespace {
-// The stored first token of a parked stream is valid for a request only when both are greedy without penalties.
-bool plain_greedy(const SamplingParams& sp) { return sp.greedy() && !sp.has_penalties(); }
+// The stored first token of a parked stream is valid for a request only when both have no penalties and are
+// both greedy, or both sampled with the same parameters and seed (the first token is the sample of index 0).
+bool same_first(const SamplingParams& a, const SamplingParams& b) {   // A4 hook (was: both plain greedy)
+    if (a.has_penalties() || b.has_penalties() || a.greedy() != b.greedy()) return false;
+    return a.greedy() || (a.temperature == b.temperature && a.top_p == b.top_p && a.top_k == b.top_k && a.min_p == b.min_p && a.seed == b.seed);
+}
 
 int64_t timed_sum(const SchedCounters& c) {
     return c.ns_intake + c.ns_cancel + c.ns_admit + c.ns_prefill + c.ns_decode + c.ns_emit;
@@ -20,6 +24,7 @@ void SchedConfig::validate() const {
     if (chunks_per_step < 1) throw std::invalid_argument("chunks_per_step must be >= 1");
     if (max_queue < 0) throw std::invalid_argument("max_queue must be >= 0");
     if (max_new_per_row < 1) throw std::invalid_argument("max_new_per_row must be >= 1");
+    if (prefix_extend && !prefix_cache) throw std::invalid_argument("prefix_extend needs prefix_cache");
     if (first_burst < 0) throw std::invalid_argument("first_burst must be >= 0");
 }
 
@@ -38,6 +43,7 @@ Scheduler::Scheduler(SchedConfig cfg, Engine& engine, KvPool& pool)
     cfg_.validate();
     slots_.resize(static_cast<size_t>(cfg_.max_streams));
     parked_.resize(static_cast<size_t>(cfg_.max_streams));
+    lost_.assign(static_cast<size_t>(cfg_.max_streams), 0);
     c_.kv_total = c_.kv_free = pool_.tokens_total();
     shared_ = c_;
 }
@@ -74,6 +80,25 @@ void Scheduler::evict(int slot) {
     ++c_.cache_evictions;
 }
 
+void Scheduler::lose(int slot) {
+    // A throw of Engine::rewind can leave the slot half rewound (review R6-N1: a failed unmap, or a broken pool
+    // order). Its engine state is unknown, so the slot is not used again (one slot less until the restart). The
+    // engine and pool releases are tried; a second throw is dropped. Only the request at the queue head is
+    // affected: it runs as a cache miss on another slot. Before this, the throw left step() and every active
+    // stream ended with an error, in every step again.
+    try {
+        engine_.release(slot);
+    } catch (const std::exception&) {
+    }
+    try {
+        pool_.release(slot);
+    } catch (const std::exception&) {
+    }
+    parked_[static_cast<size_t>(slot)] = Parked{};
+    lost_[static_cast<size_t>(slot)] = 1;
+    ++c_.slots_lost;
+}
+
 int Scheduler::oldest_parked() const {
     int best = -1;
     for (size_t i = 0; i < parked_.size(); ++i)
@@ -88,6 +113,7 @@ void Scheduler::finish(Active& a, FinishReason why, const std::string& err) {
         Parked& p = parked_[static_cast<size_t>(a.slot)];
         p.valid = true;
         p.prompt = a.req->prompt;
+        p.sp = a.req->sp;
         p.first = a.first;
         p.seq = park_seq_++;
         ++c_.cache_parks;
@@ -187,24 +213,47 @@ bool Scheduler::step() {
         auto& head = queue_.front();
         const int64_t need = static_cast<int64_t>(head.first->prompt.size()) + head.first->max_tokens;
         int slot = -1;
-        bool hit = false;
-        if (cfg_.prefix_cache && plain_greedy(head.first->sp)) {
-            // Prefix cache: a parked slot with the same prompt.
-            for (size_t i = 0; i < parked_.size() && slot < 0; ++i)
-                if (parked_[i].valid && !slots_[i].req && parked_[i].prompt == head.first->prompt) slot = static_cast<int>(i);
+        bool hit = false, extend = false;
+        if (cfg_.prefix_cache) {
+            // Prefix cache: a parked slot with the same prompt and a valid first token; else (prefix_extend) the
+            // parked slot with the longest prompt that is a prefix of this prompt.
+            const std::vector<int32_t>& pr = head.first->prompt;
+            int ext = -1;
+            size_t ext_len = 0;
+            for (size_t i = 0; i < parked_.size() && slot < 0; ++i) {
+                if (!parked_[i].valid || slots_[i].req) continue;
+                const std::vector<int32_t>& pp = parked_[i].prompt;
+                if (pp == pr && same_first(parked_[i].sp, head.first->sp)) slot = static_cast<int>(i);
+                else if (cfg_.prefix_extend && pp.size() < pr.size() && pp.size() > ext_len && std::equal(pp.begin(), pp.end(), pr.begin())) {
+                    ext = static_cast<int>(i);
+                    ext_len = pp.size();
+                }
+            }
+            if (slot < 0 && ext >= 0) {
+                slot = ext;
+                extend = true;
+            }
             if (slot >= 0) {
-                if (pool_.resize(slot, need) && engine_.rewind(slot, need)) {
+                int r = 0;   // 1: rewound; 0: refused (evict); -1: threw (lose)
+                try {
+                    r = pool_.resize(slot, need) && engine_.rewind(slot, need) ? 1 : 0;
+                } catch (const std::exception&) {
+                    r = -1;
+                }
+                if (r == 1) {
                     hit = true;
                 } else {
-                    evict(slot);
+                    if (r < 0) lose(slot);
+                    else evict(slot);
                     slot = -1;
+                    extend = false;
                 }
             }
         }
         if (!hit) {
             // The lowest free slot that is not parked; when there is none, the oldest parked slot is released.
             for (size_t i = 0; i < slots_.size() && slot < 0; ++i)
-                if (!slots_[i].req && !parked_[i].valid) slot = static_cast<int>(i);
+                if (!slots_[i].req && !parked_[i].valid && !lost_[i]) slot = static_cast<int>(i);
             if (slot < 0) {
                 slot = oldest_parked();
                 if (slot < 0) break;
@@ -231,7 +280,14 @@ bool Scheduler::step() {
         queue_.pop_front();
         ++c_.admitted;
         work = true;
-        if (hit) {
+        if (hit && extend) {
+            // The slot is at the end of the parked prompt: prefill the new tokens only (step 4).
+            Parked& p = parked_[static_cast<size_t>(slot)];
+            a.prefilled = a.cached = static_cast<int64_t>(p.prompt.size());
+            p = Parked{};
+            ++c_.cache_hits;
+            c_.cache_hit_tokens += a.cached;
+        } else if (hit) {
             Parked& p = parked_[static_cast<size_t>(slot)];
             a.prefilled = a.cached = static_cast<int64_t>(a.req->prompt.size());
             a.decoding = a.checkpointed = true;
@@ -267,7 +323,7 @@ bool Scheduler::step() {
         int32_t tok = -1;
         try {
             tok = engine_.prefill_chunk(ch);
-            if (ch.last && cfg_.prefix_cache && plain_greedy(p->req->sp)) p->checkpointed = engine_.checkpoint(p->slot);
+            if (ch.last && cfg_.prefix_cache) p->checkpointed = engine_.checkpoint(p->slot);   // A4 hook: every request
         } catch (const std::exception& e) {
             c_.ns_prefill += lap(t);
             finish(*p, FinishReason::Error, e.what());

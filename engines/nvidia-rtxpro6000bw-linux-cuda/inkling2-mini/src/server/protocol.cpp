@@ -173,6 +173,7 @@ bool parse_chat_request(const std::string& body, const ProtocolLimits& lim, Chat
         return false;
     }
     out = ChatRequest{};
+    out.sp = lim.default_sp;   // A4 hook
     if (const Json* m = b.get("model"); m && m->is_string()) out.model = m->str();
     if (!canonical_messages(b.get("messages") ? *b.get("messages") : Json(), out.tmpl.messages, err)) return false;
     if (!bool_field(b, "stream", out.stream, err)) return false;

@@ -11,6 +11,11 @@
 //   mx_server --tokenizer PATH/tokenizer.json --real-engine --model DIR [--expert-weights hf|bf16|exact]
 //             [--stream-ctx 32768] [--mem-limit-gib 30] [--kv-backend auto|mapped|fixed] [--draft] [the options
 //             above without the --fake ones]
+// A4: --default-temperature T (a build with the protocol hook MX_PROTOCOL_HAS_DEFAULT_SP): the temperature of a
+// request that has no temperature field (default 0: greedy; 1.0 is the generation_config.json of the checkpoint,
+// which vLLM applies by default). --prefix-extend (a build with the scheduler hook MX_SCHED_HAS_PREFIX_EXTEND;
+// needs --prefix-cache; default off): a request whose prompt starts with the prompt of a parked slot prefills
+// only its new tokens. With --draft a sampled request (no penalties) also runs speculative rounds.
 // A3 hook: --draft (default off; a build with cmake/a3.cmake and the CUDA engine): speculative decode rounds with
 // the bundled draft model (src/sched/real_engine_spec.hpp). A greedy request gets 1 to 8 tokens per round; other
 // requests run plain rounds. The memory of the draft model is not in the plan of --mem-limit-gib.
@@ -65,6 +70,8 @@ int main(int argc, char** argv) {
     int port = 0;
     bool fake = false, real = false;
     bool draft = false;   // A3 hook
+    double default_temperature = 0.0;   // A4
+    bool prefix_extend = false;         // A4
     std::string model_dir, expert_weights = "hf", kv_backend = "auto";
     int64_t stream_ctx = 32768;
     double mem_limit_gib = 30.0;
@@ -86,6 +93,8 @@ int main(int argc, char** argv) {
         else if (a == "--fake-engine") fake = true;
         else if (a == "--real-engine") real = true;
         else if (a == "--draft") draft = true;   // A3 hook
+        else if (a == "--default-temperature") default_temperature = std::atof(val());   // A4
+        else if (a == "--prefix-extend") prefix_extend = true;                           // A4
         else if (a == "--model") model_dir = val();
         else if (a == "--expert-weights") expert_weights = val();
         else if (a == "--kv-backend") kv_backend = val();
@@ -121,6 +130,16 @@ int main(int argc, char** argv) {
     if (draft) usage("this build has no speculative rounds (cmake/a3.cmake with the CUDA engine)");
 #endif
     if (draft) sc.max_new_per_row = 8;
+    // A4: the two switches need the hooks of the scheduler and of the protocol parser.
+    if (!(default_temperature >= 0.0 && default_temperature <= 2.0)) usage("--default-temperature must be in 0..2");
+#ifdef MX_SCHED_HAS_PREFIX_EXTEND
+    sc.prefix_extend = prefix_extend;
+#else
+    if (prefix_extend) usage("this build has no --prefix-extend (scheduler hook of worker A4)");
+#endif
+#ifndef MX_PROTOCOL_HAS_DEFAULT_SP
+    if (default_temperature != 0.0) usage("this build has no --default-temperature (protocol hook of worker A4)");
+#endif
     if (tokenizer.empty()) usage("--tokenizer is required");
     try {
         sc.validate();
@@ -214,6 +233,9 @@ int main(int argc, char** argv) {
     ac.model_id = model_id;
     ac.engine_name = real ? "cuda" : "fake";
     ac.limits.default_max_tokens = default_max_tokens;
+#ifdef MX_PROTOCOL_HAS_DEFAULT_SP
+    ac.limits.default_sp.temperature = static_cast<float>(default_temperature);   // A4
+#endif
     ac.max_context = real ? std::min<int64_t>(stream_ctx, kv_tokens) : kv_tokens;
     mx::ApiServer api(ac, tok, sched);
     mx::HttpServer http([&](mx::HttpRequest& r, mx::HttpConn& c) { api.handle(r, c); });
@@ -235,8 +257,9 @@ int main(int argc, char** argv) {
         f.close();
         std::rename((port_file + ".tmp").c_str(), port_file.c_str());
     }
-    std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld)\n", host.c_str(), http.port(), real ? "cuda" : "fake",
-                sc.max_streams, sc.chunk_tokens, static_cast<long long>(kv_tokens));
+    std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld, default temperature %g, prefix extend %d)\n", host.c_str(),
+                http.port(), real ? "cuda" : "fake", sc.max_streams, sc.chunk_tokens, static_cast<long long>(kv_tokens), default_temperature,
+                prefix_extend ? 1 : 0);
     std::fflush(stdout);
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     sched.stop();   // ends all requests; their connection threads then end
