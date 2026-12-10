@@ -352,7 +352,7 @@ void check_one(Case& c, const std::vector<int64_t>& pos, const char* name) {
         for (size_t i = 0; i < n; ++i) touched += got[i] != 0xAAAAu;
         ++g_checks;
         if (n_short != 0 || n_local != 0 || n_off != 0 || touched != 0 || d3s.cnt.fallback[kAlShort] != 1 || d3s.cnt.fallback[kAlShape] != 1 ||
-            d3o.cnt.fallback[kAlSwitch] != 1 || d3s.cnt.calls != 0 || d3s.segmax != nullptr) {
+            d3o.cnt.fallback[kAlSwitch] != 1 || d3s.cnt.calls != 0 || d3s.segmax == nullptr || d3o.segmax != nullptr) {
             ++g_bad;
             std::printf("check %s rows=%d launch code, calls not taken: %d %d %d touched=%zu\n", name, c.R, n_short, n_local, n_off, touched);
         }

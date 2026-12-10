@@ -21,6 +21,7 @@
 #include "engine/round_fused.cuh"  // D1 hook: kernels of a decode round behind MX_FUSED* switches (docs/idea-log-D1.md)
 #include "engine/round_attn_long.cuh"  // D3 hook: attention of a decode round at long context behind MX_ATTN_LONG (docs/idea-log-D3.md)
 #include "engine/round_attn_spec.cuh"  // D4 hook: attention of a verify round at long context behind MX_ATTN_SPEC (docs/idea-log-D4.md)
+#include "engine/round_attn_v2.cuh"    // D5 hook: attention of a round with attn_def 2 (docs/idea-log-D5.md)
 #include "engine/native_path.cuh"   // X1 hook: native path of the expert GEMMs behind MX_NATIVE (default off; docs/NATIVE_PATH.md)
 
 namespace mx {
@@ -157,6 +158,7 @@ struct RefEngine::Impl {
     bool d1_blend3(const LayerW& lw, const float* const* dests, int T);   // D1 hook (src/engine/round_fused_hooks.cuh)
     RoundAttnLong d3;  // D3 hook: switches and counters of the long-context attention kernels of a decode round
     RoundAttnSpec d4;  // D4 hook: switches and counters of the long-context attention kernels of a verify round
+    RoundAttnV2 d5;    // D5 hook: buffers and counters of the round attention kernels of attn_def 2 (no device memory with attn_def 1)
     int cur_visit = Model::kVisits;
     int cur_node = -1;
     int64_t pos = 0;
@@ -691,6 +693,12 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
         if (n1.scratch_rows > 0 && !n1.round_rows && T > n1.scratch_rows &&
             !(nodes.sw.on[kNkAttn] && T >= kAttnMinRows && key_runs_ok(pos, T, a.window, vs.cap)))
             throw std::runtime_error("attention: the reference kernel needs a key scratch of more rows");   // N1 hook
+        if (opt.attn_def == 2 && n1.round_rows) {   // D5 hook: version 2 of the attention numerics in a decode round or a verify round (kernels/decode_attn_v2.cuh: the bits of k_attn_v2; also with MX_REF=1)
+            if (n1.scratch_rows > 0 && T > n1.scratch_rows) throw std::runtime_error("decode round: more rows than the key scratch holds");
+            const int nl = d5.attn(a, T, lw.global, lw.global && (n1.spec ? !n1.spec_g_run : d5.long_ctx), n1.max_pos, n1.d_pos, lw.global ? n1.d_glob_off : n1.d_slab_off,
+                                   n1.spec ? n1.d_sub8 : nullptr, n1.spec ? n1.d_sub8 + 2 * n1.sub_stride : nullptr, n1.spec ? n1.n_sub8 : T);
+            for (int i = 0; i < nl; ++i) count();
+        } else   // D5 hook end
         if (opt.attn_def == 2) {   // N4 hook: version 2 of the attention numerics (kernels/ref_kernels.cuh, k_attn_v2)
             if (n1.round_rows) throw std::runtime_error("attention definition 2: the decode round has no kernel for it");
             if (const int nl = nodes.attn_v2(a, T); nl > 0) {   // fast kernels of version 2; 0 = the reference kernel runs

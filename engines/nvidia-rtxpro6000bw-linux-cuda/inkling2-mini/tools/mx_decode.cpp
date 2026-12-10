@@ -8,6 +8,8 @@
 //   --mem-limit-gib X                most device memory (default 30)
 //   --pool-tokens N                  size of the KV pool (default 0: the largest pool below the limit)
 //   --kv-backend auto|mapped|fixed   global KV region (default auto)
+//   --attn-def 1|2                   D5 hook: definition of the attention numerics (default 1; 2: EngineOptions::attn_def = 2
+//                                    and BatchOptions::attn_def = 2, the reference is MX_REF=1 --ref-single --attn-def 2)
 // Sequences: each one is a part of the token id file (the file is read as a ring when the part is longer).
 //   --seq OFF:LEN:NEW:START          prompt = LEN tokens from offset OFF; NEW greedy tokens; the sequence can
 //                                    start at round START or later (batch mode). Can be given many times.
@@ -116,6 +118,7 @@ struct Args {
     int ckpt_cases = 1, ckpt_ext = 300, ckpt_reps = 0;
     mx::SamplingParams sp;   // node S1: temperature 0 = greedy
     int sample_check = 0, drafts = 7;
+    int attn_def = 1;   // D5 hook: --attn-def 1|2
     std::vector<Seq> seqs;
 };
 
@@ -183,6 +186,7 @@ Args parse(int argc, char** argv) {
         else if (k == "--seed") a.sp.seed = std::strtoull(val().c_str(), nullptr, 10);
         else if (k == "--sample-check") a.sample_check = std::atoi(val().c_str());
         else if (k == "--drafts") a.drafts = std::atoi(val().c_str());
+        else if (k == "--attn-def") a.attn_def = std::atoi(val().c_str());   // D5 hook
         else usage(("unknown option " + k).c_str());
     }
     if (a.model.empty() || a.ids.empty()) usage("--model and --ids are necessary");
@@ -202,6 +206,7 @@ Args parse(int argc, char** argv) {
     if (a.chunk < 1 || a.rounds < 1 || a.warm < 0 || a.prof_rounds < 0) usage("bad number");
     if (!a.sp.greedy() && (!a.spec || a.draft_ref || a.ckpt)) usage("--temperature needs --spec with the batched draft step");
     if (a.drafts < 1 || a.drafts > 7) usage("--drafts must be 1..7");
+    if (a.attn_def != 1 && a.attn_def != 2) usage("--attn-def must be 1 or 2");   // D5 hook
     return a;
 }
 
@@ -267,6 +272,7 @@ int run_ref_single(const Args& a, const std::vector<int32_t>& file) {
     eo.max_chunk = a.chunk;
     eo.expert_weights = weight_def(a.expert_weights);
     eo.mem_limit_gib = a.mem_limit;
+    eo.attn_def = a.attn_def;   // D5 hook
     mx::RefEngine eng(eo);
     const int V = mx::Model::kVocab;
     const auto t0 = Clock::now();
@@ -301,6 +307,7 @@ mx::BatchOptions batch_options(const Args& a, int streams) {
     bo.pool_tokens = a.pool_tokens;
     bo.expert_weights = weight_def(a.expert_weights);
     bo.mem_limit_gib = a.mem_limit;
+    bo.attn_def = a.attn_def;   // D5 hook
     if (a.backend == "auto") bo.kv_backend = 0;
     else if (a.backend == "mapped") bo.kv_backend = 1;
     else if (a.backend == "fixed") bo.kv_backend = 2;
@@ -651,6 +658,7 @@ struct SpecDriver {
 };
 
 void print_config(const Args& a) {
+    if (a.attn_def != 1) std::printf("attn_def: %d\n", a.attn_def);   // D5 hook
     const char* r = std::getenv("MX_REF");
     const char* g = std::getenv("MX_SPEC_GRAPH");
     std::printf("config: MX_REF=%s expert_weights=%s spec=%d eos=%d MX_SPEC_GRAPH=%s chunk=%d draft=%s\n", r ? r : "unset", a.expert_weights.c_str(),

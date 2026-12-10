@@ -65,3 +65,14 @@ Not done: host emulation test; engine in situ; real model data (the synthetic ou
 - A warp that reads its tensor-core B operand from device memory with 4 B per lane (8 rows of 256 B, 16 loads) reaches 1,130 GB/s with 8 warps per CTA and many CTAs: no shared memory is needed for the score product.
 - 2-byte loads from device memory in a serial chain: 424 GB/s at 4 warps per SM; the warp waits for each load.
 - 16 x 8 x 83,000 x 24 heads on the tensor cores: all instructions of the score product take less than 0.43 ms.
+
+## 8. Second part of the node (2026-12-10, 10:42 to 10:52 and 18:05 to 18:10 UTC): engine switch written, not on the card
+
+State: PARTIAL. The engine switch and the host emulation test exist in a private tree only. No card run. Nothing of it is in this tree.
+
+- Switch: `BatchOptions::attn_def = 2` (default 1); tools `mx_decode --attn-def 2`. Prefill chunks: the version 2 kernels of the single-stream engine. Decode rounds and verify rounds: the 5 launches of section 2 for each layer application (a plain round is a set of runs of 1 row). The reference of a gate is `MX_REF=1 mx_decode --ref-single --attn-def 2` (`k_attn_v2`).
+- Plan rule (from the numbers of section 3; not measured in situ): local layer or global layer below 2,048 positions: 2 logit stripes and 4 block sum stripes; global layer at long context: 32 and 4 for 12 runs or more, else 16 and 8.
+- Host emulation test `tests/cpp/test_round_attn_v2_emu.cpp` against `k_attn_v2` [M, host]: 114 checks, 0 failed (19 cases; zero outputs, zero maximum, keys not a multiple of the block, runs of 1 to 8 rows, ring wrap, last position of the context, plain rounds).
+- Container compile check with the card compiler version: exit 0.
+- Not done: gates on the card (version 2 against the reference, speculative gate, version 1 unchanged), timing in situ, the two kernel ideas of section 4.
+- Files: `/Users/jolu/.ai-tmp/maxout-g4/d5b/` (`tree2`, `pk/apply_hooks.py`, `pk/d5b_new_files.tgz`, `pk/chain_1.sh`).

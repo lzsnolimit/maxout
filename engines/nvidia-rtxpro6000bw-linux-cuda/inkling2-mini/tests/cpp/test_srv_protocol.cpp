@@ -240,5 +240,19 @@ int main() {
         d = resolve_server_defaults(sw, false, false, false);
         CHECK(d.prefix_cache && d.prefix_extend && d.draft && d.chunks_per_step == 1 && d.first_burst == 0);
     }
+    {
+        // Server option --attn-def: only "1" or "2"; the default is version 1.
+        CHECK(kServerAttnDefDefault == 2);
+        CHECK(kServerMemLimitGibDefault == 80.0);
+        CHECK(resolve_attn_def(0, true) == 2 && resolve_attn_def(0, false) == 1);   // not given: by the engine kind
+        CHECK(resolve_attn_def(1, true) == 1 && resolve_attn_def(2, true) == 2 && resolve_attn_def(1, false) == 1);   // a given value wins
+        int a = 7;
+        CHECK(parse_attn_def_option("1", a) && a == 1);
+        CHECK(parse_attn_def_option("2", a) && a == 2);
+        a = 7;
+        for (const char* bad : {"", "0", "3", "12", "21", "1 ", " 2", "+1", "-2", "2.0", "1x", "v2", "two"}) CHECK(!parse_attn_def_option(bad, a));
+        CHECK(!parse_attn_def_option(nullptr, a));
+        CHECK(a == 7);   // unchanged on a refusal
+    }
     return test_result("srv_protocol");
 }

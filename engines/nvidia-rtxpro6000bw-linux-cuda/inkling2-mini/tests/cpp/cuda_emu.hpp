@@ -95,6 +95,7 @@ inline float dot_step(float acc, float a, float b) {
 // mma.sync.aligned.m16n8k16.row.col: lane = 4 * group + tid).
 struct Warp {
     Barrier bar;
+    Barrier wsync;   // __syncwarp(): the 32 lanes of the warp (a lane that ends leaves it)
     uint32_t a[32][4], b[32][2];
     float c[32][4], d[32][4];
     uint64_t instructions = 0;
@@ -152,7 +153,10 @@ void launch(dim3 grid, unsigned block, F&& kernel) {
             Cta cta;
             cta.sync.reset(static_cast<int>(block));
             cta.warps = std::vector<Warp>(block / 32);
-            for (Warp& w : cta.warps) w.bar.reset(32, [&w] { w.compute(); });
+            for (Warp& w : cta.warps) {
+                w.bar.reset(32, [&w] { w.compute(); });
+                w.wsync.reset(32);
+            }
             std::vector<std::thread> threads;
             threads.reserve(block);
             for (unsigned t = 0; t < block; ++t) {
@@ -166,6 +170,7 @@ void launch(dim3 grid, unsigned block, F&& kernel) {
                     t_lane = static_cast<int>(t % 32);
                     kernel();
                     t_warp->bar.leave();
+                    t_warp->wsync.leave();
                     cta.sync.leave();
                 });
             }
@@ -192,6 +197,10 @@ void launch_serial(dim3 grid, unsigned block, F&& kernel) {
 }  // namespace mx_emu
 
 inline void __syncthreads() { mx_emu::t_cta->sync.wait(); }
+// The lanes of the warp of the calling thread wait for each other (only in kernels run by mx_emu::launch). The
+// emulated lanes are host threads that do NOT run in step, so a kernel that passes data between lanes through
+// shared memory with no __syncwarp() can read stale data here, as on the device.
+inline void __syncwarp(unsigned = 0xffffffffu) { mx_emu::t_warp->wsync.wait(); }
 inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
 inline unsigned atomicAdd(unsigned* p, unsigned v) {
     static std::mutex m;

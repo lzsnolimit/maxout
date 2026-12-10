@@ -43,6 +43,11 @@ struct BatchOptions {
     // C1 hook: checkpoint and rewind of a slot. true: the engine allocates one shadow slab per slot
     // (169,869,312 B each) before it plans the KV pool.
     bool checkpoints = false;
+    // D5 hook: definition of the attention numerics (EngineOptions::attn_def; docs/ARCHITECTURE.md section 4.1).
+    // 1 (default): no change. 2: the prefill chunks run the version 2 kernels of the single-stream engine and the
+    // decode rounds and verify rounds run kernels/decode_attn_v2.cuh (the bits of k_attn_v2). The draft model keeps
+    // its own attention.
+    int attn_def = 1;
 };
 
 struct RoundRow {

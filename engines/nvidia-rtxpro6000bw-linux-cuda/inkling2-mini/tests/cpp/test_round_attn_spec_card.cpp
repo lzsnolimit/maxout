@@ -312,7 +312,7 @@ void check_one(Case& c, const std::vector<RunDef>& defs, const char* name) {
         for (size_t i = 0; i < n; ++i) touched += got[i] != 0xAAAAu;
         ++g_checks;
         if (n_shape != 0 || n_off != 0 || touched != 0 || d4s.cnt.fallback[kAsShape] != 1 || d4o.cnt.fallback[kAsSwitch] != 1 || d4s.cnt.calls != 0 ||
-            d4s.segmax != nullptr) {
+            d4s.segmax == nullptr || d4o.segmax != nullptr) {
             ++g_bad;
             std::printf("check %s launch code, calls not taken: %d %d touched=%zu\n", name, n_shape, n_off, touched);
         }

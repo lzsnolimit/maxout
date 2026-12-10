@@ -49,8 +49,8 @@ namespace mxf {
 //      shuffles.
 //   3 (LB = 2): the loads of form 2, but the pieces go to shared memory of the warp (8 rows of 128 bytes for
 //      each column tile, row stride kNvlXStride so that the 8 rows are in different banks), and a lane reads its
-//      2 bytes of each block from there with byte loads: no shuffle and no shift and mask for the bytes. No
-//      barrier is needed: the lanes of one warp run each instruction together.
+//      2 bytes of each block from there with byte loads: no shuffle and no shift and mask for the bytes. A
+//      __syncwarp() orders the stores before the byte loads of the other lanes (review R4b-N1).
 // Forms 0 to 2: a lane keeps only the stored bytes that its two operand registers use (2 of the 8 bytes of each
 // block): one register for each 16-byte piece.
 // ABL (benchmark only, the output is then not valid): bit 0 (1): no table read. Bit 2 (4): no tensor-core
@@ -180,9 +180,24 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
                     const int n = LB - u < steps - s ? LB - u : steps - s;
                     // pk[ct][i][j]: the bytes of this lane of piece j of K step s + i of its weight row. Each
                     // piece is packed at once (4 live registers for a piece, not 4 for each piece of the burst).
+                    if constexpr (LF == 3) {
+                        // Lane 8 r + l stores piece l of weight row 4 h + r of the column tile to the exchange
+                        // area of its warp. The byte loads of the decode come after the __syncwarp() below. The
+                        // host emulation runs this code too (its lanes are host threads; __syncwarp() is a warp
+                        // barrier there).
+                        bs[ct] = s;
+                        const int li = lane & 7;
+                        char* const xw = reinterpret_cast<char*>(smem + L::words + (warp * CT + ct) * XW);
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            if (li < RP * n)
+                                *reinterpret_cast<uint4*>(xw + (4 * h + (lane >> 3)) * kNvlXStride + 16 * li) =
+                                    ld16(wrow_ptr((warp * CT + ct) * 8 + 4 * h + (lane >> 3)) + k0 / 2 + 16 * li);
+                        }
+                    } else {
 #ifdef MX_EMU
-                    // The emulation runs one thread at a time: a lane reads each piece of its weight row from
-                    // memory. These are the bytes that the shuffles give on the device (the same addresses).
+                    // Forms 0 to 2 in the emulation: a lane reads each piece of its weight row from memory. These
+                    // are the bytes that the shuffles give on the device (the same addresses).
 #pragma unroll
                     for (int i = 0; i < LB; ++i)
 #pragma unroll
@@ -210,18 +225,6 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
 #pragma unroll
                             for (int j = 0; j < RP; ++j)
                                 if (i < n) pk[ct][i][j] = pack(from_lane(mine[i], (lane & ~3) | j));
-                    } else if constexpr (LF == 3) {
-                        // Lane 8 r + l stores piece l of weight row 4 h + r of the column tile to the exchange
-                        // area of its warp. The byte loads of the decode come later in the same warp.
-                        bs[ct] = s;
-                        const int li = lane & 7;
-                        char* const xw = reinterpret_cast<char*>(smem + L::words + (warp * CT + ct) * XW);
-#pragma unroll
-                        for (int h = 0; h < 2; ++h) {
-                            if (li < RP * n)
-                                *reinterpret_cast<uint4*>(xw + (4 * h + (lane >> 3)) * kNvlXStride + 16 * li) =
-                                    ld16(wrow_ptr((warp * CT + ct) * 8 + 4 * h + (lane >> 3)) + k0 / 2 + 16 * li);
-                        }
                     } else {
                         const int li = lane & 7;
 #pragma unroll
@@ -242,6 +245,7 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
                         }
                     }
 #endif
+                    }
 #pragma unroll
                     for (int i = 0; i < LB; ++i) {
                         if (i < n) {
@@ -267,18 +271,17 @@ __global__ void k_nvl(Nv16Args q, const mx::GemmTile* tiles) {
             if (okA[i]) *reinterpret_cast<uint4*>(reinterpret_cast<char*>(smem) + offA[i]) = ra[i];
         // The operand registers of the weights of this K step: two table reads for each register (the values
         // of k_nv16 with OPT bit 2), all before the tensor-core instructions of the step.
+        // Form 3 (review R4b-N1): the byte loads below read stores of OTHER lanes of the warp. Lanes of a warp
+        // are not guaranteed to run in step (independent thread scheduling), so the warp waits here until each
+        // lane has made its exchange-area stores of this K step (and they are visible to the warp). All 32 lanes
+        // reach this point (no lane leaves the K loop early). No value and no operand map changes.
+        if constexpr (LF == 3) __syncwarp();
         uint32_t b[CT][G][2];
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             if (ct < nct) {
-#if defined(MX_EMU)
-                // Form 3 in the emulation (one thread at a time, so no exchange between lanes): the bytes come
-                // from memory. These are the bytes that the exchange area holds on the device.
-                const uint8_t* const xb = wraw[ct] + k0 / 2 + tid;
-#else
                 // Form 3: byte tid of the first block of this K step of the weight row of this lane.
                 const uint8_t* const xb = reinterpret_cast<const uint8_t*>(smem + L::words + (warp * CT + ct) * XW) + g * kNvlXStride + (s - bs[ct]) * (KC / 2) + tid;
-#endif
                 (void)xb;
 #pragma unroll
                 for (int kg = 0; kg < G; ++kg) {

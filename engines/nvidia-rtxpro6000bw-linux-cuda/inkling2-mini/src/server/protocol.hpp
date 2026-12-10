@@ -59,6 +59,25 @@ inline ServerDefaults resolve_server_defaults(const ServerSwitches& s, bool real
     return d;
 }
 
+// Server option --attn-def 1|2 (tools/mx_server.cpp): the definition of the attention numerics of the device engine
+// (BatchOptions::attn_def; docs/ARCHITECTURE.md section 4.1). The option CHANGES the output bits (version 2 is
+// another definition, each with its own reference path), so it is not a part of ServerSwitches. The default is
+// this one constant. Strict text: only "1" or "2"; false on any other text, `out` is then unchanged.
+// Default since 2026-12-10: version 2 with the device engine (verdict of the independent quality review, CONTRACT.md:
+// its rounding points are those of the publisher's transformers code; `--attn-def 1` is the switch back). The fake
+// engine has no attention: 1. A value given on the command line wins (given = 0: not given).
+// Default of --mem-limit-gib: the plan of weights, work buffers and KV pool. The card of this engine has 96 GB and
+// the engine has it alone; the draft model and its buffers are outside the plan (about 4 GiB at 16 streams). With
+// the old value 30 the server with no option (draft model on) found no KV pool for 16 streams of 32,768 tokens.
+constexpr double kServerMemLimitGibDefault = 80.0;
+constexpr int kServerAttnDefDefault = 2;
+constexpr int resolve_attn_def(int given, bool real) { return given != 0 ? given : (real ? kServerAttnDefDefault : 1); }
+inline bool parse_attn_def_option(const char* text, int& out) {
+    if (!text || (text[0] != '1' && text[0] != '2') || text[1] != '\0') return false;
+    out = text[0] - '0';
+    return true;
+}
+
 struct ChatRequest {
     std::string model;
     bool stream = false;

@@ -494,6 +494,8 @@ struct BatchCore {
         eo.scalar_gemm = opt.scalar_gemm;
         eo.expert_weights = opt.expert_weights;
         eo.mem_limit_gib = opt.mem_limit_gib;
+        if (opt.attn_def != 1 && opt.attn_def != 2) throw std::runtime_error("BatchEngine: attn_def must be 1 or 2");   // D5 hook
+        eo.attn_def = opt.attn_def;   // D5 hook: 1 = no change
         // The plan check of load() is that of the single-stream engine (its caches grow with max_ctx): give it
         // the smallest sizes here; the plan of this engine is checked below with the measured allocations.
         eo.max_ctx = 1;
@@ -545,6 +547,7 @@ struct BatchCore {
         core.n1.one_wslot = !opt.scalar_gemm && opt.expert_weights == ExpertWeightDef::kExact && core.fast.sw.on[kFastExpertNvfp4] &&
                             core.fast.sw.on[kFastExpertMxfp8];
         core.alloc_buffers();
+        if (opt.attn_def == 2) core.d5.init();   // D5 hook: the round buffers of the version 2 attention kernels
 
         d_rowinfo = core.alloc<int64_t>(3 * static_cast<size_t>(opt.max_round_rows));
         h_rowinfo.resize(3 * static_cast<size_t>(opt.max_round_rows));
@@ -832,6 +835,7 @@ struct BatchCore {
             h_tokens[static_cast<size_t>(r)] = rows[r].token;
         }
         cu(cudaMemcpy(d_rowinfo, h_rowinfo.data(), h_rowinfo.size() * 8, cudaMemcpyHostToDevice), "copy round rows");
+        if (opt.attn_def == 2 && core.d5.set_long(core.n1.max_pos >= kSpecRunMaxPos)) drop_graphs();   // D5 hook: a recorded graph holds the launch geometry of the context class
         bind(0);   // the base stream of the row offsets
         core.pos = 0;
         core.n1.round_rows = R;

@@ -9,8 +9,12 @@
 //             [--fake-round-us 0] [--fake-row-us 0] [--fake-prefill-us-per-token 0] [--fake-eos-after 0]
 //             [--fake-max-new 1] [--fake-checkpoints]
 //   mx_server --tokenizer PATH/tokenizer.json --real-engine --model DIR [--expert-weights hf|bf16|exact]
-//             [--stream-ctx 32768] [--mem-limit-gib 30] [--kv-backend auto|mapped|fixed] [--draft] [the options
-//             above without the --fake ones]
+//             [--stream-ctx 32768] [--mem-limit-gib 80] [--kv-backend auto|mapped|fixed] [--no-draft] [--attn-def 1|2]
+//             [the options above without the --fake ones]
+// --attn-def 1|2 (default 2 with the device engine since 2026-12-10; 1 is the switch back): the definition of the attention numerics, BatchOptions::attn_def
+// (docs/ARCHITECTURE.md section 4.1). It CHANGES the output bits: version 2 has its own reference path
+// (MX_REF=1 mx_decode --ref-single --attn-def 2). It reaches the plain adapter and the adapter with speculative
+// rounds; the draft model does not read it. The start line prints "attn def N".
 // A4: --default-temperature T (a build with the protocol hook MX_PROTOCOL_HAS_DEFAULT_SP): the temperature of a
 // request that has no temperature field (default 0: greedy; 1.0 is the generation_config.json of the checkpoint,
 // which vLLM applies by default). --prefix-extend (a build with the scheduler hook MX_SCHED_HAS_PREFIX_EXTEND;
@@ -83,7 +87,8 @@ int main(int argc, char** argv) {
     uint64_t default_seed = 0;
     std::string model_dir, expert_weights = "hf", kv_backend = "auto";
     int64_t stream_ctx = 32768;
-    double mem_limit_gib = 30.0;
+    double mem_limit_gib = mx::kServerMemLimitGibDefault;
+    int attn_def = 0;   // --attn-def 1|2; 0 = not given (resolve_attn_def)
     mx::SchedConfig sc;
     int64_t kv_tokens = 2000000;
     int default_max_tokens = 1024;
@@ -115,6 +120,9 @@ int main(int argc, char** argv) {
         else if (a == "--kv-backend") kv_backend = val();
         else if (a == "--stream-ctx") stream_ctx = num("--stream-ctx", val());
         else if (a == "--mem-limit-gib") mem_limit_gib = std::atof(val());
+        else if (a == "--attn-def") {
+            if (!mx::parse_attn_def_option(val(), attn_def)) usage("--attn-def must be 1 or 2");
+        }
         else if (a == "--streams") sc.max_streams = static_cast<int>(num("--streams", val()));
         else if (a == "--chunk") sc.chunk_tokens = static_cast<int>(num("--chunk", val()));
         else if (a == "--chunks-per-step") sw.chunks_per_step = static_cast<int>(num("--chunks-per-step", val()));
@@ -140,6 +148,8 @@ int main(int argc, char** argv) {
 #endif
     if (fake == real) usage("give --fake-engine or --real-engine");
     if (real && model_dir.empty()) usage("--real-engine needs --model");
+    if (attn_def == 2 && !real) usage("--attn-def 2 needs --real-engine");
+    attn_def = mx::resolve_attn_def(attn_def, real);
     // Options that do not change the output are ON by default with the device engine (owner rule of 2026-12-10;
     // resolve_server_defaults in src/server/protocol.hpp). An explicit switch wins; --no-prefix-cache,
     // --no-prefix-extend and --no-draft turn each off.
@@ -226,6 +236,7 @@ int main(int argc, char** argv) {
             bo.expert_weights = expert_weights == "exact" ? mx::ExpertWeightDef::kExact
                                 : expert_weights == "bf16" ? mx::ExpertWeightDef::kBf16 : mx::ExpertWeightDef::kHfLoader;
             bo.kv_backend = kv_backend == "mapped" ? 1 : kv_backend == "fixed" ? 2 : 0;
+            bo.attn_def = attn_def;   // both adapters below get this copy of the options
 #ifdef MX_BATCH_HAS_CHECKPOINT
             // Prefix cache on the device: one shadow slab per slot (0.158 GiB), allocated before the pool plan.
             bo.checkpoints = sc.prefix_cache;
@@ -299,10 +310,10 @@ int main(int argc, char** argv) {
         std::rename((port_file + ".tmp").c_str(), port_file.c_str());
     }
     std::printf("listening on %s:%d (engine %s, streams %d, chunk %d, kv tokens %lld, default temperature %g, prefix cache %d, prefix extend %d, "
-                "draft %d, chunks per step %d, first burst %d, default seed %s)\n",
+                "draft %d, chunks per step %d, first burst %d, default seed %s, attn def %d)\n",
                 host.c_str(), http.port(), real ? "cuda" : "fake", sc.max_streams, sc.chunk_tokens, static_cast<long long>(kv_tokens), default_temperature,
                 sc.prefix_cache ? 1 : 0, prefix_extend ? 1 : 0, draft ? 1 : 0, sc.chunks_per_step, sc.first_burst,
-                random_seed ? "random" : std::to_string(default_seed).c_str());
+                random_seed ? "random" : std::to_string(default_seed).c_str(), attn_def);
     std::fflush(stdout);
     while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     sched.stop();   // ends all requests; their connection threads then end

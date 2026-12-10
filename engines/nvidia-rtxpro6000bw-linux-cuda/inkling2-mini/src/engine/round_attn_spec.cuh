@@ -53,10 +53,22 @@ struct RoundAttnSpec {
     uint64_t alt_calls = 0;
     std::chrono::steady_clock::time_point alt_t0{};
 
-    RoundAttnSpec() : sw(read_attn_spec_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) {}
-    explicit RoundAttnSpec(const AttnSpecSwitches& s) : sw(s) {}
+    RoundAttnSpec() : sw(read_attn_spec_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) { alloc_segmax(); }
+    explicit RoundAttnSpec(const AttnSpecSwitches& s) : sw(s) { alloc_segmax(); }
     RoundAttnSpec(const RoundAttnSpec&) = delete;
     RoundAttnSpec& operator=(const RoundAttnSpec&) = delete;
+    // The stripe-maximum buffer (fixed size, the largest plan) is allocated when the engine is set up (review
+    // R4 F2): a cudaMalloc at the first call could fall into a launch-graph recording (cudaStreamBeginCapture
+    // with cudaStreamCaptureModeThreadLocal refuses it and the round fails). Nothing is allocated when the
+    // switch is off (MX_REF=1 or MX_ATTN_SPEC=0).
+    void alloc_segmax() {
+        if (segmax || !sw.on) return;
+        void* p = nullptr;
+        const size_t bytes = static_cast<size_t>(kAttnSpecMaxRuns) * kAttnSpecRunRows * kAttnSpecMaxHeads * kAttnSpecMaxNs * sizeof(float);
+        const cudaError_t e = cudaMalloc(&p, bytes);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("cudaMalloc stripe maxima: ") + cudaGetErrorString(e));
+        segmax = static_cast<float*>(p);
+    }
     ~RoundAttnSpec() {
         if (segmax) cudaFree(segmax);
         if (sw.stats) std::fprintf(stderr, "%s\n", attn_spec_counters_json(sw, cnt).c_str());
@@ -77,13 +89,7 @@ struct RoundAttnSpec {
             ++cnt.fallback[why - 1];
             return 0;
         }
-        if (!segmax) {
-            void* p = nullptr;
-            const size_t bytes = static_cast<size_t>(kAttnSpecMaxRuns) * kAttnSpecRunRows * kAttnSpecMaxHeads * kAttnSpecMaxNs * sizeof(float);
-            const cudaError_t e = cudaMalloc(&p, bytes);
-            if (e != cudaSuccess) throw std::runtime_error(std::string("cudaMalloc stripe maxima: ") + cudaGetErrorString(e));
-            segmax = static_cast<float*>(p);
-        }
+        if (!segmax) alloc_segmax();   // only when sw.on was set after the construction (tests); never in the engine
         const AttnSpecPlan p = attn_spec_plan(runs, a.KH, global && is_long, sw);
         bool glob = attn_spec_global_inst(sw, global);
         if (sw.glob == 2 && global) {

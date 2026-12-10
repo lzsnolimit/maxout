@@ -63,6 +63,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/a3.cmake OPTIONAL)   # A3 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d1.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d3.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d4.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d5.cmake OPTIONAL)   # D5 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d6.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n7.cmake OPTIONAL)   # N7 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/x1.cmake OPTIONAL)
