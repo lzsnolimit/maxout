@@ -1644,8 +1644,19 @@ int main() {
         // of 1 row on the single-stream body (off) against the body of the fused round with one stream (on). With
         // graphs and eager, with the row class on (default) and off, and with the node-d10 fused launches off.
         // Same emitted tokens, same accepted counts, same tap bytes. A block of 1 row keeps the single-stream body.
+        // Rounds 3 and 7 are sampling blocks (temperature > 0): the host then reads the logits of each verify row,
+        // which the two bodies write with calls of their own. Round 3 has no draft probabilities (a draft is
+        // accepted with its target probability, else the token comes from the target distribution of that row);
+        // round 7 has draft probabilities of 0 (each draft with a target probability above 0 is accepted, and the
+        // last token comes from the logits of the last row).
         {
             const int sf_counts[8] = {4, 8, 2, 5, 1, 3, 7, 6};
+            SamplingParams sf_sample{};
+            sf_sample.temperature = 0.9f;
+            sf_sample.top_p = 1.0f;
+            sf_sample.seed = 20261210;
+            const std::vector<std::vector<float>> sf_q0(7, std::vector<float>(static_cast<size_t>(cfg.unpadded_vocab_size), 0.0f));
+            size_t sf_sample_n = 0, sf_sample_acc = 0;
             size_t sf_tok_n = 0, sf_tap_n = 0;
             uint64_t sf_on_total = 0;
             for (int cfgi = 0; cfgi < 4; ++cfgi) {
@@ -1672,8 +1683,14 @@ int main() {
                             for (int j = 1; j < k; ++j) toks[j] = (cur[s] * 7 + 13 * j + 31 * s + round) % 500;
                             int accepted = 0;
                             std::vector<int32_t> emitted;
-                            CHECK(cr.verify_block(vs[s], toks, k, greedy, nullptr, &accepted, &emitted, &err));
+                            const bool sampled = (round % 4) == 3;
+                            CHECK(cr.verify_block(vs[s], toks, k, sampled ? sf_sample : greedy, round == 7 ? &sf_q0 : nullptr,
+                                                  &accepted, &emitted, &err));
                             CHECK(!emitted.empty());
+                            if (sampled && mode == 1) {
+                                ++sf_sample_n;
+                                sf_sample_acc += static_cast<size_t>(accepted - 1);
+                            }
                             CHECK(cudaMemcpy(host_taps.data(), cr.d_tap_buf(), static_cast<size_t>(k) * tap_row,
                                              cudaMemcpyDeviceToHost) == cudaSuccess);
                             sf_taps[mode].insert(sf_taps[mode].end(), host_taps.begin(),
@@ -1731,10 +1748,11 @@ int main() {
                 if (std::string(c.name) == "solo_fused") sf_listed += (c.value == ModelRunner::solo_fused_launches()) ? 1 : 0;
             CHECK(sf_listed == 1);
             regraph();
+            CHECK(sf_sample_n == 4u * 2u * static_cast<size_t>(kS));   // 4 configurations x rounds 3 and 7 x each stream
             std::printf("[GATE 3d] single-stream verify blocks on the body of the fused round, off against on (graphs with "
                         "defaults, row class off, node-d10 fused launches off; eager): %zu token values and %zu tap bytes "
-                        "identical; %llu routed launches\n",
-                        sf_tok_n, sf_tap_n, static_cast<unsigned long long>(sf_on_total));
+                        "identical; %llu routed launches; %zu sampling blocks in each mode (%zu drafts accepted)\n",
+                        sf_tok_n, sf_tap_n, static_cast<unsigned long long>(sf_on_total), sf_sample_n, sf_sample_acc);
         }
 
         // perf/pw-kdense, INK4060_KDENSE (FP32 row-tile GEMV of the Q6 linears): mask 0 against 1 (single launches),

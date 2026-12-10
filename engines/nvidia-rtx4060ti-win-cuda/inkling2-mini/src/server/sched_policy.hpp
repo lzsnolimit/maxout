@@ -19,7 +19,8 @@
 //                                                      pair); a job that was held for 8 passes gets one too
 //   INK4060_SCHED_QUEUE_ROUNDS=k   (1..64, default 1)  k decode rounds for each prefill pass while a request waits
 //                                                      in the queue for a place and a stream decodes
-// All are off (defaults) under INK4060_REFERENCE_KERNELS=1.
+// All are off (defaults) under INK4060_REFERENCE_KERNELS (a value that is not 0, the rule of the kernels:
+// sched_reference_forced).
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -51,13 +52,18 @@ inline int sched_policy_int(const char* text, int def, int lo, int hi) {
     return static_cast<int>(std::min<long>(hi, std::max<long>(lo, v)));
 }
 
-// The policy from the switch texts (nullptr = not set). `reference` = text of INK4060_REFERENCE_KERNELS: the
-// value "1" gives the defaults.
+// The master switch from the text of INK4060_REFERENCE_KERNELS, with the rule of the kernels
+// (reference_kernels_forced): on when atoi(text) is not 0. So "1", "2", "-1" and "1x" are on; not set, "", "0" and
+// a text that is not a number are off.
+inline bool sched_reference_forced(const char* text) { return text && std::atoi(text) != 0; }
+
+// The policy from the switch texts (nullptr = not set). `reference` = text of INK4060_REFERENCE_KERNELS: a text
+// that turns the master switch on (sched_reference_forced) gives the defaults.
 inline SchedPolicy sched_policy_parse(const char* rounds, const char* pct, const char* short_first,
                                       const char* burst, const char* reference, const char* width = nullptr,
                                       const char* queue_rounds = nullptr) {
     SchedPolicy p{};
-    if (reference && std::string(reference) == "1") return p;
+    if (sched_reference_forced(reference)) return p;
     p.decode_rounds = sched_policy_int(rounds, 1, 1, 64);
     p.decode_pct = sched_policy_int(pct, 0, 0, 95);
     p.short_first = sched_policy_int(short_first, 0, 0, 1 << 20);

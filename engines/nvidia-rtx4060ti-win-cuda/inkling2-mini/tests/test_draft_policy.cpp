@@ -1700,6 +1700,10 @@ int test_conf_rule() {
     CHECK(conf_part_step(true, 7, 7) == 1 && conf_part_step(true, 7, 8) == 1 && conf_part_step(true, 7, 32) == 1);
     CHECK(conf_part_step(true, 7, 33) == 2 && conf_part_step(true, 3, 9) == 1);
     CHECK(conf_part_step(true, 0, 100) == 0 && conf_part_step(true, -1, 100) == 0 && conf_part_step(true, 7, 0) == 0);
+    // draft positions with a confidence value: at most kSpecMaxDrafts (a drafter block above 8 must not write after
+    // the confidence arrays); the block of today (8) keeps its 7 drafts
+    CHECK(conf_draft_limit(7) == 7 && conf_draft_limit(8) == kSpecMaxDrafts && conf_draft_limit(15) == kSpecMaxDrafts);
+    CHECK(conf_draft_limit(1) == 1 && conf_draft_limit(0) == 0 && conf_draft_limit(-3) == 0 && kSpecMaxDrafts == 7);
     // confidence from block maxima: 1 / sum of exp(v - max)
     CHECK(draft_conf_from_blocks(nullptr, 4) == 0.0f);
     {

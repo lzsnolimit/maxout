@@ -403,9 +403,19 @@ void PrefixCache::persist_finish_locked(std::shared_ptr<PersistJob> job) {
 void PrefixCache::persist_release_stage_locked(bool force) {
     if (persist_keep_stage_) return;  // insert_checkpoint is making a job that uses the buffers
     // INK4060_TURN_FAST bit 1: the buffers stay for the next insert_checkpoint call (each one is free now).
+    // Fail safe: they stay only when the free list holds each of them one time. If not, the buffers are freed as
+    // without the bit, and the next insert_checkpoint call takes new ones and makes the list again.
     if (tuning_.persist_stage_keep && !force) {
-        if (!persist_stage_.empty()) ++host_.persist_stage_keeps;
-        return;
+        if (persist_stage_.empty()) return;
+        bool whole = false;
+        {
+            std::lock_guard<std::mutex> lk(persist_mu_);
+            whole = detail::stage_free_list_whole(persist_stage_, persist_free_bufs_);
+        }
+        if (whole) {
+            ++host_.persist_stage_keeps;
+            return;
+        }
     }
     {
         std::lock_guard<std::mutex> lk(persist_mu_);
@@ -413,6 +423,14 @@ void PrefixCache::persist_release_stage_locked(bool force) {
     }
     for (uint8_t* buf : persist_stage_) pool_.backend().free_pinned_ram(buf);
     persist_stage_.clear();
+}
+
+bool PrefixCache::test_drop_free_stage_buffer() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> plk(persist_mu_);
+    if (persist_free_bufs_.empty()) return false;
+    persist_free_bufs_.pop_back();
+    return true;
 }
 
 bool PrefixCache::persist_pump_locked(size_t max_bufs) {

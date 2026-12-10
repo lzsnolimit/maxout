@@ -240,12 +240,17 @@ int test_dense_q6(cudaStream_t stream) {
     Rng rng;
     set_reference_kernels_override(0);
     // {N, K}: m16 shared-memory kernel with an N tail; a second matrix for the group; m16 direct-load kernel
-    // (K % 256 != 0); the 64x64-tile kernel (N > 16384: the shape class of the unembed).
-    const int shapes[4][2] = {{1000, 2304}, {384, 2304}, {200, 2272}, {16640, 2304}};
+    // (K % 256 != 0); the 64x64-tile kernel (N > 16384: the shape class of the unembed); the unembed class with an N
+    // tail: N % 8 == 2 as the production unembed (200,058: the last m16 tile has 2 real columns), one time with
+    // N % 64 == 2 and one time with N % 64 == 58 (the 64-column tail of 200,058), and N % 8 == 6.
+    const int kShapes = 7;
+    const int shapes[kShapes][2] = {{1000, 2304}, {384, 2304}, {200, 2272}, {16640, 2304},
+                                    {16642, 2304}, {16442, 2304}, {16646, 2304}};
     int n_cmp = 0;
+    int row1_cmp = 0, row1_tail_cmp = 0;
     size_t old_diff = 0, old_total = 0;
     double old_max_abs = 0.0;
-    for (int si = 0; si < 4; ++si) {
+    for (int si = 0; si < kShapes; ++si) {
         const int N = shapes[si][0], K = shapes[si][1];
         Q6Mat w;
         if (w.init(rng, N, K)) return 1;
@@ -294,6 +299,8 @@ int test_dense_q6(cudaStream_t stream) {
                 if (n <= 2) {
                     // INK4060_ROW1 bit 1: a 1-row launch of the unembed shape (N > 16384) runs on the m16 smem kernel
                     // (off: the 64x64-tile kernel); other shapes and 2 rows are not moved and are not counted
+                    std::vector<__nv_bfloat16> off_b;
+                    std::vector<float> off_f;
                     for (int m = 0; m < 2; ++m) {
                         set_row1_override(m ? kRow1Unembed : 0);
                         const uint64_t r0 = row1_launches();
@@ -303,6 +310,31 @@ int test_dense_q6(cudaStream_t stream) {
                         CHECK(rows_match(out_b, ref_b, perm, static_cast<size_t>(N)));
                         CHECK(rows_match(out_f, ref_f, perm, static_cast<size_t>(N)));
                         CHECK(row1_launches() == r0 + ((m == 1 && n == 1 && N > 16384) ? 1u : 0u));
+                        if (m == 0) {
+                            off_b = out_b;
+                            off_f = out_f;
+                            continue;
+                        }
+                        // The m16 route against the 64x64-tile kernel, direct: each word of the two output buffers,
+                        // and for the unembed route also the words after the row (a column of the last
+                        // tile that is outside N must not be written: the buffers keep their fill there).
+                        const size_t d_b = count_diff(out_b, off_b, on), d_f = count_diff(out_f, off_f, on);
+                        if (d_b != 0 || d_f != 0) {
+                            std::fprintf(stderr, "INK4060_ROW1 bit difference: N %d K %d rows %d trial %d: %zu bf16 words, %zu fp32 words\n",
+                                         N, K, n, trial, d_b, d_f);
+                        }
+                        CHECK(d_b == 0 && d_f == 0);
+                        for (size_t i = static_cast<size_t>(n) * static_cast<size_t>(N); n == 1 && N > 16384 && i < on; ++i) {
+                            uint32_t fw = 0;
+                            uint16_t bw = 0;
+                            std::memcpy(&fw, &out_f[i], 4);
+                            std::memcpy(&bw, &out_b[i], 2);
+                            CHECK(fw == 0xA5A5A5A5u && bw == 0xA5A5u);
+                        }
+                        if (n == 1 && N > 16384) {
+                            ++row1_cmp;
+                            row1_tail_cmp += (N % 8) != 0;
+                        }
                     }
                     set_row1_override(-1);
                 }
@@ -402,9 +434,13 @@ int test_dense_q6(cudaStream_t stream) {
     set_reference_kernels_override(-1);
     CHECK(old_diff > 0);   // the FP32 GEMV path is another arithmetic class (the comparison above is not old against old)
     std::printf("[PASS] dense Q6 row class: %d launches of 1..15 rows (random row subsets and orders) bit-identical to the "
-                "rows of the 16-row launch | m16 smem, m16 direct, 64x64 (N 16640), grouped | switch off and master switch: "
+                "rows of the 16-row launch | m16 smem, m16 direct, 64x64 (N 16640, 16642, 16442, 16646), grouped | switch off and master switch: "
                 "old routes, also outside a decode scope | FP32 GEMV path against the class: %.1f %% of the fp32 outputs differ, max abs %.3g\n",
                 n_cmp, 100.0 * static_cast<double>(old_diff) / static_cast<double>(old_total), old_max_abs);
+    CHECK(row1_cmp == 12 && row1_tail_cmp == 9);   // 4 unembed shapes x 3 trials; 3 of the shapes have an N tail
+    std::printf("[PASS] INK4060_ROW1 unembed route (m16 smem kernel, 1 row) against the 64x64-tile kernel: %d launches "
+                "bit-identical in each output word, %d of them with an N tail (N %% 8 = 2 and 6); no word written after the row\n",
+                row1_cmp, row1_tail_cmp);
     return 0;
 }
 

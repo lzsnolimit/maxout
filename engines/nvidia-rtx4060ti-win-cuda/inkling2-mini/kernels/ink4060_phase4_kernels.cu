@@ -11026,6 +11026,8 @@ void set_row1_override(int mask) { g_row1_override.store(mask); }
 uint64_t row1_launches() { return g_row1_launches.load(); }
 static bool row1_route(int bit) {
     static const int env_mask = decfix_env_int("INK4060_ROW1", kRow1Default);
+    // The caller of today (the unembed route) comes after rowclass16_route(), which is false under the master switch,
+    // so this test cannot be true there. It stays for a caller that is not behind the row class.
     if (reference_kernels_forced()) return false;
     const int ov = g_row1_override.load(std::memory_order_relaxed);
     if (!((ov < 0 ? env_mask : ov) & bit)) return false;

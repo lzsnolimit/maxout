@@ -1302,6 +1302,41 @@ int test_stage_keep() {
         seq.release_all(*k.pool);
         CHECK(k.cache->host_stats().persist_stage_allocs == 12);
     }
+    // Fail safe of the keep point: the buffers stay only when the free list holds each of them one time.
+    {
+        uint8_t b0 = 0, b1 = 0, b2 = 0;
+        using detail::stage_free_list_whole;
+        CHECK(stage_free_list_whole({}, {}));
+        CHECK(stage_free_list_whole({&b0, &b1, &b2}, {&b2, &b0, &b1}));   // each order
+        CHECK(!stage_free_list_whole({&b0, &b1, &b2}, {&b0, &b1}));       // a lost buffer
+        CHECK(!stage_free_list_whole({&b0, &b1}, {&b0, &b1, &b1}));       // a buffer two times
+        CHECK(!stage_free_list_whole({&b0, &b1, &b2}, {&b0, &b1, &b1}));  // one lost and one two times: same size
+        CHECK(!stage_free_list_whole({&b0}, {&b1}));
+    }
+    {
+        // A lost buffer: the write of this cycle uses the 3 buffers that are left. At its end the list is not whole,
+        // so the buffers are freed (no keep is counted), and the next cycle takes 4 new ones and keeps them.
+        const PrefixCacheHostStats h0 = k.cache->host_stats();
+        CHECK(h0.persist_stage_allocs == 12);
+        CHECK(k.cache->test_drop_free_stage_buffer());
+        CHECK(!f.cache->test_drop_free_stage_buffer());   // no kept buffer: the list is empty
+        for (int round = 0; round < 2; ++round) {
+            const auto toks = make_tokens(5, 15000 + 3000 * round);
+            SequenceKvState seq;
+            CHECK(k.make_seq(seq, toks) && k.cache->insert_checkpoint(toks, seq) > 0);
+            k.pump_all();
+            seq.release_all(*k.pool);
+            const PrefixCacheHostStats h = k.cache->host_stats();
+            CHECK(h.persist_stage_allocs == static_cast<uint64_t>(12 + 4 * round));
+            CHECK(h.persist_stage_keeps == h0.persist_stage_keeps + static_cast<uint64_t>(round));
+            CHECK(h.persist_done == h0.persist_done + static_cast<uint64_t>(round + 1) && h.persist_failed == 0);
+            CHECK(h.persist_pending == 0);
+        }
+        // The data of both cycles (3 buffers; new buffers): from SSD.
+        k.cache->evict_vram_to_ram(64);
+        k.cache->evict_ram_lru(1 << 20);
+        CHECK(k.check_hit(make_tokens(5, 15000)) == 0 && k.check_hit(make_tokens(5, 18000)) == 0);
+    }
     // The environment value of the process is the value of from_env.
     CHECK(PrefixCacheTuning::from_env().persist_stage_keep == ((turn_fast_env() & kTurnFastStageKeep) != 0));
     CHECK(!PrefixCacheTuning{}.persist_stage_keep);

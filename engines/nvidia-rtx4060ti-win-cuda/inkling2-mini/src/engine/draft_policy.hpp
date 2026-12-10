@@ -996,6 +996,11 @@ inline size_t conf_part_step(bool on, int parts, int vocab) {
     return static_cast<size_t>(parts) * blocks <= static_cast<size_t>(vocab) ? blocks : 0;
 }
 
+// Draft positions of one stream that have a confidence value: `n`, at most kSpecMaxDrafts (the size of the
+// confidence arrays of a step and of a round), 0 for a negative count. The confidence rule of a 1-stream step drafts
+// conf_draft_limit(block size - 1) tokens, so a drafter block above 8 does not write after the arrays.
+inline int conf_draft_limit(int n) { return std::clamp(n, 0, kSpecMaxDrafts); }
+
 constexpr int kConfKnots = 9;
 constexpr int kConfMaxParts = 4 * kSpecMaxDrafts;   // draft positions of one round that can have a confidence value
 struct ConfRuleCfg {

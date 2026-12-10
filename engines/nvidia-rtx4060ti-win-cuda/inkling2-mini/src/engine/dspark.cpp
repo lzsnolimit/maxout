@@ -1403,7 +1403,8 @@ bool DSparkDrafter::draft_block(DSparkSeqState& dseq,
         if (!check_cuda(cudaStreamSynchronize(stream_), "DSpark greedy draft sync", err)) return false;
         for (int s = 0; s < NS; ++s) out_draft_tokens[s] = h_draft_ids_stage_[s + 1];
         if (out_conf) {
-            for (int s = 0; s < NS; ++s) {
+            // out_conf holds kSpecMaxDrafts values
+            for (int s = 0; s < conf_draft_limit(NS); ++s) {
                 out_conf[s] = want_conf ? draft_conf_from_blocks(h_conf_vals_ + static_cast<size_t>(s) * conf_blocks,
                                                                  static_cast<int>(conf_blocks))
                                         : 1.0f;
@@ -1607,7 +1608,7 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
     // The bits in force for this runner: 0 without one row class for decode launches of 1..16 rows (row class guard).
     const bool conf_ready = (conf_rule_for(runner) & 1) != 0 && greedy && fixed_draft_steps <= 0;
     const bool conf_rule = conf_ready && !planned_fixed && small_override_ != 0;
-    if (conf_rule) ns = max_ns;
+    if (conf_rule) ns = conf_draft_limit(max_ns);
     float conf[kSpecMaxDrafts] = {};
     const bool conf_read = conf_rule || (conf_ready && spec_trace_ != nullptr);
     const auto small_t0 = std::chrono::steady_clock::now();
@@ -1635,7 +1636,7 @@ bool DSparkDrafter::speculative_step(ModelRunner& runner,
             // "B <streams> <stream> <pos0> <drafts made> <confidence of each position> <drafts that the verify gets>"
             std::string line = "B 1 0 " + std::to_string(pos0) + " " + std::to_string(drafted);
             char buf[32];
-            for (int i = 0; i < drafted; ++i) {
+            for (int i = 0; i < conf_draft_limit(drafted); ++i) {
                 std::snprintf(buf, sizeof(buf), " %.4f", conf[i]);
                 line += buf;
             }

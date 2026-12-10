@@ -58,6 +58,23 @@ int main() {
         // the master switch gives the defaults
         const SchedPolicy r = sched_policy_parse("4", "50", "2048", "3", "1");
         CHECK(!r.any() && r.decode_rounds == 1 && r.pf_burst == 1);
+        // the master switch text has the rule of the kernels: atoi(text) != 0
+        CHECK(sched_reference_forced("1") && sched_reference_forced("2") && sched_reference_forced("-1"));
+        CHECK(sched_reference_forced("1x") && sched_reference_forced(" 3") && sched_reference_forced("01"));
+        CHECK(!sched_reference_forced(nullptr) && !sched_reference_forced("") && !sched_reference_forced("0"));
+        CHECK(!sched_reference_forced("00") && !sched_reference_forced("on") && !sched_reference_forced("x1"));
+        for (const char* on : {"2", "-1", "1x", "7"}) {
+            const SchedPolicy r2 = sched_policy_parse("4", "50", "2048", "3", on, "2", "8");
+            CHECK(!r2.any() && r2.decode_rounds == 1 && r2.decode_pct == 0 && r2.short_first == 0 && r2.pf_burst == 1);
+            CHECK(r2.pf_width == 0 && r2.queue_rounds == 1);
+            CHECK(!sched_policy_from_text("rounds=3 pct=20 short=100 burst=2 width=2 qrounds=16", on).any());
+        }
+        for (const char* off : {"0", "", "off", "00"}) {
+            const SchedPolicy k2 = sched_policy_parse("4", "50", "2048", "3", off, "2", "8");
+            CHECK(k2.decode_rounds == 4 && k2.decode_pct == 50 && k2.short_first == 2048 && k2.pf_burst == 3);
+            CHECK(k2.pf_width == 2 && k2.queue_rounds == 8);
+            CHECK(sched_policy_from_text("width=2 qrounds=16", off).pf_width == 2);
+        }
         // each switch alone
         CHECK(sched_policy_parse("2", nullptr, nullptr, nullptr, nullptr).gated());
         CHECK(sched_policy_parse(nullptr, "10", nullptr, nullptr, nullptr).gated());

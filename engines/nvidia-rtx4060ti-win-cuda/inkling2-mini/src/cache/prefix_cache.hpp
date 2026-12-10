@@ -3,6 +3,7 @@
 #include "cache/kv_pool.hpp"
 #include "cache/ssd_cache.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -193,7 +194,8 @@ struct PrefixCacheHostStats {
     uint64_t persist_pump_ns = 0;        // owner thread: copies into the stage buffers and completion
     uint64_t persist_wait_ns = 0;        // owner thread: wait for the writer thread inside a drain
     uint64_t persist_stage_allocs = 0;   // stage buffers taken from the backend
-    uint64_t persist_stage_keeps = 0;    // times that the stage buffers were kept when the last write ended
+    uint64_t persist_stage_keeps = 0;    // times that the stage buffers were kept when the last write ended (not
+                                         // counted when the free list was not whole: the buffers are then freed)
     size_t persist_pending = 0;          // deferred writes not complete now
 };
 
@@ -214,6 +216,16 @@ struct LruLess {
     }
 };
 using LruSet = std::set<LruKey, LruLess>;
+
+// true: the free list holds each stage buffer exactly one time (in any order). The kept stage buffers of the deferred
+// write-through (INK4060_TURN_FAST bit 1) stay only in this state: a lost buffer or a buffer that is two times in
+// the list would stay for the life of the cache.
+inline bool stage_free_list_whole(std::vector<uint8_t*> stage, std::vector<uint8_t*> free_bufs) {
+    if (stage.size() != free_bufs.size()) return false;
+    std::sort(stage.begin(), stage.end());
+    std::sort(free_bufs.begin(), free_bufs.end());
+    return stage == free_bufs;
+}
 
 // true: the two candidate sequences are the same keys in the same order (check mode of the eviction index).
 inline bool lru_keys_equal(const std::vector<LruKey>& a, const std::vector<LruKey>& b) {
@@ -348,6 +360,9 @@ public:
     void set_tuning(const PrefixCacheTuning& t);
     PrefixCacheTuning tuning() const;
     PrefixCacheHostStats host_stats() const;
+    // Test aid (no caller in the engine): takes one buffer out of the free list of the stage buffers, the state
+    // after a lost buffer. false when the list is empty.
+    bool test_drop_free_stage_buffer();
 
 private:
     struct CachedNode {

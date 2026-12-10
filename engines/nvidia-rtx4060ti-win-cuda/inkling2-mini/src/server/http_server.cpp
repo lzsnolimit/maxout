@@ -853,7 +853,7 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         policy_ = sched_policy_parse(std::getenv("INK4060_SCHED_DECODE_ROUNDS"), std::getenv("INK4060_SCHED_DECODE_PCT"),
                                      std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_BURST"), ref,
                                      std::getenv("INK4060_SCHED_PF_WIDTH"), std::getenv("INK4060_SCHED_QUEUE_ROUNDS"));
-        if (const char* e = std::getenv("INK4060_SCHED_CTL"); e && *e && !(ref && std::string(ref) == "1")) {
+        if (const char* e = std::getenv("INK4060_SCHED_CTL"); e && *e && !sched_reference_forced(ref)) {
             sched_ctl_path_ = e;
         }
         sched_.policy = policy_;
