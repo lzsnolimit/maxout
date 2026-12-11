@@ -71,7 +71,7 @@ Args parse(int argc, char** argv) {
     if (a.chunk < 1 || a.tokens < 1 || a.cmp_tokens < 0 || a.order.empty()) usage("bad number");
     for (char c : a.order)
         if (c != '0' && c != '1') usage("--order must hold the characters 0 and 1 only");
-    if (a.attn_def != 1 && a.attn_def != 2) usage("--attn-def must be 1 or 2");
+    if (a.attn_def < 1 || a.attn_def > 3) usage("--attn-def must be 1, 2 or 3");   // A3v3 hook: 3
     return a;
 }
 

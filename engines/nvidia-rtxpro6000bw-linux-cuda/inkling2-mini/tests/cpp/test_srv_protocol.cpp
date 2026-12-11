@@ -250,7 +250,9 @@ int main() {
         CHECK(parse_attn_def_option("1", a) && a == 1);
         CHECK(parse_attn_def_option("2", a) && a == 2);
         a = 7;
-        for (const char* bad : {"", "0", "3", "12", "21", "1 ", " 2", "+1", "-2", "2.0", "1x", "v2", "two"}) CHECK(!parse_attn_def_option(bad, a));
+        CHECK(parse_attn_def_option("3", a) && a == 3);   // A3v3 hook: definition 3 is a valid value (not the default)
+        a = 7;   // A3v3 hook
+        for (const char* bad : {"", "0", "4", "12", "21", "31", "1 ", " 2", "+1", "-2", "2.0", "1x", "v2", "two"}) CHECK(!parse_attn_def_option(bad, a));
         CHECK(!parse_attn_def_option(nullptr, a));
         CHECK(a == 7);   // unchanged on a refusal
     }

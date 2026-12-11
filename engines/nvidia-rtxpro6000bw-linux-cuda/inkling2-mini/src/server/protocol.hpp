@@ -73,7 +73,7 @@ constexpr double kServerMemLimitGibDefault = 80.0;
 constexpr int kServerAttnDefDefault = 2;
 constexpr int resolve_attn_def(int given, bool real) { return given != 0 ? given : (real ? kServerAttnDefDefault : 1); }
 inline bool parse_attn_def_option(const char* text, int& out) {
-    if (!text || (text[0] != '1' && text[0] != '2') || text[1] != '\0') return false;
+    if (!text || (text[0] != '1' && text[0] != '2' && text[0] != '3') || text[1] != '\0') return false;   // A3v3 hook: 3 (docs/ARCHITECTURE.md section 4.2; not the default)
     out = text[0] - '0';
     return true;
 }

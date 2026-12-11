@@ -9,7 +9,7 @@
 //             [--fake-round-us 0] [--fake-row-us 0] [--fake-prefill-us-per-token 0] [--fake-eos-after 0]
 //             [--fake-max-new 1] [--fake-checkpoints]
 //   mx_server --tokenizer PATH/tokenizer.json --real-engine --model DIR [--expert-weights hf|bf16|exact]
-//             [--stream-ctx 32768] [--mem-limit-gib 80] [--kv-backend auto|mapped|fixed] [--no-draft] [--attn-def 1|2]
+//             [--stream-ctx 32768] [--mem-limit-gib 80] [--kv-backend auto|mapped|fixed] [--no-draft] [--attn-def 1|2|3]
 //             [the options above without the --fake ones]
 // --attn-def 1|2 (default 2 with the device engine since 2026-12-10; 1 is the switch back): the definition of the attention numerics, BatchOptions::attn_def
 // (docs/ARCHITECTURE.md section 4.1). It CHANGES the output bits: version 2 has its own reference path
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
         else if (a == "--stream-ctx") stream_ctx = num("--stream-ctx", val());
         else if (a == "--mem-limit-gib") mem_limit_gib = std::atof(val());
         else if (a == "--attn-def") {
-            if (!mx::parse_attn_def_option(val(), attn_def)) usage("--attn-def must be 1 or 2");
+            if (!mx::parse_attn_def_option(val(), attn_def)) usage("--attn-def must be 1, 2 or 3");   // A3v3 hook: 3
         }
         else if (a == "--streams") sc.max_streams = static_cast<int>(num("--streams", val()));
         else if (a == "--chunk") sc.chunk_tokens = static_cast<int>(num("--chunk", val()));
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
 #endif
     if (fake == real) usage("give --fake-engine or --real-engine");
     if (real && model_dir.empty()) usage("--real-engine needs --model");
-    if (attn_def == 2 && !real) usage("--attn-def 2 needs --real-engine");
+    if (attn_def >= 2 && !real) usage("--attn-def 2 or 3 needs --real-engine");   // A3v3 hook: 3
     attn_def = mx::resolve_attn_def(attn_def, real);
     // Options that do not change the output are ON by default with the device engine (owner rule of 2026-12-10;
     // resolve_server_defaults in src/server/protocol.hpp). An explicit switch wins; --no-prefix-cache,

@@ -47,6 +47,8 @@ struct BatchOptions {
     // 1 (default): no change. 2: the prefill chunks run the version 2 kernels of the single-stream engine and the
     // decode rounds and verify rounds run kernels/decode_attn_v2.cuh (the bits of k_attn_v2). The draft model keeps
     // its own attention.
+    // A3v3 hook: 3: the prefill chunks, the decode rounds and the verify rounds run definition 3 (docs/ARCHITECTURE.md
+    // section 4.2); the rounds run its reference kernel mxk::k_attn_v3_round.
     int attn_def = 1;
 };
 

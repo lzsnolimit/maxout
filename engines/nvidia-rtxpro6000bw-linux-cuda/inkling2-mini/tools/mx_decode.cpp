@@ -206,7 +206,7 @@ Args parse(int argc, char** argv) {
     if (a.chunk < 1 || a.rounds < 1 || a.warm < 0 || a.prof_rounds < 0) usage("bad number");
     if (!a.sp.greedy() && (!a.spec || a.draft_ref || a.ckpt)) usage("--temperature needs --spec with the batched draft step");
     if (a.drafts < 1 || a.drafts > 7) usage("--drafts must be 1..7");
-    if (a.attn_def != 1 && a.attn_def != 2) usage("--attn-def must be 1 or 2");   // D5 hook
+    if (a.attn_def < 1 || a.attn_def > 3) usage("--attn-def must be 1, 2 or 3");   // D5 hook; A3v3 hook: 3
     return a;
 }
 

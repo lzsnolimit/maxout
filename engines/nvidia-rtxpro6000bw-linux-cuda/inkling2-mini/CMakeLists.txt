@@ -68,6 +68,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d5.cmake OPTIONAL)   # D5 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d6.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n7.cmake OPTIONAL)   # N7 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n8.cmake OPTIONAL)   # N8 hook
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/attn_v3.cmake OPTIONAL)   # A3v3 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/x1.cmake OPTIONAL)
 
 foreach (t numeric safetensors kv_ring io config expert_plan kv_pool fast_plan)

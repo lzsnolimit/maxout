@@ -58,6 +58,7 @@ struct EngineOptions {
     double mem_limit_gib = 30.0;  // the constructor stops when the plan needs more device memory
     // N4 hook: definition of the attention numerics (docs/ARCHITECTURE.md section 4.1). 1: FP32 fused multiply-add
     // chains (k_attn). 2: tensor-core products with the rounding points of the Hugging Face implementation (k_attn_v2).
+    // A3v3 hook: 3: the one-pass attention of the rival engine (section 4.2; k_attn_v3, kernels/attn_v3.cuh).
     int attn_def = 1;
 };
 

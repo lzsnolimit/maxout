@@ -494,7 +494,7 @@ struct BatchCore {
         eo.scalar_gemm = opt.scalar_gemm;
         eo.expert_weights = opt.expert_weights;
         eo.mem_limit_gib = opt.mem_limit_gib;
-        if (opt.attn_def != 1 && opt.attn_def != 2) throw std::runtime_error("BatchEngine: attn_def must be 1 or 2");   // D5 hook
+        if (!attn_def_valid(opt.attn_def)) throw std::runtime_error("BatchEngine: attn_def must be 1, 2 or 3");   // D5 hook; A3v3 hook: 3 (engine/attn_v3.hpp)
         eo.attn_def = opt.attn_def;   // D5 hook: 1 = no change
         // The plan check of load() is that of the single-stream engine (its caches grow with max_ctx): give it
         // the smallest sizes here; the plan of this engine is checked below with the measured allocations.
