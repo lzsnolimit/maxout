@@ -47,6 +47,48 @@ Corrections of section 3 from this round:
   about 21 to 28 (the gain of N8 is 6.5 ms at position 0 and 13.7 ms with a full window), controllers 15, rest 12) plus 2.0 ms per 1,000 far keys. The experts are now
   half of the base; they and the far-key attention are the two items that decide the cold prefill.
 
+## 1b. Batch of 2026-12-11 (evening; branch `perf/rtxpro6000bw-inkling2-mini-batch3`)
+
+In the tree, ON by default, bit-identical to the reference path on the card [M]:
+
+- Node E2 (`MX_E2=0` turns it off): the NVFP4 expert kernel of a prefill chunk decodes its operand registers with
+  byte permutes in place of four table reads per block (`docs/idea-log-E2.md`). In situ: experts 83.4 -> 74.3 ms per
+  chunk, chunk 174.9 -> 167.5 ms.
+
+Cells with it (1 run each, survey) [M]: agent64k x 16 cold TTFT p50 83.6 -> 81.3 s, cold aggregate with TTFT
+23.0 -> 23.8 tokens/s; session total rate 108.2 -> 109.6 tokens/s, first-turn TTFT p95 101.1 -> 97.6 s. The cold
+prefill cells stay LOST (rival 42 to 43 s).
+
+What the batch found (it replaces estimates of sections 1a and 3):
+
+- With FIXED numerics (bit-identical to the present reference) no step above a few ms per chunk is left:
+  - Experts: this engine already makes one launch per layer with rows sorted by expert, as the rival does; item 2
+    of section 3 ("83 -> about 50 ms by one launch per layer") has no mechanism. The kernel runs at about 35 % of the
+    tensor-core peak and about 44 % of its time is the read and decode of the stored weights. E2 took 9 ms of that.
+  - Attention version 2: a CTA of 576 threads cannot have more than 96 registers on this card (launch rule of the
+    vendor's occupancy header), so "96 given, 112 allowed" of section 1a was WRONG. The best form of the local
+    kernel that can launch is predicted at 2 to 4 ms per chunk; two new far-key ideas at 1 to 3 ms
+    (`docs/idea-log-N9.md`).
+  - Verify round at 16 x 19K [M]: 54.8 ms (not 62): experts 23.8, attention 14.4, attention projections 9.1,
+    controllers 3.7, the rest about 6. Launch graphs already save 5 ms and the parallel launches 3.4 ms. No design
+    for the small nodes reaches 3 ms per round; "other dense nodes about 19 ms" of section 3 was a profiler sum
+    with synchronisation. Found: a round in which one run has fewer than 8 rows gets no launch graph (about 1 to
+    2 ms per round on average).
+- The steps that are large enough are numeric options of the rival (the owner allows them under the rules of
+  CONTRACT.md: a reference path, bit gates under it, an independent quality review):
+  1. Attention definition 3 = the rival's one-pass form (FP32 logit, running maximum, BF16 probability before the
+     value product). Built on a private tree and checked on the card at kernel level [M]: bits equal to its own
+     reference kernel; far keys 2.76 to 2.95 -> 1.16 ms per 1,000 keys x 8 applications (isolated, 16,320 keys);
+     near keys 5.96 -> 3.87. Computed effect: about -40 ms of the mean chunk at 83K (about 240 -> 200). Missing:
+     round kernels (rounds run the reference kernel now), tuning of the near / local kernel, a code review, the
+     quality run (about 56 to 75 card minutes for a resolution of about 1.2e-2 nats), parity against the rival.
+     Estimate: 1 to 2 worker sessions and about 2.5 card hours.
+  2. The rival's expert weight decode (its conversion instruction for pairs of 4-bit values, scales applied to
+     partial sums): about 14 to 17 ms per chunk [E]; changes the order of the operations. Not built.
+  3. Native FP4 / FP8 activations: -12 % of a chunk [M, earlier node]; needs round kernels.
+- Even with 1 to 3 the mean chunk at 83K is about 165 to 175 ms [C]; the rival's rate needs about 125. The rest
+  must come from the base (experts at 74 ms against a floor of 27 to 46).
+
 ## 2. Goal cells
 
 The column "Own, final default" holds the values of 2026-12-10 (tree 14a5994); the values of the round of

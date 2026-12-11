@@ -401,3 +401,23 @@ Cells of the integrated tree, 1 run each, exclusive card (survey) [M]; the colum
 Reading: the prefill is about 8 % faster in the cell (cold TTFT p50 and p95). The cold prefill cells stay LOST. The session total rate is above the range of the rival's 5 plain runs with 1 own run (survey, not a claim) and at the rival's one run with its draft model. The decode numbers did not change in kind (no decode change; 555.7 against 574.6 is the spread of single cold windows of about 3 s).
 
 Removed in this round: node F1 (controllers, mixes, router): bit-identical but slower on the card (controllers 15.4 -> 21.9 ms per chunk).
+
+## Batch of 2026-12-11 (evening): expert operand decode (node E2)
+
+Tree: branch `perf/rtxpro6000bw-inkling2-mini-batch3` (main 38e9418 + node E2). Server defaults as above (attention version 2, BF16 activations, BF16 KV). E2 changes no output bit and is on by default (`MX_E2=0` turns it off).
+
+Node check on the card [M]: 12 of 12 kernel checks equal, dumps equal to `MX_REF=1` (176 calls, 0 fallbacks). Isolated, 2,048 rows, new / old: gate/up 0.805 to 0.874, down 0.815 to 0.848. In situ (off / on / off): expert nodes 83.38 -> 74.28 ms per chunk; chunk 174.91 -> 167.53 ms (off runs 177.89 and 174.91).
+
+Cells, 1 run each, exclusive card (survey) [M]; "before" = the round of the morning (Q1 + N8):
+
+| Cell and metric | this batch | before | vLLM plain |
+|---|---|---|---|
+| agent64k x 16, cold TTFT p50 / p95, s | 81.3 / 165.9 | 83.6 / 171.7 | 42..43 / - |
+| agent64k x 16, cold aggregate with TTFT, tokens/s | 23.8 | 23.0 | 42.2..42.5 |
+| agent64k x 16, cold / warm all-streams decode, tokens/s | 563.2 / 557.3 | 555.7 / 557.1 | 357.7..362.3 / 364.9..366.1 |
+| agent64k x 16, warm TTFT p50, s | 0.23 | 0.14 | 4.18..5.65 |
+| session: generated tokens / session time, tokens/s | 109.6 | 108.2 | 94.9..105.5 (n = 5) |
+| session: first-turn TTFT p50 / p95, s | 14.2 / 97.6 | 14.8 / 101.1 | 12.0..25.6 / 50.4..51.0 |
+| session: warm-turn TTFT p50 / p95, s | 0.70 / 1.47 | 0.70 / 1.57 | 2.66..2.78 / 5.32..5.49 |
+
+Other card numbers of this batch [M]: verify round at 16 streams x 19,000 with the defaults: p50 54.8 ms (58.2 without the parallel launches, 59.8 without launch graphs); profiler parts: experts 23.8, attention 14.4, attention projections 9.1, controllers 3.7. Attention definition 3 (private tree, not in this branch), kernels only: far keys 1.164 ms per 1,000 keys x 8 applications against 2.76 to 2.95 for version 2 (isolated, 16,320 far keys).

@@ -806,6 +806,7 @@ bool RefEngine::Impl::fast_expert(const LayerW& lw, bool w13, const uint16_t* A,
     const float* scale = lw.mxfp8 ? nullptr
                          : (opt.expert_weights == ExpertWeightDef::kHfLoader ? (w13 ? lw.s13h.data() : lw.s2h.data()) : (w13 ? lw.s13.data() : lw.s2.data()));
     fast.force_expert2 = n1.round_rows ? n1.expert2[lw.mxfp8 ? 1 : 0] : -1;   // N1 hook: kernel variant of a round
+    fast.e2.chunk = n1.round_rows == 0;   // E2 hook: a call of a prefill chunk (node E2 does not change the rounds)
     const int launches = fast.expert(lw.mxfp8, A, a_stride, rowidx, w13 ? lw.w13 : lw.w2, w13 ? lw.w13_scale : lw.w2_scale, h_rows.offs, scale,
                                      N, K, C, c_stride, in_weight);   // N3 hook: in_weight
     for (int i = 0; i < launches; ++i) count();
