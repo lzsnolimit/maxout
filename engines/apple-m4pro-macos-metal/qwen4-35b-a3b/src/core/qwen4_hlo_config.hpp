@@ -54,6 +54,18 @@ struct HloConfig {
     int spec_tree_mode = 1;                  // QWEN4_SPEC_TREE_MODE (1=4-node d2, 2=6-node d3, 3=5-node d2)
     bool use_spec_multi_suffix_k = true;     // QWEN4_SPEC_MULTI_SUFFIX_K (W=2..4 multi-token suffix lookup verify)
     int spec_multi_suffix_max_k = 3;         // QWEN4_SPEC_MULTI_SUFFIX_MAX_K (1..7, capped by 16/W - 1)
+    // Wave M1: Dynamic multi-step 1207 MTP (W=2..4, M<=16), C=1 confidence-gated ADAPT-TREE, warm MTP ckpts
+    bool use_spec_multi_mtp_k = true;        // QWEN4_SPEC_MULTI_MTP_K (W=2..4 dynamic K-step 1207 MTP + Suffix blend)
+    int spec_multi_mtp_w2_k = 5;             // QWEN4_SPEC_MULTI_MTP_W2_K (W=2 target K, default 5 -> M=12)
+    int spec_multi_mtp_w3_k = 4;             // QWEN4_SPEC_MULTI_MTP_W3_K (W=3 target K, default 4 -> M=15)
+    int spec_multi_mtp_w4_k = 3;             // QWEN4_SPEC_MULTI_MTP_W4_K (W=4 target K, default 3 -> M=16)
+    bool use_spec_adapt_depth = true;        // QWEN4_SPEC_ADAPT_DEPTH (C=1 confidence-gated adaptive depth/tree)
+    bool use_spec_adapt_free_tree = true;    // QWEN4_SPEC_ADAPT_FREE_TREE (free 5-node Top-2 leaf on low step-0 margin)
+    float spec_adapt_t_tree = 0.45f;         // QWEN4_SPEC_ADAPT_T_TREE (step-0 margin threshold for free 5-node tree)
+    float spec_adapt_t_med = 2.4f;           // QWEN4_SPEC_ADAPT_T_MED (min_m >= t_med -> extend to K=5, M=6)
+    float spec_adapt_t_high = 3.6f;          // QWEN4_SPEC_ADAPT_T_HIGH (min_m >= t_high -> extend to high_k, M<=8)
+    int spec_adapt_high_k = 7;               // QWEN4_SPEC_ADAPT_HIGH_K (4..8, default 7 -> M=8)
+    bool use_spec_warm_mtp_ckpt = true;      // QWEN4_SPEC_WARM_MTP_CKPT (persist warm MTP KV in CoW prefix checkpoints)
 
     static bool env_flag_raw(bool ref_on, const char* name, bool default_val) {
         if (ref_on) return false;
@@ -103,7 +115,39 @@ struct HloConfig {
             c.use_spec_mtp_prefill = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MTP_PREFILL", true);
             c.use_spec_tree_mtp = env_flag_raw(c.ref_mode, "QWEN4_SPEC_TREE_MTP", false);
             c.use_spec_multi_suffix_k = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MULTI_SUFFIX_K", true);
+            c.use_spec_multi_mtp_k = env_flag_raw(c.ref_mode, "QWEN4_SPEC_MULTI_MTP_K", true);
+            c.use_spec_adapt_depth = env_flag_raw(c.ref_mode, "QWEN4_SPEC_ADAPT_DEPTH", true);
+            c.use_spec_adapt_free_tree = env_flag_raw(c.ref_mode, "QWEN4_SPEC_ADAPT_FREE_TREE", true);
+            c.use_spec_warm_mtp_ckpt = env_flag_raw(c.ref_mode, "QWEN4_SPEC_WARM_MTP_CKPT", true);
             if (!c.ref_mode) {
+                if (const char* v = std::getenv("QWEN4_SPEC_MULTI_MTP_W2_K"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_multi_mtp_w2_k = (iv < 1) ? 1 : (iv > 7 ? 7 : iv);
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_MULTI_MTP_W3_K"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_multi_mtp_w3_k = (iv < 1) ? 1 : (iv > 4 ? 4 : iv);
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_MULTI_MTP_W4_K"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_multi_mtp_w4_k = (iv < 1) ? 1 : (iv > 3 ? 3 : iv);
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_ADAPT_T_TREE"); v && v[0] != '\0') {
+                    const float fv = static_cast<float>(std::atof(v));
+                    if (fv >= 0.0f) c.spec_adapt_t_tree = fv;
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_ADAPT_T_MED"); v && v[0] != '\0') {
+                    const float fv = static_cast<float>(std::atof(v));
+                    if (fv >= 0.0f) c.spec_adapt_t_med = fv;
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_ADAPT_T_HIGH"); v && v[0] != '\0') {
+                    const float fv = static_cast<float>(std::atof(v));
+                    if (fv >= 0.0f) c.spec_adapt_t_high = fv;
+                }
+                if (const char* v = std::getenv("QWEN4_SPEC_ADAPT_HIGH_K"); v && v[0] != '\0') {
+                    const int iv = std::atoi(v);
+                    c.spec_adapt_high_k = (iv < 4) ? 4 : (iv > 8 ? 8 : iv);
+                }
                 if (const char* v = std::getenv("QWEN4_HLO_P5_IDX_MPP_TILE"); v && v[0] != '\0') {
                     c.p5_idx_mpp_tile = (std::atoi(v) == 32) ? 32 : 64;
                 }
@@ -181,6 +225,12 @@ struct HloCounters {
     std::atomic<uint64_t> spec_tree_alt_hits{0};
     std::atomic<uint64_t> spec_multi_sufk_steps{0};
     std::atomic<uint64_t> spec_multi_sufk_accepted{0};
+    std::atomic<uint64_t> spec_multi_mtpk_steps{0};
+    std::atomic<uint64_t> spec_multi_mtpk_accepted{0};
+    std::atomic<uint64_t> spec_adapt_tier0_tree{0};
+    std::atomic<uint64_t> spec_adapt_tier0_lin{0};
+    std::atomic<uint64_t> spec_adapt_tier1_med{0};
+    std::atomic<uint64_t> spec_adapt_tier2_high{0};
     std::atomic<uint64_t> fallback_hits{0};
 
     static HloCounters& get() {
@@ -228,6 +278,12 @@ struct HloCounters {
         spec_tree_alt_hits.store(0, std::memory_order_relaxed);
         spec_multi_sufk_steps.store(0, std::memory_order_relaxed);
         spec_multi_sufk_accepted.store(0, std::memory_order_relaxed);
+        spec_multi_mtpk_steps.store(0, std::memory_order_relaxed);
+        spec_multi_mtpk_accepted.store(0, std::memory_order_relaxed);
+        spec_adapt_tier0_tree.store(0, std::memory_order_relaxed);
+        spec_adapt_tier0_lin.store(0, std::memory_order_relaxed);
+        spec_adapt_tier1_med.store(0, std::memory_order_relaxed);
+        spec_adapt_tier2_high.store(0, std::memory_order_relaxed);
         fallback_hits.store(0, std::memory_order_relaxed);
     }
 
@@ -238,8 +294,8 @@ struct HloCounters {
             "gemm32x32=%llu smallm_mma=%llu qsa_idx_mma=%llu qsa_pf_mma=%llu qsa_dec_mma=%llu "
             "async_ple=%llu multi_mtp=%llu(%llu/%llu) p3[q8v2=%llu mpfv2=%llu bf32=%llu] "
             "p4[g64x32=%llu mdq4v=%llu idx=%llu] p5[elem=%llu gdnwy=%llu qsamq=%llu rep=%llu idxmpp=%llu q8v3=%llu] "
-            "spec[suf=%llu(%llu/%llu) mtp=%llu(%llu/%llu) tree=%llu(%llu,alt=%llu) msufk=%llu(%llu) "
-            "sl=%llu spk=%llu sm=%llu g2r=%llu] fallbacks=%llu\n",
+            "spec[suf=%llu(%llu/%llu) mtp=%llu(%llu/%llu) tree=%llu(%llu,alt=%llu) msufk=%llu(%llu) mmtpk=%llu(%llu) "
+            "adapt[t0t=%llu t0l=%llu t1=%llu t2=%llu] sl=%llu spk=%llu sm=%llu g2r=%llu] fallbacks=%llu\n",
             HloConfig::get().ref_mode ? 1 : 0,
             static_cast<unsigned long long>(moe_sort_par_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(moe_dec_down_fast_hits.load(std::memory_order_relaxed)),
@@ -276,6 +332,12 @@ struct HloCounters {
             static_cast<unsigned long long>(spec_tree_alt_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_multi_sufk_steps.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_multi_sufk_accepted.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_multi_mtpk_steps.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_multi_mtpk_accepted.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_adapt_tier0_tree.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_adapt_tier0_lin.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_adapt_tier1_med.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(spec_adapt_tier2_high.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_shortlist_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_verify_splitk_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(spec_smallm_mma_hits.load(std::memory_order_relaxed)),

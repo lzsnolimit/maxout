@@ -1579,6 +1579,7 @@ private:
                     la_T = next_end - target_end;
                 }
             }
+            const bool want_warm_mtp = is_final || (hit_ckpt && HloConfig::get().use_spec_warm_mtp_ckpt);
             const bool ok = runner_.prefill(sl.state,
                                             req.prompt_ids.data() + sl.prefill_cursor,
                                             piece,
@@ -1588,7 +1589,8 @@ private:
                                             &err,
                                             is_final ? &req.sp : nullptr,
                                             la_toks,
-                                            la_T);
+                                            la_T,
+                                            want_warm_mtp);
             if (!ok) {
                 finish_slot(sl, false, err, 500);
                 return consumed;
@@ -1619,9 +1621,12 @@ private:
                     finish_slot(sl, true, {});
                 } else {
                     sl.phase = SlotPhase::kDecoding;
-                    sl.state.mtp_seq_len = 0;
-                    sl.state.mtp_pooled_blocks = 0;
-                    sl.state.mtp_pending_fill = false;
+                    if (!HloConfig::get().use_spec_mtp_prefill) {
+                        sl.state.mtp_seq_len = 0;
+                        sl.state.mtp_pooled_blocks = 0;
+                        sl.state.mtp_pending_fill = false;
+                        sl.state.mtp_warm_seq_pos = -1;
+                    }
                     sl.mtp_ready = (runner_.mtp_enabled() && scfg_.mtp_draft > 0 && sl.state.mtp_k_cache != nullptr);
                 }
                 return consumed;
@@ -1739,7 +1744,11 @@ private:
                                                   !sl.req->sp.needs_host_sampling() && sl.state.is_paged() &&
                                                   draft_k >= 2 && max_spec_budget >= tree_need_depth &&
                                                   (sl.state.seq_len + tree_T <= sl.state.max_seq_len);
-                            const int phys_need = std::max(max_need + 1, may_tree ? tree_T : 0);
+                            const bool may_adapt_tree = hlo.use_spec_adapt_depth && hlo.use_spec_adapt_free_tree &&
+                                                        hlo.use_spec_zero_backup && !sl.req->sp.needs_host_sampling() &&
+                                                        sl.state.is_paged() && draft_k >= 3 && max_spec_budget >= 3 &&
+                                                        (sl.state.seq_len + 5 <= sl.state.max_seq_len);
+                            const int phys_need = std::max({max_need + 1, may_tree ? tree_T : 0, may_adapt_tree ? 5 : 0});
                             std::string perr;
                             if (!sl.state.ensure_pages_for(sl.state.seq_len + phys_need, &perr)) {
                                 prefix_cache_.evict_until_free_tokens(64);
@@ -1788,14 +1797,14 @@ private:
                                 sl.state.mtp_seq_len = 0;
                                 sl.state.mtp_pooled_blocks = 0;
                                 sl.state.mtp_pending_fill = false;
+                                sl.state.mtp_warm_seq_pos = -1;
                                 sl.mtp_ready = true;
                             }
                         }
                     }
                 } else {
-                    // Multi-way (W = 2..multi_mtp_max_ways): use batched zero-backup MTP (draft_k = 1) when eligible!
-                    // For W >= 4, adaptively gate on rolling acceptance EMA >= 0.55 (probe every 32 plain steps)
-                    // so high-acceptance coding/agent traffic gains +20..30% while hard random traffic has 0 regression!
+                    // Multi-way (W = 2..multi_mtp_max_ways): dynamic multi-step 1207 MTP + Suffix (W*(K+1) <= 16)
+                    // for W=2..4, and zero-backup K=1 batched MTP for W=5..6!
                     bool can_multi_mtp = HloConfig::get().use_multi_mtp &&
                                          runner_.mtp_enabled() && scfg_.mtp_draft > 0 &&
                                          W <= HloConfig::get().multi_mtp_max_ways &&
@@ -1810,9 +1819,18 @@ private:
                     std::vector<int> slot_max_k(W, 1);
                     if (can_multi_mtp) {
                         const auto& hlo = HloConfig::get();
-                        const int global_suf_k = (hlo.use_spec_suffix && hlo.use_spec_multi_suffix_k && W >= 2 && W <= 4)
-                            ? std::min(hlo.spec_multi_suffix_max_k, Qwen4Runner::kMaxMultiVerifyRows / W - 1)
-                            : 1;
+                        int global_multi_k = 1;
+                        if (W >= 2 && W <= 4) {
+                            const int cap_by_m = Qwen4Runner::kMaxMultiVerifyRows / W - 1;
+                            if (hlo.use_spec_multi_mtp_k) {
+                                const int want_by_w = (W == 2) ? hlo.spec_multi_mtp_w2_k
+                                                    : (W == 3) ? hlo.spec_multi_mtp_w3_k
+                                                               : hlo.spec_multi_mtp_w4_k;
+                                global_multi_k = std::min(want_by_w, cap_by_m);
+                            } else if (hlo.use_spec_suffix && hlo.use_spec_multi_suffix_k) {
+                                global_multi_k = std::min(hlo.spec_multi_suffix_max_k, cap_by_m);
+                            }
+                        }
                         for (int k = 0; k < W; ++k) {
                             ActiveSlot& sl = slots_[dec_idx[k]];
                             const int rem_tok = sl.req->max_tokens - sl.generated_tokens - 1;
@@ -1821,14 +1839,14 @@ private:
                                 rem_cap = std::min(rem_cap, sl.req->max_thinking_tokens - sl.thinking_tokens - 1);
                             }
                             const int seq_room = sl.state.max_seq_len - sl.state.seq_len - 1;
+                            const int mtp_room = sl.state.mtp_max_seq_len - sl.state.mtp_seq_len - 2;
                             if (!sl.mtp_ready || sl.force_think_end ||
                                 sl.state.mtp_k_cache == nullptr || !sl.state.is_paged() ||
-                                rem_cap < 1 || seq_room < 1 ||
-                                (sl.state.mtp_seq_len + 2 >= sl.state.mtp_max_seq_len)) {
+                                rem_cap < 1 || seq_room < 1 || mtp_room < 1) {
                                 can_multi_mtp = false;
                                 break;
                             }
-                            int want_k = std::min({std::max(1, global_suf_k), rem_cap, seq_room});
+                            int want_k = std::min({std::max(1, global_multi_k), rem_cap, seq_room, mtp_room});
                             std::string perr;
                             if (!sl.state.ensure_pages_for(sl.state.seq_len + want_k + 1, &perr)) {
                                 prefix_cache_.evict_until_free_tokens(64);
@@ -1905,6 +1923,7 @@ private:
                                     sl.state.mtp_seq_len = 0;
                                     sl.state.mtp_pooled_blocks = 0;
                                     sl.state.mtp_pending_fill = false;
+                                    sl.state.mtp_warm_seq_pos = -1;
                                     sl.mtp_ready = true;
                                 }
                             }

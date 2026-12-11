@@ -5850,3 +5850,67 @@ kernel void qwen4_top2_stage2_chunks_kernel(
         out_ids[args.out_offset + 2 * m + 1] = fi2;
     }
 }
+
+// Grid: (M, 1, 1), TG: (64, 1, 1)
+// Writes out_top1[out_offset + m] = top1, out_top2[out_offset + m] = top2,
+// and out_margin[out_offset + m] = top1_logit - top2_logit (for confidence-gated ADAPT-TREE).
+kernel void qwen4_top2_margin_stage2_chunks_kernel(
+    device int* out_top1 [[buffer(0)]],
+    device int* out_top2 [[buffer(1)]],
+    device float* out_margin [[buffer(2)]],
+    const device float* part_val [[buffer(3)]],
+    const device int* part_idx [[buffer(4)]],
+    constant ArgmaxChunksArgs& args [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int m = int(tgid);
+    if (m >= args.M) return;
+
+    float v1 = -INFINITY, v2 = -INFINITY;
+    int i1 = -1, i2 = -1;
+    if (int(tid) < args.num_parts) {
+        const int base = (m * args.num_parts + int(tid)) * 2;
+        v1 = part_val[base + 0]; i1 = part_idx[base + 0];
+        v2 = part_val[base + 1]; i2 = part_idx[base + 1];
+    }
+
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float ov1 = simd_shuffle_down(v1, off);
+        const int oi1 = simd_shuffle_down(i1, off);
+        const float ov2 = simd_shuffle_down(v2, off);
+        const int oi2 = simd_shuffle_down(i2, off);
+        top2_insert(v1, i1, v2, i2, ov1, oi1);
+        top2_insert(v1, i1, v2, i2, ov2, oi2);
+    }
+
+    threadgroup float sv1[2], sv2[2];
+    threadgroup int si1[2], si2[2];
+    if (lane == 0) {
+        sv1[sg] = v1; si1[sg] = i1;
+        sv2[sg] = v2; si2[sg] = i2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float fv1 = sv1[0], fv2 = sv2[0];
+        int fi1 = si1[0], fi2 = si2[0];
+        top2_insert(fv1, fi1, fv2, fi2, sv1[1], si1[1]);
+        top2_insert(fv1, fi1, fv2, fi2, sv2[1], si2[1]);
+        if (fi1 < 0) fi1 = 0;
+        if (fi2 < 0) fi2 = fi1;
+        if (args.num_chunks > 0) {
+            const int c1 = fi1 >> 12;
+            const int o1 = fi1 & 4095;
+            if (c1 >= 0 && c1 < args.num_chunks) fi1 = args.chunk_ids[c1] * 4096 + o1;
+            const int c2 = fi2 >> 12;
+            const int o2 = fi2 & 4095;
+            if (c2 >= 0 && c2 < args.num_chunks) fi2 = args.chunk_ids[c2] * 4096 + o2;
+        }
+        const float margin = (isfinite(fv1) && isfinite(fv2)) ? (fv1 - fv2) : 0.0f;
+        out_top1[args.out_offset + m] = fi1;
+        out_top2[args.out_offset + m] = fi2;
+        out_margin[args.out_offset + m] = margin;
+    }
+}

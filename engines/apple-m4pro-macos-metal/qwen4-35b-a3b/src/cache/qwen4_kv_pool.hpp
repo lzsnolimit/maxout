@@ -134,6 +134,12 @@ struct HybridPrefixEntry {
     std::vector<std::vector<float>> gdn_ssm;
     int32_t ple_token_history[2] = {0, 0};
     std::vector<bf16_t> ple_conv;
+    // Optional warm MTP Layer-0 KV snapshot (<= 512 tokens = <= 1.15 MiB) + last_backbone_hidden [8192]
+    int mtp_seq_len = 0;
+    std::vector<bf16_t> mtp_k;
+    std::vector<bf16_t> mtp_v;
+    std::vector<bf16_t> mtp_idx_k;
+    std::vector<bf16_t> last_backbone_hidden;
     uint64_t last_used_tick = 0;
 };
 
@@ -191,6 +197,11 @@ private:
         std::vector<std::vector<float>> gdn_ssm;
         int32_t ple_token_history[2] = {0, 0};
         std::vector<bf16_t> ple_conv;
+        int mtp_seq_len = 0;
+        std::vector<bf16_t> mtp_k;
+        std::vector<bf16_t> mtp_v;
+        std::vector<bf16_t> mtp_idx_k;
+        std::vector<bf16_t> last_backbone_hidden;
         uint64_t last_used_tick = 0;
     };
 

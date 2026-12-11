@@ -61,6 +61,8 @@ struct Qwen4StreamState {
     bf16_t* mtp_pooled_k = nullptr;
     int mtp_pooled_blocks = 0;
     int mtp_max_seq_len = 0;
+    int mtp_warm_seq_pos = -1;  // exact seq_len at which mtp_k_cache + last_backbone_hidden are synced (-1 = cold)
+    float mtp_acc_ema = 0.72f;  // unbiased step-0 MTP acceptance EMA (drives non-oscillating W=2..4 K scaling)
     bf16_t* last_backbone_hidden = nullptr; // [8192] BF16 (all 4 HC streams before final mixer!)
     // Lazy MTP KV catchup when accepted == K (eliminates extra post-verify metal_sync!)
     bool mtp_pending_fill = false;
@@ -143,7 +145,8 @@ public:
                  std::string* err = nullptr,
                  const SamplingParams* sp = nullptr,
                  const int32_t* lookahead_tokens = nullptr,
-                 int lookahead_T = 0);
+                 int lookahead_T = 0,
+                 bool warm_mtp_kv = false);
 
     // Explicitly launch async PLE prefetch into the inactive double-buffer slot.
     void prefetch_ple_async(const int64_t prev_hist[2], const int32_t* tokens, int T);
@@ -201,17 +204,30 @@ private:
                              const int (*tree_anc_slots)[4],
                              std::string* err);
 
+    bool verify_and_commit_tree_single(Qwen4StreamState& state,
+                                       int mtp_pos_saved,
+                                       int primary_max_depth,
+                                       int T,
+                                       const int32_t* tree_toks,
+                                       const int* parent,
+                                       const int* depth,
+                                       const int (*anc_slots)[4],
+                                       std::vector<int32_t>& out_emitted_tokens,
+                                       std::string* err);
+
     bool mtp_decode_step_tree(Qwen4StreamState& state,
                               int32_t anchor_token,
                               int tree_mode,
                               std::vector<int32_t>& out_emitted_tokens,
                               std::string* err);
 
-    bool mtp_decode_step_multi_suffix_k(MultiMtpDecodeItem* items,
-                                        int num_streams,
-                                        int K,
-                                        const int32_t drafts[][8],
-                                        std::string* err);
+    bool mtp_decode_step_multi_k(MultiMtpDecodeItem* items,
+                                 int num_streams,
+                                 int K,
+                                 const bool* suf_hit,
+                                 const int32_t suf_drafts[][8],
+                                 bool all_suf_hit,
+                                 std::string* err);
 
     void run_hc_block(const HyperConnectionWeights& hc,
                       bf16_t* hyper_io,
@@ -247,8 +263,10 @@ private:
 
     // Scratch views (sized for M_max = max_prefill_chunk)
     int32_t* d_tokens_ = nullptr;         // [M_max]
-    int32_t* d_argmax_ = nullptr;         // [8]
-    float* d_argmax_pv_ = nullptr;        // [8 * 64]
+    int32_t* d_argmax_ = nullptr;         // [16]
+    int32_t* d_mtp_top2_ = nullptr;       // [16]
+    float* d_mtp_margins_ = nullptr;      // [16]
+    float* d_argmax_pv_ = nullptr;        // [16 * 64]
     int32_t* d_argmax_pi_ = nullptr;      // [8 * 64]
     bf16_t* d_hyper_ = nullptr;           // [M_max, 8192]
     bf16_t* d_normed_ = nullptr;          // [M_max, 8192]

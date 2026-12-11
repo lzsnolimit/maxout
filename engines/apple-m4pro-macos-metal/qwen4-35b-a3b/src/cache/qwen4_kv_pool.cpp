@@ -338,6 +338,11 @@ int Qwen4HybridPrefixCache::lookup_longest(const int32_t* tokens, int len, Hybri
     out_entry.ple_token_history[0] = ck.ple_token_history[0];
     out_entry.ple_token_history[1] = ck.ple_token_history[1];
     out_entry.ple_conv = ck.ple_conv;
+    out_entry.mtp_seq_len = ck.mtp_seq_len;
+    out_entry.mtp_k = ck.mtp_k;
+    out_entry.mtp_v = ck.mtp_v;
+    out_entry.mtp_idx_k = ck.mtp_idx_k;
+    out_entry.last_backbone_hidden = ck.last_backbone_hidden;
     out_entry.last_used_tick = now_tick;
 
     pool_->retain_pages(out_entry.pages);
@@ -394,6 +399,11 @@ void Qwen4HybridPrefixCache::insert(const HybridPrefixEntry& entry) {
     ck.ple_token_history[0] = entry.ple_token_history[0];
     ck.ple_token_history[1] = entry.ple_token_history[1];
     ck.ple_conv = entry.ple_conv;
+    ck.mtp_seq_len = entry.mtp_seq_len;
+    ck.mtp_k = entry.mtp_k;
+    ck.mtp_v = entry.mtp_v;
+    ck.mtp_idx_k = entry.mtp_idx_k;
+    ck.last_backbone_hidden = entry.last_backbone_hidden;
     ck.last_used_tick = now_tick;
     nodes_[cur].last_used_tick = now_tick;
 

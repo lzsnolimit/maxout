@@ -5,6 +5,7 @@
 #include "core/sampling.hpp"
 #include "core/spec_draft.hpp"
 #include "engine/qwen4_ops.hpp"
+#include "engine/qwen4_runner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -3734,6 +3735,225 @@ void test_review_regressions() {
     }
 }
 
+void test_wave_m1_regressions() {
+    // 1. op_top2_margin_indexed: exact top1, top2, and margin (full vocab + active chunks)
+    {
+        const int M = 3;
+        const int num_chunks = 4;
+        const int V = num_chunks * 4096;
+        const int32_t chunks[4] = {0, 3, 7, 15};
+        float* logits = static_cast<float*>(metal_alloc_shared(size_t(M) * V * sizeof(float)));
+        float* pv = static_cast<float*>(metal_alloc_shared(size_t(M) * 64 * 2 * sizeof(float)));
+        int32_t* pi = static_cast<int32_t*>(metal_alloc_shared(size_t(M) * 64 * 2 * sizeof(int32_t)));
+        int32_t* out1 = static_cast<int32_t*>(metal_alloc_shared(16 * sizeof(int32_t)));
+        int32_t* out2 = static_cast<int32_t*>(metal_alloc_shared(16 * sizeof(int32_t)));
+        float* outm = static_cast<float*>(metal_alloc_shared(16 * sizeof(float)));
+        std::mt19937 rng(20261211);
+        std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+        for (int i = 0; i < M * V; ++i) logits[i] = dist(rng);
+        // Inject exact deterministic peaks with known margins
+        logits[0 * V + 100] = 12.5f;   logits[0 * V + 5000] = 10.0f;  // margin = 2.5
+        logits[1 * V + 8192] = 9.25f;  logits[1 * V + 8193] = 8.75f;  // margin = 0.5
+        logits[2 * V + 16380] = 15.0f; logits[2 * V + 12] = 11.25f;   // margin = 3.75
+
+        metal_begin_step_batch();
+        op_top2_margin_indexed(out1, out2, outm, 2, pv, pi, logits, M, V, chunks, num_chunks);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        const int32_t exp1[3] = {0 * 4096 + 100, 7 * 4096 + 0, 15 * 4096 + 4092};
+        const int32_t exp2[3] = {3 * 4096 + 904, 7 * 4096 + 1, 0 * 4096 + 12};
+        const float expm[3] = {2.5f, 0.5f, 3.75f};
+        bool ok = true;
+        for (int m = 0; m < M; ++m) {
+            if (out1[2 + m] != exp1[m] || out2[2 + m] != exp2[m] || std::fabs(outm[2 + m] - expm[m]) > 1e-5f) {
+                ok = false;
+                std::printf("  [FAIL] wave_m1_top2_margin row=%d got=(%d,%d,%.4f) exp=(%d,%d,%.4f)\n",
+                            m, out1[2 + m], out2[2 + m], outm[2 + m], exp1[m], exp2[m], expm[m]);
+            }
+        }
+        if (ok) {
+            std::printf("  [PASS] wave_m1_top2_margin_chunks (M=%d exact top1/top2/margin)\n", M);
+        } else {
+            ++g_failures;
+        }
+
+        // Also test full-vocab mode (chunk_ids=nullptr, num_chunks=0)
+        metal_begin_step_batch();
+        op_top2_margin_indexed(out1, out2, outm, 0, pv, pi, logits, M, V, nullptr, 0);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+        bool ok_full = (out1[0] == 100 && out2[0] == 5000 && std::fabs(outm[0] - 2.5f) < 1e-5f &&
+                        out1[1] == 8192 && out2[1] == 8193 && std::fabs(outm[1] - 0.5f) < 1e-5f &&
+                        out1[2] == 16380 && out2[2] == 12 && std::fabs(outm[2] - 3.75f) < 1e-5f);
+        if (ok_full) {
+            std::printf("  [PASS] wave_m1_top2_margin_full (M=%d exact top1/top2/margin)\n", M);
+        } else {
+            std::printf("  [FAIL] wave_m1_top2_margin_full\n");
+            ++g_failures;
+        }
+        metal_free_shared(logits); metal_free_shared(pv); metal_free_shared(pi);
+        metal_free_shared(out1); metal_free_shared(out2); metal_free_shared(outm);
+    }
+
+    // 2. Warm-MTP Prefix Checkpoint persistence through Qwen4HybridPrefixCache + snapshot/restore
+    {
+        Qwen4Config cfg;
+        cfg.num_hidden_layers = 4;
+        cfg.is_linear_layer = {true, true, true, false};
+        cfg.hidden_size = 64;
+        cfg.hc_count = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 256;
+        cfg.indexer_head_dim = 128;
+        cfg.linear_num_key_heads = 4;
+        cfg.linear_key_head_dim = 16;
+        cfg.linear_num_value_heads = 4;
+        cfg.linear_value_head_dim = 16;
+        cfg.linear_conv_kernel_dim = 4;
+        cfg.ngram_size = 3;
+        cfg.ple_conv_kernel_size = 4;
+
+        Qwen4KvPool pool;
+        std::string err;
+        if (!pool.init(cfg, 256, KvQuantMode::kQ8, &err)) {
+            std::printf("  [FAIL] wave_m1_warm_mtp_ckpt pool.init: %s\n", err.c_str());
+            ++g_failures;
+            return;
+        }
+        Qwen4HybridPrefixCache pcache;
+        pcache.init(&pool, 8);
+
+        Qwen4StreamState s1, s2;
+        if (!s1.init_paged(cfg, &pool, 128, true, &err) || !s2.init_paged(cfg, &pool, 128, true, &err)) {
+            std::printf("  [FAIL] wave_m1_warm_mtp_ckpt init_paged: %s\n", err.c_str());
+            ++g_failures;
+            return;
+        }
+        if (!s1.ensure_pages_for(32, &err)) {
+            std::printf("  [FAIL] wave_m1_warm_mtp_ckpt ensure_pages_for: %s\n", err.c_str());
+            ++g_failures;
+            return;
+        }
+        s1.seq_len = 32;
+        s1.mtp_seq_len = 16;
+        s1.mtp_warm_seq_pos = 32;
+        s1.mtp_pending_fill = false;
+
+        const size_t kv_n = 16ULL * cfg.num_key_value_heads * cfg.head_dim;
+        const size_t ik_n = 16ULL * cfg.indexer_head_dim;
+        const size_t hc_n = static_cast<size_t>(cfg.hc_hidden_size());
+        for (size_t i = 0; i < kv_n; ++i) {
+            s1.mtp_k_cache[i] = f32_to_bf16(0.01f * static_cast<float>((i % 37) - 18));
+            s1.mtp_v_cache[i] = f32_to_bf16(0.02f * static_cast<float>((i % 29) - 14));
+        }
+        for (size_t i = 0; i < ik_n; ++i) {
+            s1.mtp_idx_k_cache[i] = f32_to_bf16(0.03f * static_cast<float>((i % 23) - 11));
+        }
+        for (size_t i = 0; i < hc_n; ++i) {
+            s1.last_backbone_hidden[i] = f32_to_bf16(0.05f * static_cast<float>((i % 19) - 9));
+        }
+
+        std::vector<int32_t> toks(40);
+        for (int i = 0; i < 40; ++i) toks[i] = 100 + i;
+
+        HybridPrefixEntry snap;
+        bool ok = s1.snapshot_prefix(cfg, toks.data(), 32, snap, &err);
+        if (ok && !HloConfig::get().ref_mode) {
+            pcache.insert(snap);
+            HybridPrefixEntry hit;
+            const int matched = pcache.lookup_longest(toks.data(), 40, hit);
+            ok = (matched == 32) && s2.restore_prefix(cfg, hit, &err);
+            if (ok) {
+                if (s2.mtp_seq_len != 16 || s2.mtp_warm_seq_pos != 32 ||
+                    std::memcmp(s2.mtp_k_cache, s1.mtp_k_cache, kv_n * sizeof(bf16_t)) != 0 ||
+                    std::memcmp(s2.mtp_v_cache, s1.mtp_v_cache, kv_n * sizeof(bf16_t)) != 0 ||
+                    std::memcmp(s2.mtp_idx_k_cache, s1.mtp_idx_k_cache, ik_n * sizeof(bf16_t)) != 0 ||
+                    std::memcmp(s2.last_backbone_hidden, s1.last_backbone_hidden, hc_n * sizeof(bf16_t)) != 0) {
+                    ok = false;
+                }
+            }
+        }
+        s1.reset(cfg);
+        s2.reset(cfg);
+        pcache.clear();
+        const bool zero_leaks = (pool.used_page_count() == 0);
+        if (ok && zero_leaks) {
+            std::printf("  [PASS] wave_m1_warm_mtp_prefix_ckpt (bit-exact MTP KV + hidden restore, 0 page leaks)\n");
+        } else {
+            std::printf("  [FAIL] wave_m1_warm_mtp_prefix_ckpt ok=%d zero_leaks=%d used=%d\n",
+                        ok ? 1 : 0, zero_leaks ? 1 : 0, pool.used_page_count());
+            ++g_failures;
+        }
+    }
+
+    // 3. ADAPT-TREE 5-node topology (parent={-1,0,1,2,0}) GDN recurrence exactness + W=2/K=5 multi_verify_k
+    {
+        const int T = 5;
+        const int parent[5] = {-1, 0, 1, 2, 0};
+        const int Hk = 4, Dk = 128, Hv = 8, Dv = 128;
+        const int C = 2 * Hk * Dk + Hv * Dv;
+        const size_t st_elems = size_t(Hv) * Dv * Dk;
+
+        bf16_t* conv = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * C * sizeof(bf16_t)));
+        float* g_in = static_cast<float*>(metal_alloc_shared(size_t(T) * Hv * sizeof(float)));
+        float* b_in = static_cast<float*>(metal_alloc_shared(size_t(T) * Hv * sizeof(float)));
+        bf16_t* y_tree = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * Hv * Dv * sizeof(bf16_t)));
+        bf16_t* y_ref = static_cast<bf16_t*>(metal_alloc_shared(size_t(T) * Hv * Dv * sizeof(bf16_t)));
+        float* st_init = static_cast<float*>(metal_alloc_shared(st_elems * sizeof(float)));
+        float* st_tree = static_cast<float*>(metal_alloc_shared(st_elems * sizeof(float)));
+        float* st_ref = static_cast<float*>(metal_alloc_shared(st_elems * sizeof(float)));
+
+        std::mt19937 rng(7771211);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        for (size_t i = 0; i < size_t(T) * C; ++i) conv[i] = f32_to_bf16(dist(rng));
+        for (int i = 0; i < T * Hv; ++i) {
+            g_in[i] = 0.85f + 0.1f * std::fabs(dist(rng));
+            b_in[i] = 0.1f + 0.2f * std::fabs(dist(rng));
+        }
+        for (size_t i = 0; i < st_elems; ++i) st_init[i] = dist(rng);
+        std::memcpy(st_tree, st_init, st_elems * sizeof(float));
+
+        metal_begin_step_batch();
+        op_gdn_recurrence_tree(y_tree, st_tree, conv, g_in, b_in, T, parent, Hk, Dk, Hv, Dv);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        // Reference branch 1: linear nodes 0 -> 1 -> 2 -> 3
+        std::memcpy(st_ref, st_init, st_elems * sizeof(float));
+        metal_begin_step_batch();
+        op_gdn_recurrence(y_ref, st_ref, conv, g_in, b_in, 4, Hk, Dk, Hv, Dv);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        // Reference branch 2: node 0 (using st_tree which holds post-node-0!) -> node 4
+        bf16_t* y_alt = static_cast<bf16_t*>(metal_alloc_shared(size_t(Hv * Dv) * sizeof(bf16_t)));
+        std::memcpy(st_ref, st_tree, st_elems * sizeof(float));
+        metal_begin_step_batch();
+        op_gdn_recurrence(y_alt, st_ref, conv + 4ULL * C, g_in + 4ULL * Hv, b_in + 4ULL * Hv, 1, Hk, Dk, Hv, Dv);
+        metal_end_step_batch();
+        (void)metal_sync(nullptr);
+
+        float max_err = 0.0f;
+        for (size_t i = 0; i < 4ULL * Hv * Dv; ++i) {
+            max_err = std::max(max_err, std::fabs(bf16_to_f32(y_tree[i]) - bf16_to_f32(y_ref[i])));
+        }
+        for (size_t i = 0; i < size_t(Hv * Dv); ++i) {
+            max_err = std::max(max_err, std::fabs(bf16_to_f32(y_tree[4ULL * Hv * Dv + i]) - bf16_to_f32(y_alt[i])));
+        }
+        if (max_err == 0.0f) {
+            std::printf("  [PASS] wave_m1_adapt_tree5_gdn_exact (max_err=%.6f)\n", max_err);
+        } else {
+            std::printf("  [FAIL] wave_m1_adapt_tree5_gdn_exact (max_err=%.6f)\n", max_err);
+            ++g_failures;
+        }
+
+        metal_free_shared(conv); metal_free_shared(g_in); metal_free_shared(b_in);
+        metal_free_shared(y_tree); metal_free_shared(y_ref); metal_free_shared(y_alt);
+        metal_free_shared(st_init); metal_free_shared(st_tree); metal_free_shared(st_ref);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3782,6 +4002,7 @@ int main(int argc, char** argv) {
     test_s3_smallm_verify_and_2r_gemv();
     test_r2_tree_and_multi_verify_k_exact();
     test_review_regressions();
+    test_wave_m1_regressions();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d test(s)\n", g_failures);

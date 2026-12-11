@@ -717,6 +717,62 @@ void op_top2_indexed(int32_t* d_out_ids, int out_offset, float* d_part_val, int3
     }
 }
 
+void op_top2_margin_indexed(int32_t* d_out_top1, int32_t* d_out_top2, float* d_out_margin,
+                            int out_offset, float* d_part_val, int32_t* d_part_idx,
+                            const float* d_logits, int M, int vocab_size,
+                            const int32_t* chunk_ids, int num_chunks) {
+    if (M <= 0) return;
+    auto* c = ctx();
+
+    constexpr int kParts = 64;
+    ArgmaxArgs args{M, vocab_size, kParts};
+    const size_t pv_bytes = static_cast<size_t>(M) * kParts * 2ULL * sizeof(float);
+    const size_t pi_bytes = static_cast<size_t>(M) * kParts * 2ULL * sizeof(int32_t);
+    {
+        id<MTLComputePipelineState> pso1 = c->pipeline("qwen4_top2_stage1_kernel");
+        if (!pso1) return;
+        MetalMemRange r[1] = {MetalMemRange::make(d_logits, static_cast<size_t>(M) * vocab_size * sizeof(float))};
+        MetalMemRange w[2] = {MetalMemRange::make(d_part_val, pv_bytes), MetalMemRange::make(d_part_idx, pi_bytes)};
+        auto se = c->acquire_encoder_concurrent(r, 1, w, 2);
+        if (!se) return;
+        [se.enc setComputePipelineState:pso1];
+        set_buf(se.enc, d_part_val, 0);
+        set_buf(se.enc, d_part_idx, 1);
+        set_buf(se.enc, d_logits, 2);
+        [se.enc setBytes:&args length:sizeof(args) atIndex:3];
+        [se.enc dispatchThreadgroups:MTLSizeMake(kParts, static_cast<NSUInteger>(M), 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    {
+        id<MTLComputePipelineState> pso2 = c->pipeline("qwen4_top2_margin_stage2_chunks_kernel");
+        if (!pso2) return;
+        MetalMemRange r[2] = {MetalMemRange::make(d_part_val, pv_bytes), MetalMemRange::make(d_part_idx, pi_bytes)};
+        MetalMemRange w[3] = {
+            MetalMemRange::make(d_out_top1 + out_offset, static_cast<size_t>(M) * sizeof(int32_t)),
+            MetalMemRange::make(d_out_top2 + out_offset, static_cast<size_t>(M) * sizeof(int32_t)),
+            MetalMemRange::make(d_out_margin + out_offset, static_cast<size_t>(M) * sizeof(float)),
+        };
+        auto se = c->acquire_encoder_concurrent(r, 2, w, 3);
+        if (!se) return;
+        ArgmaxChunksArgs cargs{};
+        cargs.M = M;
+        cargs.vocab_size = vocab_size;
+        cargs.num_parts = kParts;
+        cargs.out_offset = out_offset;
+        cargs.num_chunks = (chunk_ids && num_chunks > 0) ? std::min(num_chunks, 64) : 0;
+        for (int i = 0; i < cargs.num_chunks; ++i) cargs.chunk_ids[i] = chunk_ids[i];
+        [se.enc setComputePipelineState:pso2];
+        set_buf(se.enc, d_out_top1, 0);
+        set_buf(se.enc, d_out_top2, 1);
+        set_buf(se.enc, d_out_margin, 2);
+        set_buf(se.enc, d_part_val, 3);
+        set_buf(se.enc, d_part_idx, 4);
+        [se.enc setBytes:&cargs length:sizeof(cargs) atIndex:5];
+        [se.enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M), 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+}
+
 void op_split4_rows(bf16_t* o0, bf16_t* o1, bf16_t* o2, bf16_t* o3,
                     const bf16_t* src, int M, int n0, int n1, int n2, int n3) {
     if (M <= 0) return;

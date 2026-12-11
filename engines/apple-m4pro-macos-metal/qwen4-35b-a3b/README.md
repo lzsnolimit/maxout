@@ -84,6 +84,33 @@ Combines zero-GPU-cost Suffix/N-gram drafting with **single-CB chained linear `K
 
 Because `1207` MTP achieves `80%-96%` acceptance on code/JSON through step 3, a straight `K=3` chain (`T=4` verify = `0.98x` of `M=1` on M4 Pro) beats both `4-node d2` (`+10.4%`) and `6-node d3` (`+18.6%`, avoiding `T=6` verify cost), while also accelerating stochastic (`temperature > 0`) requests uniformly.
 
+#### Wave M1 Upgrades: Dynamic Multi-Step `W=2..4` MTP (`M <= 16`), `C=1` Confidence-Gated `ADAPT-TREE`, and Warm-MTP Prefix Checkpoints
+
+Wave M1 upgrades the speculative engine across three dimensions while preserving `<= 16 KiB` TG SRAM discipline and zero quality loss:
+- **Dynamic Multi-Step `1207` MTP + Per-Stream Suffix (`W = 2..4`, `W*(K+1) <= 16`)**: replaces `K=1`-only multi-way MTP fallback with single-CB chained `K`-step `1207` MTP (`W=2 -> K=5`, `W=3 -> K=4`, `W=4 -> K=3`, blended per-stream with Suffix lookup) gated by an unbiased step-0 rolling acceptance EMA (`mtp_acc_ema`, thresholds `0.68` / `0.78`) so high-acceptance code/JSON runs full `K=3..5` while hard prose and stochastic streams lock onto `K=1` without oscillation or 256-expert coupon-collector MoE read bloat.
+- **`C=1` Confidence-Gated Adaptive Depth / `ADAPT-TREE`**: Phase 1A runs `L1 = 3` draft steps via `op_top2_margin_indexed` (recording `top1`, `top2`, and logit margin `v1 - v2`). Low step-0 margin (`m0 < 0.45`) verifies a free 5-node Top-2 leaf tree (`[0->1->2->3, 0->4]`, zero extra MTP steps); medium/high `min_m` (`>= 2.4` / `>= 3.6`) extends to `K = 5` (`M = 6`) or `K = 7` (`M = 8`).
+- **Warm-MTP CoW Prefix Checkpoints & Shortlist Fix**: persists up to `512` tokens (`<= 1.15 MiB`) of warm MTP Layer-0 KV + `last_backbone_hidden` inside CoW prefix checkpoints, continues MTP KV seamlessly across warm prefix remainders `<= 256` tokens (and preserves prefill-warmed MTP KV in `qwen4_server`), and derives active 4K shortlist chunks from `active_vocab_blocks()` (`sl` 100% active).
+
+Strict back-to-back A/B `[M]` results on Apple M4 Pro (note: shared-host GPU contention from external `maxout-g4` Metal emulators scaled raw plain decode during the A/B window; deterministic `rounds`/`avg_emit`, back-to-back `Control` vs `Wave M1` ratios, and measured `temp=0` text parity vs `Control OFF` via `--compare-texts` are reported verbatim):
+
+| Benchmark (`128` output tokens/stream, `--kv-quant q8`) | Control (`Wave M1 OFF`) | **Wave M1 (`ON`)** | Delta | Measured Parity |
+| :--- | :---: | :---: | :---: | :---: |
+| **CLI `C=1 coding_refactor` (`--bench-spec`)** | `44 rnds`, `2.89 emit/rnd` (`1.66x`) | **`39 rnds`, `3.26 emit/rnd` (`1.78x-1.96x`)** | **`+12.8%` emit/rnd** | `DIFF@6` (pre-existing, same as OFF) |
+| **CLI `C=1 agent_json_edit` (`--bench-spec`)** | `24 rnds`, `5.29 emit/rnd` (`2.63x`) | **`21 rnds`, `6.05 emit/rnd` (`3.08x`)** | **`+14.4%` emit/rnd** | **128/128 BIT-EXACT** |
+| **CLI `C=1 code_class_edit` (`--bench-spec`)** | `23 rnds`, `5.52 emit/rnd` (`2.63x`) | **`22 rnds`, `5.77 emit/rnd` (`3.53x`)** | **`+4.5%` emit/rnd** | **128/128 BIT-EXACT** |
+| **CLI `C=1 novel_prose` (`--bench-spec`)** | `55 rnds`, `2.31 emit/rnd` (`1.34x`) | **`48 rnds`, `2.65 emit/rnd`** | **`+14.7%` emit/rnd** | `DIFF@39` (pre-existing, same as OFF) |
+| **CLI `W=4` Coding/JSON (`--bench-spec-multi`)** | `46 rnds`, `2.76/str`, `1.29x` (`134.40` @ `104.41` plain) | **`36 rnds`, `3.53/str`, `1.55x` (`108.90` @ `70.06` plain)** | **`+27.9%` emit / `+20.2%` ratio** | **4/4 Streams EXACT** |
+| **HTTP SSE `C=1 code_edit` (A/B)** | `91.27 tok/s` dec (`63.93` E2E) | **`94.98 tok/s` dec (`66.33` E2E)** | **`+4.1%` dec** | **1/1 EXACT vs OFF** |
+| **HTTP SSE `C=1 json_edit` (A/B)** | `94.81 tok/s` dec (`64.31` E2E) | **`113.21 tok/s` dec (`68.97` E2E)** | **`+19.4%` dec** | **1/1 EXACT vs OFF** |
+| **HTTP SSE `C=1 novel` (A/B)** | `32.51 tok/s` dec (`31.26` E2E) | **`41.80 tok/s` dec (`39.21` E2E)** | **`+28.6%` dec** | `0/1` vs OFF (near-tie); `prefixWRM` **1/1 EXACT vs cold** |
+| **HTTP SSE `C=2` Coding (A/B)** | `44.15/str`, `80.83 tok/s` agg E2E | **`59.49/str`, `107.22 tok/s` agg E2E** | **`+32.6%` agg E2E** | `1/2 EXACT vs OFF` (`M`-dep near-tie) |
+| **HTTP SSE `C=3` Coding (A/B)** | `31.95/str`, `86.78 tok/s` agg E2E | **`41.51/str`, `107.07 tok/s` agg E2E** | **`+23.4%` agg E2E** | `2/3 EXACT vs OFF` (`M`-dep near-tie) |
+| **HTTP SSE `C=4` Coding (A/B)** | `28.00/str`, `100.90 tok/s` agg E2E | **`30.77/str`, `110.58 tok/s` agg E2E** | **`+9.6%` agg E2E** | `3/4 EXACT vs OFF` (`M`-dep near-tie) |
+| **HTTP SSE `C=4 novel_mtp` (A/B, final EMA)** | `15.11/str`, `55.85 tok/s` agg E2E | **`16.06/str`, `58.25 tok/s` agg E2E** | **`+4.3%` agg E2E** | `3/4 EXACT vs OFF` (`M`-dep near-tie) |
+| **HTTP SSE `C=4 temp=0.7` (A/B)** | `17.01/str`, `61.69 tok/s` agg E2E | **`19.10/str`, `71.73 tok/s` agg E2E** | **`+16.3%` agg E2E** | Stochastic (exact rejection sampling) |
+
+> **Greedy Near-Tie Note (`test_qwen4_server.py` 4-Way Cold vs. Warm)**: Across 5 consecutive runs, unmodified `tests/test_qwen4_server.py` passes **5/5** with Wave M1 enabled (while `Wave M1 OFF` reproduces a stream-0 token-2 mismatch `"## Two"` -> `" Key"` vs `" Benefits"` in `5/5` runs whenever cold stream 0 starts decoding at `W=1` GEMV before streams 1..3 finish prefill). Direct target logit inspection at token index 2 measures a pre-existing near-tie of `0.19376` (`5141 " Key": 22.19224` vs `36835 " Benefits": 21.99849` under HLO), which even inverts to `0.33264` (`36835: 22.39560` vs `5141: 22.06295`) under `QWEN4_REF=1`.
+
 ### 2.3 OpenAI HTTP SSE Serving (`POST /v1/chat/completions`, `stream: true`)
 
 Measured end-to-end over HTTP SSE against live `qwen4_server` (`--kv-tokens 500000 --kv-quant q8 --mtp-draft 2`, `128` output tokens/request):
@@ -166,11 +193,11 @@ Generic inference engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`) typically re
   - **Adaptive `T = 1024` Prefill Chunking**: halves MoE Q4 weight reads per token during idle prefill (`>= 32 GiB` RAM guard), automatically interleaving `256`-token chunks when decode streams are active.
 - **Zero-Loss Hybrid Speculative Engine** (`src/core/spec_draft.hpp`, `src/core/sampling.cpp`, `src/engine/qwen4_runner.cpp`):
   - Zero-GPU-cost incremental Suffix/N-gram drafter blended with native MTP drafting (`64K` self-adapting active-chunk draft `lm_head` cutting draft `lm_head` from `1.85 -> 0.28 ms` while target verify runs full `248,320` vocab).
-  - Single-CB zero-sync GPU Top-2 + 4-node depth-2 **Tree MTP** (`[0->1->2, 0->3]`) with zero-backup DFS tree PLE/GDN/QSA and single-dispatch paged KV compaction.
-  - Multi-way (`W = 2..4`, `K <= 3`, `M <= 16`) zero-backup Multi-Token Suffix-K keeping `M <= 16` on zero-SRAM `moe_grouped_decode_*`.
+  - Confidence-gated `C=1` adaptive depth / `ADAPT-TREE` (`op_top2_margin_indexed`, free 5-node Top-2 leaf tree on low step-0 margin, linear `K=5..7` on high confidence) alongside legacy Top-2 Tree MTP with zero-backup DFS tree PLE/GDN/QSA and single-dispatch paged KV compaction.
+  - Multi-way (`W = 2..4`, `W*(K+1) <= 16`) dynamic acceptance-gated multi-step `1207` MTP blended per-stream with Suffix-Lookup, keeping `M <= 16` on zero-SRAM `moe_grouped_decode_*` and preserving warm MTP KV across suffix rounds.
   - Exact stochastic rejection sampling (`min(1, p/q)` + residual `norm(max(0, p - q))`) with penalty support.
 - **Serving Runtime** (`tools/qwen4_server.cpp`, `src/cache/qwen4_kv_pool.cpp`):
-  - **500,000-token Paged Q8 KV Pool** (`5.36 GiB` Q8 vs. `9.84 GiB` BF16), continuous batching (`W = 1..8`), Copy-on-Write **Hybrid Prefix Trie** (periodic `8,192`-tok checkpoints for GDN/PLE recurrent state + QSA KV pages), soft thinking-token budgets, and both **OpenAI (`/v1/chat/completions`)** and **Anthropic (`/v1/messages`)** SSE APIs.
+  - **500,000-token Paged Q8 KV Pool** (`5.36 GiB` Q8 vs. `9.84 GiB` BF16), continuous batching (`W = 1..8`), Copy-on-Write **Hybrid Prefix Trie** (periodic `8,192`-tok checkpoints for GDN/PLE recurrent state, QSA KV pages, and warm MTP Layer-0 KV up to `512` tokens), soft thinking-token budgets, and both **OpenAI (`/v1/chat/completions`)** and **Anthropic (`/v1/messages`)** SSE APIs.
 - **Full Kill-Switch & Per-Path Toggles** (`src/core/qwen4_hlo_config.hpp`): set `QWEN4_REF=1` to bypass all HLO kernels and run the clean reference path.
 
 ---
@@ -180,7 +207,7 @@ Generic inference engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`) typically re
 Every optimization is gated by strict numerical and end-to-end parity checks:
 - **Perplexity (`--eval-ppl`, 917-tok prose)**: HLO `mean_nll=1.330262 / ppl=3.7820` vs `QWEN4_REF=1` `1.323800 / 3.7577` (within BF16/MMA rounding parity; `0` FP16 MMA in QSA).
 - **Greedy Speculative Parity**: `128/128` bit-exact match on `code_class_edit` and `agent_json_edit`; `4/4` streams exact on `--bench-spec-multi W=4`; `200K`-trial Monte Carlo rejection-sampling TVD `<= 0.0011`.
-- **Sanitizers & Server E2E**: Release and ASan+UBSan builds compile with **0 warnings**; `test_qwen4_kernels` passes **100%** under ASan+UBSan for both HLO ON and `QWEN4_REF=1`; `tests/test_qwen4_server.py` passes **100%** (`4/4` warm CoW prefix-cache outputs exact match vs. cold, `0` leaks).
+- **Sanitizers & Server E2E**: Release and ASan+UBSan builds compile with **0 warnings**; `test_qwen4_kernels` passes **100%** under ASan+UBSan for both HLO ON and `QWEN4_REF=1` (`0` KV page leaks; LSan is unsupported on arm64 macOS); `tests/test_qwen4_server.py` passes **5/5** (`4/4` warm CoW prefix-cache outputs exact match vs. cold, `0` KV page leaks).
 
 ---
 

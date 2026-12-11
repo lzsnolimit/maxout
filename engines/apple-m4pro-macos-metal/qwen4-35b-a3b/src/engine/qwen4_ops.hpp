@@ -31,6 +31,11 @@ void op_top2_indexed(int32_t* d_out_ids, int out_offset, float* d_part_val, int3
                      const float* d_logits, int M, int vocab_size,
                      const int32_t* chunk_ids = nullptr, int num_chunks = 0);
 
+void op_top2_margin_indexed(int32_t* d_out_top1, int32_t* d_out_top2, float* d_out_margin,
+                            int out_offset, float* d_part_val, int32_t* d_part_idx,
+                            const float* d_logits, int M, int vocab_size,
+                            const int32_t* chunk_ids = nullptr, int num_chunks = 0);
+
 void op_split4_rows(bf16_t* o0, bf16_t* o1, bf16_t* o2, bf16_t* o3,
                     const bf16_t* src, int M, int n0, int n1, int n2, int n3);
 
