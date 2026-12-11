@@ -17,8 +17,9 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
 | **Plain 1-way Decode (`tg128` ABBAAB mean / median)** | `77.80` / `77.69 tok/s [M]` | **`86.30` / `86.36 tok/s [M]`** | **`+10.9%` faster** |
 | **`1207` MTP `K=4` Decode (`tg128` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` | **`182.52` / `182.49 tok/s [M]`** (`exact=129/129`) | **`+46.6%` faster** |
 | **Lossless `ADAPT-TREE` (`T in {5,7,9}` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` (ExL3 MTP4) | **`192.62` / `192.48 tok/s [M]`** (`229.2` JSON peak, `exact=129/129`) | **`+54.8%` faster** (`2.48x` vs ExL3 Plain) |
-| **4-Way Concurrent Decode (`W=2..4`, `268K` KV, `0` offload)** | Single-stream (`77.8` / `124.5 tok/s [M]`) | **`296.8` (`W=2`) / `340.5` (`W=3`) / `357.56 tok/s` (`W=4`, `exact=516/516`)** / **`309.36`** HTTP SSE (`168.54` `C=1`, `33.1 ms` warm TTFT) | **`2.87x - 4.60x` aggregate throughput** |
-| **40L Quality Parity vs ExLlamaV3** | Reference (`CacheLayer_quant k4v4`) | **`top1 MATCH`, `cos_sim=0.9827`, `KL=0.0374`, `greedy32=32/32`, 4-way `exact=516/516`, warm-MTP ckpt `exact=49/49` `[M]`** | **Zero quality loss** |
+| **4-Way Concurrent Decode (`W=2..4`, `268K` KV, `0` offload)** | Single-stream (`77.8` / `124.5 tok/s [M]`) | **`297.5` (`W=2`) / `340.6` (`W=3`) / `357.7 tok/s` (`W=4`, `exact=516/516`)**; HTTP SSE **`320.4` (`temp=0`) / `279.2` (`temp=0.7`)** agg decode (`173.8` / `131.4` `C=1`) | **`2.87x - 4.60x` aggregate throughput** |
+| **Long-Context `16,384`-tok Decode (`268K` KV, Full CUDA Graph)** | Eager fallback (`42.6` plain / `53.1` MTP `[M]`) | **`75.2` Plain / `132.7` `ADAPT-TREE` (`exact=65/65`, det) / `113.6` `temp=0.7` / `357.0` `W=4` (`exact=65/65`) / `242.2` `W=4 temp=0.7` `[M]`** | **`1.77x - 2.50x` faster at `16K` ctx** |
+| **40L Quality Parity vs ExLlamaV3** | Reference (`CacheLayer_quant k4v4`) | **`top1 MATCH`, `cos_sim=0.9827`, `KL=0.0374`, `greedy32=32/32`, 4-way `exact=516/516`, `2.8K..16K` `exact=65/65`, 200K MC-TVD `<= 0.0022` `[M]`** | **Zero quality loss** |
 | **VRAM Used / Host RSS (load)** | `14,753 MiB` (`64K`) `[M]` | **`15,502 MiB` (`300K` 1W) / `15,492 MiB` (`268K` 4W) / `258 MiB` (`PLE=0`) or `802 MiB` (`544 MiB` Hot-PLE) `[M]`** | **Zero spill (`< 15,639 MiB` cliff)** |
 
 > Evidence tags: `[M]` = measured on real target RTX 4060 Ti 16 GB; `[C]` = computed from hardware specs or layout; `[E]` = estimated.
@@ -44,6 +45,10 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
    - 9 fused multi-slot CUDA kernels (`0/0` register spills) drive `W`-way Plain (`246.58 agg tok/s [M]`, `exact=516/516`) and dynamic `W x (K+1) <= 16` (`W=1->K4, W=2->K5, W=3->K4, W=4->K3`) + per-stream `SuffixDraftIndex` CUDA-Graphed lossless `1207` MTP (`296.82` `W=2`, `340.45` `W=3`, `357.56 agg tok/s [M]` `W=4`, `exact=516/516`, `>2K` sparse QSA `plain_w2=25/25` & `mtp_w2=25/25`), while `C=1` keeps full `ADAPT-TREE` speed.
    - Native Win32 Winsock2 OpenAI HTTP SSE server (`qwen4_cuda_server.exe`: `/health`, `/api/status`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, Qwen4 `<think>` + XML `<tool_call>` parsing) with dedicated async `StreamOutbox` & async SSD writer threads and a **3-Tier CoW Hybrid Prefix Cache (`VRAM <-> RAM <-> Shared 200 GiB SSD`)** designed for Claude Code multi-turn sessions (`--ssd-cache-dir <dir> --ssd-cache-gb 200`, namespace `q4_<fp>/*.bin` 100% compatible with `inkling2-mini`'s shared `kv_cache` global LRU pool, atomic `MoveFileExW` replace, IEEE CRC32 + model fingerprint verification, `exact=49/49` CLI & `exact_vs_ram=True` across full server kill/restart, `3,608/3,613` `99.86%` restart hit in `483 ms` vs `1,629 ms` cold).
 
+5. **Full `> 2,048` Long-Context CUDA Graphs, Unlocked `ADAPT-TREE`, Deterministic Top-512 & Exact Lossless Rejection Sampling (Wave S4)**:
+   - Persistent static-grid Graph-safe QSA sparse indexer (`0` `atomicAdd`, exact 32-bit ordered-`uint32` binary search + warp-ballot prefix-sum Top-512 emission in strictly ascending order) and unified warp-striped sparse attention unlock full static CUDA Graphs + `C=1` `ADAPT-TREE` across `0..268K/300K` contexts with `0 MiB` extra VRAM and `0/0` register spills across `208` kernels (`16,384`-tok `ADAPT-TREE` `53.08 -> 132.65 tok/s [M]` = `2.50x`, `exact=65/65`, `100%` run-to-run deterministic; `W=4` `356.97 agg tok/s [M]`, `exact_s0=65/65`).
+   - Mathematically exact GPU Leviathan et al. 2023 speculative rejection sampling (`min(1, p(x)/q(x))` + exact residual `norm(max(0, p - q))`, verified by `200K`-trial Monte Carlo TVD `0.00158` stochastic / `0.00220` suffix-delta and `8K`-sample production-kernel TVD `0.00782 [M]`) enables full `1207` MTP + Suffix speculation for `temperature > 0` on both `C=1` and `C=2..4` with zero host logit copies (`W=1` `145.94 tok/s`, `W=4` `310.00 agg tok/s` CLI; HTTP SSE `C=4 temp=0.7` `256.67` e2e / `279.16` agg decode short, `213.46` agg decode at `8,696`-tok context `[M]`).
+
 ## Build & Run (Windows, CUDA 13.x + VS2022 + Ninja)
 
 ```cmd
@@ -58,6 +63,9 @@ build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw -
 
 :: 3. 4-way fused parity + throughput + CoW prefix checkpoint benchmark (auto-sized 267,776 KV)
 build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --bench-4way --gen 128
+
+:: 3b. Long-context (>2K / 8K / 16K) full CUDA Graph + ADAPT-TREE + stochastic rejection-sampling benchmark
+build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --max-slots 4 --bench-long-ctx 16384 --gen 64
 
 :: 4. 40-layer ExLlamaV3 parity check
 build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --parity C:\qwen4\exl3_ref_code_edit.bin --gen 0

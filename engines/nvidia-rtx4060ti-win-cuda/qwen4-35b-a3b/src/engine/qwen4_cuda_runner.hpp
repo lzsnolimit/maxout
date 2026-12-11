@@ -5,6 +5,7 @@
 #include "engine/cuda_graph.hpp"
 #include "format/exl3_loader.hpp"
 #include "format/ple_nvme_reader.hpp"
+#include "maxout/sampling.hpp"
 #include "maxout/spec_draft.hpp"
 
 #include <cublas_v2.h>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace qwen4 {
@@ -182,6 +184,20 @@ public:
         int k_draft_override = 0
     );
 
+    // Wave S4: Fused W-way Exact Lossless Stochastic 1207 MTP Speculative Decode (temperature > 0 & penalties!)
+    bool decode_mtp_batch_w_sampled_round(
+        const int* slot_ids,
+        const int32_t* current_tokens,
+        const maxout::SamplingParams* sp_per_stream,
+        const uint64_t* step_salt_per_stream,
+        const std::unordered_map<int32_t, int>* const* token_counts_per_stream,
+        int W,
+        std::vector<int32_t>* out_emitted_per_stream,
+        int* out_accepted_per_stream,
+        std::string* err = nullptr,
+        int k_draft_override = 0
+    );
+
     // Forward `tokens[0..T-1]` at sequence position `pos_offset`, updating KV/GDN/PLE states.
     // Returns greedy argmax next token ID for the last token, and optionally copies full FP16
     // logits [vocab_size] to `out_last_logits_f16`.
@@ -245,8 +261,9 @@ private:
     void sync_table_to_active_slot();
     void invalidate_single_stream_graphs();
     void emit_multi_w_embed_and_layer0(int W, int T_w);
-    void emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec_gdn, const void* host_meta_for_sparse = nullptr);
+    void emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec_gdn);
     void emit_multi_w_mtp_draft_chain(int W, int K);
+    void emit_multi_w_mtp_draft_chain_sampled(int W, int K);
     struct PleBatch {
         std::vector<uint16_t> packed;
         std::vector<uint8_t> uheads;
@@ -342,9 +359,12 @@ private:
     ink4060::DecodeCudaGraph multi_plain_a_[4];        // index W-1, T_w=1
     ink4060::DecodeCudaGraph multi_plain_b_[4];
     ink4060::DecodeCudaGraph multi_mtp_draft_[4];      // index W-1, K=3 batched M=W MTP draft
+    ink4060::DecodeCudaGraph multi_mtp_draft_sampled_[4]; // Wave S4: stochastic MTP draft graph
     ink4060::DecodeCudaGraph multi_verify_a_[4];       // index W-1, T_w=4 (M = W*4 <= 16)
     ink4060::DecodeCudaGraph multi_verify_b_[4];
     int captured_multi_k_[4] = {0, 0, 0, 0};
+    int captured_multi_sampled_k_[4] = {0, 0, 0, 0};
+    int idx_score_stride_ = 0;
     int captured_mtp_k_ = 0;
     int captured_tree_t_ = 0;
     int captured_single_slot_ = -1;
@@ -478,6 +498,15 @@ private:
     int32_t* d_mtp_top2_tokens_ = nullptr;// [kMaxSpecT] runner-up tokens per primary step
     float* d_mtp_margins_ = nullptr;      // [kMaxSpecT] top1 - top2 logit margin per step
     int32_t* d_mtp_p2_tokens_ = nullptr;  // [16] Phase-2 draft tokens (linear or 3x3 batched beam)
+    // Wave S4: Zero-extra-VRAM aliased buffers for GPU stochastic speculative rejection sampling
+    static constexpr int kMaxSamplePenTokens = 4096;
+    float* d_draft_probs_ = nullptr;      // [12, vocab_size] aliased in d_pf_streams_ [17..32 MiB)
+    float* d_target_probs_ = nullptr;     // [4, vocab_size] aliased in d_pf_union_ [0..12 MiB)
+    void* d_sample_meta_ = nullptr;       // MultiSlotSampleMeta aliased in d_pf_streams_ [512 KiB..)
+    int32_t* d_sample_pen_ids_ = nullptr; // [4, 4096] aliased in d_pf_streams_ [528 KiB..)
+    int32_t* d_sample_pen_counts_ = nullptr; // [4, 4096] aliased in d_pf_streams_ [592 KiB..)
+    int32_t* d_sample_out_emitted_ = nullptr; // [16] aliased in d_pf_streams_ [656 KiB..)
+    int32_t* d_sample_out_nacc_ = nullptr;    // [4] aliased in d_pf_streams_ [660 KiB..)
     bool has_mtp_prev_streams_ = false;
     int mtp_seq_pos_ = 0;
     bool profile_mtp_ = false;

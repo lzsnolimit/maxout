@@ -204,7 +204,8 @@ void launch_qsa_kv_only_write_k4v4(
     int pos_offset,
     float rope_theta,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int mod_cap = 0
 );
 
 // Score BF16 pooled indexer keys for query token t and select top-K blocks (block_topk <= 512).
@@ -390,7 +391,8 @@ void launch_qsa_prep_and_write_k4v4_batch_devpos(
     const int32_t* d_pos_offset,
     float rope_theta,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    half* spec_idx_k_out = nullptr
 );
 
 void launch_qsa_attn_k4v4_paged_batch_devpos(
@@ -399,6 +401,7 @@ void launch_qsa_attn_k4v4_paged_batch_devpos(
     const uint8_t* k_pool_layer,
     const uint8_t* v_pool_layer,
     const int32_t* block_table,
+    const int32_t* sel_blocks,
     half* out_f16,
     int T,
     const int32_t* d_pos_offset,
@@ -718,13 +721,15 @@ void launch_qsa_prep_and_write_k4v4_batch_tree(
     half* q_out, half* gate_out, half* idx_q_out,
     uint8_t* k_pool_layer, uint8_t* v_pool_layer, uint16_t* pk_pool_layer, half* raw_k_tail_io,
     const int32_t* block_table, int T, const int32_t* d_pos_offset, const SpecTreeMeta* d_meta,
-    float rope_theta, float eps, cudaStream_t stream
+    float rope_theta, float eps, cudaStream_t stream,
+    half* spec_idx_k_out = nullptr
 );
 
 void launch_qsa_attn_k4v4_paged_batch_tree(
     const half* q_in, const half* gate_in, const uint8_t* k_pool_layer, const uint8_t* v_pool_layer,
-    const int32_t* block_table, half* out_f16, int T, const int32_t* d_pos_offset, const SpecTreeMeta* d_meta,
-    cudaStream_t stream
+    const int32_t* block_table, const int32_t* sel_blocks,
+    half* out_f16, int T, const int32_t* d_pos_offset, const SpecTreeMeta* d_meta,
+    int block_topk, cudaStream_t stream
 );
 
 // Wave D8/D9: Batched M=2/3 Parallel-Beam MTP QSA Prep/Write & Causal Ring Attention (skips dead idx_qk!)
@@ -977,6 +982,153 @@ void launch_qsa_kv_only_write_k4v4_mtp_multi_w(
     int T_w,
     float rope_theta,
     float eps,
+    cudaStream_t stream
+);
+
+// =============================================================================
+// Wave S4: Graph-Safe Deterministic >2K Sparse QSA Indexer + Single-Stream QSA Commit
+// =============================================================================
+void launch_qsa_indexer_topk_devpos(
+    const half* idx_q,
+    const uint16_t* pk_pool_layer,
+    const int32_t* block_table,
+    float* scores_scratch,          // [T, score_stride]
+    int32_t* sel_blocks_out,        // [T, block_topk]
+    int T,
+    const int32_t* d_pos,
+    int score_stride,
+    int block_topk,
+    cudaStream_t stream
+);
+
+void launch_qsa_indexer_topk_tree_devpos(
+    const half* idx_q,
+    const half* idx_qk_in,
+    const uint16_t* ik_norm_bf16,
+    const half* raw_k_tail_io,
+    const uint16_t* pk_pool_layer,
+    const int32_t* block_table,
+    float* scores_scratch,          // [T, score_stride]
+    int32_t* sel_blocks_out,        // [T, block_topk]
+    int T,
+    const int32_t* d_pos,
+    const SpecTreeMeta* d_meta,
+    int score_stride,
+    int block_topk,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+);
+
+void launch_qsa_indexer_topk_multi_w(
+    const half* idx_q,              // [W * T_w, 4, 128]
+    const uint16_t* pk_pool_layer,
+    const int32_t* block_tables_all,
+    float* scores_scratch,          // [W * T_w, score_stride]
+    int32_t* sel_blocks_out,        // [W * T_w, block_topk]
+    const MultiSlotBatchMeta* d_meta,
+    int W,
+    int T_w,
+    int score_stride,
+    int block_topk,
+    cudaStream_t stream
+);
+
+void launch_qsa_pool_index_keys_commit_all10_tree(
+    const QsaIdxCommitLayerEntry* qsa_entries_dev,
+    half* active_slot_qsa_tail_io,  // [num_qsa_layers, 4, 128] for active slot
+    const half* spec_idx_k_all,     // [num_trunk_qsa, spec_row_stride, 128]
+    int spec_row_stride,
+    const int32_t* block_table,
+    const int8_t* d_win_nodes,      // nullptr => linear rows 1..n_acc
+    int num_trunk_qsa_layers,
+    int base_pos,
+    int n_acc,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+);
+
+// =============================================================================
+// Wave S4: Exact Lossless GPU Speculative Rejection Sampling (temperature > 0)
+// =============================================================================
+struct GpuSamplingParams {
+    float temperature;
+    float top_p;
+    int32_t top_k;
+    float min_p;
+    float repetition_penalty;
+    float presence_penalty;
+    float frequency_penalty;
+    uint64_t seed;
+};
+
+struct MultiSlotSampleMeta {
+    int32_t num_streams;
+    int32_t k_draft;                // K drafts per stream (T_w = K + 1)
+    int32_t vocab_size;
+    int32_t pen_stride;             // stride in int32_t per stream in penalty tables
+    GpuSamplingParams sp[4];
+    uint64_t step_salt[4];          // base salt per stream for this round
+    int32_t draft_is_delta[4];      // 1 = Suffix deterministic delta q(x_d)=1, 0 = MTP stochastic q
+    int32_t pen_count[4];           // active penalty entry count per stream
+};
+
+// Compute exact draft distribution q_k (into draft_probs_out[w, V]) and sample draft token into
+// out_draft_tokens[w] on GPU with zero CPU sync between draft steps.
+void launch_mtp_sample_draft_step_multi_w(
+    const half* logits_f16,         // [W, vocab_size]
+    const uint64_t* active_blocks_mask,
+    float* draft_probs_out,         // [W, vocab_size] FP32
+    int32_t* out_draft_tokens,      // [W]
+    const MultiSlotSampleMeta* d_smeta,
+    const int32_t* pen_ids,         // [4, pen_stride] or nullptr
+    const int32_t* pen_counts,      // [4, pen_stride] or nullptr
+    int W,
+    int step_k,
+    cudaStream_t stream
+);
+
+// Exact lossless speculative rejection sampling across W streams on GPU:
+//   - Accepts draft x_d with prob min(1, p(x_d)/q(x_d)), else draws from norm(max(0, p - q)).
+//   - If all K drafts accepted, draws bonus token from p_K.
+//   - Supports greedy streams (temp<=0 && no penalties), Suffix delta q, and per-token penalties.
+void launch_spec_verify_reject_multi_w(
+    const half* verify_logits_f16,  // [W * (K + 1), vocab_size]
+    const float* draft_probs_all,   // [K, W, vocab_size] FP32
+    const int32_t* batch_tokens,    // [W * (K + 1)]
+    float* target_probs_scratch,    // [W, vocab_size] FP32
+    int32_t* pen_ids_io,            // [4, pen_stride] mutable for accepted-token penalty updates
+    int32_t* pen_counts_io,         // [4, pen_stride]
+    int32_t* out_emitted,           // [W * (K + 1)]
+    int32_t* out_n_acc,             // [W]
+    const MultiSlotSampleMeta* d_smeta,
+    int W,
+    cudaStream_t stream
+);
+
+// Standalone GPU probability computation wrapper for exact GPU-vs-CPU parity unit tests.
+void launch_compute_sampling_probs_f16(
+    const half* logits_f16,
+    float* probs_out,
+    int vocab_size,
+    const GpuSamplingParams& sp,
+    const int32_t* pen_ids,
+    const int32_t* pen_counts,
+    int n_pen,
+    cudaStream_t stream
+);
+
+// Standalone GPU Monte Carlo rejection-sampling test harness (runs N trials using exact device logic).
+void launch_test_spec_rejection_mc(
+    const float* d_target_probs,    // [V]
+    const float* d_draft_probs,     // [V] or nullptr for deterministic delta
+    int32_t fixed_draft_tok,        // used only when d_draft_probs == nullptr
+    int V,
+    int num_trials,
+    uint64_t seed,
+    int32_t* d_out_hist,            // [V] (zero-initialized by caller)
+    int32_t* d_out_accepts,         // [1] (zero-initialized by caller)
     cudaStream_t stream
 );
 

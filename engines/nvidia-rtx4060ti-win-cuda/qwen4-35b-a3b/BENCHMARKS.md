@@ -180,3 +180,73 @@ Designed for multi-turn agentic workloads (Claude Code / pi) and **100% compatib
 | **CLI `>2K` Sparse QSA Multi-Way Parity (`pos = 2,858`)** | **`PASS`** | **`plain_w2 exact = 25/25`**, **`mtp_w2 exact = 25/25`**, `free_pages = 16,736/16,736` |
 | **Live Server Full Kill & Restart (`1,279`-tok Claude Code Multi-Turn, `180 MiB` Shared Pool)** | **`PASS`** | Discovered & globally LRU-evicted older `60 MiB` sibling `inkling2` `.bin` (`foreign_files: 1 -> 0`); after full server kill & restart: **`ssd_cache.hits = 1`**, `cached = 1,252/1,279` (`97.9%`), **`exact_vs_ram = True`**, `VRAM = 15,522.4 MiB`, `RSS = 1,385.2 MiB` |
 | **Live Server Full Kill & Restart (`3,613`-tok Claude Code Multi-Turn, `180 MiB` Shared Pool)** | **`PASS`** | Cold `TTFT = 1,629.2 ms` -> RAM-hit `41.5 ms` -> **full restart SSD-hit `483.3 ms`** (`cached = 3,608/3,613 = 99.86%`, `VRAM = 15,492.4 MiB`, `RSS = 928.2 MiB`) |
+
+---
+
+## 8. Wave S4: Full `> 2,048` Long-Context CUDA Graphs + Unlocked `ADAPT-TREE` + Deterministic Top-512 & Exact Lossless Stochastic Rejection Sampling (`[M]`)
+
+Measured on the exact same fixed hardware (`RTX 4060 Ti 16 GB`, `15.9 GB` RAM, `C:` GALAX 250 GB NVMe, `0 MiB` weight offload, `0 MiB` extra VRAM, **`0/0` register spills across all `208` kernels** via `ptxas_check.cmd`):
+- **Graph-Safe Deterministic `> 2,048` Sparse QSA**: Replaced `atomicAdd` Top-512 selection with exact 32-bit ordered-`uint32` binary search + warp-ballot prefix-sum emission (`qsa_select_topk_det_block`, strictly ascending `b_0 < ... < b_511`, lowest-index tie breaking, zero `atomicAdd`), added persistent static-grid device-position indexer kernels (`qsa_indexer_score/select_topk_{devpos,tree_devpos,multi_w}_kernel`, early-exit when `kv_len <= 2048`), unified warp-striped sparse attention, fixed `kind < 22` `__syncthreads()` divergence UB across all QSA Q-prep kernels, and unlocked static CUDA Graphs + `C=1` `ADAPT-TREE` across `0..268K/300K` contexts.
+- **Exact Lossless Stochastic Speculative Rejection Sampling (`temperature > 0`)**: Implemented Leviathan et al. 2023 acceptance `min(1, p(x)/q(x))` + exact residual resampling `norm(max(0, p - q))` directly on GPU (`compute_sampling_probs_f16_kernel` 38 regs, `mtp_sample_draft_step_multi_w_kernel` 56 regs, `spec_verify_reject_multi_w_kernel` 102 regs, 256 threads/block, `0/0` spills) using zero-extra-VRAM phase-aliased views in `d_pf_streams_ [17..32 MiB)` and `d_pf_union_ [0..12 MiB)`. Supports `C=1` and `C=2..4` fused `1207` MTP + per-stream Suffix delta drafting with zero host logit copies.
+
+### 8.1 Unit Parity, Deterministic Top-512 & Monte Carlo Rejection-Sampling TVD (`test_exl3_dq_parity.exe`, `[M]`)
+
+| Test (`test_exl3_dq_parity.exe`, `0/0` spills across `208` kernels) | Result | Measured Metric (`[M]`) |
+|---|---|---|
+| **Deterministic QSA Top-512 (`valid_blocks=4096` with ties)** | **`PASS`** | `ascending=OK`, `cpu_exact=OK`, `devpos_10x_det=OK` |
+| **GPU vs CPU `compute_sampling_probs` (`V=248,320`, `t=0.7, top_p=0.95`)** | **`PASS`** | `max_abs = 7.451e-09`, `L1 = 3.586e-08`, `sum = 1.000000` |
+| **GPU vs CPU `compute_sampling_probs` (`top_k=40, min_p, top_p`)** | **`PASS`** | `max_abs = 1.490e-08`, `L1 = 4.470e-08`, `sum = 1.000000` |
+| **GPU vs CPU `compute_sampling_probs` (rep/pres/freq penalties)** | **`PASS`** | `max_abs = 1.490e-08`, `L1 = 4.703e-08`, `sum = 1.000000` |
+| **GPU vs CPU `compute_sampling_probs` (`temp=3.5`, `>2048`-cand fallback)** | **`PASS`** | `max_abs = 1.616e-06`, `L1 = 3.167e-04`, `sum = 1.000000` |
+| **GPU vs CPU `compute_sampling_probs` (`pen_5000`, `5,000` distinct IDs)** | **`PASS`** | `max_abs = 7.451e-09`, `L1 = 4.377e-08`, `sum = 1.000000` |
+| **Runner `>4096` Distinct Penalized IDs Exact Fallback (`5,035` IDs)** | **`PASS`** | `exact = 8/8` vs host `sample_logits_host`, `fallback_acc = 0`, `free_pages = 16,736/16,736` |
+| **Monte Carlo Rejection Sampling TVD (Stochastic `200K` trials)** | **`PASS`** | `TVD = 0.00158`, `max_diff = 0.00116`, `acc = 0.7894` (exact `0.7900`) |
+| **Monte Carlo Rejection Sampling TVD (Suffix-Delta `200K` trials)** | **`PASS`** | `TVD = 0.00220`, `max_diff = 0.00089`, `acc = 0.3505` (exact `0.3500`) |
+| **End-to-End Production Kernels MC-TVD (`W=4`, `8,000` samples)** | **`PASS`** | `TVD = 0.00782`, `max_diff = 0.00509`, `acc = 0.7040` (exact `0.7018`), `cuda_ok = 1` |
+
+### 8.2 Long-Context Eager (`QWEN4_CUDA_GRAPH=0`) vs Wave S4 Full CUDA Graph (`--bench-long-ctx`, `max_slots=4`, `gen=64`, `[M]`)
+
+All decode modes start from a shared prefilled `SlotCheckpoint` at each context length (`2,800`, `8,192`, `16,384` tokens; `267,776` trunk + `4,096` MTP full-VRAM KV, `free_pages = 16,736/16,736` (`0` leaks), `VRAM = 15,560.4 MiB < 15,639 MiB` WDDM cliff):
+
+| Context | Decode Mode | Eager (`GRAPH=0`, `[M]`) | **Wave S4 Graph (`GRAPH=1`, `[M]`)** | Speedup | Parity / Determinism (`GRAPH=1`) |
+|---|---|---:|---:|---:|---|
+| **`2,800` tok** | Plain 1W | `43.07 tok/s` (`23.22 ms`) | **`76.46 tok/s`** (`13.08 ms`) | **`+77.5%`** | Reference |
+| **`2,800` tok** | `1207` MTP `K=4` | `64.12 tok/s` (`2.29/rd`) | **`121.03 tok/s`** (`2.31/rd`) | **`+88.8%`** | **`exact = 65/65`** |
+| **`2,800` tok** | `ADAPT-TREE` (`C=1`) | `65.43 tok/s` (fallback) | **`116.36 tok/s`** (`2.31/rd`) | **`+77.8%`** | **`exact = 65/65`, `run1 == run2` (`68/68`)** |
+| **`2,800` tok** | Sampled `C=1` (`temp=0.7`) | `93.33 tok/s` (`2.54/rd`) | **`98.48 tok/s`** (`2.37/rd`) | **`2.29x` vs eager plain** | Exact GPU rejection sampling |
+| **`2,800` tok** | Fused MTP `W=4` (`K=3`) | `305.91 agg tok/s` | **`370.27 agg tok/s`** (`92.57/s`) | **`+21.0%`** | **`exact_s0 = 65/65`** |
+| **`2,800` tok** | Sampled `W=4` (`temp=0.7`) | `203.87 agg tok/s` | **`233.33 agg tok/s`** (`58.33/s`) | **`+14.5%`** | Exact GPU rejection sampling |
+| **`8,192` tok** | Plain 1W | `42.76 tok/s` (`23.38 ms`) | **`75.75 tok/s`** (`13.20 ms`) | **`+77.2%`** | Reference |
+| **`8,192` tok** | `1207` MTP `K=4` | `52.37 tok/s` (`1.88/rd`) | **`112.94 tok/s`** (`2.13/rd`) | **`+115.7%` (`2.16x`)** | **`exact = 65/65`** |
+| **`8,192` tok** | `ADAPT-TREE` (`C=1`) | `54.25 tok/s` (fallback) | **`110.07 tok/s`** (`2.13/rd`) | **`+102.9%` (`2.03x`)** | **`exact = 65/65`, `run1 == run2` (`65/65`)** |
+| **`8,192` tok** | Sampled `C=1` (`temp=0.7`) | `86.02 tok/s` (`2.37/rd`) | **`102.31 tok/s`** (`2.54/rd`) | **`2.39x` vs eager plain** | Exact GPU rejection sampling |
+| **`8,192` tok** | Fused MTP `W=4` (`K=3`) | `293.15 agg tok/s` | **`343.31 agg tok/s`** (`85.83/s`) | **`+17.1%`** | **`exact_s0 = 65/65`** |
+| **`8,192` tok** | Sampled `W=4` (`temp=0.7`) | `197.77 agg tok/s` | **`220.31 agg tok/s`** (`55.08/s`) | **`+11.4%`** | Exact GPU rejection sampling |
+| **`16,384` tok** | Plain 1W | `42.56 tok/s` (`23.50 ms`) | **`75.24 tok/s`** (`13.29 ms`) | **`+76.8%`** | Reference |
+| **`16,384` tok** | `1207` MTP `K=4` | `51.31 tok/s` (`1.86/rd`) | **`118.58 tok/s`** (`2.29/rd`) | **`+131.1%` (`2.31x`)** | **`exact = 65/65`** |
+| **`16,384` tok** | `ADAPT-TREE` (`C=1`) | `53.08 tok/s` (fallback) | **`132.65 tok/s`** (`2.60/rd`) | **`+149.9%` (`2.50x`)** | **`exact = 65/65`, `run1 == run2` (`66/66`)** |
+| **`16,384` tok** | Sampled `C=1` (`temp=0.7`) | `68.39 tok/s` (`1.91/rd`) | **`113.55 tok/s`** (`2.78/rd`) | **`2.67x` vs eager plain** | Exact GPU rejection sampling |
+| **`16,384` tok** | Fused MTP `W=4` (`K=3`) | `269.78 agg tok/s` | **`356.97 agg tok/s`** (`89.24/s`) | **`+32.3%`** | **`exact_s0 = 65/65`** |
+| **`16,384` tok** | Sampled `W=4` (`temp=0.7`) | `195.50 agg tok/s` | **`242.20 agg tok/s`** (`60.55/s`) | **`+23.9%`** | Exact GPU rejection sampling |
+
+*Short-context regression check (`--bench-4way --gen 128` + `--suite --kv-tokens 300032 --gen 128 --no-profile`, `[M]`)*:
+- **`--suite` (`300,032` KV, `VRAM = 15,504.5 MiB`)**: Plain AVG = **`87.33 tok/s`**, MTP `K=4` AVG = **`192.60 tok/s`**, MTP `K=5` AVG = **`193.58 tok/s`**, **`ADAPT-TREE` AVG = `203.43 tok/s`** (`code_edit=190.46`, `json_tool=241.30`, `prose_tech=178.52`, all `exact=129/129`, `gemm_recon_cublas=0`, `ref_fallbacks=0`).
+- **`--bench-4way` (`267,776` KV, `VRAM = 15,494.5 MiB` load / `15,608.4 MiB` peak, `free_pages = 16,736/16,736`)**: `MTP-DYN W=4 K=3 = 357.68 agg tok/s` (`exact=516/516`), `[LONG-CTX >2K SPARSE QSA] pos=2858`: `plain_w2=25/25`, `mtp_w2=25/25`, `adapt_c1=25/25`; **`[4WAY SAMPLED-MTP W=1 temp=0.7] = 145.94 tok/s`** (`3.15 tok/rd`); **`[4WAY SAMPLED-MTP W=4 temp=0.7] = 310.00 agg tok/s`** (`77.50/stream`, `2.79 tok/rd/stream`).
+
+### 8.3 Live Win32 OpenAI HTTP SSE Server (`qwen4_cuda_server.exe --max-slots 4 --prefix-ram-mib 1536`, `[M]`)
+
+| Workload (`POST /v1/chat/completions`, `stream: true`, `pi` / OpenAI protocol) | Context (`cached/prompt`) | `temp` | Avg TTFT (`ms`) | Agg Decode (`tok/s`) | Agg E2E (`tok/s`) | Parity / Checks |
+|---|---|---:|---:|---:|---:|---|
+| **`bench_http_4way.py` `C=1` (`128` tok)** | `125 / 130` | `0.0` | `31.8` | **`168.16`** | **`161.42`** | `finish=length` |
+| **`bench_http_4way.py` `C=4` (`128` tok x 4)** | `[125,125,131,121]` | `0.0` | `135.7` | **`305.57`** | **`270.24`** | **`stream0_exact_vs_c1 = True`** |
+| **`bench_http_4way.py` `C=4` (`32` tok x 4, cold graph)** | `[125,125,131,121]` | `0.7` | - | - | **`218.38`** (`+32.8%` vs S2/S3 `164.44`) | `4/4 length`, `0` failed |
+| **Short `C=1` (`128` tok, warm)** | `125 / 130` | `0.0` | `31.8` | **`173.76`** | **`166.46`** | `nonempty=1/1` |
+| **Short `C=1` (`128` tok, warm, GPU rejection MTP)** | `125 / 130` | `0.7` | `33.3` | **`131.41`** | **`127.02`** | Exact rejection sampling |
+| **Short `C=4` (`128` tok x 4, warm)** | `[125,125,131,121]` | `0.0` | `136.9` | **`320.39`** | **`282.88`** | **`C=4 stream0 == C=1: True`** |
+| **Short `C=4` (`128` tok x 4, warm, GPU rejection MTP)** | `[125,125,131,121]` | `0.7` | `128.8` | **`279.16`** | **`256.67`** (`+56.1%` vs S2/S3) | `nonempty=4/4` |
+| **`>8K` (`8,696` tok) `C=1` (`64` tok, `ADAPT-TREE` Graph)** | `8,691 / 8,696` | `0.0` | `42.7` | **`135.05 / 140.48`** | **`123.76 / 128.34`** | **`r1 == r2: True`** (deterministic) |
+| **`>8K` (`8,696` tok) `C=1` (`64` tok, GPU rejection MTP)** | `8,691 / 8,696` | `0.7` | `42.5` | **`159.99`** | **`144.47`** | `nonempty=1/1` |
+| **`>8K` (`8,696` tok) `C=4` (`64` tok x 4, Fused MTP Graph)** | `[8691,8689,8696,8690]` | `0.0` | `165.1` | **`263.60`** | **`207.49`** | **`C=4 stream0 == C=1: True`** |
+| **`>8K` (`8,696` tok) `C=4` (`64` tok x 4, GPU rejection MTP)** | `[8691,8689,8696,8690]` | `0.7` | `160.6` | **`213.46`** | **`186.69`** | `nonempty=4/4` |
+
+- **Server Health & Memory**: `56/56` requests completed (`failed_requests = 0`), `pi` `enable_thinking=True` smoke passed (`comp=96`, `reasoning_len=411`, `finish=length`), steady `VRAM = 15,590.4 / 16,379.4 MiB` (`< 15,639 MiB` WDDM eviction cliff; `nvidia-smi = 14,892 MiB`), `Host RSS = 1,955.96 MiB` (holding `11` cached prefix checkpoints = `680.2 MiB` RAM and `2,175` cached KV pages; `0` active-slot leaks).

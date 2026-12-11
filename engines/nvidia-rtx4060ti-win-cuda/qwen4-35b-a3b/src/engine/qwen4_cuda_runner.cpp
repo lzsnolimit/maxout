@@ -26,6 +26,30 @@ namespace qwen4 {
 
 namespace {
 
+inline float fp16_bits_to_f32_runner(uint16_t h) {
+    uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1fu;
+    uint32_t m = h & 0x3ffu;
+    uint32_t f = 0;
+    if (e == 0) {
+        if (m == 0) {
+            f = s;
+        } else {
+            int shift = 0;
+            while ((m & 0x400u) == 0) { m <<= 1; ++shift; }
+            m &= 0x3ffu;
+            f = s | (static_cast<uint32_t>(127 - 14 - shift) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        f = s | 0x7f800000u | (m << 13);
+    } else {
+        f = s | ((e + (127u - 15u)) << 23) | (m << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f, sizeof(float));
+    return out;
+}
+
 inline size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
 }
@@ -174,9 +198,11 @@ void Qwen4CudaRunner::shutdown() {
         multi_plain_a_[w].reset();
         multi_plain_b_[w].reset();
         multi_mtp_draft_[w].reset();
+        multi_mtp_draft_sampled_[w].reset();
         multi_verify_a_[w].reset();
         multi_verify_b_[w].reset();
         captured_multi_k_[w] = 0;
+        captured_multi_sampled_k_[w] = 0;
     }
     if (stream_) {
         cudaStreamSynchronize(stream_);
@@ -448,7 +474,7 @@ bool Qwen4CudaRunner::alloc_state_and_scratch(std::string* err) {
     size_t o_hci = sc_alloc(C * 16ULL * sizeof(float));
 
     size_t o_xh  = sc_alloc(std::max(C * 8192ULL, 2ULL * static_cast<size_t>(kMaxSpecT) * 8ULL * 2048ULL) * sizeof(half));
-    // d_exl3_yh_, d_idx_scores_, and d_logits_ alias disjoint slices of 24 MiB d_pf_union_ (saves 9.2 MiB VRAM!)
+    // d_exl3_yh_, d_idx_scores_, and d_logits_ alias disjoint slices of 28 MiB d_pf_union_ (saves 9.2 MiB VRAM!)
     size_t o_wr  = sc_alloc(4096ULL * 128ULL * sizeof(half));   // 1 MiB (128-col ref slices for K<=4096)
 
     size_t o_qkv = sc_alloc(C * 8192ULL * sizeof(half));
@@ -571,10 +597,13 @@ bool Qwen4CudaRunner::alloc_state_and_scratch(std::string* err) {
     d_hc_inj_ = reinterpret_cast<half*>(x + o_hci);
 
     d_exl3_xh_ = reinterpret_cast<half*>(x + o_xh);
-    // Disjoint slices inside 24 MiB d_pf_union_ (100% dead during decode/verify/MTP and post-loop logits!):
-    d_exl3_yh_ = reinterpret_cast<half*>(d_pf_union_ + (0ULL << 20));       // [0..8M)  <= 4.26 MiB
-    d_idx_scores_ = reinterpret_cast<float*>(d_pf_union_ + (8ULL << 20));   // [8..12M) <= 2.57 MiB
-    d_logits_ = reinterpret_cast<half*>(d_pf_union_ + (12ULL << 20));       // [12..24M) <= 4.26 MiB
+    // Disjoint slices inside 28 MiB d_pf_union_ (100% dead during decode/verify/MTP and post-loop logits!):
+    // During layers 0..39, d_idx_scores_ spans [8..28M) = 20 MiB (fits M=16 x 75,008 blocks = 4.80 MiB).
+    // After layer 39, d_logits_ spans [12..20M) and d_target_probs_ spans [0..12M) (fits W=4 x 248,320 = 3.79 MiB).
+    d_exl3_yh_ = reinterpret_cast<half*>(d_pf_union_ + (0ULL << 20));       // [0..8M)
+    d_idx_scores_ = reinterpret_cast<float*>(d_pf_union_ + (8ULL << 20));   // [8..28M) during QSA
+    d_logits_ = reinterpret_cast<half*>(d_pf_union_ + (12ULL << 20));       // [12..20M) after L39
+    idx_score_stride_ = std::max(1, (kv_pool_.capacity_tokens() + 3) >> 2);
     d_exl3_w_recon_ = reinterpret_cast<half*>(x + o_wr);
 
     d_qkv_ = reinterpret_cast<half*>(x + o_qkv);
@@ -635,6 +664,19 @@ bool Qwen4CudaRunner::alloc_state_and_scratch(std::string* err) {
     d_mtp_top2_tokens_ = reinterpret_cast<int32_t*>(x + o_mt2);
     d_mtp_margins_ = reinterpret_cast<float*>(x + o_mmg);
     d_mtp_p2_tokens_ = reinterpret_cast<int32_t*>(x + o_mp2);
+
+    // Wave S4: Zero-extra-VRAM aliased buffers for GPU stochastic speculative rejection sampling!
+    // d_pf_streams_ [1..16.5 MiB) holds d_spec_gdn_qkv_/conv_; [512 KiB..1 MiB) and [17..32 MiB) are 100% disjoint!
+    {
+        uint8_t* pfs_b = reinterpret_cast<uint8_t*>(d_pf_streams_);
+        d_draft_probs_        = reinterpret_cast<float*>(pfs_b + (17ULL << 20));
+        d_target_probs_       = reinterpret_cast<float*>(d_pf_union_ + (0ULL << 20));
+        d_sample_meta_        = reinterpret_cast<void*>(pfs_b + (512ULL << 10));
+        d_sample_pen_ids_     = reinterpret_cast<int32_t*>(pfs_b + (528ULL << 10));
+        d_sample_pen_counts_  = reinterpret_cast<int32_t*>(pfs_b + (592ULL << 10));
+        d_sample_out_emitted_ = reinterpret_cast<int32_t*>(pfs_b + (656ULL << 10));
+        d_sample_out_nacc_    = reinterpret_cast<int32_t*>(pfs_b + (660ULL << 10));
+    }
 
     // Populate single-launch multi-layer QSA KV compaction table once (160 B)!
     {
@@ -1032,9 +1074,8 @@ bool Qwen4CudaRunner::forward_tokens(
 ) {
     if (T <= 0) return false;
     suffix_idx_.append_tokens(tokens, T);
-    // Fast path 1: single-token decode via 2-Graph WDDM CUDA Graph + async overlapped Direct-NVMe PLE!
-    if (T == 1 && !fill_mtp_kv && use_cuda_graph_ && !profile_nodes && !exl3_force_reference() &&
-        (seq_pos_ + 1) <= cfg_.indexer_budget) {
+    // Fast path 1: single-token decode via 2-Graph WDDM CUDA Graph + async overlapped Direct-NVMe PLE (0..300K ctx!)
+    if (T == 1 && !fill_mtp_kv && use_cuda_graph_ && !profile_nodes && !exl3_force_reference()) {
         return forward_decode_m1_graph(tokens[0], out_next_token, out_last_logits_f16, err);
     }
 
@@ -1613,9 +1654,14 @@ void Qwen4CudaRunner::emit_layers1_to_end_m1(bool use_devpos) {
                     kv_pool_.pk_layer_ptr(lw.qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(lw.qsa_idx)],
                     d_block_table_, d_seq_pos_, cfg_.rope_theta, cfg_.rms_norm_eps, stream_
                 );
+                launch_qsa_indexer_topk_devpos(
+                    d_idx_q_, kv_pool_.pk_layer_ptr(lw.qsa_idx), d_block_table_,
+                    d_idx_scores_, d_sel_blocks_, 1, d_seq_pos_, idx_score_stride_,
+                    cfg_.indexer_block_topk(), stream_
+                );
                 launch_qsa_attn_k4v4_paged_devpos(
                     d_q_, d_q_gate_, kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
-                    d_block_table_, nullptr, d_z_, d_seq_pos_, cfg_.indexer_block_topk(), stream_
+                    d_block_table_, d_sel_blocks_, d_z_, d_seq_pos_, cfg_.indexer_block_topk(), stream_
                 );
             }
             launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_,
@@ -1984,7 +2030,6 @@ void Qwen4CudaRunner::fill_mtp_kv_token(const int32_t* d_tok_ptr, int mtp_pos, c
     const auto& mtp = weights_.mtp();
     const int mtp_qsa_idx = kv_pool_.mtp_layer_index();
     const int mod_cap = mtp_ring_stride_;
-    const int pos_ring = (mod_cap > 0) ? (mtp_pos % mod_cap) : mtp_pos;
 
     launch_exl3_embed_lookup_f16(weights_.embed_tokens(), d_tok_ptr, d_emb_, 1, stream_);
     launch_rmsnorm_gemma_f16(d_emb_, mtp.pre_fc_norm_embedding.ptr, true, d_mixed_, 1, 2048, cfg_.rms_norm_eps, stream_);
@@ -1996,23 +2041,21 @@ void Qwen4CudaRunner::fill_mtp_kv_token(const int32_t* d_tok_ptr, int mtp_pos, c
     const auto& lw = mtp.layer0;
     launch_hc_mix_f16(cublas_, lw.attn_hc, d_mtp_streams_, d_mixed_, d_post_,
                       d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-    // Skip dead 12.58 MB q_proj: KV-only refresh only needs K, V, and index_k!
+    // Skip dead 12.58 MB q_proj & dead index_qk_proj (MTP ring <= 4096 uses sliding dense ring)!
     launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
     launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-    launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
     launch_qsa_kv_only_write_k4v4(
-        d_k_, d_v_, d_idx_qk_,
+        d_k_, d_v_, nullptr,
         lw.qsa.k_norm.ptr, lw.qsa.index_k_norm.ptr,
         kv_pool_.k_layer_ptr(mtp_qsa_idx), kv_pool_.v_layer_ptr(mtp_qsa_idx),
         kv_pool_.pk_layer_ptr(mtp_qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(mtp_qsa_idx)],
-        d_mtp_bt_, 1, pos_ring, cfg_.mtp_rope_theta, cfg_.rms_norm_eps, stream_);
+        d_mtp_bt_, 1, mtp_pos, cfg_.mtp_rope_theta, cfg_.rms_norm_eps, stream_, mod_cap);
 }
 
 void Qwen4CudaRunner::fill_mtp_kv_batch(const int32_t* d_tok_ptr, int mtp_pos_start, const float* prev_streams_f32, int n_tok) {
     if (n_tok <= 0) return;
     const int mod_cap = mtp_ring_stride_;
-    const int pos_ring = (mod_cap > 0) ? (mtp_pos_start % mod_cap) : mtp_pos_start;
-    if (n_tok == 1 || n_tok > kMaxSpecT || (mod_cap > 0 && pos_ring + n_tok > mod_cap)) {
+    if (n_tok == 1 || n_tok > kMaxSpecT) {
         for (int i = 0; i < n_tok; ++i) {
             fill_mtp_kv_token(d_tok_ptr + i, mtp_pos_start + i, prev_streams_f32 + static_cast<size_t>(i) * 8192ULL);
         }
@@ -2030,7 +2073,7 @@ void Qwen4CudaRunner::fill_mtp_kv_batch(const int32_t* d_tok_ptr, int mtp_pos_st
     const auto& lw = mtp.layer0;
     launch_hc_mix_f16(cublas_, lw.attn_hc, d_mtp_streams_, d_mixed_, d_post_,
                       d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, n_tok, cfg_.rms_norm_eps, stream_);
-    // Skip dead 12.58 MB q_proj & dead index_qk_proj (MTP ring <= 4096 never uses sparse indexer!):
+    // Skip dead 12.58 MB q_proj & dead index_qk_proj (MTP ring <= 4096 uses sliding dense ring)!
     launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, n_tok, stream_);
     launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, n_tok, stream_);
     launch_qsa_kv_only_write_k4v4(
@@ -2038,7 +2081,7 @@ void Qwen4CudaRunner::fill_mtp_kv_batch(const int32_t* d_tok_ptr, int mtp_pos_st
         lw.qsa.k_norm.ptr, lw.qsa.index_k_norm.ptr,
         kv_pool_.k_layer_ptr(mtp_qsa_idx), kv_pool_.v_layer_ptr(mtp_qsa_idx),
         kv_pool_.pk_layer_ptr(mtp_qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(mtp_qsa_idx)],
-        d_mtp_bt_, n_tok, pos_ring, cfg_.mtp_rope_theta, cfg_.rms_norm_eps, stream_);
+        d_mtp_bt_, n_tok, mtp_pos_start, cfg_.mtp_rope_theta, cfg_.rms_norm_eps, stream_, mod_cap);
 }
 
 bool Qwen4CudaRunner::forward_mtp_draft_step(
@@ -2249,16 +2292,21 @@ void Qwen4CudaRunner::emit_verify_layers1_to_end(int T) {
             launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
+            half* spec_idx_k = d_spec_qsa_idx_k_ + static_cast<size_t>(lw.qsa_idx) * kMaxSpecT * 128ULL;
             launch_qsa_prep_and_write_k4v4_batch_devpos(
                 d_qkv_, d_k_, d_v_, d_idx_qk_,
                 lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
                 d_q_, d_q_gate_, d_idx_q_,
                 kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
                 kv_pool_.pk_layer_ptr(lw.qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(lw.qsa_idx)],
-                d_block_table_, T, d_seq_pos_, cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
+                d_block_table_, T, d_seq_pos_, cfg_.rope_theta, cfg_.rms_norm_eps, stream_, spec_idx_k);
+            launch_qsa_indexer_topk_devpos(
+                d_idx_q_, kv_pool_.pk_layer_ptr(lw.qsa_idx), d_block_table_,
+                d_idx_scores_, d_sel_blocks_, T, d_seq_pos_, idx_score_stride_,
+                cfg_.indexer_block_topk(), stream_);
             launch_qsa_attn_k4v4_paged_batch_devpos(
                 d_q_, d_q_gate_, kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
-                d_block_table_, d_z_, T, d_seq_pos_, cfg_.indexer_block_topk(), stream_);
+                d_block_table_, d_sel_blocks_, d_z_, T, d_seq_pos_, cfg_.indexer_block_topk(), stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
         }
 
@@ -2291,8 +2339,8 @@ bool Qwen4CudaRunner::forward_verify_batch(
     }
     if (!ensure_pages_for(seq_pos_ + T, err)) return false;
 
-    // Fast path: 2-Graph WDDM CUDA-Graphed Verify-K with ZERO-thread-spawn main-thread NVMe PLE overlap behind Layer 0!
-    if (use_cuda_graph_ && !exl3_force_reference() && (seq_pos_ + T) <= cfg_.indexer_budget) {
+    // Fast path: 2-Graph WDDM CUDA-Graphed Verify-K (0..300K ctx!) with ZERO-thread-spawn NVMe PLE overlap!
+    if (use_cuda_graph_ && !exl3_force_reference()) {
         const int32_t cur_pos = seq_pos_;
         cudaMemcpyAsync(d_token_ids_, tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(d_seq_pos_, &cur_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
@@ -2411,13 +2459,16 @@ bool Qwen4CudaRunner::forward_verify_batch(
             launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_qsa_prep_and_write_k4v4(
+            const int32_t cur_pos_e = seq_pos_;
+            cudaMemcpyAsync(d_seq_pos_, &cur_pos_e, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            half* spec_idx_k = d_spec_qsa_idx_k_ + static_cast<size_t>(lw.qsa_idx) * kMaxSpecT * 128ULL;
+            launch_qsa_prep_and_write_k4v4_batch_devpos(
                 d_qkv_, d_k_, d_v_, d_idx_qk_,
                 lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
                 d_q_, d_q_gate_, d_idx_q_,
                 kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
                 kv_pool_.pk_layer_ptr(lw.qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(lw.qsa_idx)],
-                d_block_table_, T, seq_pos_, cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
+                d_block_table_, T, d_seq_pos_, cfg_.rope_theta, cfg_.rms_norm_eps, stream_, spec_idx_k);
             const int32_t* sel_ptr = nullptr;
             if (seq_pos_ + T > cfg_.indexer_budget) {
                 launch_qsa_indexer_topk(d_idx_q_, kv_pool_.pk_layer_ptr(lw.qsa_idx), d_block_table_,
@@ -2481,7 +2532,7 @@ bool Qwen4CudaRunner::decode_mtp_round(
     batch_tokens[0] = current_token;
     auto t_ph0 = std::chrono::steady_clock::now();
 
-    if (use_cuda_graph_ && !exl3_force_reference() && (mtp_seq_pos_ + K) <= cfg_.indexer_budget) {
+    if (use_cuda_graph_ && !exl3_force_reference()) {
         if (decode_graph_a_.is_captured() || decode_graph_b_.is_captured()) {
             decode_graph_a_.reset();
             decode_graph_b_.reset();
@@ -2511,7 +2562,7 @@ bool Qwen4CudaRunner::decode_mtp_round(
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
 
-        if (use_cuda_graph_ && !exl3_force_reference() && (mtp_seq_pos_ + K) <= cfg_.indexer_budget) {
+        if (use_cuda_graph_ && !exl3_force_reference()) {
             const int32_t mpos = mtp_seq_pos_;
             cudaMemcpyAsync(d_mtp_draft_tokens_, &current_token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
             cudaMemcpyAsync(d_mtp_pos_, &mpos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
@@ -2584,6 +2635,11 @@ bool Qwen4CudaRunner::decode_mtp_round(
         launch_gdn_commit_all30_f32(
             reinterpret_cast<const GdnCommitLayerEntry*>(d_gdn_commit_entries_),
             static_cast<int>(gdn_ssm_.size()), n_acc, stream_);
+        launch_qsa_pool_index_keys_commit_all10_tree(
+            reinterpret_cast<const QsaIdxCommitLayerEntry*>(d_qsa_idx_commit_entries_),
+            qsa_raw_k_tail_[0], d_spec_qsa_idx_k_, kMaxSpecT, d_block_table_,
+            nullptr, cfg_.num_full_layers(), seq_pos_, n_acc,
+            cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
     }
 
     // 6. Update Suffix index, active vocab chunks, PLE 2-token history & drift-free sequence positions
@@ -2912,16 +2968,23 @@ void Qwen4CudaRunner::emit_verify_tree_layers1_to_end(int T) {
             launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
+            half* spec_idx_k = d_spec_qsa_idx_k_ + static_cast<size_t>(lw.qsa_idx) * kMaxSpecT * 128ULL;
             launch_qsa_prep_and_write_k4v4_batch_tree(
                 d_qkv_, d_k_, d_v_, d_idx_qk_,
                 lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
                 d_q_, d_q_gate_, d_idx_q_,
                 kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
                 kv_pool_.pk_layer_ptr(lw.qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(lw.qsa_idx)],
-                d_block_table_, T, d_seq_pos_, d_meta, cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
+                d_block_table_, T, d_seq_pos_, d_meta, cfg_.rope_theta, cfg_.rms_norm_eps, stream_, spec_idx_k);
+            launch_qsa_indexer_topk_tree_devpos(
+                d_idx_q_, d_idx_qk_, lw.qsa.index_k_norm.ptr,
+                qsa_raw_k_tail_[static_cast<size_t>(lw.qsa_idx)],
+                kv_pool_.pk_layer_ptr(lw.qsa_idx), d_block_table_,
+                d_idx_scores_, d_sel_blocks_, T, d_seq_pos_, d_meta,
+                idx_score_stride_, cfg_.indexer_block_topk(), cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
             launch_qsa_attn_k4v4_paged_batch_tree(
                 d_q_, d_q_gate_, kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
-                d_block_table_, d_z_, T, d_seq_pos_, d_meta, stream_);
+                d_block_table_, d_sel_blocks_, d_z_, T, d_seq_pos_, d_meta, cfg_.indexer_block_topk(), stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
         }
 
@@ -2953,8 +3016,7 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     const int K = T - 1;
     const int L1 = (T == 9) ? 5 : 4;
     if (!weights_.mtp().loaded || !has_mtp_prev_streams_ || !use_cuda_graph_ ||
-        exl3_force_reference() || (seq_pos_ + T) > cfg_.indexer_budget ||
-        (mtp_seq_pos_ + K) > cfg_.indexer_budget) {
+        exl3_force_reference()) {
         return decode_mtp_round(current_token, 4, out_emitted, accepted_drafts, err);
     }
     if (!ensure_pages_for(seq_pos_ + T, err)) return false;
@@ -3347,6 +3409,11 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
                 reinterpret_cast<const QsaCompactLayerEntry*>(d_qsa_compact_entries_),
                 d_block_table_, d_win_nodes_, 10, seq_pos_, n_acc, stream_);
         }
+        launch_qsa_pool_index_keys_commit_all10_tree(
+            reinterpret_cast<const QsaIdxCommitLayerEntry*>(d_qsa_idx_commit_entries_),
+            qsa_raw_k_tail_[0], d_spec_qsa_idx_k_, kMaxSpecT, d_block_table_,
+            d_win_nodes_, cfg_.num_full_layers(), seq_pos_, n_acc,
+            cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
     }
 
     // 6. Update Suffix index, active vocab, PLE 2-token history & sequence positions
@@ -3384,8 +3451,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
     constexpr int kMaxT = 9;
     constexpr int L1 = 3;
     if (!weights_.mtp().loaded || !has_mtp_prev_streams_ || !use_cuda_graph_ ||
-        exl3_force_reference() || (seq_pos_ + kMaxT) > cfg_.indexer_budget ||
-        (mtp_seq_pos_ + kMaxT) > cfg_.indexer_budget) {
+        exl3_force_reference()) {
         return decode_mtp_round(current_token, 4, out_emitted, accepted_drafts, err);
     }
     if (!ensure_pages_for(seq_pos_ + kMaxT, err)) return false;
@@ -3710,6 +3776,11 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
                 reinterpret_cast<const QsaCompactLayerEntry*>(d_qsa_compact_entries_),
                 d_block_table_, d_win_nodes_, 10, seq_pos_, n_acc, stream_);
         }
+        launch_qsa_pool_index_keys_commit_all10_tree(
+            reinterpret_cast<const QsaIdxCommitLayerEntry*>(d_qsa_idx_commit_entries_),
+            qsa_raw_k_tail_[0], d_spec_qsa_idx_k_, kMaxSpecT, d_block_table_,
+            d_win_nodes_, cfg_.num_full_layers(), seq_pos_, n_acc,
+            cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
     }
 
     suffix_idx_.append_tokens(win_toks, n_acc + 1);
@@ -4299,10 +4370,9 @@ void Qwen4CudaRunner::emit_multi_w_embed_and_layer0(int W, int T_w) {
     launch_hc_apply_f32(d_streams_, d_branch_, d_post_, M, cfg_.hc_count, cfg_.hidden_size, stream_);
 }
 
-void Qwen4CudaRunner::emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec_gdn, const void* host_meta_for_sparse) {
+void Qwen4CudaRunner::emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec_gdn) {
     const int M = W * T_w;
     const MultiSlotBatchMeta* d_meta = reinterpret_cast<const MultiSlotBatchMeta*>(d_multi_meta_);
-    const MultiSlotBatchMeta* h_meta = reinterpret_cast<const MultiSlotBatchMeta*>(host_meta_for_sparse);
     bool pending_mlp_apply = false;
 
     for (int l = 1; l < cfg_.num_hidden_layers; ++l) {
@@ -4363,26 +4433,13 @@ void Qwen4CudaRunner::emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec
                 kv_pool_.pk_layer_ptr(lw.qsa_idx), qsa_tail_pool_, spec_idx_k,
                 lw.qsa_idx, kv_pool_.num_layers(),
                 d_block_tables_all_, d_meta, W, T_w, cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
-            const int32_t* sel_ptr = nullptr;
             const int block_topk = cfg_.indexer_block_topk();
-            if (h_meta != nullptr) {
-                for (int w = 0; w < W; ++w) {
-                    if (h_meta->seq_pos[w] + T_w > cfg_.indexer_budget) {
-                        const int s = h_meta->slot_id[w];
-                        launch_qsa_indexer_topk(
-                            d_idx_q_ + static_cast<size_t>(w * T_w) * 512ULL,
-                            kv_pool_.pk_layer_ptr(lw.qsa_idx),
-                            d_block_tables_all_ + static_cast<size_t>(s) * static_cast<size_t>(max_pages_bt_),
-                            d_idx_scores_,
-                            d_sel_blocks_ + static_cast<size_t>(w * T_w) * static_cast<size_t>(block_topk),
-                            T_w, h_meta->seq_pos[w], block_topk, stream_);
-                    }
-                }
-                sel_ptr = d_sel_blocks_;
-            }
+            launch_qsa_indexer_topk_multi_w(
+                d_idx_q_, kv_pool_.pk_layer_ptr(lw.qsa_idx), d_block_tables_all_,
+                d_idx_scores_, d_sel_blocks_, d_meta, W, T_w, idx_score_stride_, block_topk, stream_);
             launch_qsa_attn_k4v4_paged_multi_w(
                 d_q_, d_q_gate_, kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
-                d_block_tables_all_, sel_ptr, d_z_, d_meta, W, T_w, block_topk, stream_);
+                d_block_tables_all_, d_sel_blocks_, d_z_, d_meta, W, T_w, block_topk, stream_);
             launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
         }
 
@@ -4474,7 +4531,6 @@ bool Qwen4CudaRunner::forward_batch_plain_w(
     meta.block_table_stride = max_pages_bt_;
     meta.mtp_ring_stride = mtp_ring_stride_;
 
-    bool any_long_ctx = false;
     for (int w = 0; w < W; ++w) {
         const int s = slot_ids[w];
         if (s < 0 || s >= max_slots_) {
@@ -4486,9 +4542,8 @@ bool Qwen4CudaRunner::forward_batch_plain_w(
         meta.seq_pos[w] = slots_[s].seq_pos;
         meta.mtp_pos[w] = slots_[s].mtp_seq_pos;
         meta.n_acc[w] = 0;
-        if (meta.seq_pos[w] + 1 > cfg_.indexer_budget) any_long_ctx = true;
     }
-    const bool use_graph = use_cuda_graph_ && !any_long_ctx;
+    const bool use_graph = use_cuda_graph_ && !exl3_force_reference();
 
     cudaMemcpyAsync(d_multi_meta_, &meta, sizeof(MultiSlotBatchMeta), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(d_token_ids_, tokens, static_cast<size_t>(W) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
@@ -4536,12 +4591,12 @@ bool Qwen4CudaRunner::forward_batch_plain_w(
         if (!gb.is_captured()) {
             cudaStreamSynchronize(stream_);
             if (!gb.begin_capture(stream_, err)) return false;
-            emit_multi_w_layers1_to_end(W, 1, false, nullptr);
+            emit_multi_w_layers1_to_end(W, 1, false);
             if (!gb.end_capture(stream_, 50 + W, err)) return false;
         }
         if (!gb.launch(stream_, err)) return false;
     } else {
-        emit_multi_w_layers1_to_end(W, 1, false, any_long_ctx ? &meta : nullptr);
+        emit_multi_w_layers1_to_end(W, 1, false);
     }
 
     cudaMemcpyAsync(out_next_tokens, d_spec_argmax_, static_cast<size_t>(W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
@@ -4667,9 +4722,11 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
 
     if (captured_multi_k_[W - 1] != K) {
         multi_mtp_draft_[W - 1].reset();
+        multi_mtp_draft_sampled_[W - 1].reset();
         multi_verify_a_[W - 1].reset();
         multi_verify_b_[W - 1].reset();
         captured_multi_k_[W - 1] = K;
+        captured_multi_sampled_k_[W - 1] = 0;
     }
 
     MultiSlotBatchMeta meta{};
@@ -4678,7 +4735,6 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
     meta.block_table_stride = max_pages_bt_;
     meta.mtp_ring_stride = mtp_ring_stride_;
 
-    bool any_long_ctx = false;
     bool all_suffix_hit = use_suffix_draft_;
     bool suf_hit[kMaxSlots] = {};
     int suf_matched_ng[kMaxSlots] = {};
@@ -4691,7 +4747,6 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
         meta.seq_pos[w] = slots_[s].seq_pos;
         meta.mtp_pos[w] = slots_[s].mtp_seq_pos;
         meta.n_acc[w] = 0;
-        if (meta.seq_pos[w] + T_w > cfg_.indexer_budget) any_long_ctx = true;
         slots_[s].suffix_idx.mark_vocab_token(current_tokens[w]);
         if (use_suffix_draft_) {
             const int ns = slots_[s].suffix_idx.draft(current_tokens[w], K, 4, suf_drafts[w], false, &suf_matched_ng[w]);
@@ -4701,7 +4756,7 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
         const uint64_t* sm = slots_[s].suffix_idx.active_vocab_blocks();
         for (int b = 0; b < maxout::SuffixDraftIndex::kVocabBlockWords; ++b) union_mask[b] |= sm[b];
     }
-    const bool use_verify_graph = use_cuda_graph_ && !any_long_ctx;
+    const bool use_verify_graph = use_cuda_graph_ && !exl3_force_reference();
 
     // 1. Phase 1: Skip MTP draft entirely if all W streams hit >=4-gram Suffix match; else run batched M=W K-step MTP!
     cudaMemcpyAsync(d_multi_meta_, &meta, sizeof(MultiSlotBatchMeta), cudaMemcpyHostToDevice, stream_);
@@ -4827,12 +4882,12 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
         if (!vb.is_captured()) {
             cudaStreamSynchronize(stream_);
             if (!vb.begin_capture(stream_, err)) return false;
-            emit_multi_w_layers1_to_end(W, T_w, true, nullptr);
+            emit_multi_w_layers1_to_end(W, T_w, true);
             if (!vb.end_capture(stream_, 80 + W, err)) return false;
         }
         if (!vb.launch(stream_, err)) return false;
     } else {
-        emit_multi_w_layers1_to_end(W, T_w, true, any_long_ctx ? &meta : nullptr);
+        emit_multi_w_layers1_to_end(W, T_w, true);
     }
 
     int32_t verified[kMaxSpecT] = {};
@@ -4878,6 +4933,515 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
                                 cudaMemcpyDeviceToDevice, stream_);
             }
             // Update prev_streams for next round -> d_streams_[w*T_w + n_acc[w]]!
+            cudaMemcpyAsync(d_mtp_prev_streams_pool_ + static_cast<size_t>(s) * 8192ULL,
+                            d_streams_ + static_cast<size_t>(w * T_w + meta.n_acc[w]) * 8192ULL,
+                            8192ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+        }
+        const auto& lw = mtp.layer0;
+        launch_exl3_embed_lookup_f16(weights_.embed_tokens(), d_token_ids_, d_emb_, M, stream_);
+        launch_rmsnorm_gemma_f16(d_emb_, mtp.pre_fc_norm_embedding.ptr, true, d_mixed_, M, 2048, cfg_.rms_norm_eps, stream_);
+        launch_exl3_linear_f16(cublas_, mtp.fc_embedding, d_mixed_, d_mtp_proj_e_,
+                               d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
+        launch_rmsnorm_gemma_f32_to_f16(d_mtp_streams_, mtp.pre_fc_norm_hidden.ptr, d_mtp_hid_norm_, M, 8192, cfg_.rms_norm_eps, stream_);
+        launch_exl3_linear_f16(cublas_, mtp.fc_hidden, d_mtp_hid_norm_, d_mtp_proj_h_,
+                               d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M * 4, stream_);
+        launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, d_mtp_streams_, M, stream_);
+        launch_hc_mix_f16(cublas_, lw.attn_hc, d_mtp_streams_, d_mixed_, d_post_,
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_);
+        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
+        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
+        launch_qsa_kv_only_write_k4v4_mtp_multi_w(
+            d_k_, d_v_, lw.qsa.k_norm.ptr,
+            kv_pool_.k_layer_ptr(mtp_qsa_idx), kv_pool_.v_layer_ptr(mtp_qsa_idx),
+            d_mtp_bt_base_, reinterpret_cast<const MultiSlotBatchMeta*>(d_multi_meta_), W, T_w,
+            cfg_.mtp_rope_theta, cfg_.rms_norm_eps, stream_);
+    }
+
+    // 5. Batched PLE + all-30-GDN + all-10-QSA-indexer Commit across all W streams!
+    if (any_acc) {
+        const auto& lw_ple = weights_.layers()[1];
+        if (lw_ple.ple.present) {
+            launch_ple_dilated_conv_commit_multi_w_f32(
+                ple_conv_pool_, d_spec_ple_nconv_,
+                reinterpret_cast<const MultiSlotBatchMeta*>(d_multi_meta_), W, stream_);
+        }
+        launch_gdn_commit_all30_multi_w_f32(
+            reinterpret_cast<const GdnLayerWeightEntry*>(d_gdn_layer_weights_),
+            gdn_conv_pool_, gdn_ssm_pool_,
+            d_spec_gdn_qkv_, d_spec_gdn_conv_, d_spec_gdn_a_, d_spec_gdn_b_,
+            kMaxSpecT, reinterpret_cast<const MultiSlotBatchMeta*>(d_multi_meta_),
+            cfg_.num_linear_layers(), W, stream_);
+        launch_qsa_pool_index_keys_commit_all10_multi_w(
+            reinterpret_cast<const QsaIdxCommitLayerEntry*>(d_qsa_idx_commit_entries_),
+            qsa_tail_pool_, d_spec_qsa_idx_k_, kMaxSpecT, d_block_tables_all_,
+            reinterpret_cast<const MultiSlotBatchMeta*>(d_multi_meta_),
+            cfg_.num_full_layers(), kv_pool_.num_layers(), W,
+            cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
+    }
+
+    // 6. Advance per-slot host metadata!
+    for (int w = 0; w < W; ++w) {
+        const int s = slot_ids[w];
+        const int n_acc = meta.n_acc[w];
+        slots_[s].suffix_idx.append_tokens(&batch_tokens[w * T_w], n_acc + 1);
+        slots_[s].suffix_idx.mark_vocab_token(out_emitted_per_stream[w].back());
+        std::vector<int32_t> fh = {slots_[s].ple_token_hist[0], slots_[s].ple_token_hist[1]};
+        for (int i = 0; i <= n_acc; ++i) fh.push_back(batch_tokens[w * T_w + i]);
+        slots_[s].ple_token_hist[0] = fh[fh.size() - 2];
+        slots_[s].ple_token_hist[1] = fh[fh.size() - 1];
+        slots_[s].seq_pos += (n_acc + 1);
+        slots_[s].mtp_seq_pos += (n_acc + 1);
+    }
+    sync_table_to_active_slot();
+    cudaStreamSynchronize(stream_);
+    return true;
+}
+
+// =============================================================================
+// Wave S4: Fused W-Way Exact Lossless Stochastic 1207 MTP Speculative Decode
+// =============================================================================
+void Qwen4CudaRunner::emit_multi_w_mtp_draft_chain_sampled(int W, int K) {
+    const auto& mtp = weights_.mtp();
+    const auto& lw = mtp.layer0;
+    const int mtp_qsa_idx = kv_pool_.mtp_layer_index();
+    const MultiSlotBatchMeta* d_meta = reinterpret_cast<const MultiSlotBatchMeta*>(d_multi_meta_);
+    const MultiSlotSampleMeta* d_smeta = reinterpret_cast<const MultiSlotSampleMeta*>(d_sample_meta_);
+    const size_t V = static_cast<size_t>(cfg_.vocab_size);
+
+    for (int k = 0; k < K; ++k) {
+        launch_exl3_embed_lookup_f16(weights_.embed_tokens(), d_mtp_draft_tokens_ + k * W, d_emb_, W, stream_);
+        launch_rmsnorm_gemma_f16(d_emb_, mtp.pre_fc_norm_embedding.ptr, true, d_mixed_, W, 2048, cfg_.rms_norm_eps, stream_);
+        launch_exl3_linear_f16(cublas_, mtp.fc_embedding, d_mixed_, d_mtp_proj_e_,
+                               d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
+        launch_rmsnorm_gemma_f32_to_f16(d_mtp_streams_, mtp.pre_fc_norm_hidden.ptr, d_mtp_hid_norm_, W, 8192, cfg_.rms_norm_eps, stream_);
+        launch_exl3_linear_f16(cublas_, mtp.fc_hidden, d_mtp_hid_norm_, d_mtp_proj_h_,
+                               d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W * 4, stream_);
+        launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, d_mtp_streams_, W, stream_);
+
+        launch_hc_mix_f16(cublas_, lw.attn_hc, d_mtp_streams_, d_mixed_, d_post_,
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_);
+        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
+        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
+        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
+        launch_qsa_prep_and_write_k4v4_mtp_multi_w(
+            d_qkv_, d_k_, d_v_, lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr,
+            d_q_, d_q_gate_, kv_pool_.k_layer_ptr(mtp_qsa_idx), kv_pool_.v_layer_ptr(mtp_qsa_idx),
+            d_mtp_bt_base_, d_meta, W, k, cfg_.mtp_rope_theta, cfg_.rms_norm_eps, stream_);
+        launch_qsa_attn_k4v4_paged_mtp_multi_w(
+            d_q_, d_q_gate_, kv_pool_.k_layer_ptr(mtp_qsa_idx), kv_pool_.v_layer_ptr(mtp_qsa_idx),
+            d_mtp_bt_base_, d_z_, d_meta, W, k, stream_);
+        launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
+
+        launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_mtp_streams_, d_branch_, d_post_, d_mixed_, d_post_,
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_);
+        launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
+                                 d_router_logits_, d_top8_ids_, d_top8_w_, W, cfg_.norm_topk_prob, stream_);
+        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
+                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, W, stream_, d_moe_u_buf_);
+        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, W, stream_);
+        launch_hc_apply_f32(d_mtp_streams_, d_branch_, d_post_, W, cfg_.hc_count, cfg_.hidden_size, stream_);
+
+        launch_hc_mix_f16(cublas_, mtp.final_mixer, d_mtp_streams_, d_mixed_, nullptr,
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_);
+        launch_exl3_lm_head_masked_m16(
+            weights_.lm_head(), d_mixed_, d_logits_, d_exl3_xh_, d_active_vocab_mask_, W, stream_);
+        launch_mtp_sample_draft_step_multi_w(
+            d_logits_, d_active_vocab_mask_,
+            d_draft_probs_ + static_cast<size_t>(k * W) * V,
+            d_mtp_draft_tokens_ + (k + 1) * W,
+            d_smeta, d_sample_pen_ids_, d_sample_pen_counts_, W, k, stream_);
+    }
+}
+
+bool Qwen4CudaRunner::decode_mtp_batch_w_sampled_round(
+    const int* slot_ids,
+    const int32_t* current_tokens,
+    const maxout::SamplingParams* sp_per_stream,
+    const uint64_t* step_salt_per_stream,
+    const std::unordered_map<int32_t, int>* const* token_counts_per_stream,
+    int W,
+    std::vector<int32_t>* out_emitted_per_stream,
+    int* out_accepted_per_stream,
+    std::string* err,
+    int k_draft_override
+) {
+    if (W < 1 || W > max_slots_ || !sp_per_stream || !step_salt_per_stream) {
+        if (err) *err = "decode_mtp_batch_w_sampled_round: invalid args";
+        return false;
+    }
+    sync_active_slot_to_table();
+
+    bool all_ready = weights_.mtp().loaded;
+    for (int w = 0; w < W; ++w) {
+        const int s = slot_ids[w];
+        if (s < 0 || s >= max_slots_) {
+            if (err) *err = "decode_mtp_batch_w_sampled_round: invalid slot_id";
+            return false;
+        }
+        if (!slots_[s].has_mtp_prev_streams) all_ready = false;
+    }
+    if (!all_ready) {
+        int32_t next_toks[kMaxSlots] = {};
+        std::vector<uint16_t> logits_per_stream[kMaxSlots];
+        if (!forward_batch_plain_w(slot_ids, current_tokens, W, next_toks, logits_per_stream, err)) return false;
+        auto fp16_to_f32 = [](uint16_t h) -> float {
+            uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+            uint32_t exp = (h >> 10) & 0x1fu;
+            uint32_t frac = h & 0x03ffu;
+            uint32_t f = 0;
+            if (exp == 0) {
+                if (frac == 0) f = sign;
+                else {
+                    exp = 1;
+                    while ((frac & 0x0400u) == 0) { frac <<= 1; --exp; }
+                    frac &= 0x03ffu;
+                    f = sign | ((exp + 112u) << 23) | (frac << 13);
+                }
+            } else if (exp == 31) {
+                f = sign | 0x7f800000u | (frac << 13);
+            } else {
+                f = sign | ((exp + 112u) << 23) | (frac << 13);
+            }
+            float out = 0.0f;
+            std::memcpy(&out, &f, sizeof(out));
+            return out;
+        };
+        std::vector<float> lf32(static_cast<size_t>(cfg_.vocab_size));
+        for (int w = 0; w < W; ++w) {
+            out_emitted_per_stream[w].clear();
+            out_accepted_per_stream[w] = 0;
+            int32_t tok = next_toks[w];
+            if (sp_per_stream[w].needs_host_sampling() && logits_per_stream[w].size() == lf32.size()) {
+                for (size_t i = 0; i < lf32.size(); ++i) lf32[i] = fp16_to_f32(logits_per_stream[w][i]);
+                const std::unordered_map<int32_t, int>* tc =
+                    (token_counts_per_stream != nullptr) ? token_counts_per_stream[w] : nullptr;
+                tok = maxout::sample_logits_host(
+                    lf32.data(), cfg_.vocab_size, sp_per_stream[w], step_salt_per_stream[w], tc);
+            }
+            out_emitted_per_stream[w].push_back(tok);
+        }
+        return true;
+    }
+
+    // Dynamic W * (K + 1) <= 16 and W * K <= 12 (fits 12 * 248,320 * 4 = 11.37 MiB inside 15 MiB d_draft_probs_!)
+    const int max_k = std::min(std::max(1, kMaxSpecT / W - 1), std::max(1, 12 / W));
+    int K = k_draft_override;
+    if (K <= 0) {
+        static constexpr int kDefaultK[5] = {0, 4, 5, 4, 3};
+        K = kDefaultK[std::min(W, 4)];
+    }
+    K = std::max(1, std::min(K, max_k));
+    const int T_w = K + 1;
+    const int M = W * T_w;
+
+    if (captured_multi_k_[W - 1] != K) {
+        multi_mtp_draft_[W - 1].reset();
+        multi_mtp_draft_sampled_[W - 1].reset();
+        multi_verify_a_[W - 1].reset();
+        multi_verify_b_[W - 1].reset();
+        captured_multi_k_[W - 1] = K;
+        captured_multi_sampled_k_[W - 1] = K;
+    } else if (captured_multi_sampled_k_[W - 1] != K) {
+        multi_mtp_draft_sampled_[W - 1].reset();
+        captured_multi_sampled_k_[W - 1] = K;
+    }
+
+    // Never silently truncate token_counts when penalties are active: if any stream exceeds the GPU
+    // fixed penalty-table budget (kMaxSamplePenTokens - K - 2), route this round through the exact
+    // full-map host sampler (forward_batch_plain_w + maxout::sample_logits_host) with zero quality loss.
+    bool pen_overflow = false;
+    if (token_counts_per_stream != nullptr) {
+        const int max_pen = kMaxSamplePenTokens - K - 2;
+        for (int w = 0; w < W; ++w) {
+            const auto& sp = sp_per_stream[w];
+            if (!sp.has_penalties() || token_counts_per_stream[w] == nullptr) continue;
+            if (static_cast<int>(token_counts_per_stream[w]->size()) <= max_pen) continue;
+            int valid_cnt = 0;
+            for (const auto& kv : *token_counts_per_stream[w]) {
+                if (kv.first >= 0 && kv.first < cfg_.vocab_size && kv.second > 0) {
+                    if (++valid_cnt > max_pen) {
+                        pen_overflow = true;
+                        break;
+                    }
+                }
+            }
+            if (pen_overflow) break;
+        }
+    }
+    if (pen_overflow) {
+        int32_t greedy_dummy[kMaxSlots] = {};
+        std::vector<uint16_t> logits_f16[kMaxSlots];
+        if (!forward_batch_plain_w(slot_ids, current_tokens, W, greedy_dummy, logits_f16, err)) return false;
+        std::vector<float> logits_f32(static_cast<size_t>(cfg_.vocab_size));
+        for (int w = 0; w < W; ++w) {
+            const int s = slot_ids[w];
+            for (int i = 0; i < cfg_.vocab_size; ++i) {
+                logits_f32[static_cast<size_t>(i)] = fp16_bits_to_f32_runner(logits_f16[w][static_cast<size_t>(i)]);
+            }
+            const int32_t tok = maxout::sample_logits_host(
+                logits_f32.data(), cfg_.vocab_size, sp_per_stream[w],
+                step_salt_per_stream[w],
+                (token_counts_per_stream != nullptr) ? token_counts_per_stream[w] : nullptr);
+            slots_[s].suffix_idx.mark_vocab_token(tok);
+            out_emitted_per_stream[w].assign(1, tok);
+            out_accepted_per_stream[w] = 0;
+        }
+        sync_table_to_active_slot();
+        return true;
+    }
+
+    MultiSlotBatchMeta meta{};
+    meta.num_streams = W;
+    meta.t_per_stream = T_w;
+    meta.block_table_stride = max_pages_bt_;
+    meta.mtp_ring_stride = mtp_ring_stride_;
+
+    MultiSlotSampleMeta smeta{};
+    smeta.num_streams = W;
+    smeta.k_draft = K;
+    smeta.vocab_size = cfg_.vocab_size;
+    smeta.pen_stride = kMaxSamplePenTokens;
+
+    bool all_suffix_hit = use_suffix_draft_;
+    bool suf_hit[kMaxSlots] = {};
+    int suf_matched_ng[kMaxSlots] = {};
+    std::vector<int32_t> suf_drafts[kMaxSlots];
+    uint64_t union_mask[maxout::SuffixDraftIndex::kVocabBlockWords] = {};
+    std::vector<int32_t> h_pen_ids;
+    std::vector<int32_t> h_pen_counts;
+    bool any_penalties = false;
+
+    for (int w = 0; w < W; ++w) {
+        const int s = slot_ids[w];
+        if (!ensure_pages_for_slot(s, slots_[s].seq_pos + T_w, err)) return false;
+        meta.slot_id[w] = s;
+        meta.seq_pos[w] = slots_[s].seq_pos;
+        meta.mtp_pos[w] = slots_[s].mtp_seq_pos;
+        meta.n_acc[w] = 0;
+
+        const auto& sp = sp_per_stream[w];
+        smeta.sp[w].temperature = sp.temperature;
+        smeta.sp[w].top_p = sp.top_p;
+        smeta.sp[w].top_k = sp.top_k;
+        smeta.sp[w].min_p = sp.min_p;
+        smeta.sp[w].repetition_penalty = sp.repetition_penalty;
+        smeta.sp[w].presence_penalty = sp.presence_penalty;
+        smeta.sp[w].frequency_penalty = sp.frequency_penalty;
+        smeta.sp[w].seed = sp.seed;
+        smeta.step_salt[w] = step_salt_per_stream[w];
+
+        slots_[s].suffix_idx.mark_vocab_token(current_tokens[w]);
+        if (use_suffix_draft_) {
+            const int ns = slots_[s].suffix_idx.draft(current_tokens[w], K, 4, suf_drafts[w], false, &suf_matched_ng[w]);
+            suf_hit[w] = (ns >= K && suf_matched_ng[w] >= 4);
+        }
+        smeta.draft_is_delta[w] = suf_hit[w] ? 1 : 0;
+        if (!suf_hit[w]) all_suffix_hit = false;
+
+        const uint64_t* sm = slots_[s].suffix_idx.active_vocab_blocks();
+        for (int b = 0; b < maxout::SuffixDraftIndex::kVocabBlockWords; ++b) union_mask[b] |= sm[b];
+
+        smeta.pen_count[w] = 0;
+        if (sp.has_penalties() && token_counts_per_stream != nullptr && token_counts_per_stream[w] != nullptr &&
+            !token_counts_per_stream[w]->empty()) {
+            any_penalties = true;
+            if (h_pen_ids.empty()) {
+                h_pen_ids.assign(static_cast<size_t>(W) * kMaxSamplePenTokens, 0);
+                h_pen_counts.assign(static_cast<size_t>(W) * kMaxSamplePenTokens, 0);
+            }
+            int cnt = 0;
+            const size_t base = static_cast<size_t>(w) * kMaxSamplePenTokens;
+            for (const auto& kv : *token_counts_per_stream[w]) {
+                if (kv.first < 0 || kv.first >= cfg_.vocab_size || kv.second <= 0) continue;
+                h_pen_ids[base + cnt] = kv.first;
+                h_pen_counts[base + cnt] = kv.second;
+                ++cnt;
+            }
+            smeta.pen_count[w] = cnt;
+        }
+    }
+
+    const bool use_graph = use_cuda_graph_ && !exl3_force_reference();
+
+    // 1. Phase 1: Stochastic MTP Draft inside static CUDA Graph (writes exact q_k to d_draft_probs_ + samples x_d on GPU!)
+    cudaMemcpyAsync(d_multi_meta_, &meta, sizeof(MultiSlotBatchMeta), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_sample_meta_, &smeta, sizeof(MultiSlotSampleMeta), cudaMemcpyHostToDevice, stream_);
+    if (any_penalties) {
+        cudaMemcpyAsync(d_sample_pen_ids_, h_pen_ids.data(), h_pen_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_sample_pen_counts_, h_pen_counts.data(), h_pen_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    }
+
+    if (!all_suffix_hit) {
+        cudaMemcpyAsync(d_active_vocab_mask_, union_mask, sizeof(union_mask), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_mtp_draft_tokens_, current_tokens, static_cast<size_t>(W) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        for (int w = 0; w < W; ++w) {
+            const int s = slot_ids[w];
+            cudaMemcpyAsync(d_mtp_streams_ + static_cast<size_t>(w) * 8192ULL,
+                            d_mtp_prev_streams_pool_ + static_cast<size_t>(s) * 8192ULL,
+                            8192ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+        }
+
+        auto& gd = multi_mtp_draft_sampled_[W - 1];
+        if (use_graph) {
+            if (!gd.is_captured()) {
+                cudaStreamSynchronize(stream_);
+                if (!gd.begin_capture(stream_, err)) return false;
+                emit_multi_w_mtp_draft_chain_sampled(W, K);
+                if (!gd.end_capture(stream_, 90 + W, err)) return false;
+            }
+            if (!gd.launch(stream_, err)) return false;
+            (void)cudaStreamQuery(stream_);
+        } else {
+            emit_multi_w_mtp_draft_chain_sampled(W, K);
+        }
+    }
+
+    // OVERLAP 1: Fetch root tokens' PLE rows while stochastic MTP draft runs on GPU!
+    std::vector<int64_t> root_rids;
+    std::vector<uint8_t> root_hids;
+    std::vector<int64_t> r16;
+    std::vector<uint8_t> h16;
+    for (int w = 0; w < W; ++w) {
+        const int s = slot_ids[w];
+        const int32_t tri[3] = {slots_[s].ple_token_hist[0], slots_[s].ple_token_hist[1], current_tokens[w]};
+        ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
+        root_rids.insert(root_rids.end(), r16.begin(), r16.end());
+        root_hids.insert(root_hids.end(), h16.begin(), h16.end());
+    }
+    std::vector<uint16_t> comb_packed;
+    std::vector<uint8_t> comb_uheads;
+    std::vector<int32_t> root_inv;
+    if (!ple_reader_.gather_unique_rows(root_rids, root_hids, comb_packed, comb_uheads, root_inv, 64, err)) return false;
+
+    int32_t draft_h[kMaxSpecT] = {};
+    if (!all_suffix_hit) {
+        cudaMemcpyAsync(draft_h, d_mtp_draft_tokens_, static_cast<size_t>((K + 1) * W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+    }
+
+    int32_t batch_tokens[kMaxSpecT] = {};
+    for (int w = 0; w < W; ++w) {
+        batch_tokens[w * T_w + 0] = current_tokens[w];
+        for (int k = 1; k <= K; ++k) {
+            batch_tokens[w * T_w + k] = suf_hit[w] ? suf_drafts[w][static_cast<size_t>(k - 1)] : draft_h[k * W + w];
+        }
+    }
+
+    // 2. Phase 2: Shared Static 2-Graph Trunk Verify (unmasked full-vocab d_logits_ [M, V], 0..268K ctx!)
+    cudaMemcpyAsync(d_token_ids_, batch_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    auto& va = multi_verify_a_[W - 1];
+    auto& vb = multi_verify_b_[W - 1];
+    if (use_graph) {
+        if (!va.is_captured()) {
+            cudaStreamSynchronize(stream_);
+            if (!va.begin_capture(stream_, err)) return false;
+            emit_multi_w_embed_and_layer0(W, T_w);
+            if (!va.end_capture(stream_, 70 + W, err)) return false;
+        }
+        if (!va.launch(stream_, err)) return false;
+        (void)cudaStreamQuery(stream_);
+    } else {
+        emit_multi_w_embed_and_layer0(W, T_w);
+    }
+
+    // OVERLAP 2: Fetch draft tokens' PLE rows while Layer 0 runs on GPU!
+    std::vector<int64_t> dr_rids;
+    std::vector<uint8_t> dr_hids;
+    dr_rids.reserve(static_cast<size_t>(W * K) * 16ULL);
+    dr_hids.reserve(static_cast<size_t>(W * K) * 16ULL);
+    for (int w = 0; w < W; ++w) {
+        const int s = slot_ids[w];
+        int32_t hseq[kMaxSpecT + 2];
+        hseq[0] = slots_[s].ple_token_hist[0];
+        hseq[1] = slots_[s].ple_token_hist[1];
+        for (int k = 0; k <= K; ++k) hseq[k + 2] = batch_tokens[w * T_w + k];
+        for (int k = 1; k <= K; ++k) {
+            const int32_t tri[3] = {hseq[k], hseq[k + 1], hseq[k + 2]};
+            ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
+            dr_rids.insert(dr_rids.end(), r16.begin(), r16.end());
+            dr_hids.insert(dr_hids.end(), h16.begin(), h16.end());
+        }
+    }
+    std::vector<uint16_t> dr_packed;
+    std::vector<uint8_t> dr_uheads;
+    std::vector<int32_t> dr_inv;
+    if (!ple_reader_.gather_unique_rows(dr_rids, dr_hids, dr_packed, dr_uheads, dr_inv, 64, err)) return false;
+
+    const int32_t u_base = static_cast<int32_t>(comb_uheads.size());
+    comb_packed.insert(comb_packed.end(), dr_packed.begin(), dr_packed.end());
+    comb_uheads.insert(comb_uheads.end(), dr_uheads.begin(), dr_uheads.end());
+    std::vector<int32_t> comb_inv(static_cast<size_t>(M) * 16ULL, 0);
+    for (int w = 0; w < W; ++w) {
+        for (int h = 0; h < 16; ++h) {
+            comb_inv[static_cast<size_t>(w * T_w + 0) * 16ULL + h] = root_inv[static_cast<size_t>(w) * 16ULL + h];
+        }
+        for (int k = 1; k <= K; ++k) {
+            const int di = w * K + (k - 1);
+            for (int h = 0; h < 16; ++h) {
+                comb_inv[static_cast<size_t>(w * T_w + k) * 16ULL + h] = u_base + dr_inv[static_cast<size_t>(di) * 16ULL + h];
+            }
+        }
+    }
+
+    cudaMemcpyAsync(d_ple_packed_, comb_packed.data(), comb_packed.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_ple_uheads_, comb_uheads.data(), comb_uheads.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_ple_inv_, comb_inv.data(), comb_inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    launch_ng8_ple_dequant_f16(d_ple_packed_, d_ple_uheads_, ple_head_bias_, d_ple_urows_, static_cast<int>(comb_uheads.size()), stream_);
+
+    if (use_graph) {
+        if (!vb.is_captured()) {
+            cudaStreamSynchronize(stream_);
+            if (!vb.begin_capture(stream_, err)) return false;
+            emit_multi_w_layers1_to_end(W, T_w, true);
+            if (!vb.end_capture(stream_, 80 + W, err)) return false;
+        }
+        if (!vb.launch(stream_, err)) return false;
+    } else {
+        emit_multi_w_layers1_to_end(W, T_w, true);
+    }
+
+    // 3. Phase 3: Exact Lossless GPU Speculative Rejection Sampling (ZERO host logit copies!)
+    launch_spec_verify_reject_multi_w(
+        d_logits_, d_draft_probs_, d_token_ids_, d_target_probs_,
+        any_penalties ? d_sample_pen_ids_ : nullptr,
+        any_penalties ? d_sample_pen_counts_ : nullptr,
+        d_sample_out_emitted_, d_sample_out_nacc_,
+        reinterpret_cast<const MultiSlotSampleMeta*>(d_sample_meta_), W, stream_);
+
+    int32_t h_emitted[kMaxSpecT] = {};
+    int32_t h_n_acc[kMaxSlots] = {};
+    cudaMemcpyAsync(h_emitted, d_sample_out_emitted_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(h_n_acc, d_sample_out_nacc_, static_cast<size_t>(W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+    cudaStreamSynchronize(stream_);
+
+    bool any_acc = false;
+    for (int w = 0; w < W; ++w) {
+        const int n_acc = std::max(0, std::min(K, h_n_acc[w]));
+        meta.n_acc[w] = n_acc;
+        out_accepted_per_stream[w] = n_acc;
+        out_emitted_per_stream[w].clear();
+        for (int k = 0; k <= n_acc; ++k) {
+            out_emitted_per_stream[w].push_back(h_emitted[w * T_w + k]);
+        }
+        if (n_acc > 0) any_acc = true;
+    }
+
+    // 4. Batched MTP KV Refresh across all W streams (identical to greedy multi-W!)
+    cudaMemcpyAsync(d_multi_meta_, &meta, sizeof(MultiSlotBatchMeta), cudaMemcpyHostToDevice, stream_);
+    {
+        const auto& mtp = weights_.mtp();
+        const int mtp_qsa_idx = kv_pool_.mtp_layer_index();
+        for (int w = 0; w < W; ++w) {
+            const int s = slot_ids[w];
+            cudaMemcpyAsync(d_mtp_streams_ + static_cast<size_t>(w * T_w + 0) * 8192ULL,
+                            d_mtp_prev_streams_pool_ + static_cast<size_t>(s) * 8192ULL,
+                            8192ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+            if (meta.n_acc[w] > 0) {
+                cudaMemcpyAsync(d_mtp_streams_ + static_cast<size_t>(w * T_w + 1) * 8192ULL,
+                                d_streams_ + static_cast<size_t>(w * T_w + 0) * 8192ULL,
+                                static_cast<size_t>(meta.n_acc[w]) * 8192ULL * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream_);
+            }
             cudaMemcpyAsync(d_mtp_prev_streams_pool_ + static_cast<size_t>(s) * 8192ULL,
                             d_streams_ + static_cast<size_t>(w * T_w + meta.n_acc[w]) * 8192ULL,
                             8192ULL * sizeof(float), cudaMemcpyDeviceToDevice, stream_);

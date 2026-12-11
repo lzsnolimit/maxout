@@ -4,20 +4,25 @@
 #include "cache/qwen4_kv_pool.hpp"
 #include "kernels/exl3_gemv_gemm.cuh"
 #include "kernels/qwen4_ops.cuh"
+#include "maxout/sampling.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Unit test: verifies bit-exact parity of EXL3 streaming GEMV (K=2, 2.5, 4, 6)
 // against full tile reconstruction + cuBLAS Tensor Core GEMM on real weights,
 // AND verifies Qwen4CudaKvPool >= 300,032 tokens + PleNvmeReader direct NVMe I/O!
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::cout << std::unitbuf;
     std::string model_dir = (argc > 1) ? argv[1] : "C:\\qwen4\\weights\\Qwen4-35B-A3B-exl3-2.65bpw";
     qwen4::Qwen4Config cfg;
     std::string err;
@@ -344,6 +349,378 @@ int main(int argc, char** argv) {
         cudaFree(dx); cudaFree(dy_pf); cudaFree(dy_grp); cudaFree(dy_m1);
         cudaFree(dids); cudaFree(dw); cudaFree(d_meta); cudaFree(d_act);
         cudaFree(d_mid); cudaFree(d_xh); cudaFree(d_yh); cudaFree(d_ubuf);
+    }
+
+    // 7. Wave S4: Deterministic Zero-atomicAdd Top-512 QSA Indexer Parity & Repeatability (with ties!)
+    {
+        const int valid_blocks = 4096;  // 16K context
+        const int num_pages = valid_blocks / 4;
+        const int block_topk = 512;
+        const int pos = valid_blocks * 4 - 1;  // 16383
+
+        std::vector<half> h_iq(512);
+        for (int i = 0; i < 512; ++i) {
+            h_iq[i] = __float2half_rn(0.25f * std::sin(static_cast<float>(i) * 0.17f + 0.3f));
+        }
+        // Build BF16 pk_pool with deliberate repeated blocks to stress exact boundary ties!
+        std::vector<uint16_t> h_pk(static_cast<size_t>(valid_blocks) * 128);
+        for (int b = 0; b < valid_blocks; ++b) {
+            const int bucket = b % 64;  // 64 identical copies of every score => heavy boundary ties!
+            for (int d = 0; d < 128; ++d) {
+                float v = 0.20f * std::cos(static_cast<float>(bucket * 13 + d * 7) * 0.09f);
+                uint32_t u = 0;
+                std::memcpy(&u, &v, sizeof(u));
+                h_pk[static_cast<size_t>(b) * 128 + d] = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            }
+        }
+        std::vector<int32_t> h_bt(num_pages);
+        for (int p = 0; p < num_pages; ++p) h_bt[p] = p;
+
+        half* d_iq = nullptr;
+        uint16_t* d_pk = nullptr;
+        int32_t* d_bt = nullptr;
+        int32_t* d_pos = nullptr;
+        float* d_sc = nullptr;
+        int32_t* d_sel0 = nullptr;
+        int32_t* d_sel1 = nullptr;
+        cudaMalloc(&d_iq, h_iq.size() * sizeof(half));
+        cudaMalloc(&d_pk, h_pk.size() * sizeof(uint16_t));
+        cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t));
+        cudaMalloc(&d_pos, sizeof(int32_t));
+        cudaMalloc(&d_sc, static_cast<size_t>(valid_blocks) * sizeof(float));
+        cudaMalloc(&d_sel0, static_cast<size_t>(block_topk) * sizeof(int32_t));
+        cudaMalloc(&d_sel1, static_cast<size_t>(block_topk) * sizeof(int32_t));
+        cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pk, h_pk.data(), h_pk.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        qwen4::launch_qsa_indexer_topk(d_iq, d_pk, d_bt, d_sc, d_sel0, 1, pos, block_topk, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<int32_t> ref_sel(block_topk);
+        std::vector<float> h_sc(valid_blocks);
+        cudaMemcpy(ref_sel.data(), d_sel0, block_topk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_sc.data(), d_sc, valid_blocks * sizeof(float), cudaMemcpyDeviceToHost);
+
+        // Verify strictly ascending and exact match vs CPU reference sort
+        bool asc_ok = true;
+        for (int i = 1; i < block_topk; ++i) {
+            if (ref_sel[i] <= ref_sel[i - 1]) asc_ok = false;
+        }
+        std::vector<int32_t> cpu_idx(valid_blocks);
+        for (int b = 0; b < valid_blocks; ++b) cpu_idx[b] = b;
+        std::sort(cpu_idx.begin(), cpu_idx.end(), [&](int a, int b) {
+            if (h_sc[a] != h_sc[b]) return h_sc[a] > h_sc[b];
+            return a < b;
+        });
+        std::vector<int32_t> cpu_top(cpu_idx.begin(), cpu_idx.begin() + block_topk);
+        std::sort(cpu_top.begin(), cpu_top.end());
+        const bool cpu_match = (ref_sel == cpu_top);
+
+        // Run 10 back-to-back devpos calls and verify 100% bit-exact determinism!
+        bool det_ok = true;
+        std::vector<int32_t> cur_sel(block_topk);
+        for (int rep = 0; rep < 10; ++rep) {
+            qwen4::launch_qsa_indexer_topk_devpos(d_iq, d_pk, d_bt, d_sc, d_sel1, 1, d_pos, valid_blocks, block_topk, stream);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(cur_sel.data(), d_sel1, block_topk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            if (cur_sel != ref_sel) det_ok = false;
+        }
+        std::cout << "[QSA TOP-512 DET] valid_blocks=" << valid_blocks
+                  << " ascending=" << (asc_ok ? "OK" : "FAIL")
+                  << " cpu_exact=" << (cpu_match ? "OK" : "FAIL")
+                  << " devpos_10x_det=" << (det_ok ? "OK" : "FAIL") << "\n";
+        ok &= (asc_ok && cpu_match && det_ok);
+        cudaFree(d_iq); cudaFree(d_pk); cudaFree(d_bt); cudaFree(d_pos);
+        cudaFree(d_sc); cudaFree(d_sel0); cudaFree(d_sel1);
+    }
+
+    // 8. Wave S4: GPU compute_sampling_probs_f16 Exact Parity vs CPU maxout::compute_sampling_probs (V=248,320!)
+    {
+        const int V = cfg.vocab_size;
+        std::vector<half> h_logits_f16(static_cast<size_t>(V));
+        std::vector<float> h_logits_f32(static_cast<size_t>(V));
+        for (int i = 0; i < V; ++i) {
+            float v = -6.0f + 3.0f * std::sin(static_cast<float>(i) * 0.0137f);
+            if (i < 120) v = 10.0f - 0.09f * static_cast<float>(i) + 0.15f * std::cos(static_cast<float>(i) * 0.7f);
+            h_logits_f16[i] = __float2half_rn(v);
+            h_logits_f32[i] = __half2float(h_logits_f16[i]);
+        }
+        half* d_lg = nullptr;
+        float* d_pr = nullptr;
+        int32_t* d_pids = nullptr;
+        int32_t* d_pcnts = nullptr;
+        cudaMalloc(&d_lg, static_cast<size_t>(V) * sizeof(half));
+        cudaMalloc(&d_pr, static_cast<size_t>(V) * sizeof(float));
+        cudaMemcpy(d_lg, h_logits_f16.data(), static_cast<size_t>(V) * sizeof(half), cudaMemcpyHostToDevice);
+
+        std::unordered_map<int32_t, int> tc = {{0, 3}, {2, 1}, {5, 4}, {11, 2}, {25, 5}};
+        std::vector<int32_t> hp_ids, hp_cnts;
+        for (const auto& kv : tc) { hp_ids.push_back(kv.first); hp_cnts.push_back(kv.second); }
+        cudaMalloc(&d_pids, hp_ids.size() * sizeof(int32_t));
+        cudaMalloc(&d_pcnts, hp_cnts.size() * sizeof(int32_t));
+        cudaMemcpy(d_pids, hp_ids.data(), hp_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pcnts, hp_cnts.data(), hp_cnts.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        auto check_prob_cfg = [&](const char* tag, const maxout::SamplingParams& sp, bool use_pen) -> bool {
+            qwen4::GpuSamplingParams gsp{};
+            gsp.temperature = sp.temperature;
+            gsp.top_p = sp.top_p;
+            gsp.top_k = sp.top_k;
+            gsp.min_p = sp.min_p;
+            gsp.repetition_penalty = sp.repetition_penalty;
+            gsp.presence_penalty = sp.presence_penalty;
+            gsp.frequency_penalty = sp.frequency_penalty;
+            gsp.seed = sp.seed;
+            qwen4::launch_compute_sampling_probs_f16(
+                d_lg, d_pr, V, gsp,
+                use_pen ? d_pids : nullptr, use_pen ? d_pcnts : nullptr,
+                use_pen ? static_cast<int>(hp_ids.size()) : 0, stream);
+            cudaStreamSynchronize(stream);
+            std::vector<float> gpu_p(static_cast<size_t>(V)), cpu_p;
+            cudaMemcpy(gpu_p.data(), d_pr, static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost);
+            maxout::compute_sampling_probs(h_logits_f32.data(), V, sp, cpu_p, use_pen ? &tc : nullptr);
+            double max_d = 0.0, l1 = 0.0, sum_g = 0.0;
+            for (int i = 0; i < V; ++i) {
+                double d = std::fabs(static_cast<double>(gpu_p[i]) - static_cast<double>(cpu_p[i]));
+                if (d > max_d) max_d = d;
+                l1 += d;
+                sum_g += static_cast<double>(gpu_p[i]);
+            }
+            std::printf("[GPU PROBS PARITY %-14s] max_abs=%.3e L1=%.3e sum=%.6f\n", tag, max_d, l1, sum_g);
+            return max_d < 1e-4 && l1 < 5e-4 && std::fabs(sum_g - 1.0) < 1e-4;
+        };
+
+        maxout::SamplingParams sp1{}; sp1.temperature = 0.7f; sp1.top_p = 0.95f;
+        maxout::SamplingParams sp2{}; sp2.temperature = 0.8f; sp2.top_p = 0.90f; sp2.top_k = 40; sp2.min_p = 0.05f;
+        maxout::SamplingParams sp3{}; sp3.temperature = 0.7f; sp3.top_p = 0.95f;
+        sp3.repetition_penalty = 1.15f; sp3.presence_penalty = 0.2f; sp3.frequency_penalty = 0.1f;
+        maxout::SamplingParams sp4{}; sp4.temperature = 3.5f; sp4.top_p = 0.95f;  // n_nz > 2048 full-vocab path!
+
+        ok &= check_prob_cfg("t0.7_tp0.95", sp1, false);
+        ok &= check_prob_cfg("tk40_minp_tp", sp2, false);
+        ok &= check_prob_cfg("penalties", sp3, true);
+        ok &= check_prob_cfg("t3.5_largeV", sp4, false);
+
+        // 8b. >4096 distinct penalized token IDs (5,000 IDs) GPU vs CPU probability parity
+        {
+            const int n_big = 5000;
+            std::unordered_map<int32_t, int> big_tc;
+            std::vector<int32_t> big_ids(n_big), big_cnts(n_big);
+            for (int i = 0; i < n_big; ++i) {
+                int32_t id = (i * 47) % V;
+                while (big_tc.count(id)) id = (id + 1) % V;
+                int c = 1 + (i % 5);
+                big_tc[id] = c;
+                big_ids[i] = id;
+                big_cnts[i] = c;
+            }
+            // Also ensure the highest-logit token (index 0) is near the tail (>4096) of the list
+            if (!big_tc.count(0)) {
+                big_tc[0] = 3;
+                big_ids.push_back(0);
+                big_cnts.push_back(3);
+            }
+            const int n_pen_big = static_cast<int>(big_ids.size());
+            int32_t *d_bp = nullptr, *d_bc = nullptr;
+            cudaMalloc(&d_bp, static_cast<size_t>(n_pen_big) * sizeof(int32_t));
+            cudaMalloc(&d_bc, static_cast<size_t>(n_pen_big) * sizeof(int32_t));
+            cudaMemcpy(d_bp, big_ids.data(), static_cast<size_t>(n_pen_big) * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_bc, big_cnts.data(), static_cast<size_t>(n_pen_big) * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+            std::vector<float> cpu_p;
+            maxout::compute_sampling_probs(h_logits_f32.data(), V, sp3, cpu_p, &big_tc);
+            qwen4::GpuSamplingParams gsp{};
+            gsp.temperature = sp3.temperature; gsp.top_p = sp3.top_p; gsp.top_k = sp3.top_k; gsp.min_p = sp3.min_p;
+            gsp.repetition_penalty = sp3.repetition_penalty;
+            gsp.presence_penalty = sp3.presence_penalty;
+            gsp.frequency_penalty = sp3.frequency_penalty;
+            qwen4::launch_compute_sampling_probs_f16(d_lg, d_pr, V, gsp, d_bp, d_bc, n_pen_big, stream);
+            cudaStreamSynchronize(stream);
+            std::vector<float> gpu_p(V);
+            cudaMemcpy(gpu_p.data(), d_pr, V * sizeof(float), cudaMemcpyDeviceToHost);
+            double max_d = 0.0, l1 = 0.0, sum_g = 0.0;
+            for (int i = 0; i < V; ++i) {
+                double d = std::fabs(static_cast<double>(gpu_p[i]) - static_cast<double>(cpu_p[i]));
+                if (d > max_d) max_d = d;
+                l1 += d;
+                sum_g += static_cast<double>(gpu_p[i]);
+            }
+            std::printf("[GPU PROBS PARITY pen_5000      ] n_pen=%d max_abs=%.3e L1=%.3e sum=%.6f\n",
+                        n_pen_big, max_d, l1, sum_g);
+            ok &= (max_d < 1e-4 && l1 < 5e-4 && std::fabs(sum_g - 1.0) < 1e-4);
+            cudaFree(d_bp); cudaFree(d_bc);
+        }
+
+        cudaFree(d_lg); cudaFree(d_pr); cudaFree(d_pids); cudaFree(d_pcnts);
+    }
+
+    // 9. Wave S4: Exact Lossless Speculative Rejection Sampling Monte Carlo TVD Verification (200K trials + E2E kernel!)
+    {
+        const std::vector<float> p = {0.35f, 0.22f, 0.14f, 0.09f, 0.07f, 0.05f, 0.04f, 0.02f, 0.01f, 0.01f};
+        const std::vector<float> q = {0.20f, 0.30f, 0.10f, 0.12f, 0.05f, 0.08f, 0.06f, 0.04f, 0.03f, 0.02f};
+        const int V = static_cast<int>(p.size());
+        const int N = 200000;
+
+        float *dp = nullptr, *dq = nullptr;
+        int32_t *dhist = nullptr, *dacc = nullptr;
+        cudaMalloc(&dp, V * sizeof(float));
+        cudaMalloc(&dq, V * sizeof(float));
+        cudaMalloc(&dhist, V * sizeof(int32_t));
+        cudaMalloc(&dacc, sizeof(int32_t));
+        cudaMemcpy(dp, p.data(), V * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dq, q.data(), V * sizeof(float), cudaMemcpyHostToDevice);
+
+        // 9a. Stochastic q != p (200,000 trials)
+        cudaMemset(dhist, 0, V * sizeof(int32_t));
+        cudaMemset(dacc, 0, sizeof(int32_t));
+        qwen4::launch_test_spec_rejection_mc(dp, dq, 0, V, N, 54321ULL, dhist, dacc, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<int32_t> hhist(V);
+        int32_t hacc = 0;
+        cudaMemcpy(hhist.data(), dhist, V * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&hacc, dacc, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        double tvd_st = 0.0, max_d_st = 0.0, exp_acc_st = 0.0;
+        for (int i = 0; i < V; ++i) {
+            double emp = static_cast<double>(hhist[i]) / N;
+            double diff = std::fabs(emp - p[i]);
+            tvd_st += 0.5 * diff;
+            if (diff > max_d_st) max_d_st = diff;
+            exp_acc_st += std::min(p[i], q[i]);
+        }
+        double emp_acc_st = static_cast<double>(hacc) / N;
+        std::printf("[MC-TVD STOCHASTIC 200K] TVD=%.5f max_diff=%.5f acc=%.4f (exp=%.4f)\n",
+                    tvd_st, max_d_st, emp_acc_st, exp_acc_st);
+        ok &= (tvd_st < 0.005 && max_d_st < 0.005 && std::fabs(emp_acc_st - exp_acc_st) < 0.005);
+
+        // 9b. Deterministic Suffix delta q(0)=1 (200,000 trials)
+        cudaMemset(dhist, 0, V * sizeof(int32_t));
+        cudaMemset(dacc, 0, sizeof(int32_t));
+        qwen4::launch_test_spec_rejection_mc(dp, nullptr, 0, V, N, 12345ULL, dhist, dacc, stream);
+        cudaStreamSynchronize(stream);
+        cudaMemcpy(hhist.data(), dhist, V * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&hacc, dacc, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        double tvd_de = 0.0, max_d_de = 0.0;
+        for (int i = 0; i < V; ++i) {
+            double emp = static_cast<double>(hhist[i]) / N;
+            double diff = std::fabs(emp - p[i]);
+            tvd_de += 0.5 * diff;
+            if (diff > max_d_de) max_d_de = diff;
+        }
+        double emp_acc_de = static_cast<double>(hacc) / N;
+        std::printf("[MC-TVD SUFFIX-DELTA 200K] TVD=%.5f max_diff=%.5f acc=%.4f (exp=%.4f)\n",
+                    tvd_de, max_d_de, emp_acc_de, p[0]);
+        ok &= (tvd_de < 0.005 && max_d_de < 0.005 && std::fabs(emp_acc_de - p[0]) < 0.005);
+
+        // 9c. End-to-End Production Kernels (launch_mtp_sample_draft_step_multi_w + launch_spec_verify_reject_multi_w)
+        const int Ve = 32;
+        const int W = 4;
+        const int K = 1;
+        std::vector<half> h_draft_lg(W * Ve), h_verify_lg(W * (K + 1) * Ve);
+        std::vector<float> h_target_lg_f32(Ve), h_draft_lg_f32(Ve);
+        for (int i = 0; i < Ve; ++i) {
+            float pt = 4.0f - 0.35f * static_cast<float>(i) + 0.5f * std::sin(static_cast<float>(i) * 1.1f);
+            float qt = 3.8f - 0.30f * static_cast<float>(i) + 0.8f * std::cos(static_cast<float>(i) * 0.9f);
+            half ph = __float2half_rn(pt), qh = __float2half_rn(qt);
+            h_target_lg_f32[i] = __half2float(ph);
+            h_draft_lg_f32[i] = __half2float(qh);
+            for (int w = 0; w < W; ++w) {
+                h_draft_lg[w * Ve + i] = qh;
+                h_verify_lg[(w * (K + 1) + 0) * Ve + i] = ph;
+                h_verify_lg[(w * (K + 1) + 1) * Ve + i] = ph;
+            }
+        }
+        maxout::SamplingParams sp_e2e{};
+        sp_e2e.temperature = 0.8f;
+        sp_e2e.top_p = 0.95f;
+        sp_e2e.top_k = 16;
+        std::vector<float> ref_p_e2e, ref_q_e2e;
+        maxout::compute_sampling_probs(h_target_lg_f32.data(), Ve, sp_e2e, ref_p_e2e);
+        maxout::compute_sampling_probs(h_draft_lg_f32.data(), Ve, sp_e2e, ref_q_e2e);
+
+        half *d_dlg = nullptr, *d_vlg = nullptr;
+        float *d_qp = nullptr, *d_tp = nullptr;
+        int32_t *d_dtok = nullptr, *d_btok = nullptr, *d_em = nullptr, *d_na = nullptr;
+        qwen4::MultiSlotSampleMeta* d_sm = nullptr;
+        cudaMalloc(&d_dlg, h_draft_lg.size() * sizeof(half));
+        cudaMalloc(&d_vlg, h_verify_lg.size() * sizeof(half));
+        cudaMalloc(&d_qp, W * Ve * sizeof(float));
+        cudaMalloc(&d_tp, W * Ve * sizeof(float));
+        cudaMalloc(&d_dtok, W * sizeof(int32_t));
+        cudaMalloc(&d_btok, W * (K + 1) * sizeof(int32_t));
+        cudaMalloc(&d_em, W * (K + 1) * sizeof(int32_t));
+        cudaMalloc(&d_na, W * sizeof(int32_t));
+        cudaMalloc(&d_sm, sizeof(qwen4::MultiSlotSampleMeta));
+        cudaMemcpy(d_dlg, h_draft_lg.data(), h_draft_lg.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vlg, h_verify_lg.data(), h_verify_lg.size() * sizeof(half), cudaMemcpyHostToDevice);
+
+        std::vector<int64_t> e2e_hist(Ve, 0);
+        int64_t e2e_acc = 0;
+        const int rounds = 2000;  // 2000 * 4 = 8,000 samples
+        std::vector<int32_t> h_dt(W), h_bt(W * 2, 0), h_em(W * 2, 0), h_na(W, 0);
+        bool e2e_cuda_ok = true;
+        for (int r = 0; r < rounds; ++r) {
+            qwen4::MultiSlotSampleMeta sm{};
+            sm.num_streams = W; sm.k_draft = K; sm.vocab_size = Ve; sm.pen_stride = 0;
+            for (int w = 0; w < W; ++w) {
+                sm.sp[w].temperature = sp_e2e.temperature;
+                sm.sp[w].top_p = sp_e2e.top_p;
+                sm.sp[w].top_k = sp_e2e.top_k;
+                sm.sp[w].min_p = 0.0f;
+                sm.sp[w].repetition_penalty = 1.0f;
+                sm.sp[w].presence_penalty = 0.0f;
+                sm.sp[w].frequency_penalty = 0.0f;
+                sm.sp[w].seed = 987654321ULL + static_cast<uint64_t>(w) * 1000003ULL;
+                sm.step_salt[w] = static_cast<uint64_t>(r) * 16ULL;
+                sm.draft_is_delta[w] = 0;
+                sm.pen_count[w] = 0;
+            }
+            cudaMemcpyAsync(d_sm, &sm, sizeof(sm), cudaMemcpyHostToDevice, stream);
+            qwen4::launch_mtp_sample_draft_step_multi_w(d_dlg, nullptr, d_qp, d_dtok, d_sm, nullptr, nullptr, W, 0, stream);
+            cudaError_t err1 = cudaGetLastError();
+            cudaMemcpyAsync(h_dt.data(), d_dtok, W * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaError_t err2 = cudaStreamSynchronize(stream);
+            if (err1 != cudaSuccess || err2 != cudaSuccess) {
+                std::printf("[FAIL] E2E draft CUDA error at r=%d: %s / %s\n", r, cudaGetErrorString(err1), cudaGetErrorString(err2));
+                e2e_cuda_ok = false;
+                break;
+            }
+            for (int w = 0; w < W; ++w) { h_bt[w * 2 + 0] = 0; h_bt[w * 2 + 1] = h_dt[w]; }
+            cudaMemcpyAsync(d_btok, h_bt.data(), W * 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            qwen4::launch_spec_verify_reject_multi_w(d_vlg, d_qp, d_btok, d_tp, nullptr, nullptr, d_em, d_na, d_sm, W, stream);
+            cudaError_t err3 = cudaGetLastError();
+            cudaMemcpyAsync(h_em.data(), d_em, W * 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(h_na.data(), d_na, W * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaError_t err4 = cudaStreamSynchronize(stream);
+            if (err3 != cudaSuccess || err4 != cudaSuccess) {
+                std::printf("[FAIL] E2E verify CUDA error at r=%d: %s / %s\n", r, cudaGetErrorString(err3), cudaGetErrorString(err4));
+                e2e_cuda_ok = false;
+                break;
+            }
+            for (int w = 0; w < W; ++w) {
+                int32_t tok = h_em[w * 2 + 0];
+                if (tok >= 0 && tok < Ve) e2e_hist[static_cast<size_t>(tok)] += 1;
+                else e2e_cuda_ok = false;
+                e2e_acc += h_na[w];
+            }
+        }
+        double tvd_e2e = 0.0, max_d_e2e = 0.0, exp_acc_e2e = 0.0;
+        const double tot_e2e = static_cast<double>(rounds * W);
+        for (int i = 0; i < Ve; ++i) {
+            double emp = static_cast<double>(e2e_hist[i]) / tot_e2e;
+            double diff = std::fabs(emp - ref_p_e2e[i]);
+            tvd_e2e += 0.5 * diff;
+            if (diff > max_d_e2e) max_d_e2e = diff;
+            exp_acc_e2e += std::min(ref_p_e2e[i], ref_q_e2e[i]);
+        }
+        double emp_acc_e2e = static_cast<double>(e2e_acc) / tot_e2e;
+        std::printf("[E2E PROD-KERNEL MC-TVD 8K] TVD=%.5f max_diff=%.5f acc=%.4f (exp=%.4f) cuda_ok=%d\n",
+                    tvd_e2e, max_d_e2e, emp_acc_e2e, exp_acc_e2e, e2e_cuda_ok ? 1 : 0);
+        ok &= (e2e_cuda_ok && tvd_e2e < 0.025 && max_d_e2e < 0.020 && std::fabs(emp_acc_e2e - exp_acc_e2e) < 0.020);
+
+        cudaFree(dp); cudaFree(dq); cudaFree(dhist); cudaFree(dacc);
+        cudaFree(d_dlg); cudaFree(d_vlg); cudaFree(d_qp); cudaFree(d_tp);
+        cudaFree(d_dtok); cudaFree(d_btok); cudaFree(d_em); cudaFree(d_na); cudaFree(d_sm);
     }
 
     cublasDestroy(cublas);

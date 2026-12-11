@@ -4,7 +4,9 @@
 //   - POST /v1/chat/completions (streaming SSE & non-streaming JSON, Qwen4 <think> & XML <tool_call>)
 //   - POST /v1/completions      (streaming SSE & non-streaming JSON)
 //   - Continuous 4-way batching (Wave S2):
-//       * C=1 greedy (<= 2048 ctx): 100% lossless ADAPT-TREE (~192.6 tok/s)
+//       * C=1 greedy (0..268K ctx): 100% lossless CUDA-Graphed ADAPT-TREE (~192.6 tok/s)
+//       * C=2..4 greedy (0..268K ctx): Fused CUDA-Graphed dynamic W*(K+1)<=16 1207 MTP
+//       * C=1..4 sampled (temp > 0 / penalties, 0..268K ctx): Exact lossless GPU rejection-sampling 1207 MTP
 //       * C=2..4 greedy:            100% lossless fused dynamic W*(K+1)<=16 1207 MTP + Suffix CUDA Graphs
 //       * Non-greedy (temp > 0):    fused W-way Plain CUDA Graphs + host sampling
 //   - Bounded 3-Tier CoW Hybrid Prefix Cache (VRAM CoW QSA + Host RAM + Shared 200 GiB NVMe SSD,
@@ -1451,6 +1453,7 @@ struct ActiveSlot {
     size_t ckpt_idx = 0;
     int32_t current_tok = 0;
     int generated_tokens = 0;
+    uint64_t decode_rounds = 0;
     std::unordered_map<int32_t, int> token_counts;
     std::string utf8_buf;
     std::string stop_hold_buf;
@@ -1898,6 +1901,7 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
     sl.ckpt_targets.clear();
     sl.ckpt_idx = 0;
     sl.generated_tokens = 0;
+    sl.decode_rounds = 0;
     sl.token_counts.clear();
     sl.utf8_buf.clear();
     sl.stop_hold_buf.clear();
@@ -1987,6 +1991,7 @@ void scheduler_loop(ServerContext* ctx) {
             sl.req = req;
             sl.start_ms = now_ms();
             sl.generated_tokens = 0;
+    sl.decode_rounds = 0;
             sl.token_counts.clear();
             sl.utf8_buf.clear();
             sl.stop_hold_buf.clear();
@@ -2145,7 +2150,14 @@ void scheduler_loop(ServerContext* ctx) {
             else greedy_slots.push_back(i);
         }
 
-        // 3a. Greedy decoding slots: C=1 ADAPT-TREE (~192.6 tok/s) OR C=2..4 Fused Wx4 1207 MTP K=3!
+        // If BOTH greedy and sampled slots are active AND MTP is loaded, fuse ALL decoding slots into ONE
+        // multi-way exact speculative round (greedy slots get exact temp=0 argmax inside the same trunk pass!).
+        if (!greedy_slots.empty() && !sampled_slots.empty() && ctx->runner.weights().mtp().loaded) {
+            for (int sid : greedy_slots) sampled_slots.push_back(sid);
+            greedy_slots.clear();
+        }
+
+        // 3a. Pure greedy decoding slots: C=1 ADAPT-TREE (0..268K ctx!) OR C=2..4 Fused dynamic 1207 MTP!
         if (!greedy_slots.empty()) {
             const int W = static_cast<int>(greedy_slots.size());
             prefix_cache.ensure_free_kv_pages(ctx->runner, W * 4 + 32);
@@ -2153,8 +2165,7 @@ void scheduler_loop(ServerContext* ctx) {
             auto td0 = std::chrono::steady_clock::now();
             int emitted_total = 0;
 
-            if (W == 1 && ctx->enable_adapt_tree_c1 && ctx->runner.weights().mtp().loaded &&
-                ctx->runner.slot_seq_pos(greedy_slots[0]) + 10 <= ctx->runner.config().indexer_budget) {
+            if (W == 1 && ctx->enable_adapt_tree_c1 && ctx->runner.weights().mtp().loaded) {
                 auto& sl = slots[static_cast<size_t>(greedy_slots[0])];
                 ctx->runner.bind_slot(sl.slot_id);
                 std::vector<int32_t> em;
@@ -2163,6 +2174,7 @@ void scheduler_loop(ServerContext* ctx) {
                 if (!ctx->runner.decode_mtp_adapt_tree_round(sl.current_tok, em, acc, &derr)) {
                     finish_slot(*ctx, sl, false, derr);
                 } else {
+                    sl.decode_rounds += 1;
                     emitted_total = static_cast<int>(em.size());
                     bool finished = false;
                     for (int32_t t : em) {
@@ -2186,6 +2198,7 @@ void scheduler_loop(ServerContext* ctx) {
                 } else {
                     for (int w = 0; w < W; ++w) {
                         auto& sl = slots[static_cast<size_t>(sids[w])];
+                        sl.decode_rounds += 1;
                         emitted_total += static_cast<int>(em[w].size());
                         bool finished = false;
                         for (int32_t t : em[w]) {
@@ -2210,6 +2223,7 @@ void scheduler_loop(ServerContext* ctx) {
                     emitted_total = W;
                     for (int w = 0; w < W; ++w) {
                         auto& sl = slots[static_cast<size_t>(sids[w])];
+                        sl.decode_rounds += 1;
                         sl.current_tok = ntoks[w];
                         if (ingest_generated_token(*ctx, sl, ntoks[w])) finish_slot(*ctx, sl, true);
                     }
@@ -2227,46 +2241,85 @@ void scheduler_loop(ServerContext* ctx) {
             }
         }
 
-        // 3b. Sampled (temperature > 0 / penalties) decoding slots: fused Plain W-way + host sampling!
+        // 3b. Sampled (temperature > 0 / penalties, or mixed) decoding slots:
+        //     Full 1207 MTP speculative decoding with exact lossless GPU rejection sampling (C=1..4, 0..268K ctx)!
         if (!sampled_slots.empty()) {
             const int W = static_cast<int>(sampled_slots.size());
-            prefix_cache.ensure_free_kv_pages(ctx->runner, W * 2 + 32);
-
-            int sids[Qwen4CudaRunner::kMaxSlots] = {};
-            int32_t ctoks[Qwen4CudaRunner::kMaxSlots] = {};
-            int32_t gtoks[Qwen4CudaRunner::kMaxSlots] = {};
-            std::vector<uint16_t> logits_per_stream[Qwen4CudaRunner::kMaxSlots];
-            for (int w = 0; w < W; ++w) {
-                sids[w] = sampled_slots[static_cast<size_t>(w)];
-                ctoks[w] = slots[static_cast<size_t>(sids[w])].current_tok;
-            }
+            prefix_cache.ensure_free_kv_pages(ctx->runner, W * 4 + 32);
 
             auto td0 = std::chrono::steady_clock::now();
-            std::string derr;
-            if (!ctx->runner.forward_batch_plain_w(sids, ctoks, W, gtoks, logits_per_stream, &derr)) {
-                for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
-            } else {
+            int emitted_total = 0;
+
+            if (ctx->runner.weights().mtp().loaded) {
+                int sids[Qwen4CudaRunner::kMaxSlots] = {};
+                int32_t ctoks[Qwen4CudaRunner::kMaxSlots] = {};
+                maxout::SamplingParams sps[Qwen4CudaRunner::kMaxSlots] = {};
+                uint64_t salts[Qwen4CudaRunner::kMaxSlots] = {};
+                const std::unordered_map<int32_t, int>* tcs[Qwen4CudaRunner::kMaxSlots] = {};
                 for (int w = 0; w < W; ++w) {
+                    sids[w] = sampled_slots[static_cast<size_t>(w)];
                     auto& sl = slots[static_cast<size_t>(sids[w])];
-                    for (size_t i = 0; i < logits_f32.size(); ++i) {
-                        logits_f32[i] = fp16_bits_to_f32(logits_per_stream[w][i]);
+                    ctoks[w] = sl.current_tok;
+                    sps[w] = sl.req->sp;
+                    sl.decode_rounds += 1;
+                    salts[w] = (sl.decode_rounds * 16ULL) + sl.req->req_id * 1000003ULL;
+                    tcs[w] = &sl.token_counts;
+                }
+                std::vector<int32_t> em[Qwen4CudaRunner::kMaxSlots];
+                int acc[Qwen4CudaRunner::kMaxSlots] = {};
+                std::string derr;
+                if (!ctx->runner.decode_mtp_batch_w_sampled_round(sids, ctoks, sps, salts, tcs, W, em, acc, &derr)) {
+                    for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
+                } else {
+                    for (int w = 0; w < W; ++w) {
+                        auto& sl = slots[static_cast<size_t>(sids[w])];
+                        emitted_total += static_cast<int>(em[w].size());
+                        bool finished = false;
+                        for (int32_t t : em[w]) {
+                            sl.current_tok = t;
+                            if (ingest_generated_token(*ctx, sl, t)) { finished = true; break; }
+                        }
+                        if (finished) finish_slot(*ctx, sl, true);
                     }
-                    int32_t sampled = maxout::sample_logits_host(
-                        logits_f32.data(), static_cast<int>(logits_f32.size()), sl.req->sp,
-                        static_cast<uint64_t>(sl.generated_tokens) + sl.req->req_id * 1000003ULL,
-                        &sl.token_counts);
-                    sl.current_tok = sampled;
-                    if (ingest_generated_token(*ctx, sl, sampled)) finish_slot(*ctx, sl, true);
                 }
-                auto td1 = std::chrono::steady_clock::now();
-                const double dsec = std::chrono::duration<double>(td1 - td0).count();
-                if (dsec > 1e-6) {
-                    const double agg = W / dsec;
-                    std::lock_guard<std::mutex> lk(ctx->stats.mu);
-                    ctx->stats.last_decode_agg_tps = agg;
-                    ctx->stats.last_decode_stream_tps = agg / W;
-                    ctx->stats.last_decode_ways = W;
+            } else {
+                int sids[Qwen4CudaRunner::kMaxSlots] = {};
+                int32_t ctoks[Qwen4CudaRunner::kMaxSlots] = {};
+                int32_t gtoks[Qwen4CudaRunner::kMaxSlots] = {};
+                std::vector<uint16_t> logits_per_stream[Qwen4CudaRunner::kMaxSlots];
+                for (int w = 0; w < W; ++w) {
+                    sids[w] = sampled_slots[static_cast<size_t>(w)];
+                    ctoks[w] = slots[static_cast<size_t>(sids[w])].current_tok;
                 }
+                std::string derr;
+                if (!ctx->runner.forward_batch_plain_w(sids, ctoks, W, gtoks, logits_per_stream, &derr)) {
+                    for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
+                } else {
+                    emitted_total = W;
+                    for (int w = 0; w < W; ++w) {
+                        auto& sl = slots[static_cast<size_t>(sids[w])];
+                        sl.decode_rounds += 1;
+                        for (size_t i = 0; i < logits_f32.size(); ++i) {
+                            logits_f32[i] = fp16_bits_to_f32(logits_per_stream[w][i]);
+                        }
+                        int32_t sampled = maxout::sample_logits_host(
+                            logits_f32.data(), static_cast<int>(logits_f32.size()), sl.req->sp,
+                            (sl.decode_rounds * 16ULL) + sl.req->req_id * 1000003ULL,
+                            &sl.token_counts);
+                        sl.current_tok = sampled;
+                        if (ingest_generated_token(*ctx, sl, sampled)) finish_slot(*ctx, sl, true);
+                    }
+                }
+            }
+
+            auto td1 = std::chrono::steady_clock::now();
+            const double dsec = std::chrono::duration<double>(td1 - td0).count();
+            if (emitted_total > 0 && dsec > 1e-6) {
+                const double agg = emitted_total / dsec;
+                std::lock_guard<std::mutex> lk(ctx->stats.mu);
+                ctx->stats.last_decode_agg_tps = agg;
+                ctx->stats.last_decode_stream_tps = agg / W;
+                ctx->stats.last_decode_ways = W;
             }
         }
 
