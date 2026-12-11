@@ -13,7 +13,7 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
 | **Full-VRAM KV Pool (`0 MiB` offload)** | `65,536` tokens `[M]` | **`300,032` + `4,096` MTP `[M]`** | **`4.58x` capacity** |
 | **Prefill `pp2048` Cold (`0 MiB` PLE RAM, ABBAAB)** | `2,643.58` / `2,662.16 tok/s [M]` (`wall 2,454`) | **`3,492.55` / `3,512.96 tok/s [M]`** (`3,481.5` wall / `3,616.2` prof) | **`+32.1%` faster** (`1.42x` wall) |
 | **Prefill `pp2048` Hot-PLE (`544 MiB` RAM, `0` VRAM)** | `2,643.58` / `2,662.16 tok/s [M]` | **`3,957.77` first / `4,553.44 tok/s` warm `[M]`** (`ple_nvme = 0.01 ms`) | **`1.50x - 1.72x` faster** (`99.5%` GPU peak) |
-| **Prefill `pp16384` Cold / Hot-PLE** | `3,131.74` / `3,130.24 tok/s [M]` | **`3,417.25` cold / `3,472.64 -> 3,527.17 tok/s` Hot-PLE `[M]`** | **`+9.1% - +12.6%` faster** |
+| **Prefill `pp16384` Cold / Hot-PLE (Wave S5 TC Sparse)** | `3,131.74` / `3,130.24 tok/s [M]` | **`4,028.77` wall / `4,126.04 tok/s` prof (`pp32768`: `4,000.27` wall / `4,053.75` prof) `[M]`** | **`+28.6% - +31.8%` faster (`2.08x - 2.59x` `qsa_attn`)** |
 | **Plain 1-way Decode (`tg128` ABBAAB mean / median)** | `77.80` / `77.69 tok/s [M]` | **`86.30` / `86.36 tok/s [M]`** | **`+10.9%` faster** |
 | **`1207` MTP `K=4` Decode (`tg128` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` | **`182.52` / `182.49 tok/s [M]`** (`exact=129/129`) | **`+46.6%` faster** |
 | **Lossless `ADAPT-TREE` (`T in {5,7,9}` ABBAAB mean / median)** | `124.46` / `124.26 tok/s [M]` (ExL3 MTP4) | **`192.62` / `192.48 tok/s [M]`** (`229.2` JSON peak, `exact=129/129`) | **`+54.8%` faster** (`2.48x` vs ExL3 Plain) |
@@ -49,6 +49,10 @@ On a 16 GB WDDM RTX 4060 Ti host with only `15.9 GB [M]` system RAM, generic ExL
    - Persistent static-grid Graph-safe QSA sparse indexer (`0` `atomicAdd`, exact 32-bit ordered-`uint32` binary search + warp-ballot prefix-sum Top-512 emission in strictly ascending order) and unified warp-striped sparse attention unlock full static CUDA Graphs + `C=1` `ADAPT-TREE` across `0..268K/300K` contexts with `0 MiB` extra VRAM and `0/0` register spills across `208` kernels (`16,384`-tok `ADAPT-TREE` `53.08 -> 132.65 tok/s [M]` = `2.50x`, `exact=65/65`, `100%` run-to-run deterministic; `W=4` `356.97 agg tok/s [M]`, `exact_s0=65/65`).
    - Mathematically exact GPU Leviathan et al. 2023 speculative rejection sampling (`min(1, p(x)/q(x))` + exact residual `norm(max(0, p - q))`, verified by `200K`-trial Monte Carlo TVD `0.00158` stochastic / `0.00220` suffix-delta and `8K`-sample production-kernel TVD `0.00782 [M]`) enables full `1207` MTP + Suffix speculation for `temperature > 0` on both `C=1` and `C=2..4` with zero host logit copies (`W=1` `145.94 tok/s`, `W=4` `310.00 agg tok/s` CLI; HTTP SSE `C=4 temp=0.7` `256.67` e2e / `279.16` agg decode short, `213.46` agg decode at `8,696`-tok context `[M]`).
 
+6. **Long-Context Tensor-Core QSA Prefill (`4,000+ tok/s` at `16K` & `32K`) + `pi` `reasoning_effort` Soft Thinking Budget (Wave S5)**:
+   - Batched `sm_89` Tensor-Core QSA indexer (`qsa_indexer_score_tc_kernel`, `BM=64 x BN=64`, `256x` paged BF16 `PK` reuse across 4 heads x 64 queries, exact FP32 MMA, `1.0000` Top-512 parity) + `128`-thread Split-D `BN=32` sparse QSA FA2 v2 (`qsa_attn_k4v4_prefill_tc_sparse_v2_kernel`, `4` blocks/SM = `16` warps/SM, reused `s_u.kv`, hardware `ldmatrix.x2.trans`, `rmse = 2e-6`) cut `qsa_attn` by **`2.08x`** at `16K` (`1,322.6 -> 636.8 ms`) and **`2.59x`** at `32K` (`3,642.3 -> 1,405.4 ms`), lifting **`pp16384` to `4,028.77` wall / `4,126.04` prof tok/s (`+17.1%`)** and **`pp32768` to `4,000.27` wall / `4,053.75` prof tok/s (`+27.7%`)** with `0 MiB` extra VRAM and `0/0` register spills.
+   - `qwen4_cuda_server.exe` adds `--default-reasoning-effort <off|minimal|low|medium|high|xhigh>` and `--max-thinking-tokens <N>` plus per-request `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs.reasoning_effort`, model `:low`/`:high`/`:off` suffix, and `max_thinking_tokens` soft thinking-token budget enforcement (clean `</think>` injection with zero speculative overshoot, `6/6` SSE + non-stream checks PASS).
+
 ## Build & Run (Windows, CUDA 13.x + VS2022 + Ninja)
 
 ```cmd
@@ -70,8 +74,8 @@ build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw -
 :: 4. 40-layer ExLlamaV3 parity check
 build\qwen4_cuda_bench.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --parity C:\qwen4\exl3_ref_code_edit.bin --gen 0
 
-:: 5. OpenAI-compatible 4-way HTTP SSE server (with shared 200 GiB SSD cache compatible with inkling2-mini)
-build\qwen4_cuda_server.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --host 127.0.0.1 --port 18089 --max-slots 4 --prefix-ram-mib 1536 --ssd-cache-dir D:\ink4060\build-release\kv_cache --ssd-cache-gb 200
+:: 5. OpenAI-compatible 4-way HTTP SSE server (with shared 200 GiB SSD cache + pi reasoning_effort defaults)
+build\qwen4_cuda_server.exe --model C:\qwen4\weights\Qwen4-35B-A3B-exl3-2.65bpw --host 127.0.0.1 --port 18089 --max-slots 4 --prefix-ram-mib 1536 --ssd-cache-dir D:\ink4060\build-release\kv_cache --ssd-cache-gb 200 --default-reasoning-effort off --max-thinking-tokens 0
 ```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the full wave-by-wave HLO progression, per-node GPU profiles, parity verification, and raw `A B B A A B` trial logs.

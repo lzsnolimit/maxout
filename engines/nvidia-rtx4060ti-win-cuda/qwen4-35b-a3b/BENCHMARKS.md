@@ -250,3 +250,38 @@ All decode modes start from a shared prefilled `SlotCheckpoint` at each context 
 | **`>8K` (`8,696` tok) `C=4` (`64` tok x 4, GPU rejection MTP)** | `[8691,8689,8696,8690]` | `0.7` | `160.6` | **`213.46`** | **`186.69`** | `nonempty=4/4` |
 
 - **Server Health & Memory**: `56/56` requests completed (`failed_requests = 0`), `pi` `enable_thinking=True` smoke passed (`comp=96`, `reasoning_len=411`, `finish=length`), steady `VRAM = 15,590.4 / 16,379.4 MiB` (`< 15,639 MiB` WDDM eviction cliff; `nvidia-smi = 14,892 MiB`), `Host RSS = 1,955.96 MiB` (holding `11` cached prefix checkpoints = `680.2 MiB` RAM and `2,175` cached KV pages; `0` active-slot leaks).
+
+---
+
+## 9. Wave S5: `> 2,048` Long-Context Tensor-Core QSA Prefill (`4,000+ tok/s` at `32K`) & `pi` `reasoning_effort` Soft Thinking Budget (`[M]`)
+
+Measured on the exact same RTX 4060 Ti 16 GB host (`300,032` trunk + `4,096` MTP full-VRAM KV, `total_vram_used = 15,502.4 MiB [M]`, `0 MiB` extra VRAM, `0/0` register spills across all kernels via `ptxas_check.cmd`, `gemm_recon_cublas = 0`, `ref_fallbacks = 0`).
+
+### 9.1 Architecture & Honest Dead-End Hygiene
+- **Batched `sm_89` Tensor-Core QSA Indexer (`qsa_indexer_score_tc_kernel`)**: Replaces scalar per-token `IdxQ @ PK^T` scoring for `T >= 16` with `BM=64` queries x `BN=64` PK blocks (`256` threads, `126` regs, `34.8 KiB` smem -> `2` blocks/SM, `0/0` spills), loading each paged BF16 `PK` tile ONCE and reusing it across all 4 indexer heads x 64 queries (`256x` PK reuse, exact FP32 MMA accumulation, early-exiting upper-triangular causally masked tiles) before feeding the deterministic zero-`atomicAdd` Top-512 selector.
+- **High-Occupancy `128`-Thread `BN=32` Sparse QSA FlashAttention-2 v2 (`qsa_attn_k4v4_prefill_tc_sparse_v2_kernel`)**: Replaces the `64`-thread `BN=16` sparse kernel (`2x` duplicate `Q@K^T`, scalar transposed `s_v`) with `4`-warp Split-D (`64` dims/warp, `4x` fewer `Q@K^T` MMAs/warp, `2x` fewer `P@V` MMAs/warp), coalesced 4-threads/KV-token nibble dequant into reused `s_u.kv[32][264]` (`21.25 KiB` union smem -> `4` blocks/SM = `16` warps/SM, `128` regs, `0/0` spills), and hardware `ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16` for zero-transpose `P@V` while keeping exact per-query Top-512 selection.
+- **`pi` `reasoning_effort` Soft Thinking-Token Budget (`tools/qwen4_cuda_server.cpp`)**: Adds `--default-reasoning-effort <off|minimal|low|medium|high|xhigh>` and `--max-thinking-tokens <N>` CLI flags plus full request precedence (server default -> model suffix `:off`/`:low`/`:high`/`:xhigh` -> `enable_thinking` -> `chat_template_kwargs.{enable_thinking,reasoning_effort}` -> `reasoning_effort` -> `reasoning.effort`, with soft defaults `minimal=256`, `low=512`, `medium=2048`, `high/xhigh=0` and explicit `max_thinking_tokens` / `reasoning.max_tokens` override). When a thinking request approaches its budget (`rem_think <= 4`), the scheduler transitions cleanly to single-step plain decode, injects `</think>` (`end_id=248069`) with zero speculative overshoot, and immediately resumes full-speed `ADAPT-TREE` / `1207` MTP for the answer phase.
+- **Honest Dead-End Hygiene (Tested & Reverted on Real GPU)**:
+  - `hc_up_collapse_mma_prefill_kernel` hierarchical `K=128` FP16->FP32 MMA: failed the strict 40L parity gate (`cos_sim` dropped `0.9827 -> 0.9510`, `KL_div` rose `0.0374 -> 0.1986`) because HC stream-collapse mixing gates amplify tiny FP16 rounding shifts across 80 sites -> **reverted** to exact FP32 MMA.
+  - Single-pass `BM=32 x BN=256` (`BK=32`) `hc_down_silu_mma_prefill_kernel`: regressed `pp2048` `hc` node from `84.64 ms -> 103.53 ms [M]` due to `2x` more `BK=32` iterations and lower wave occupancy (`32` blocks on `34` SMs) -> **reverted** to Wave P20 `BM=64 x BN=64` (`84.64 ms`).
+
+### 9.2 Long-Context & Short Prefill Before/After (`300,032` KV, `544 MiB` Hot-PLE, `0` Extra VRAM, `[M]`)
+
+| Prefill Benchmark | Before Wave S5 (`[M]`) | **After Wave S5 (`[M]`)** | Speedup / Delta | `qsa_attn` Node Before -> After (`[M]`) | `next_tok` Parity |
+|---|---:|---:|---:|---:|---|
+| **`pp16384` Wall** (`16,384` tok) | `3,458.10 tok/s` (`4.738 s`) | **`4,028.77 tok/s`** (`4.067 s`) | **`+16.5%`** (`-671 ms`) | `1,322.57 -> 636.81 ms` (**`2.08x`**) | `2994` (exact) |
+| **`pp16384` Profiled** (`16,384` tok) | `3,522.78 tok/s` (`4,650.87 ms`) | **`4,126.04 tok/s`** (`3,970.88 ms`) | **`+17.1%`** (`-680 ms`) | `28.4% -> 16.0%` of prefill | `gemm_recon=0` |
+| **`pp32768` Wall** (`32,768` tok) | `3,149.27 tok/s` (`10.405 s`) | **`4,000.27 tok/s`** (`8.191 s`) | **`+27.0%`** (`-2,214 ms`) | `3,642.31 -> 1,405.43 ms` (**`2.59x`**) | `2878` (exact) |
+| **`pp32768` Profiled** (`32,768` tok) | `3,175.18 tok/s` (`10,320.03 ms`) | **`4,053.75 tok/s`** (`8,083.39 ms`) | **`+27.7%`** (`-2,237 ms`) | `35.3% -> 17.4%` of prefill | `ref_fallbacks=0` |
+| **`pp2048` Warm** (`544 MiB` Hot-PLE) | `3,954.81` wall / `4,564.74` prof | `3,927.05` wall / `4,550.66` prof | Neutral (`-0.3%`, dense path) | `29.98 -> 30.01 ms` | `2658` (exact) |
+| **`pp2048` Cold** (`QWEN4_PLE_RAM_MIB=0`) | `3,481.49` wall / `3,616.23` prof (S2) | `3,360.74` wall / `3,498.34` prof | `ple_nvme = 136.41 ms` | `30.44 ms` | `2658` (exact) |
+
+### 9.3 Parity, Decode Non-Regression & Live HTTP `reasoning_effort` Verification (`[M]`)
+
+| Verification Check | Result | Measured Evidence (`[M]`) |
+|---|---|---|
+| **PTXAS Register Spills (`ptxas_check.cmd`)** | **`PASS` (`0/0`)** | `nonzero_spills = 0`; `qsa_indexer_score_tc` (`126` regs, `34,816 B` smem), `qsa_attn_k4v4_prefill_tc_sparse_v2` (`128` regs, `21,248 B` smem) |
+| **Unit Parity (`test_exl3_dq_parity.exe`, Tests 1-11)** | **`PASS`** | `IDX-TC` (`T=128, pos=4096`): `max_abs = 0.000001`, `masked_mis = 0`, `topk_exact = 1.0000`; `SPARSE-QSA-V2` (`T=64, pos=4096`): `max_abs = 0.000015`, `rmse = 0.000002` |
+| **40-Layer ExLlamaV3 Parity (`--parity`)** | **`PASS`** | `top1 = 760` (`MATCH`), `cos_sim = 0.982715`, `KL_div = 0.037442`, `max_abs = 2.1504`, `greedy32 = 32/32` |
+| **Decode Non-Regression (`--suite`, `--bench-4way`, `--bench-long-ctx 16384`)** | **`PASS`** | `ADAPT-TREE` AVG `212.89 tok/s` (`exact=129/129`), `MTP-DYN W=4 = 364.55 agg tok/s` (`exact=516/516`), `W=4 temp=0.7 = 282.63 agg tok/s`, `ctx=16384` `ADAPT-TREE = 117.77 tok/s` (`exact=65/65`, `67/67` det) & `W=4 = 334.25 agg tok/s` (`free_pages=16,736/16,736`) |
+| **Live HTTP SSE & Non-Stream `reasoning_effort` (`6/6` cases)** | **`PASS`** | `off_default` (`r=0, c='391'`), `low_budget_32` (`r=143, c=287`, clean `</think>`), `nested_reasoning_low_sampled` (`temp=0.7`, `r=119, c=345`), `suffix_low` (`:low`, `r=110, c=282`), `high_unlimited` (`r=61, c=155`), `NON-STREAM ctk_low_24` (`r=85, c=271`), `VRAM = 15,492.4 MiB`, `HEALTH = ok` |

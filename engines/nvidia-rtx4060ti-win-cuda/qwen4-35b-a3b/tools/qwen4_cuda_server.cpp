@@ -1414,6 +1414,7 @@ struct PendingRequest {
     bool stream = false;
     bool include_usage = false;
     bool enable_thinking = false;
+    int max_thinking_tokens = 0;  // 0 = unlimited; >0 injects </think> once thinking budget is reached
     bool has_tools = false;
     ToolParamTypeMap tool_param_types;
     std::string model_name;
@@ -1461,6 +1462,9 @@ struct ActiveSlot {
     std::string full_text;
     std::string finish_reason = "stop";
     bool in_thinking = false;
+    bool thinking_budget_open = false;
+    int thinking_tokens = 0;
+    bool force_think_end = false;
     bool in_tool_call = false;
     std::string tag_buf;
     double start_ms = 0.0;
@@ -1514,6 +1518,9 @@ struct ServerContext {
     std::string ssd_cache_dir;
     uint64_t ssd_cache_budget_bytes = 200ULL << 30;
     bool enable_adapt_tree_c1 = true;
+    std::string default_reasoning_effort = "off";
+    int default_max_thinking_tokens = 0;
+    int32_t think_end_id = -1;
 
     std::atomic<uint64_t> next_req_id{1};
     std::mutex queue_mu;
@@ -1770,6 +1777,20 @@ bool ingest_generated_token(ServerContext& ctx, ActiveSlot& sl, int32_t tok_id) 
     sl.token_counts[tok_id] += 1;
 
     std::string raw_piece = ctx.tok.decode_token(tok_id);
+    if (sl.thinking_budget_open) {
+        if ((ctx.think_end_id >= 0 && tok_id == ctx.think_end_id) ||
+            raw_piece.find("</think>") != std::string::npos) {
+            sl.thinking_budget_open = false;
+            sl.force_think_end = false;
+        } else {
+            sl.thinking_tokens += 1;
+            if (req.max_thinking_tokens > 0 &&
+                sl.thinking_tokens >= req.max_thinking_tokens &&
+                ctx.think_end_id >= 0) {
+                sl.force_think_end = true;
+            }
+        }
+    }
     sl.utf8_buf += raw_piece;
     const size_t vlen = valid_utf8_prefix_len(sl.utf8_buf);
     if (vlen > 0) {
@@ -1999,6 +2020,9 @@ void scheduler_loop(ServerContext* ctx) {
             sl.tag_buf.clear();
             sl.finish_reason = "stop";
             sl.in_thinking = (req->is_chat && req->enable_thinking);
+            sl.thinking_budget_open = (req->is_chat && req->enable_thinking);
+            sl.thinking_tokens = 0;
+            sl.force_think_end = false;
             sl.in_tool_call = false;
             sl.got_first_tok = false;
             sl.max_stop_len = 0;
@@ -2143,11 +2167,67 @@ void scheduler_loop(ServerContext* ctx) {
         // 3. Collect all currently decoding slots and dispatch FUSED decode!
         std::vector<int> greedy_slots;
         std::vector<int> sampled_slots;
+        std::vector<int> plain_budget_slots;
         for (int i = 0; i < ctx->max_slots; ++i) {
             const auto& sl = slots[static_cast<size_t>(i)];
             if (!sl.busy || sl.phase != SlotPhase::kDecoding) continue;
-            if (sl.req->sp.needs_host_sampling()) sampled_slots.push_back(i);
-            else greedy_slots.push_back(i);
+            // When approaching or at the soft thinking-token budget, step 1 token at a time via
+            // plain decode so </think> is injected with zero speculative overshoot or KV waste.
+            bool near_think_cap = sl.force_think_end;
+            if (!near_think_cap && sl.thinking_budget_open && sl.req->max_thinking_tokens > 0) {
+                const int rem_think = sl.req->max_thinking_tokens - sl.thinking_tokens;
+                if (rem_think <= 4) near_think_cap = true;
+            }
+            if (near_think_cap) {
+                plain_budget_slots.push_back(i);
+            } else if (sl.req->sp.needs_host_sampling()) {
+                sampled_slots.push_back(i);
+            } else {
+                greedy_slots.push_back(i);
+            }
+        }
+
+        // 3c. Single-step plain decode for slots closing a soft thinking-token budget.
+        if (!plain_budget_slots.empty()) {
+            const int W = static_cast<int>(plain_budget_slots.size());
+            prefix_cache.ensure_free_kv_pages(ctx->runner, W * 4 + 32);
+            int sids[Qwen4CudaRunner::kMaxSlots] = {};
+            int32_t ctoks[Qwen4CudaRunner::kMaxSlots] = {};
+            int32_t gtoks[Qwen4CudaRunner::kMaxSlots] = {};
+            std::vector<uint16_t> logits_per_stream[Qwen4CudaRunner::kMaxSlots];
+            bool any_needs_logits = false;
+            for (int w = 0; w < W; ++w) {
+                sids[w] = plain_budget_slots[static_cast<size_t>(w)];
+                const auto& sl = slots[static_cast<size_t>(sids[w])];
+                ctoks[w] = sl.current_tok;
+                if (!sl.force_think_end && sl.req->sp.needs_host_sampling()) any_needs_logits = true;
+            }
+            std::string derr;
+            if (!ctx->runner.forward_batch_plain_w(
+                    sids, ctoks, W, gtoks, any_needs_logits ? logits_per_stream : nullptr, &derr)) {
+                for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
+            } else {
+                for (int w = 0; w < W; ++w) {
+                    auto& sl = slots[static_cast<size_t>(sids[w])];
+                    sl.decode_rounds += 1;
+                    int32_t out_tok = gtoks[w];
+                    if (sl.force_think_end && ctx->think_end_id >= 0) {
+                        out_tok = ctx->think_end_id;
+                        sl.force_think_end = false;
+                        sl.thinking_budget_open = false;
+                    } else if (sl.req->sp.needs_host_sampling() && logits_per_stream[w].size() == logits_f32.size()) {
+                        for (size_t i = 0; i < logits_f32.size(); ++i) {
+                            logits_f32[i] = fp16_bits_to_f32(logits_per_stream[w][i]);
+                        }
+                        out_tok = maxout::sample_logits_host(
+                            logits_f32.data(), static_cast<int>(logits_f32.size()), sl.req->sp,
+                            (sl.decode_rounds * 16ULL) + sl.req->req_id * 1000003ULL,
+                            &sl.token_counts);
+                    }
+                    sl.current_tok = out_tok;
+                    if (ingest_generated_token(*ctx, sl, out_tok)) finish_slot(*ctx, sl, true);
+                }
+            }
         }
 
         // If BOTH greedy and sampled slots are active AND MTP is loaded, fuse ALL decoding slots into ONE
@@ -2323,7 +2403,7 @@ void scheduler_loop(ServerContext* ctx) {
             }
         }
 
-        if (!did_prefill && greedy_slots.empty() && sampled_slots.empty()) {
+        if (!did_prefill && greedy_slots.empty() && sampled_slots.empty() && plain_budget_slots.empty()) {
             std::this_thread::yield();
         }
     }
@@ -2632,22 +2712,78 @@ void handle_client(ServerContext* ctx, SocketFd fd) {
         req->has_tools = !tool_defs.empty();
 
         bool enable_thinking = false;
-        std::string reasoning_effort;
+        std::string reasoning_effort = "off";
+        int effort_soft_budget = 0;
+        auto apply_effort = [&](const std::string& raw_v) {
+            std::string v = raw_v;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v.empty() || v == "none" || v == "off") {
+                enable_thinking = false;
+                reasoning_effort = "off";
+                effort_soft_budget = 0;
+            } else if (v == "minimal") {
+                enable_thinking = true;
+                reasoning_effort = "low";
+                effort_soft_budget = 256;
+            } else if (v == "low") {
+                enable_thinking = true;
+                reasoning_effort = "low";
+                effort_soft_budget = 512;
+            } else if (v == "medium") {
+                enable_thinking = true;
+                reasoning_effort = "high";
+                effort_soft_budget = 2048;
+            } else if (v == "xhigh" || v == "max") {
+                enable_thinking = true;
+                reasoning_effort = "xhigh";
+                effort_soft_budget = 0;
+            } else {
+                enable_thinking = true;
+                reasoning_effort = "high";
+                effort_soft_budget = 0;
+            }
+        };
+        // 1. Server-wide default (--default-reasoning-effort).
+        apply_effort(ctx->default_reasoning_effort);
+        // 2. Optional model suffix alias override (e.g., "qwen4-35b-a3b:low" or ":high").
+        if (size_t colon = req->model_name.rfind(':'); colon != std::string::npos && colon + 1 < req->model_name.size()) {
+            std::string suf = req->model_name.substr(colon + 1);
+            for (char& c : suf) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (suf == "off" || suf == "none" || suf == "minimal" || suf == "low" ||
+                suf == "medium" || suf == "high" || suf == "xhigh" || suf == "max") {
+                apply_effort(suf);
+            }
+        }
+        // 3. Explicit per-request fields always take highest precedence.
         if (const auto* et = jbody.get("enable_thinking"); et && et->is_bool()) {
-            enable_thinking = et->as_bool(false);
+            apply_effort(et->as_bool(false) ? "high" : "off");
         }
         if (const auto* ctk = jbody.get("chat_template_kwargs"); ctk && ctk->is_object()) {
             if (const auto* et = ctk->get("enable_thinking"); et && et->is_bool()) {
-                enable_thinking = et->as_bool(enable_thinking);
+                apply_effort(et->as_bool(enable_thinking) ? "high" : "off");
+            }
+            if (const auto* re = ctk->get("reasoning_effort"); re && re->is_string()) {
+                apply_effort(re->as_string());
             }
         }
         if (const auto* re = jbody.get("reasoning_effort"); re && re->is_string()) {
-            reasoning_effort = re->as_string();
-            if (reasoning_effort != "off" && reasoning_effort != "none" && !reasoning_effort.empty()) {
-                enable_thinking = true;
+            apply_effort(re->as_string());
+        }
+        if (const auto* rj = jbody.get("reasoning"); rj && rj->is_object()) {
+            if (const auto* ef = rj->get("effort"); ef && ef->is_string()) {
+                apply_effort(ef->as_string());
             }
         }
         req->enable_thinking = enable_thinking;
+        int eff_budget = (ctx->default_max_thinking_tokens > 0) ? ctx->default_max_thinking_tokens : effort_soft_budget;
+        if (const auto* mtt = jbody.get("max_thinking_tokens"); mtt && mtt->is_number()) {
+            eff_budget = std::max(0, static_cast<int>(mtt->as_int(0)));
+        } else if (const auto* rj = jbody.get("reasoning"); rj && rj->is_object()) {
+            if (const auto* mt = rj->get("max_tokens"); mt && mt->is_number()) {
+                eff_budget = std::max(0, static_cast<int>(mt->as_int(0)));
+            }
+        }
+        req->max_thinking_tokens = enable_thinking ? eff_budget : 0;
 
         req->prompt_ids = encode_messages_qwen4(
             ctx->tok, msgs, tool_defs, enable_thinking, reasoning_effort, &req->turn_boundaries);
@@ -2762,6 +2898,8 @@ int main(int argc, char** argv) {
     size_t ssd_cache_mib_override = 0;
     bool has_ssd_cache_mib = false;
     bool load_mtp = true;
+    std::string default_reasoning_effort = "off";
+    int default_max_thinking_tokens = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2778,6 +2916,10 @@ int main(int argc, char** argv) {
         } else if (a == "--ssd-cache-mib" && i + 1 < argc) {
             ssd_cache_mib_override = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
             has_ssd_cache_mib = true;
+        } else if (a == "--default-reasoning-effort" && i + 1 < argc) {
+            default_reasoning_effort = argv[++i];
+        } else if (a == "--max-thinking-tokens" && i + 1 < argc) {
+            default_max_thinking_tokens = std::max(0, std::atoi(argv[++i]));
         } else if (a == "--no-mtp") load_mtp = false;
     }
 
@@ -2802,6 +2944,8 @@ int main(int argc, char** argv) {
     ctx.ssd_cache_budget_bytes = has_ssd_cache_mib
                                      ? (static_cast<uint64_t>(ssd_cache_mib_override) << 20)
                                      : static_cast<uint64_t>(std::llround(ssd_cache_gb * 1024.0 * 1024.0 * 1024.0));
+    ctx.default_reasoning_effort = default_reasoning_effort;
+    ctx.default_max_thinking_tokens = default_max_thinking_tokens;
 
     std::string err;
     if (!ctx.runner.init(model_dir, kv_tokens, load_mtp, 16, &err, ctx.max_slots)) {
@@ -2812,14 +2956,21 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] tokenizer.load: " << err << "\n";
         return 1;
     }
+    {
+        auto te = ctx.tok.encode("</think>", true);
+        if (te.size() == 1) ctx.think_end_id = te[0];
+    }
 
     size_t vram_free = 0, vram_total = 0;
     cudaMemGetInfo(&vram_free, &vram_total);
-    std::printf("[SERVER] Ready on http://%s:%d | model=%s | max_slots=%d | kv=%d+%d | prefix_ram=%d MiB | VRAM=%.1f/%.1f MiB | RSS=%.1f MiB\n",
+    std::printf("[SERVER] Ready on http://%s:%d | model=%s | max_slots=%d | kv=%d+%d | prefix_ram=%d MiB | effort=%s | max_think=%d (end_id=%d) | VRAM=%.1f/%.1f MiB | RSS=%.1f MiB\n",
                 host.c_str(), port, ctx.model_id.c_str(), ctx.max_slots,
                 ctx.runner.kv_pool().capacity_tokens(),
                 ctx.runner.kv_pool().mtp_capacity_tokens(),
                 prefix_ram_mib,
+                ctx.default_reasoning_effort.c_str(),
+                ctx.default_max_thinking_tokens,
+                ctx.think_end_id,
                 (vram_total - vram_free) / (1024.0 * 1024.0),
                 vram_total / (1024.0 * 1024.0),
                 get_process_rss_mib());

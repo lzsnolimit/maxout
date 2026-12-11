@@ -723,6 +723,171 @@ int main(int argc, char** argv) {
         cudaFree(d_dtok); cudaFree(d_btok); cudaFree(d_em); cudaFree(d_na); cudaFree(d_sm);
     }
 
+    // 10. Wave S5 Parity: Batched sm_89 TC QSA Indexer Scoring (IdxQ @ PK^T) vs scalar reference
+    {
+        const int T = 128;
+        const int pos_offset = 4096;
+        const int max_blocks = (pos_offset + T + 3) >> 2;  // 1056 blocks
+        const int num_pages = (max_blocks + 3) >> 2;       // 264 pages
+        const int block_topk = 512;
+
+        std::vector<half> h_q(static_cast<size_t>(T) * 4 * 128);
+        std::vector<uint16_t> h_pk(static_cast<size_t>(num_pages) * 4 * 128);
+        std::vector<int32_t> h_bt(static_cast<size_t>(num_pages));
+        for (int p = 0; p < num_pages; ++p) h_bt[p] = (p * 37 + 11) % num_pages;  // permuted page table!
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = __float2half_rn(0.25f * std::sin(static_cast<float>(i) * 0.013f + 0.3f));
+        }
+        for (size_t i = 0; i < h_pk.size(); ++i) {
+            float v = 0.25f * std::cos(static_cast<float>(i) * 0.017f - 0.2f);
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            h_pk[i] = static_cast<uint16_t>(u >> 16);  // BF16 bits
+        }
+
+        half* d_q = nullptr;
+        uint16_t* d_pk = nullptr;
+        int32_t* d_bt = nullptr;
+        float *d_sc_tc = nullptr, *d_sc_ref = nullptr;
+        int32_t *d_sel_tc = nullptr, *d_sel_ref = nullptr;
+        cudaMalloc(&d_q, h_q.size() * sizeof(half));
+        cudaMalloc(&d_pk, h_pk.size() * sizeof(uint16_t));
+        cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t));
+        cudaMalloc(&d_sc_tc, static_cast<size_t>(T) * max_blocks * sizeof(float));
+        cudaMalloc(&d_sc_ref, static_cast<size_t>(T) * max_blocks * sizeof(float));
+        cudaMalloc(&d_sel_tc, static_cast<size_t>(T) * block_topk * sizeof(int32_t));
+        cudaMalloc(&d_sel_ref, static_cast<size_t>(T) * block_topk * sizeof(int32_t));
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pk, h_pk.data(), h_pk.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        qwen4::exl3_set_force_reference(false);
+        qwen4::launch_qsa_indexer_topk(d_q, d_pk, d_bt, d_sc_tc, d_sel_tc, T, pos_offset, block_topk, stream);
+        qwen4::exl3_set_force_reference(true);
+        qwen4::launch_qsa_indexer_topk(d_q, d_pk, d_bt, d_sc_ref, d_sel_ref, T, pos_offset, block_topk, stream);
+        qwen4::exl3_set_force_reference(false);
+        cudaError_t ce = cudaStreamSynchronize(stream);
+
+        std::vector<float> h_sc_tc(static_cast<size_t>(T) * max_blocks), h_sc_ref(static_cast<size_t>(T) * max_blocks);
+        std::vector<int32_t> h_sel_tc(static_cast<size_t>(T) * block_topk), h_sel_ref(static_cast<size_t>(T) * block_topk);
+        cudaMemcpy(h_sc_tc.data(), d_sc_tc, h_sc_tc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_sc_ref.data(), d_sc_ref, h_sc_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_sel_tc.data(), d_sel_tc, h_sel_tc.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_sel_ref.data(), d_sel_ref, h_sel_ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+        double max_abs = 0.0;
+        int masked_mismatch = 0;
+        for (size_t i = 0; i < h_sc_tc.size(); ++i) {
+            if (h_sc_ref[i] < -1e20f) {
+                if (h_sc_tc[i] > -1e20f) ++masked_mismatch;
+            } else {
+                max_abs = std::max(max_abs, std::fabs(static_cast<double>(h_sc_tc[i] - h_sc_ref[i])));
+            }
+        }
+        int sel_match = 0;
+        for (size_t i = 0; i < h_sel_tc.size(); ++i) {
+            if (h_sel_tc[i] == h_sel_ref[i]) ++sel_match;
+        }
+        const double sel_ratio = static_cast<double>(sel_match) / static_cast<double>(h_sel_tc.size());
+        std::printf("[WAVE-S5 IDX-TC PARITY] T=%d pos=%d max_abs=%.6f masked_mis=%d topk_exact=%.4f cuda_ok=%d\n",
+                    T, pos_offset, max_abs, masked_mismatch, sel_ratio, (ce == cudaSuccess) ? 1 : 0);
+        ok &= (ce == cudaSuccess && masked_mismatch == 0 && max_abs < 5e-3 && sel_ratio >= 0.995);
+
+        cudaFree(d_q); cudaFree(d_pk); cudaFree(d_bt);
+        cudaFree(d_sc_tc); cudaFree(d_sc_ref); cudaFree(d_sel_tc); cudaFree(d_sel_ref);
+    }
+
+    // 11. Wave S5 Parity: 128-Thread BN=32 Sparse QSA FlashAttention-2 v2 vs scalar reference
+    {
+        const int T = 64;
+        const int pos_offset = 4096;
+        const int kv_total = pos_offset + T;
+        const int num_pages = (kv_total + 15) >> 4;
+        const int block_topk = 512;
+
+        std::vector<half> h_q(static_cast<size_t>(T) * 16 * 256);
+        std::vector<half> h_g(static_cast<size_t>(T) * 16 * 256);
+        std::vector<uint8_t> h_kp(static_cast<size_t>(num_pages) * 16 * 2 * 144);
+        std::vector<uint8_t> h_vp(static_cast<size_t>(num_pages) * 16 * 2 * 144);
+        std::vector<int32_t> h_bt(static_cast<size_t>(num_pages));
+        std::vector<int32_t> h_sel(static_cast<size_t>(T) * block_topk);
+        for (int p = 0; p < num_pages; ++p) h_bt[p] = (p * 53 + 7) % num_pages;
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = __float2half_rn(0.3f * std::sin(static_cast<float>(i) * 0.011f));
+            h_g[i] = __float2half_rn(0.4f * std::cos(static_cast<float>(i) * 0.019f));
+        }
+        // Populate valid k4v4 blocks (8 FP16 scales + 128 packed nibble bytes per token/kvhead)
+        for (int p = 0; p < num_pages; ++p) {
+            for (int s = 0; s < 16; ++s) {
+                for (int kvh = 0; kvh < 2; ++kvh) {
+                    const size_t base = ((static_cast<size_t>(p) * 16 + s) * 2 + kvh) * 144;
+                    half* ks = reinterpret_cast<half*>(h_kp.data() + base);
+                    half* vs = reinterpret_cast<half*>(h_vp.data() + base);
+                    for (int g = 0; g < 8; ++g) {
+                        ks[g] = __float2half_rn(0.05f + 0.01f * static_cast<float>((p + s + g) & 7));
+                        vs[g] = __float2half_rn(0.04f + 0.01f * static_cast<float>((p + s + kvh + g) & 7));
+                    }
+                    uint32_t st = static_cast<uint32_t>(p * 131 + s * 17 + kvh * 7 + 1);
+                    for (int b = 0; b < 128; ++b) {
+                        st = st * 1664525u + 1013904223u;
+                        h_kp[base + 16 + b] = static_cast<uint8_t>(st >> 24);
+                        st = st * 1664525u + 1013904223u;
+                        h_vp[base + 16 + b] = static_cast<uint8_t>(st >> 24);
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            const int valid_blocks = (pos_offset + t + 1) >> 2;
+            for (int k = 0; k < block_topk; ++k) {
+                h_sel[static_cast<size_t>(t) * block_topk + k] = (k * 2 + (t & 1)) % valid_blocks;
+            }
+        }
+
+        half *d_q = nullptr, *d_g = nullptr, *d_out_v2 = nullptr, *d_out_ref = nullptr;
+        uint8_t *d_kp = nullptr, *d_vp = nullptr;
+        int32_t *d_bt = nullptr, *d_sel = nullptr;
+        cudaMalloc(&d_q, h_q.size() * sizeof(half));
+        cudaMalloc(&d_g, h_g.size() * sizeof(half));
+        cudaMalloc(&d_out_v2, h_q.size() * sizeof(half));
+        cudaMalloc(&d_out_ref, h_q.size() * sizeof(half));
+        cudaMalloc(&d_kp, h_kp.size());
+        cudaMalloc(&d_vp, h_vp.size());
+        cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t));
+        cudaMalloc(&d_sel, h_sel.size() * sizeof(int32_t));
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_g, h_g.data(), h_g.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_kp, h_kp.data(), h_kp.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vp, h_vp.data(), h_vp.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        qwen4::exl3_set_force_reference(false);
+        qwen4::launch_qsa_attn_k4v4_paged(d_q, d_g, d_kp, d_vp, d_bt, d_sel, d_out_v2, T, pos_offset, block_topk, stream);
+        qwen4::exl3_set_force_reference(true);
+        qwen4::launch_qsa_attn_k4v4_paged(d_q, d_g, d_kp, d_vp, d_bt, d_sel, d_out_ref, T, pos_offset, block_topk, stream);
+        qwen4::exl3_set_force_reference(false);
+        cudaError_t ce = cudaStreamSynchronize(stream);
+
+        std::vector<half> h_v2(h_q.size()), h_ref(h_q.size());
+        cudaMemcpy(h_v2.data(), d_out_v2, h_v2.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_ref.data(), d_out_ref, h_ref.size() * sizeof(half), cudaMemcpyDeviceToHost);
+
+        double max_abs = 0.0, sum_sq = 0.0;
+        for (size_t i = 0; i < h_v2.size(); ++i) {
+            double d = std::fabs(static_cast<double>(__half2float(h_v2[i]) - __half2float(h_ref[i])));
+            if (d > max_abs) max_abs = d;
+            sum_sq += d * d;
+        }
+        double rmse = std::sqrt(sum_sq / static_cast<double>(h_v2.size()));
+        std::printf("[WAVE-S5 SPARSE-QSA-V2 PARITY] T=%d pos=%d max_abs=%.6f rmse=%.6f cuda_ok=%d\n",
+                    T, pos_offset, max_abs, rmse, (ce == cudaSuccess) ? 1 : 0);
+        ok &= (ce == cudaSuccess && max_abs < 5e-3 && rmse < 1e-3);
+
+        cudaFree(d_q); cudaFree(d_g); cudaFree(d_out_v2); cudaFree(d_out_ref);
+        cudaFree(d_kp); cudaFree(d_vp); cudaFree(d_bt); cudaFree(d_sel);
+    }
+
     cublasDestroy(cublas);
     cudaStreamDestroy(stream);
     std::cout << (ok ? "[PASS] All EXL3 parity & 300K VRAM pool checks succeeded!\n" : "[FAIL] Parity check failed!\n");
