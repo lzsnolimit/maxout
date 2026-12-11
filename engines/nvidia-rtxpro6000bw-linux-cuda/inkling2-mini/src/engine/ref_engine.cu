@@ -17,6 +17,7 @@
 #include "format/safetensors.hpp"
 #include "kernels/ref_kernels.cuh"
 #include "engine/fast_path.cuh"   // product path, stage 1: fast GEMM kernels behind switches (docs/PRODUCT_PATH.md)
+#include "engine/attn_proj_stack.cuh"   // Q1 hook: the attention projections of a prefill chunk in one launch behind MX_Q1 (docs/idea-log-Q1.md)
 #include "engine/fast_nodes.cuh"  // P2 hook: fast node kernels behind MX_FAST_* switches (docs/idea-log-P2.md)
 #include "engine/round_fused.cuh"  // D1 hook: kernels of a decode round behind MX_FUSED* switches (docs/idea-log-D1.md)
 #include "engine/round_attn_long.cuh"  // D3 hook: attention of a decode round at long context behind MX_ATTN_LONG (docs/idea-log-D3.md)
@@ -223,6 +224,8 @@ struct RefEngine::Impl {
     void n1_kv(VisitState& vs, const LayerW& lw, int T);
     void n1_blend3(const LayerW& lw, const float* const* dests, int T);
     void n1_attn_proj(const LayerW& lw, const uint16_t* xq, const uint16_t* xk, const uint16_t* xv, int T);
+    AttnProjStack q1;   // Q1 hook: switch and counters of the stacked projection launch of a prefill chunk
+    bool q1_attn_proj(const LayerW& lw, const uint16_t* xq, const uint16_t* xk, const uint16_t* xv, int T);   // Q1 hook (src/engine/attn_proj_stack_hooks.cuh)
     void n1_cap(bool begin);
     void n1_replay(const int32_t* tokens, int T);
 
@@ -610,6 +613,7 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
     {
         Scope s(this, kNodeAttnProj);
         if (n1.round_rows && n1.mgemm && T <= n1.mg_rows && !opt.scalar_gemm) n1_attn_proj(lw, xq, xk, xv, T);   // N1 hook: the projections in one launch
+        else if (!n1.round_rows && !opt.scalar_gemm && q1_attn_proj(lw, xq, xk, xv, T)) {}   // Q1 hook: the projections of a prefill chunk in one launch; false = the present launches below run
         else {
         // D2 hook (idea L2): n1_par marks launches with no data dependency between them; in a recorded launch graph
         // they get no edge between them and can run at the same time. No effect outside a recording.
@@ -1246,5 +1250,6 @@ GemmSelfTest RefEngine::gemm_self_test() {
 }  // namespace mx
 
 #include "engine/batch_engine.cuh"   // N1 hook: the multi-stream engine core (BatchEngine) on this forward code
+#include "engine/attn_proj_stack_hooks.cuh"   // Q1 hook: the stacked projection launch with the buffers of the engine
 #include "engine/round_fused_hooks.cuh"   // D1 hook: the kernels of node D1 that use the buffers of the engine
 #include "engine/native_path_hooks.cuh"   // X1 hook: the native path of the expert GEMMs inside the engine

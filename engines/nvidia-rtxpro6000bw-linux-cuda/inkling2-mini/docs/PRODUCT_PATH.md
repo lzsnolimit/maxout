@@ -175,6 +175,8 @@ First tuning steps after the first measurement, in this order [H]: a faster exac
 |---|---|
 | `MX_REF=1` | all fast kernels off: the pure reference path |
 | `MX_FAST_DENSE=0` | dense GEMM on the reference kernel |
+| `MX_Q1=0` | attention projections of a prefill chunk as separate launches (node Q1 off). `MX_FAST_DENSE=0` does NOT turn node Q1 off. `MX_Q1_MIN_ROWS` (default 256): smaller chunks take the separate launches |
+| `MX_N8=0` | local-layer attention of a prefill chunk under attention version 2 on `k_fast_attn3r` (node N8 off). `MX_N8_SHAPE=0..3` forces one CTA shape (same output) |
 | `MX_FAST_EXPERT_NVFP4=0` | NVFP4 expert GEMM on the reference kernels |
 | `MX_FAST_EXPERT_MXFP8=0` | MXFP8 expert GEMM on the reference kernels |
 | `MX_FAST_STATS=1` | one JSON line with the counters on stderr when the engine is destroyed |

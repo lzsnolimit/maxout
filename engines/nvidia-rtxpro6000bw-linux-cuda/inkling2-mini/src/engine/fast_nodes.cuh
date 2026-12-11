@@ -20,6 +20,7 @@
 #include "kernels/fast_nodes_attn3.cuh"
 #include "kernels/fast_nodes_attn3r.cuh"
 #include "engine/fast_nodes_attn4.cuh"   // N7 hook
+#include "engine/fast_nodes_attn5.cuh"   // N8 hook
 #include "kernels/fast_nodes_elem.cuh"
 #include "kernels/ref_kernels.cuh"
 
@@ -39,6 +40,7 @@ public:
             uint64_t d[kNkCount] = {};
             const bool ok = check_diffs(d);
             std::fprintf(stderr, "%s\n", node_counters_json(sw, cnt, ok ? d : nullptr).c_str());
+            std::fprintf(stderr, "%s\n", n8_counters_json(sw.n8, static_cast<int>(sw.n8_shape), n8cnt).c_str());   // N8 hook
         }
         if (d_diff_) cudaFree(d_diff_);
         if (d_rowmax_) cudaFree(d_rowmax_);
@@ -132,6 +134,17 @@ public:
             return ran(k, l4);
         }
         // N7 hook end
+        // N8 hook begin: a local layer on the kernel of kernels/fast_nodes_attn5.cuh (one launch).
+        if (const int l5 = n8_try(a, T, split); l5 > 0) {
+            if (check_on(static_cast<int64_t>(T) * a.H * 128)) {
+                mxk::AttnArgs b = a;
+                b.out = chk_;
+                mxk::k_attn_v2<<<dim3(static_cast<unsigned>(a.H), static_cast<unsigned>(T)), 128>>>(b);
+                compare(k, a.out, static_cast<int64_t>(T) * a.H * 128);
+            }
+            return ran(k, l5);
+        }
+        // N8 hook end
         int launches = 1;
         if (split) {
             mxn::k_fast_attn3r<1><<<grid, kA3Threads>>>(p);
@@ -331,6 +344,25 @@ private:
     }
     float* d_oacc_ = nullptr;     // [max_rows * heads * 128]
     // N7 hook end
+    // N8 hook begin
+public:
+    N8Counters n8cnt;             // counters of the local-layer kernel of version 2 (engine/fast_nodes_attn5.hpp)
+
+private:
+    // One launch of kernels/fast_nodes_attn5.cuh for a local layer. 0: it did not run (the reason is counted).
+    int n8_try(const mxk::AttnArgs& a, int T, bool split) {
+        const int why = n8_skip_reason(sw.n8, sw.attn3_reg, split, sw.attn_abl, a.pos0, T, a.window, a.extent, a.cap);
+        if (why >= 0) {
+            n8cnt.skip[why]++;
+            return 0;
+        }
+        const mxn::FastAttn5Args p{a, T, 0};
+        const int l = attn5_run(p, sw.n8_shape >= 0 ? static_cast<int>(sw.n8_shape) : attn5_shape(T));
+        n8cnt.calls++;
+        n8cnt.launches += static_cast<uint64_t>(l);
+        return l;
+    }
+    // N8 hook end
     int64_t max_rows_ = 0, chk_elems_ = 0;
     unsigned int* d_diff_ = nullptr;
     float* d_rowmax_ = nullptr;   // [2 * max_rows * heads]: maximum logit per (row, head) of the fast attention (version 1);

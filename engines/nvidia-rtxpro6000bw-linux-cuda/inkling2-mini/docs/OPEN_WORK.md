@@ -1,4 +1,4 @@
-# Open work: what is not optimised yet (hand-over, state of 2026-12-10, tree 14a5994)
+# Open work: what is not optimised yet (hand-over, state of 2026-12-11)
 
 Labels: [M] measured, [C] computed from measured values, [E] estimate, [F] fact read from source.
 
@@ -12,7 +12,45 @@ Labels: [M] measured, [C] computed from measured values, [E] estimate, [F] fact 
   suites, no score card). The owner approved the merge with this gap on 2026-12-10 ("代码合并吧 之后我再优化
   可以写清楚哪一块还没优化玩"). Section 4 lists this and the other things that are not verified.
 
+## 1a. Round of 2026-12-11 (prefill; branch `perf/rtxpro6000bw-inkling2-mini-prefill`)
+
+Two changes went in, both ON by default, both bit-identical to the reference path on the card [M]:
+
+- Node Q1 (`MX_Q1=0` turns it off): ONE launch for the attention projections of a prefill chunk
+  (`kernels/fast_gemm_stack.cuh`; a table of parts, no stacked weight in memory). In situ: -7.4 to -7.7 ms per chunk.
+- Node N8 (`MX_N8=0` turns it off): a new kernel for the LOCAL layers of a prefill chunk under attention version 2
+  (`kernels/fast_nodes_attn5.cuh`). Isolated 37.3 -> 24.8 ms per chunk; in situ the prefill of one 67,584-token
+  prompt 8,444 -> 7,997 ms (-5.3 %).
+
+Cells with both (1 run each, survey) [M]: agent64k x 16 cold TTFT p50 90.8 -> 83.6 s, cold aggregate with TTFT
+21.4 -> 23.0 tokens/s, cold and warm all-streams decode 555.7 and 557.1 (no decode change; 574.6 and 556.3 before);
+session total rate 101.1 -> 108.2 tokens/s (rival range 94.9..105.5; rival with draft model 107.5, 1 run), session
+time 162.1 -> 151.4 s, first-turn TTFT p95 109.6 -> 101.1 s. The cold prefill cells stay LOST (rival 42 to 43 s).
+
+Tried and removed, node F1 (controllers, mixes and router with fewer launches): bit-identical, but SLOWER on the
+card (controllers 15.4 -> 21.9 ms per chunk, mixes 1.55 -> 1.86; only the router was faster, 2.64 -> 0.60 ms). The
+byte model behind it did not hold. Left as a follow-up: the router launch alone (-2.0 ms per chunk).
+
+Corrections of section 3 from this round:
+
+- Item 1, "slope 2.0 -> about 0.5 ms per 1,000 keys": NOT reachable under attention version 2. Version 2 needs four
+  products per key (floor 0.86 ms per 1,000 keys at the tensor-core peak [C]); node N7 ended at 2.0 with the
+  per-value arithmetic as the limit. 0.5 needs the rival's one-pass attention (FP32 logit, running maximum): a
+  third numeric definition with its own reference, decode kernels and gates. The local-layer part of item 1 is done
+  (N8); it reached 24.8 ms against a product floor of about 5: its kernel runs at 18 % of the peak, and the compiler
+  gives 96 registers where 112 are allowed (first idea for the next step).
+- Item 3 is done (Q1). The value "36 -> about 20 ms" was wrong: 5 ms of the 36 are not GEMM time, the GEMM floor is
+  8.3 ms, and the present dense kernel leaves about 15 ms after the merge of the launches.
+- Item 4 (fused controllers) failed as built (F1, above). The controllers sit at the byte floor of their present
+  structure (24.2 GB per chunk); a gain needs fewer bytes with a structure that the device runs faster.
+- Where a chunk goes now [C from M]: about 164 ms at position 0 (experts 83, projections about 28, local attention
+  about 21 to 28 (the gain of N8 is 6.5 ms at position 0 and 13.7 ms with a full window), controllers 15, rest 12) plus 2.0 ms per 1,000 far keys. The experts are now
+  half of the base; they and the far-key attention are the two items that decide the cold prefill.
+
 ## 2. Goal cells
+
+The column "Own, final default" holds the values of 2026-12-10 (tree 14a5994); the values of the round of
+2026-12-11 are in section 1a.
 
 Own side, all lines: `mx_server --real-engine`, server defaults (section 5), expert weights `hf`, BF16
 activations, BF16 KV, 16 slots, attention numerics version 2 (the rounding points of the publisher's transformers
