@@ -13,8 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace qwen4;
@@ -3954,6 +3957,271 @@ void test_wave_m1_regressions() {
     }
 }
 
+void test_wave_m2_regressions() {
+    namespace fs = std::filesystem;
+    const Qwen4Config cfg;
+    const uint64_t fp = 0xCAFEBABE12345678ULL;
+    const fs::path tmp_root = fs::temp_directory_path() / ("qwen4_m2_ssd_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    fs::create_directories(tmp_root, ec);
+
+    auto make_synthetic_entry = [&](Qwen4KvPool& pool, int n_tokens, uint32_t seed, bool with_warm_mtp,
+                                    HybridPrefixEntry& entry) -> bool {
+        const int n_pages = n_tokens / Qwen4KvPool::kPageTokens;
+        entry = HybridPrefixEntry{};
+        entry.tokens.resize(static_cast<size_t>(n_tokens));
+        for (int i = 0; i < n_tokens; ++i) entry.tokens[i] = static_cast<int32_t>(100 + ((i * 7 + seed) % 9000));
+        if (!pool.alloc_pages(n_pages, entry.pages)) return false;
+
+        std::mt19937 rng(seed);
+        const size_t kv_pb = pool.kv_page_bytes();
+        const size_t pk_pb = pool.pk_page_elems() * sizeof(bf16_t);
+        for (int q = 0; q < pool.num_qsa_layers; ++q) {
+            auto* k_slab = reinterpret_cast<uint8_t*>(pool.k_layers[q]);
+            auto* v_slab = reinterpret_cast<uint8_t*>(pool.v_layers[q]);
+            auto* pk_slab = reinterpret_cast<uint8_t*>(pool.pk_layers[q]);
+            for (int pi = 0; pi < n_pages; ++pi) {
+                const size_t pid = static_cast<size_t>(entry.pages[pi]);
+                for (size_t b = 0; b < kv_pb; ++b) {
+                    k_slab[pid * kv_pb + b] = static_cast<uint8_t>((rng() ^ b) & 0xFFu);
+                    v_slab[pid * kv_pb + b] = static_cast<uint8_t>((rng() ^ (b + 17)) & 0xFFu);
+                }
+                for (size_t b = 0; b < pk_pb; ++b) {
+                    pk_slab[pid * pk_pb + b] = static_cast<uint8_t>((rng() ^ (b + 31)) & 0xFFu);
+                }
+            }
+        }
+        const int n_lin = cfg.num_linear_layers();
+        const size_t gc_e = static_cast<size_t>(cfg.linear_conv_kernel_dim - 1) * cfg.gdn_conv_dim();
+        const size_t gs_e = static_cast<size_t>(cfg.linear_num_value_heads) *
+                            cfg.linear_value_head_dim * cfg.linear_key_head_dim;
+        entry.gdn_conv.resize(n_lin);
+        entry.gdn_ssm.resize(n_lin);
+        for (int i = 0; i < n_lin; ++i) {
+            entry.gdn_conv[i].resize(gc_e);
+            entry.gdn_ssm[i].resize(gs_e);
+            for (size_t j = 0; j < gc_e; ++j) entry.gdn_conv[i][j] = static_cast<bf16_t>((i * 131 + j + seed) & 0xFFFFu);
+            for (size_t j = 0; j < gs_e; ++j) entry.gdn_ssm[i][j] = static_cast<float>((static_cast<int>((i + j) % 97) - 48)) * 0.03125f;
+        }
+        entry.ple_token_history[0] = 42 + static_cast<int32_t>(seed);
+        entry.ple_token_history[1] = 84 + static_cast<int32_t>(seed);
+        const size_t ple_e = static_cast<size_t>(cfg.ple_conv_state_len()) * cfg.hc_hidden_size();
+        entry.ple_conv.resize(ple_e);
+        for (size_t j = 0; j < ple_e; ++j) entry.ple_conv[j] = static_cast<bf16_t>((j * 3 + seed) & 0xFFFFu);
+
+        if (with_warm_mtp) {
+            entry.mtp_seq_len = 32;
+            const size_t mkv_e = static_cast<size_t>(entry.mtp_seq_len) * cfg.num_key_value_heads * cfg.head_dim;
+            const size_t mik_e = static_cast<size_t>(entry.mtp_seq_len) * cfg.indexer_head_dim;
+            const size_t hc_e = static_cast<size_t>(cfg.hc_hidden_size());
+            entry.mtp_k.resize(mkv_e);
+            entry.mtp_v.resize(mkv_e);
+            entry.mtp_idx_k.resize(mik_e);
+            entry.last_backbone_hidden.resize(hc_e);
+            for (size_t j = 0; j < mkv_e; ++j) {
+                entry.mtp_k[j] = static_cast<bf16_t>((j * 5 + 11) & 0xFFFFu);
+                entry.mtp_v[j] = static_cast<bf16_t>((j * 7 + 19) & 0xFFFFu);
+            }
+            for (size_t j = 0; j < mik_e; ++j) entry.mtp_idx_k[j] = static_cast<bf16_t>((j * 11 + 23) & 0xFFFFu);
+            for (size_t j = 0; j < hc_e; ++j) entry.last_backbone_hidden[j] = static_cast<bf16_t>((j * 13 + 29) & 0xFFFFu);
+        }
+        return true;
+    };
+
+    // 1. Bit-exact SSD checkpoint round-trip (Q8 + BF16, including warm MTP KV + lossless BF16 PK)
+    for (KvQuantMode qm : {KvQuantMode::kQ8, KvQuantMode::kBf16}) {
+        Qwen4KvPool pool;
+        std::string err;
+        if (!pool.init(cfg, 256, qm, &err)) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_roundtrip pool init: %s\n", err.c_str());
+            ++g_failures;
+            continue;
+        }
+        HybridPrefixEntry src;
+        if (!make_synthetic_entry(pool, 64, qm == KvQuantMode::kQ8 ? 101u : 202u, true, src)) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_roundtrip synthetic entry failed\n");
+            ++g_failures;
+            continue;
+        }
+        SsdCheckpointPayload payload;
+        if (!export_ssd_checkpoint_payload(cfg, pool, src, fp, payload, &err)) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_roundtrip export: %s\n", err.c_str());
+            ++g_failures;
+            pool.release_pages(src.pages);
+            continue;
+        }
+        const std::string fpath = (tmp_root / (qm == KvQuantMode::kQ8 ? "rt_q8.bin" : "rt_bf16.bin")).string();
+        uint64_t fbytes = 0;
+        if (!write_ssd_checkpoint_file(payload, fpath, &fbytes, &err)) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_roundtrip write: %s\n", err.c_str());
+            ++g_failures;
+            pool.release_pages(src.pages);
+            continue;
+        }
+        std::vector<int32_t> peek_toks;
+        uint64_t peek_sz = 0;
+        if (!peek_ssd_checkpoint_file(fpath, fp, cfg, qm, peek_toks, peek_sz, &err) ||
+            peek_toks != src.tokens || peek_sz != fbytes) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_roundtrip peek mismatch: %s\n", err.c_str());
+            ++g_failures;
+            pool.release_pages(src.pages);
+            continue;
+        }
+        HybridPrefixEntry dst;
+        bool file_invalid = true;
+        if (!load_ssd_checkpoint_entry(fpath, fp, cfg, pool, dst, &err, &file_invalid) || file_invalid) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_roundtrip load: %s (invalid=%d)\n", err.c_str(), file_invalid ? 1 : 0);
+            ++g_failures;
+            pool.release_pages(src.pages);
+            continue;
+        }
+        bool exact = (dst.tokens == src.tokens) &&
+                     (dst.pages.size() == src.pages.size()) &&
+                     (dst.gdn_conv == src.gdn_conv) &&
+                     (dst.gdn_ssm == src.gdn_ssm) &&
+                     (dst.ple_token_history[0] == src.ple_token_history[0]) &&
+                     (dst.ple_token_history[1] == src.ple_token_history[1]) &&
+                     (dst.ple_conv == src.ple_conv) &&
+                     (dst.mtp_seq_len == src.mtp_seq_len) &&
+                     (dst.mtp_k == src.mtp_k) &&
+                     (dst.mtp_v == src.mtp_v) &&
+                     (dst.mtp_idx_k == src.mtp_idx_k) &&
+                     (dst.last_backbone_hidden == src.last_backbone_hidden);
+        const size_t kv_pb = pool.kv_page_bytes();
+        const size_t pk_pb = pool.pk_page_elems() * sizeof(bf16_t);
+        for (int q = 0; exact && q < pool.num_qsa_layers; ++q) {
+            const auto* ks = reinterpret_cast<const uint8_t*>(pool.k_layers[q]);
+            const auto* vs = reinterpret_cast<const uint8_t*>(pool.v_layers[q]);
+            const auto* pks = reinterpret_cast<const uint8_t*>(pool.pk_layers[q]);
+            for (size_t pi = 0; exact && pi < src.pages.size(); ++pi) {
+                if (std::memcmp(ks + static_cast<size_t>(src.pages[pi]) * kv_pb,
+                                ks + static_cast<size_t>(dst.pages[pi]) * kv_pb, kv_pb) != 0 ||
+                    std::memcmp(vs + static_cast<size_t>(src.pages[pi]) * kv_pb,
+                                vs + static_cast<size_t>(dst.pages[pi]) * kv_pb, kv_pb) != 0 ||
+                    std::memcmp(pks + static_cast<size_t>(src.pages[pi]) * pk_pb,
+                                pks + static_cast<size_t>(dst.pages[pi]) * pk_pb, pk_pb) != 0) {
+                    exact = false;
+                }
+            }
+        }
+        pool.release_pages(src.pages);
+        pool.release_pages(dst.pages);
+        if (!exact || pool.used_page_count() != 0) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_roundtrip_%s: exact=%d used_pages=%d\n",
+                         pool.quant_name(), exact ? 1 : 0, pool.used_page_count());
+            ++g_failures;
+        } else {
+            std::printf("  [PASS] wave_m2_ssd_roundtrip_%s (bit-exact K/V/PK/GDN/PLE/warm-MTP, %llu B, 0 leaks)\n",
+                        pool.quant_name(), static_cast<unsigned long long>(fbytes));
+        }
+
+        // 2. 1-byte CRC32 tamper rejection + transient OOM safety (on Q8)
+        if (qm == KvQuantMode::kQ8) {
+            // 2a. Transient KV pool OOM must NOT set file_invalid!
+            std::vector<int32_t> hold_all;
+            const int avail = pool.free_page_count();
+            (void)pool.alloc_pages(avail, hold_all);
+            HybridPrefixEntry oom_dst;
+            bool oom_invalid = true;
+            const bool oom_ok = load_ssd_checkpoint_entry(fpath, fp, cfg, pool, oom_dst, &err, &oom_invalid);
+            pool.release_pages(hold_all);
+            if (oom_ok || oom_invalid || pool.used_page_count() != 0) {
+                std::fprintf(stderr, "  [FAIL] wave_m2_ssd_oom_safe: ok=%d file_invalid=%d used=%d\n",
+                             oom_ok ? 1 : 0, oom_invalid ? 1 : 0, pool.used_page_count());
+                ++g_failures;
+            } else {
+                std::printf("  [PASS] wave_m2_ssd_oom_safe (transient OOM sets file_invalid=false, 0 leaks)\n");
+            }
+
+            // 2b. Flip 1 single byte in payload -> MUST fail with file_invalid=true!
+            const std::string bad_path = (tmp_root / "rt_q8_tampered.bin").string();
+            fs::copy_file(fpath, bad_path, fs::copy_options::overwrite_existing, ec);
+            {
+                std::fstream fs_io(bad_path, std::ios::binary | std::ios::in | std::ios::out);
+                fs_io.seekg(static_cast<std::streamoff>(sizeof(SsdCheckpointHeader) + 1024));
+                char ch = 0;
+                fs_io.read(&ch, 1);
+                ch ^= 0x01;
+                fs_io.seekp(static_cast<std::streamoff>(sizeof(SsdCheckpointHeader) + 1024));
+                fs_io.write(&ch, 1);
+                fs_io.flush();
+            }
+            HybridPrefixEntry bad_dst;
+            bool bad_invalid = false;
+            const bool bad_ok = load_ssd_checkpoint_entry(bad_path, fp, cfg, pool, bad_dst, &err, &bad_invalid);
+            if (bad_ok || !bad_invalid || pool.used_page_count() != 0) {
+                std::fprintf(stderr, "  [FAIL] wave_m2_ssd_crc32_tamper: ok=%d file_invalid=%d used=%d\n",
+                             bad_ok ? 1 : 0, bad_invalid ? 1 : 0, pool.used_page_count());
+                ++g_failures;
+            } else {
+                std::printf("  [PASS] wave_m2_ssd_crc32_tamper (1-byte flip rejected with file_invalid=true, 0 leaks)\n");
+            }
+        }
+    }
+
+    // 3. Qwen4SsdPrefixStore async write + restart header scan + hit telemetry
+    {
+        Qwen4KvPool pool;
+        std::string err;
+        const fs::path store_dir = tmp_root / "store";
+        if (!pool.init(cfg, 256, KvQuantMode::kQ8, &err)) {
+            std::fprintf(stderr, "  [FAIL] wave_m2_ssd_store pool init: %s\n", err.c_str());
+            ++g_failures;
+        } else {
+            HybridPrefixEntry e1;
+            (void)make_synthetic_entry(pool, 64, 303u, true, e1);
+            SsdCheckpointPayload p1;
+            (void)export_ssd_checkpoint_payload(cfg, pool, e1, fp, p1, &err);
+            std::vector<int32_t> query = e1.tokens;
+            query.push_back(777);  // prompt strictly longer than cached prefix
+            pool.release_pages(e1.pages);
+
+            {
+                Qwen4SsdPrefixStore st1;
+                if (!st1.init(store_dir.string(), 2ULL << 30, fp, cfg, KvQuantMode::kQ8)) {
+                    std::fprintf(stderr, "  [FAIL] wave_m2_ssd_store init 1 failed\n");
+                    ++g_failures;
+                } else {
+                    st1.enqueue_write(std::move(p1));
+                    st1.shutdown();  // drains pending async write cleanly
+                }
+            }
+            // Simulate cold server restart on the same SSD directory
+            Qwen4SsdPrefixStore st2;
+            if (!st2.init(store_dir.string(), 2ULL << 30, fp, cfg, KvQuantMode::kQ8)) {
+                std::fprintf(stderr, "  [FAIL] wave_m2_ssd_store restart init failed\n");
+                ++g_failures;
+            } else {
+                std::string hit_path;
+                std::vector<int32_t> hit_toks;
+                const int mlen = st2.begin_longest_read(query.data(), static_cast<int>(query.size()), 0,
+                                                        hit_path, hit_toks);
+                HybridPrefixEntry loaded;
+                bool f_inv = false;
+                const bool ok = (mlen == 64) &&
+                                load_ssd_checkpoint_entry(hit_path, fp, cfg, pool, loaded, &err, &f_inv);
+                st2.finish_read(hit_path, ok, f_inv, ok ? loaded.tokens.size() : 0);
+                const SsdCacheTelemetry tel = st2.telemetry();
+                if (ok) pool.release_pages(loaded.pages);
+                st2.shutdown();
+                if (!ok || tel.entries != 1 || tel.hits != 1 || tel.reused_tokens != 64 || pool.used_page_count() != 0) {
+                    std::fprintf(stderr, "  [FAIL] wave_m2_ssd_store_restart: ok=%d entries=%zu hits=%llu reused=%llu used=%d\n",
+                                 ok ? 1 : 0, tel.entries,
+                                 static_cast<unsigned long long>(tel.hits),
+                                 static_cast<unsigned long long>(tel.reused_tokens),
+                                 pool.used_page_count());
+                    ++g_failures;
+                } else {
+                    std::printf("  [PASS] wave_m2_ssd_store_restart (startup header scan + reload + telemetry, 0 leaks)\n");
+                }
+            }
+        }
+    }
+
+    fs::remove_all(tmp_root, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4003,6 +4271,7 @@ int main(int argc, char** argv) {
     test_r2_tree_and_multi_verify_k_exact();
     test_review_regressions();
     test_wave_m1_regressions();
+    test_wave_m2_regressions();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d test(s)\n", g_failures);

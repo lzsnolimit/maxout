@@ -159,24 +159,26 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-void send_http_json(int fd, int status, const char* reason, const std::string& body) {
+std::string format_http_json(int status, const char* reason, const std::string& body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
         << "Content-Type: application/json\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << body;
-    (void)send_str(fd, oss.str());
+    return oss.str();
 }
 
-bool send_sse_headers(int fd) {
-    const std::string hdr =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Connection: close\r\n"
-        "X-Accel-Buffering: no\r\n\r\n";
-    return send_str(fd, hdr);
+void send_http_json(int fd, int status, const char* reason, const std::string& body) {
+    (void)send_str(fd, format_http_json(status, reason, body));
+}
+
+std::string format_sse_headers() {
+    return "HTTP/1.1 200 OK\r\n"
+           "Content-Type: text/event-stream\r\n"
+           "Cache-Control: no-cache\r\n"
+           "Connection: close\r\n"
+           "X-Accel-Buffering: no\r\n\r\n";
 }
 
 struct HttpRequest {
@@ -696,6 +698,7 @@ enum class ApiFormat { kOpenAI, kAnthropic };
 struct PendingRequest {
     uint64_t req_id = 0;
     int client_fd = -1;
+    std::atomic<bool> client_disconnected{false};
     ApiFormat format = ApiFormat::kOpenAI;
     bool stream = false;
     bool enable_thinking = false;
@@ -783,6 +786,8 @@ struct ServerConfig {
     int max_thinking_tokens = 0;  // 0 = unlimited, >0 = default soft thinking budget
     std::string default_reasoning_effort = "off";
     PleMode ple_mode = PleMode::kMmap;
+    std::string ssd_cache_dir;    // empty = off; directory for NVMe SSD 3-tier prefix cache
+    double ssd_cache_gb = 32.0;   // shared SSD cache budget in GiB (0 = off)
 };
 
 class Qwen4ServerEngine {
@@ -835,6 +840,11 @@ public:
                     static_cast<double>(kv_pool_.total_bytes) / (1024.0 * 1024.0 * 1024.0));
 
         prefix_cache_.init(&kv_pool_, scfg_.prefix_cache_entries);
+        model_fp_ = compute_model_ssd_fingerprint(scfg_.model_dir, weights_.cfg, scfg_.kv_quant);
+        if (!scfg_.ssd_cache_dir.empty() && scfg_.ssd_cache_gb > 0.0) {
+            const uint64_t budget_bytes = static_cast<uint64_t>(scfg_.ssd_cache_gb * 1024.0 * 1024.0 * 1024.0);
+            (void)ssd_cache_.init(scfg_.ssd_cache_dir, budget_bytes, model_fp_, weights_.cfg, scfg_.kv_quant);
+        }
 
         slots_.resize(scfg_.max_active);
         for (int i = 0; i < scfg_.max_active; ++i) {
@@ -863,6 +873,8 @@ public:
             std::printf("[qwen4-server] Startup Metal warmup complete in %.1f ms\n", now_ms() - tw0);
         }
 
+        stop_outbox_ = false;
+        outbox_thread_ = std::thread([this]() { outbox_loop(); });
         worker_ = std::thread([this]() { scheduler_loop(); });
         return true;
     }
@@ -874,6 +886,36 @@ public:
         }
         q_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+
+        // Cleanly close any queued requests that were not admitted before shutdown.
+        std::deque<std::shared_ptr<PendingRequest>> leftover;
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            leftover.swap(queue_);
+        }
+        for (auto& req : leftover) {
+            if (req->stream) {
+                enqueue_outbox(req, format_http_json(503, "Service Unavailable",
+                                                     "{\"error\":{\"message\":\"server shutting down\"}}"),
+                               true);
+            } else {
+                std::lock_guard<std::mutex> lk(req->done_mu);
+                req->ok = false;
+                req->http_status = 503;
+                req->err_msg = "server shutting down";
+                req->done = true;
+                req->done_cv.notify_one();
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(outbox_mu_);
+            stop_outbox_ = true;
+        }
+        outbox_cv_.notify_all();
+        if (outbox_thread_.joinable()) outbox_thread_.join();
+
+        ssd_cache_.shutdown();
         prefix_cache_.clear();
         for (auto& sl : slots_) sl.state.reset(weights_.cfg);
         kv_pool_.shutdown();
@@ -898,6 +940,7 @@ public:
             std::lock_guard<std::mutex> lk(q_mu_);
             q_sz = queue_.size();
         }
+        const SsdCacheTelemetry ssd_t = ssd_cache_.telemetry();
         std::ostringstream oss;
         oss << "{\"status\":\"ok\","
             << "\"model\":\"" << json_escape(scfg_.model_name) << "\","
@@ -910,6 +953,15 @@ public:
             << "\"kv_pool_total_pages\":" << kv_pool_.num_pages << ","
             << "\"prefix_cache_entries\":" << prefix_cache_.size() << ","
             << "\"prefix_trie_nodes\":" << prefix_cache_.node_count() << ","
+            << "\"ssd_cache_enabled\":" << (ssd_t.enabled ? "true" : "false") << ","
+            << "\"ssd_cache_entries\":" << ssd_t.entries << ","
+            << "\"ssd_cache_mib\":" << ssd_t.own_disk_mib << ","
+            << "\"ssd_cache_budget_mib\":" << ssd_t.budget_mib << ","
+            << "\"ssd_cache_hits\":" << ssd_t.hits << ","
+            << "\"ssd_cache_writes\":" << ssd_t.writes << ","
+            << "\"ssd_cache_evictions\":" << ssd_t.evictions << ","
+            << "\"ssd_cache_reused_tokens\":" << ssd_t.reused_tokens << ","
+            << "\"ssd_cache_pending_writes\":" << ssd_t.pending_writes << ","
             << "\"active_streams\":" << active_streams_.load() << ","
             << "\"prefilling_streams\":" << prefilling_streams_.load() << ","
             << "\"decoding_streams\":" << decoding_streams_.load() << ","
@@ -922,7 +974,50 @@ public:
     }
 
 private:
-    bool send_sse_start(const PendingRequest& req) {
+    struct OutboxItem {
+        std::shared_ptr<PendingRequest> req;
+        std::string payload;
+        bool close_socket = false;
+    };
+
+    bool enqueue_outbox(const std::shared_ptr<PendingRequest>& req, std::string payload, bool close_socket = false) {
+        if (!req) return false;
+        const bool alive = !req->client_disconnected.load(std::memory_order_relaxed);
+        if (!alive && !close_socket) return false;
+        {
+            std::lock_guard<std::mutex> lk(outbox_mu_);
+            outbox_.push_back(OutboxItem{req, alive ? std::move(payload) : std::string{}, close_socket});
+        }
+        outbox_cv_.notify_one();
+        return alive;
+    }
+
+    void outbox_loop() {
+        while (true) {
+            OutboxItem item;
+            {
+                std::unique_lock<std::mutex> lk(outbox_mu_);
+                outbox_cv_.wait(lk, [&]() { return !outbox_.empty() || stop_outbox_; });
+                if (outbox_.empty() && stop_outbox_) break;
+                item = std::move(outbox_.front());
+                outbox_.pop_front();
+            }
+            if (!item.req) continue;
+            if (!item.payload.empty() && item.req->client_fd >= 0 &&
+                !item.req->client_disconnected.load(std::memory_order_relaxed)) {
+                if (!send_str(item.req->client_fd, item.payload)) {
+                    item.req->client_disconnected.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (item.close_socket && item.req->client_fd >= 0) {
+                ::close(item.req->client_fd);
+                item.req->client_fd = -1;
+            }
+        }
+    }
+
+    bool send_sse_start(const std::shared_ptr<PendingRequest>& req_ptr) {
+        const PendingRequest& req = *req_ptr;
         if (req.format == ApiFormat::kOpenAI) {
             std::ostringstream oss;
             oss << "data: {\"id\":\"chatcmpl-" << req.req_id << "\","
@@ -930,7 +1025,7 @@ private:
                 << "\"created\":" << unix_sec() << ","
                 << "\"model\":\"" << json_escape(req.model_name) << "\","
                 << "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-            return send_str(req.client_fd, oss.str());
+            return enqueue_outbox(req_ptr, oss.str(), false);
         } else {
             std::ostringstream oss;
             oss << "event: message_start\n"
@@ -940,12 +1035,13 @@ private:
                 << req.prompt_ids.size() << ",\"output_tokens\":0}}}\n\n"
                 << "event: content_block_start\n"
                 << "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
-            return send_str(req.client_fd, oss.str());
+            return enqueue_outbox(req_ptr, oss.str(), false);
         }
     }
 
-    bool send_sse_delta(const PendingRequest& req, const std::string& delta, bool is_reasoning = false) {
-        if (delta.empty()) return true;
+    bool send_sse_delta(const std::shared_ptr<PendingRequest>& req_ptr, const std::string& delta, bool is_reasoning = false) {
+        if (delta.empty()) return !req_ptr->client_disconnected.load(std::memory_order_relaxed);
+        const PendingRequest& req = *req_ptr;
         if (req.format == ApiFormat::kOpenAI) {
             const char* field = is_reasoning ? "reasoning_content" : "content";
             std::ostringstream oss;
@@ -955,20 +1051,21 @@ private:
                 << "\"model\":\"" << json_escape(req.model_name) << "\","
                 << "\"choices\":[{\"index\":0,\"delta\":{\"" << field << "\":\"" << json_escape(delta)
                 << "\"},\"finish_reason\":null}]}\n\n";
-            return send_str(req.client_fd, oss.str());
+            return enqueue_outbox(req_ptr, oss.str(), false);
         } else {
             std::ostringstream oss;
             oss << "event: content_block_delta\n"
                 << "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\""
                 << json_escape(delta) << "\"}}\n\n";
-            return send_str(req.client_fd, oss.str());
+            return enqueue_outbox(req_ptr, oss.str(), false);
         }
     }
 
-    bool send_sse_tool_calls(const PendingRequest& req, const std::vector<ParsedToolCall>& tcs) {
+    bool send_sse_tool_calls(const std::shared_ptr<PendingRequest>& req_ptr, const std::vector<ParsedToolCall>& tcs) {
+        const PendingRequest& req = *req_ptr;
         if (tcs.empty() || req.format != ApiFormat::kOpenAI) return true;
+        std::ostringstream oss;
         for (size_t i = 0; i < tcs.size(); ++i) {
-            std::ostringstream oss;
             oss << "data: {\"id\":\"chatcmpl-" << req.req_id << "\","
                 << "\"object\":\"chat.completion.chunk\","
                 << "\"created\":" << unix_sec() << ","
@@ -977,9 +1074,8 @@ private:
                 << ",\"id\":\"" << json_escape(tcs[i].id) << "\",\"type\":\"function\",\"function\":{\"name\":\""
                 << json_escape(tcs[i].name) << "\",\"arguments\":\"" << json_escape(tcs[i].arguments_json)
                 << "\"}}]},\"finish_reason\":null}]}\n\n";
-            if (!send_str(req.client_fd, oss.str())) return false;
         }
-        return true;
+        return enqueue_outbox(req_ptr, oss.str(), false);
     }
 
     // Length of the longest suffix of `s` that is a proper prefix of `tag`.
@@ -998,6 +1094,10 @@ private:
         if (!text.empty()) sl.full_text += text;
         auto& req = *sl.req;
         if (!req.stream || !sl.client_alive) return true;
+        if (req.client_disconnected.load(std::memory_order_relaxed)) {
+            sl.client_alive = false;
+            return false;
+        }
 
         if (req.format == ApiFormat::kOpenAI && (req.enable_thinking || req.has_tools)) {
             sl.sse_tag_buf += text;
@@ -1005,7 +1105,7 @@ private:
                 if (sl.in_thinking) {
                     size_t end_th = sl.sse_tag_buf.find("</think>");
                     if (end_th != std::string::npos) {
-                        if (end_th > 0 && !send_sse_delta(req, sl.sse_tag_buf.substr(0, end_th), true)) {
+                        if (end_th > 0 && !send_sse_delta(sl.req, sl.sse_tag_buf.substr(0, end_th), true)) {
                             sl.client_alive = false;
                             return false;
                         }
@@ -1020,7 +1120,7 @@ private:
                     const size_t hold = final_flush ? 0 : partial_tag_suffix_len(sl.sse_tag_buf, "</think>", 8);
                     const size_t safe = clamp_utf8_boundary(sl.sse_tag_buf, sl.sse_tag_buf.size() - hold);
                     if (safe > 0) {
-                        if (!send_sse_delta(req, sl.sse_tag_buf.substr(0, safe), true)) {
+                        if (!send_sse_delta(sl.req, sl.sse_tag_buf.substr(0, safe), true)) {
                             sl.client_alive = false;
                             return false;
                         }
@@ -1045,7 +1145,7 @@ private:
                 } else {
                     size_t tc_pos = req.has_tools ? sl.sse_tag_buf.find("<tool_call>") : std::string::npos;
                     if (tc_pos != std::string::npos) {
-                        if (tc_pos > 0 && !send_sse_delta(req, sl.sse_tag_buf.substr(0, tc_pos), false)) {
+                        if (tc_pos > 0 && !send_sse_delta(sl.req, sl.sse_tag_buf.substr(0, tc_pos), false)) {
                             sl.client_alive = false;
                             return false;
                         }
@@ -1058,7 +1158,7 @@ private:
                         : partial_tag_suffix_len(sl.sse_tag_buf, "<tool_call>", 11);
                     const size_t safe = clamp_utf8_boundary(sl.sse_tag_buf, sl.sse_tag_buf.size() - hold);
                     if (safe > 0) {
-                        if (!send_sse_delta(req, sl.sse_tag_buf.substr(0, safe), false)) {
+                        if (!send_sse_delta(sl.req, sl.sse_tag_buf.substr(0, safe), false)) {
                             sl.client_alive = false;
                             return false;
                         }
@@ -1070,7 +1170,7 @@ private:
             return true;
         }
 
-        if (!text.empty() && !send_sse_delta(req, text, false)) {
+        if (!text.empty() && !send_sse_delta(sl.req, text, false)) {
             sl.client_alive = false;
             return false;
         }
@@ -1199,21 +1299,20 @@ private:
         std::string logged_fin = sl.finish_reason;
 
         if (req->stream) {
-            if (sl.client_alive) {
+            std::string tail_payload;
+            if (sl.client_alive && !req->client_disconnected.load(std::memory_order_relaxed)) {
                 if (!ok) {
                     if (!sl.sse_started) {
                         const char* reason = (http_status == 400) ? "Bad Request" :
                                              (http_status == 507) ? "Insufficient Storage" : "Internal Server Error";
-                        send_http_json(req->client_fd, http_status, reason,
-                                       "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\"}}");
+                        tail_payload = format_http_json(http_status, reason,
+                                                        "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\"}}");
                     } else if (req->format == ApiFormat::kOpenAI) {
-                        std::string ev = "data: {\"error\":{\"message\":\"" + json_escape(err_msg) +
-                                         "\",\"type\":\"server_error\"}}\n\n";
-                        (void)send_str(req->client_fd, ev);
+                        tail_payload = "data: {\"error\":{\"message\":\"" + json_escape(err_msg) +
+                                       "\",\"type\":\"server_error\"}}\n\n";
                     } else {
-                        std::string ev = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"" +
-                                         json_escape(err_msg) + "\"}}\n\n";
-                        (void)send_str(req->client_fd, ev);
+                        tail_payload = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"" +
+                                       json_escape(err_msg) + "\"}}\n\n";
                     }
                 } else if (req->format == ApiFormat::kOpenAI) {
                     std::string final_reason = sl.finish_reason;
@@ -1222,7 +1321,7 @@ private:
                                                              req->tool_param_types);
                         if (!parsed.tool_calls.empty()) {
                             tc_count = parsed.tool_calls.size();
-                            (void)send_sse_tool_calls(*req, parsed.tool_calls);
+                            (void)send_sse_tool_calls(req, parsed.tool_calls);
                             final_reason = "tool_calls";
                         }
                     }
@@ -1238,7 +1337,7 @@ private:
                         << ",\"total_tokens\":" << (req->prompt_ids.size() + sl.generated_tokens)
                         << ",\"prompt_tokens_details\":{\"cached_tokens\":" << sl.prefix_hit_tokens << "}}}\n\n"
                         << "data: [DONE]\n\n";
-                    (void)send_str(req->client_fd, oss.str());
+                    tail_payload = oss.str();
                 } else {
                     const char* stop_r = !sl.matched_stop_seq.empty() ? "stop_sequence" :
                                          (sl.finish_reason == "length" ? "max_tokens" : "end_turn");
@@ -1253,13 +1352,11 @@ private:
                     oss << "},\"usage\":{\"output_tokens\":" << sl.generated_tokens << "}}\n\n"
                         << "event: message_stop\n"
                         << "data: {\"type\":\"message_stop\"}\n\n";
-                    (void)send_str(req->client_fd, oss.str());
+                    tail_payload = oss.str();
                 }
             }
-            if (req->client_fd >= 0) {
-                ::close(req->client_fd);
-                req->client_fd = -1;
-            }
+            // Hand final payload + close sentinel to StreamOutbox so socket closes ONLY after all queued bytes flush!
+            (void)enqueue_outbox(req, std::move(tail_payload), true);
         } else {
             std::lock_guard<std::mutex> lk(req->done_mu);
             req->ok = ok;
@@ -1418,6 +1515,8 @@ private:
             int shared_lcp = 0;
             HybridPrefixEntry hit;
             int matched = 0;
+            std::string ssd_path;
+            std::vector<int32_t> ssd_tokens;
             int reject_status = 0;
             std::string reject_err;
             {
@@ -1439,21 +1538,52 @@ private:
                     reject_status = 507;
                     reject_err = "prompt exceeds total KV pool capacity";
                 } else {
-                    matched = prefix_cache_.lookup_longest(front->prompt_ids.data(), plen, hit);
-                    const int need_new_toks = std::max(0, plen - matched) + 256;
-                    if (kv_pool_.free_token_capacity() < need_new_toks) {
-                        // Only evict unpinned trie nodes if doing so can actually admit `front` (or no decoders active).
-                        if (busy_now > 0 &&
-                            kv_pool_.free_token_capacity() + prefix_cache_.evictable_token_capacity() < need_new_toks) {
-                            if (matched > 0) kv_pool_.release_pages(hit.pages);
-                            return;  // wait cleanly without wiping valid cached prefixes!
+                    const int ram_len = prefix_cache_.lookup_longest_len(front->prompt_ids.data(), plen);
+                    int ssd_len = 0;
+                    if (ssd_cache_.enabled()) {
+                        ssd_len = ssd_cache_.begin_longest_read(front->prompt_ids.data(), plen, ram_len,
+                                                                ssd_path, ssd_tokens);
+                    }
+                    if (ssd_len > ram_len) {
+                        // SSD hit requires fresh KV pages for the entire prefix + remainder.
+                        const int need_ssd_toks = plen + 256;
+                        if (kv_pool_.free_token_capacity() < need_ssd_toks) {
+                            if (busy_now > 0 &&
+                                kv_pool_.free_token_capacity() + prefix_cache_.evictable_token_capacity() < need_ssd_toks) {
+                                // Release active_read_path_ and fall back to RAM check (never deletes valid SSD file!)
+                                ssd_cache_.finish_read(ssd_path, false, false, 0);
+                                ssd_path.clear();
+                                ssd_tokens.clear();
+                                ssd_len = 0;
+                            } else {
+                                prefix_cache_.evict_until_free_tokens(need_ssd_toks);
+                            }
                         }
-                        prefix_cache_.evict_until_free_tokens(need_new_toks);
+                        if (ssd_len > 0 && kv_pool_.free_token_capacity() < need_ssd_toks && busy_now > 0) {
+                            ssd_cache_.finish_read(ssd_path, false, false, 0);
+                            ssd_path.clear();
+                            ssd_tokens.clear();
+                            ssd_len = 0;
+                        }
                     }
-                    if (kv_pool_.free_token_capacity() < need_new_toks && busy_now > 0) {
-                        if (matched > 0) kv_pool_.release_pages(hit.pages);
-                        return;  // wait until an active kDecoding stream finishes and frees KV pages
+
+                    if (ssd_len == 0) {
+                        matched = prefix_cache_.lookup_longest(front->prompt_ids.data(), plen, hit);
+                        const int need_new_toks = std::max(0, plen - matched) + 256;
+                        if (kv_pool_.free_token_capacity() < need_new_toks) {
+                            if (busy_now > 0 &&
+                                kv_pool_.free_token_capacity() + prefix_cache_.evictable_token_capacity() < need_new_toks) {
+                                if (matched > 0) kv_pool_.release_pages(hit.pages);
+                                return;  // wait cleanly without wiping valid cached prefixes!
+                            }
+                            prefix_cache_.evict_until_free_tokens(need_new_toks);
+                        }
+                        if (kv_pool_.free_token_capacity() < need_new_toks && busy_now > 0) {
+                            if (matched > 0) kv_pool_.release_pages(hit.pages);
+                            return;  // wait until an active kDecoding stream finishes and frees KV pages
+                        }
                     }
+
                     req = front;
                     queue_.pop_front();
                     if (!queue_.empty()) {
@@ -1463,6 +1593,24 @@ private:
                         while (lcp < lim && req->prompt_ids[lcp] == next_ids[lcp]) ++lcp;
                         if (lcp >= 32) shared_lcp = static_cast<int>(lcp);
                     }
+                }
+            }
+
+            // Perform NVMe SSD checkpoint load with q_mu_ and ssd_cache_ mutexes UNLOCKED!
+            if (reject_status == 0 && !ssd_path.empty()) {
+                bool file_invalid = false;
+                std::string serr;
+                const bool ok_ssd = load_ssd_checkpoint_entry(ssd_path, model_fp_, weights_.cfg,
+                                                              kv_pool_, hit, &serr, &file_invalid);
+                ssd_cache_.finish_read(ssd_path, ok_ssd, file_invalid, ok_ssd ? hit.tokens.size() : 0);
+                if (ok_ssd) {
+                    matched = static_cast<int>(hit.tokens.size());
+                    // Promote SSD hit into RAM+CoW prefix trie (trie retains its own CoW ref; hit.pages owns slot's ref)
+                    prefix_cache_.insert(hit);
+                } else {
+                    // Graceful fallback to RAM prefix cache (or cold prefill)
+                    const int plen_fb = static_cast<int>(req->prompt_ids.size());
+                    matched = prefix_cache_.lookup_longest(req->prompt_ids.data(), plen_fb, hit);
                 }
             }
 
@@ -1603,14 +1751,20 @@ private:
                 std::string serr;
                 if (sl.state.snapshot_prefix(weights_.cfg, req.prompt_ids.data(), target_end, snap, &serr)) {
                     prefix_cache_.insert(snap);
+                    if (ssd_cache_.enabled()) {
+                        SsdCheckpointPayload ssd_snap;
+                        if (export_ssd_checkpoint_payload(weights_.cfg, kv_pool_, snap, model_fp_, ssd_snap)) {
+                            ssd_cache_.enqueue_write(std::move(ssd_snap));
+                        }
+                    }
                 }
                 ++sl.ckpt_idx;
             }
 
             if (is_final) {
-                // Send HTTP 200 + SSE headers ONLY AFTER prefill succeeds!
+                // Send HTTP 200 + SSE headers ONLY AFTER prefill succeeds (via async StreamOutbox)!
                 if (req.stream) {
-                    if (!send_sse_headers(req.client_fd) || !send_sse_start(req)) {
+                    if (!enqueue_outbox(sl.req, format_sse_headers(), false) || !send_sse_start(sl.req)) {
                         sl.client_alive = false;
                         finish_slot(sl, false, "client disconnected", 500);
                         return consumed;
@@ -1940,6 +2094,8 @@ private:
     Qwen4Runner runner_;
     Qwen4KvPool kv_pool_;
     Qwen4HybridPrefixCache prefix_cache_;
+    Qwen4SsdPrefixStore ssd_cache_;
+    uint64_t model_fp_ = 0;
     std::vector<ActiveSlot> slots_;
     int32_t think_end_id_ = -1;
 
@@ -1948,6 +2104,12 @@ private:
     std::deque<std::shared_ptr<PendingRequest>> queue_;
     bool stop_worker_ = false;
     std::thread worker_;
+
+    std::mutex outbox_mu_;
+    std::condition_variable outbox_cv_;
+    std::deque<OutboxItem> outbox_;
+    bool stop_outbox_ = false;
+    std::thread outbox_thread_;
     double multi_mtp_accept_ema_ = 0.70;
     int multi_mtp_plain_cooldown_ = 0;
 
@@ -2275,6 +2437,8 @@ void print_usage(const char* prog) {
         "  --decode-steps-per-chunk <N>     Decode steps run between interleaved prefill chunks (default: 4)\n"
         "  --prefix-cache-entries <N>       Max recurrent checkpoints in Hybrid Prefix Trie (default: 64)\n"
         "  --prefix-ckpt-stride <N>         Periodic checkpoint stride for long prompts, 0=off (default: 8192)\n"
+        "  --ssd-cache-dir <dir>            NVMe SSD 3-tier persistent prefix cache root directory (default: off)\n"
+        "  --ssd-cache-gb <G>               Shared NVMe SSD prefix cache budget in GiB (default: 32)\n"
         "  --mtp-draft <0..4>               Adaptive 1-way MTP speculative draft tokens, 0=off (default: 3)\n"
         "  --max-thinking-tokens <N>        Default soft thinking token budget before </think>, 0=off (default: 0)\n"
         "  --default-reasoning-effort <L>   Default reasoning effort: off|low|high|xhigh (default: off)\n"
@@ -2322,6 +2486,8 @@ int main(int argc, char** argv) {
         else if (a == "--decode-steps-per-chunk") scfg.decode_steps_per_chunk = std::atoi(need("--decode-steps-per-chunk"));
         else if (a == "--prefix-cache-entries") scfg.prefix_cache_entries = std::atoi(need("--prefix-cache-entries"));
         else if (a == "--prefix-ckpt-stride") scfg.prefix_ckpt_stride = std::atoi(need("--prefix-ckpt-stride"));
+        else if (a == "--ssd-cache-dir") scfg.ssd_cache_dir = need("--ssd-cache-dir");
+        else if (a == "--ssd-cache-gb") scfg.ssd_cache_gb = std::atof(need("--ssd-cache-gb"));
         else if (a == "--mtp-draft") scfg.mtp_draft = std::atoi(need("--mtp-draft"));
         else if (a == "--max-thinking-tokens") scfg.max_thinking_tokens = std::atoi(need("--max-thinking-tokens"));
         else if (a == "--default-reasoning-effort") scfg.default_reasoning_effort = need("--default-reasoning-effort");

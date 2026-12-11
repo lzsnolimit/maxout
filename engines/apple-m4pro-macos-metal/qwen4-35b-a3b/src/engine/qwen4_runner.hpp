@@ -62,7 +62,7 @@ struct Qwen4StreamState {
     int mtp_pooled_blocks = 0;
     int mtp_max_seq_len = 0;
     int mtp_warm_seq_pos = -1;  // exact seq_len at which mtp_k_cache + last_backbone_hidden are synced (-1 = cold)
-    float mtp_acc_ema = 0.72f;  // unbiased step-0 MTP acceptance EMA (drives non-oscillating W=2..4 K scaling)
+    float mtp_acc_ema = 0.65f;  // unbiased step-0 MTP acceptance EMA (drives non-oscillating W=2..4 K scaling)
     bf16_t* last_backbone_hidden = nullptr; // [8192] BF16 (all 4 HC streams before final mixer!)
     // Lazy MTP KV catchup when accepted == K (eliminates extra post-verify metal_sync!)
     bool mtp_pending_fill = false;

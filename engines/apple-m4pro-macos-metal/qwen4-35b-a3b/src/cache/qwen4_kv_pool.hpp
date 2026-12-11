@@ -3,12 +3,17 @@
 #include "core/qwen4_config.hpp"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace qwen4 {
@@ -156,6 +161,9 @@ public:
     // Caller owns the retained pages in `out_entry.pages`!
     int lookup_longest(const int32_t* tokens, int len, HybridPrefixEntry& out_entry);
 
+    // Read-only length query for longest matching checkpoint prefix (does not retain pages or mutate LRU).
+    int lookup_longest_len(const int32_t* tokens, int len) const;
+
     // Insert a page-aligned prefix checkpoint into the Trie (retains new pages once; evicts LRU if full
     // or under KV pool page pressure).
     void insert(const HybridPrefixEntry& entry);
@@ -229,6 +237,196 @@ private:
     mutable std::mutex mu_;
     std::vector<TrieNode> nodes_;
     std::vector<int> free_node_ids_;
+};
+
+// =============================================================================
+// Wave M2: Apple NVMe SSD 3-Tier Persistent Prefix Cache (RAM <-> NVMe SSD)
+// =============================================================================
+struct SsdCheckpointHeader {
+    char magic[8];                // "Q4MPFX01"
+    uint32_t version;             // 1
+    uint32_t header_bytes;        // 96
+    uint64_t model_fingerprint;   // deterministic model + kv_quant fingerprint
+    uint64_t token_hash;          // FNV-1a 64-bit hash of tokens[0..num_tokens-1]
+    uint64_t payload_bytes;       // exact byte count following header
+    uint32_t num_tokens;          // page-aligned prefix length (>0, multiple of 16)
+    uint32_t num_pages;           // num_tokens / 16
+    uint32_t num_qsa_layers;      // QSA full-attention layer count (10)
+    uint32_t num_lin_layers;      // GDN linear-attention layer count (30)
+    uint32_t kv_quant;            // 0 = BF16, 1 = Q8
+    uint32_t kv_page_bytes;       // per-layer KV page byte size
+    uint32_t pk_page_bytes;       // per-layer lossless BF16 PK page byte size
+    int32_t ple_token_history[2]; // 2-token PLE N-gram history
+    uint32_t mtp_seq_len;         // 0..512 warm MTP Layer-0 tokens
+    uint32_t has_warm_mtp;        // 0 or 1
+    uint32_t payload_crc32;       // IEEE 802.3 CRC32 over entire payload
+    uint32_t flags;               // reserved (0)
+    uint32_t reserved;            // 8-byte alignment pad
+};
+static_assert(sizeof(SsdCheckpointHeader) == 96, "SsdCheckpointHeader must be 96 bytes");
+
+struct SsdCheckpointPayload {
+    uint64_t model_fingerprint = 0;
+    uint32_t num_qsa_layers = 0;
+    uint32_t num_lin_layers = 0;
+    uint32_t kv_quant = 0;
+    uint32_t kv_page_bytes = 0;
+    uint32_t pk_page_bytes = 0;
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<bf16_t>> gdn_conv;
+    std::vector<std::vector<float>> gdn_ssm;
+    int32_t ple_token_history[2] = {0, 0};
+    std::vector<bf16_t> ple_conv;
+    int mtp_seq_len = 0;
+    std::vector<bf16_t> mtp_k;
+    std::vector<bf16_t> mtp_v;
+    std::vector<bf16_t> mtp_idx_k;
+    std::vector<bf16_t> last_backbone_hidden;
+    std::vector<uint8_t> qsa_k;   // [num_qsa_layers * num_pages * kv_page_bytes]
+    std::vector<uint8_t> qsa_v;   // [num_qsa_layers * num_pages * kv_page_bytes]
+    std::vector<uint8_t> qsa_pk;  // [num_qsa_layers * num_pages * pk_page_bytes] (always lossless BF16)
+};
+
+struct SsdCacheTelemetry {
+    bool enabled = false;
+    std::string dir;
+    std::string ns_name;
+    size_t entries = 0;
+    size_t foreign_files = 0;
+    double own_disk_mib = 0.0;
+    double foreign_disk_mib = 0.0;
+    double total_disk_mib = 0.0;
+    double budget_mib = 0.0;
+    uint64_t hits = 0;
+    uint64_t writes = 0;
+    uint64_t evictions = 0;
+    uint64_t reused_tokens = 0;
+    size_t pending_writes = 0;
+};
+
+uint64_t ssd_hash_tokens_fnv1a(const int32_t* tokens, size_t count);
+uint32_t ssd_crc32_update(uint32_t crc, const void* data, size_t len);
+uint64_t compute_model_ssd_fingerprint(const std::string& model_dir,
+                                       const Qwen4Config& cfg,
+                                       KvQuantMode quant);
+
+bool export_ssd_checkpoint_payload(const Qwen4Config& cfg,
+                                   const Qwen4KvPool& pool,
+                                   const HybridPrefixEntry& entry,
+                                   uint64_t model_fp,
+                                   SsdCheckpointPayload& out,
+                                   std::string* err = nullptr);
+
+uint64_t estimate_ssd_checkpoint_bytes(const SsdCheckpointPayload& snap);
+
+bool write_ssd_checkpoint_file(const SsdCheckpointPayload& snap,
+                               const std::string& path,
+                               uint64_t* out_file_bytes = nullptr,
+                               std::string* err = nullptr);
+
+bool peek_ssd_checkpoint_file(const std::string& path,
+                              uint64_t expected_fp,
+                              const Qwen4Config& cfg,
+                              KvQuantMode quant,
+                              std::vector<int32_t>& out_tokens,
+                              uint64_t& out_file_bytes,
+                              std::string* err = nullptr);
+
+// Loads & validates a binary SSD checkpoint directly into newly allocated KV pool pages.
+// Caller owns `out_entry.pages` on true return!
+// Sets `*out_file_invalid = true` ONLY when the on-disk file fails header/size/CRC32/hash validation,
+// never on transient KV pool exhaustion.
+bool load_ssd_checkpoint_entry(const std::string& path,
+                               uint64_t expected_fp,
+                               const Qwen4Config& cfg,
+                               Qwen4KvPool& pool,
+                               HybridPrefixEntry& out_entry,
+                               std::string* err = nullptr,
+                               bool* out_file_invalid = nullptr);
+
+class Qwen4SsdPrefixStore {
+public:
+    static constexpr size_t kMaxPendingWrites = 2;
+    static constexpr uint64_t kDriveFreeReserveBytes = 4ULL << 30;  // Keep >= 4 GiB free on volume
+
+    Qwen4SsdPrefixStore() = default;
+    ~Qwen4SsdPrefixStore();
+    Qwen4SsdPrefixStore(const Qwen4SsdPrefixStore&) = delete;
+    Qwen4SsdPrefixStore& operator=(const Qwen4SsdPrefixStore&) = delete;
+
+    bool init(const std::string& root_dir,
+              uint64_t budget_bytes,
+              uint64_t model_fp,
+              const Qwen4Config& cfg,
+              KvQuantMode quant);
+    void shutdown();
+
+    bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
+
+    // Non-blocking enqueue to background writer thread (bounded queue <= 2, deduplicated).
+    void enqueue_write(SsdCheckpointPayload&& payload);
+
+    // Pure-RAM index lookup: if SSD has an exact prefix strictly longer than `min_beat_len`
+    // and strictly shorter than `len` (leaving >= 1 token to prefill), marks `active_read_path_`,
+    // fills `out_path` & `out_tokens`, and returns matched token count. Caller MUST call
+    // `finish_read()` after reading so `active_read_path_` is cleared.
+    int begin_longest_read(const int32_t* tokens,
+                           int len,
+                           int min_beat_len,
+                           std::string& out_path,
+                           std::vector<int32_t>& out_tokens);
+
+    void finish_read(const std::string& path, bool loaded, bool file_invalid, size_t matched_tokens);
+
+    SsdCacheTelemetry telemetry() const;
+
+private:
+    struct SsdEntry {
+        std::vector<int32_t> tokens;
+        uint64_t token_hash = 0;
+        std::string path;
+        uint64_t file_bytes = 0;
+        uint64_t lru_tick = 0;
+    };
+    struct ForeignEntry {
+        std::string path;
+        uint64_t file_bytes = 0;
+        uint64_t lru_tick = 0;
+    };
+    struct WriteJob {
+        std::string key;
+        std::string path;
+        uint64_t token_hash = 0;
+        SsdCheckpointPayload payload;
+    };
+
+    void evict_lru_locked(uint64_t need_bytes);
+    void writer_loop();
+
+    std::atomic<bool> enabled_{false};
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::thread writer_thread_;
+
+    std::string root_dir_;
+    std::string ns_name_;
+    std::string ns_dir_;
+    uint64_t model_fp_ = 0;
+    uint64_t budget_bytes_ = 0;
+    uint64_t own_bytes_ = 0;
+    uint64_t foreign_bytes_ = 0;
+    uint64_t tick_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t writes_ = 0;
+    uint64_t evictions_ = 0;
+    uint64_t reused_tokens_ = 0;
+    std::string active_read_path_;
+
+    std::vector<SsdEntry> entries_;
+    std::vector<ForeignEntry> foreign_entries_;
+    std::deque<WriteJob> pending_writes_;
+    std::unordered_set<std::string> pending_keys_;
 };
 
 }  // namespace qwen4

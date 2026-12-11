@@ -258,7 +258,7 @@ int64_t find_nth_prime_after(int64_t start, int count) {
 }  // namespace
 
 struct PleHeadCache {
-    static constexpr size_t kSlots = 4096;  // 4096 * 264 B ~= 1.05 MiB per head (~16.8 MiB total)
+    static constexpr size_t kSlots = 32768;  // 32768 * 264 B ~= 8.4 MiB/head (~134 MiB total on 48 GiB M4 Pro)
     static constexpr int64_t kEmpty = -1;
     std::mutex mu;
     std::vector<int64_t> tags;
@@ -273,7 +273,7 @@ struct PleHeadCache {
 
     static inline size_t slot_for(int64_t row) {
         const uint64_t h = static_cast<uint64_t>(row) * 0x9E3779B97F4A7C15ULL;
-        return static_cast<size_t>(h >> 52);  // top 12 bits -> 0..4095
+        return static_cast<size_t>(h >> 49);  // top 15 bits -> 0..32767
     }
 };
 
@@ -298,8 +298,7 @@ void Qwen4Weights::gather_ple_embeddings_cpu(const int64_t* ngram_ids, int num_t
     const bool use_cache = (ple_mode == PleMode::kMmap && storage &&
                             static_cast<int>(storage->ple_caches.size()) == n_heads);
 
-    auto dequant_row = [&](int64_t row, bf16_t* dst) {
-        // Fast O(1) shard estimate with fallback binary search
+    auto locate_shard = [&](int64_t row, int& out_sh, int64_t& out_local) -> bool {
         int sh_idx = static_cast<int>(std::min<int64_t>(num_shards - 1, std::max<int64_t>(0, row / shard0_rows)));
         if (!(ple.shards[sh_idx].row_start <= row &&
               row < ple.shards[sh_idx].row_start + ple.shards[sh_idx].num_rows)) {
@@ -317,10 +316,20 @@ void Qwen4Weights::gather_ple_embeddings_cpu(const int64_t* ngram_ids, int num_t
         }
         const auto& sh = ple.shards[sh_idx];
         const int64_t local_row = row - sh.row_start;
-        if (local_row < 0 || local_row >= sh.num_rows) {
+        if (local_row < 0 || local_row >= sh.num_rows) return false;
+        out_sh = sh_idx;
+        out_local = local_row;
+        return true;
+    };
+
+    auto dequant_row = [&](int64_t row, bf16_t* dst) {
+        int sh_idx = 0;
+        int64_t local_row = 0;
+        if (!locate_shard(row, sh_idx, local_row)) {
             std::memset(dst, 0, static_cast<size_t>(hdim) * sizeof(bf16_t));
             return;
         }
+        const auto& sh = ple.shards[sh_idx];
         const uint32_t* wptr = sh.weight + static_cast<size_t>(local_row) * packed_k;
         const bf16_t* sptr = sh.scales + static_cast<size_t>(local_row) * n_groups;
         const bf16_t* bptr = sh.biases + static_cast<size_t>(local_row) * n_groups;

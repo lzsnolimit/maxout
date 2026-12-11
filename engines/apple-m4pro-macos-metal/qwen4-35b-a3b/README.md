@@ -111,6 +111,29 @@ Strict back-to-back A/B `[M]` results on Apple M4 Pro (note: shared-host GPU con
 
 > **Greedy Near-Tie Note (`test_qwen4_server.py` 4-Way Cold vs. Warm)**: Across 5 consecutive runs, unmodified `tests/test_qwen4_server.py` passes **5/5** with Wave M1 enabled (while `Wave M1 OFF` reproduces a stream-0 token-2 mismatch `"## Two"` -> `" Key"` vs `" Benefits"` in `5/5` runs whenever cold stream 0 starts decoding at `W=1` GEMV before streams 1..3 finish prefill). Direct target logit inspection at token index 2 measures a pre-existing near-tie of `0.19376` (`5141 " Key": 22.19224` vs `36835 " Benefits": 21.99849` under HLO), which even inverts to `0.33264` (`36835: 22.39560` vs `5141: 22.06295`) under `QWEN4_REF=1`.
 
+#### Wave M2 Upgrades: Apple NVMe SSD 3-Tier Persistent Prefix Cache, Async SSE `StreamOutbox`, and Idle-GPU Prefill/Serving Audit
+
+Wave M2 adds persistent cross-restart prefix caching, non-blocking SSE delivery, and expanded Hot-PLE RAM caching (`32,768` slots/head, `~134 MiB`):
+- **Apple NVMe SSD 3-Tier Persistent Prefix Cache (`--ssd-cache-dir <dir> --ssd-cache-gb <G>`)**: binary checkpoint format (`Q4MPFX01`, 96-byte header, deterministic `model_fingerprint`, `token_hash`, IEEE 802.3 CRC32) persisting paged QSA K/V (Q8 or BF16), lossless BF16 `PK`, 30-layer GDN conv/SSM, PLE conv/history, and warm MTP Layer-0 KV + `last_backbone_hidden`. Includes a dedicated background async writer thread (bounded queue `<= 2`, atomic `.tmp -> rename()`, shared-budget LRU eviction with `>= 4 GiB` free-space reserve), fast startup header scan, unlocked queue & store mutexes during SSD reads, automatic RAM CoW trie promotion on hit, and explicit `file_invalid` signaling so transient KV pool exhaustion never deletes valid SSD checkpoints.
+- **Async SSE `StreamOutbox` Thread (`tools/qwen4_server.cpp`)**: decouples HTTP SSE framing/socket writes and socket teardown from the GPU scheduler loop, eliminating client-side backpressure jitter across `C=1..4` streaming while propagating disconnects atomically.
+- **Prefill Physical-Ceiling Audit (`pp512 / pp2048 / pp16384`)**: per-node Metal profiling confirmed `T=1024` prefill already operates at `~96-97%` of M4 Pro's physical ceiling (`pp512 = 810.07 tok/s`, `pp2048 = 945.92 tok/s`, `pp16384 = 908.53 tok/s`; `moe_grouped_gate_up_mma_32x64_v2` runs at `2.004x` of `down_p4` for `2.00x` FLOPs/bytes; tested `BM=32 x BN=32 x BK=64` was neutral `+0.4%/-0.7%` and reverted; `PleHeadCache` expanded `8x` from `4,096` to `32,768` slots/head).
+
+Idle-GPU (`0` competing GPU processes) `[M]` results on Apple M4 Pro:
+
+| Wave M2 Verified Scenario (`--kv-quant q8 --mtp-draft 3`) | Control / Cold | **Wave M2 (`ON` + `StreamOutbox`)** | Delta / Speedup | Parity / Verification |
+| :--- | :---: | :---: | :---: | :---: |
+| **Kill/Restart SSD Prefix Cache (`5,966` tok prompt)** | `6,876.1 ms` cold TTFT (`69.11 tok/s`) | **`364.3 ms` restart SSD TTFT** (`5,952` cached, `127.3 MiB`) | **`18.87x` TTFT** | **100% BIT-EXACT vs cold** + RAM promoted (`Turn 2: 286.3 ms`) |
+| **HTTP SSE `C=1 code_edit` (Idle GPU A/B)** | `162.71 tok/s` dec (`94.76` E2E) | **`167.44 tok/s` dec (`95.98` E2E)** | **`+2.9%` dec** | **1/1 EXACT vs OFF** |
+| **HTTP SSE `C=1 json_edit` (Idle GPU A/B)** | `168.78 tok/s` dec (`106.13` E2E) | **`175.79 tok/s` dec (`108.14` E2E)** | **`+4.2%` dec** | **1/1 EXACT vs OFF** |
+| **HTTP SSE `C=1 novel` (Idle GPU A/B)** | `68.49 tok/s` dec (`63.72` E2E) | **`78.69 tok/s` dec (`72.35` E2E)** | **`+14.9%` dec** | `0/1` vs OFF (near-tie) |
+| **HTTP SSE `C=1 prefixWRM` (`1985` tok, Idle GPU)** | `86.03 tok/s` dec (`ttft=19.9ms`) | **`90.25 tok/s` dec (`ttft=20.4ms`)** | **`+4.9%` dec** | **1/1 EXACT vs cold** (warm-MTP ckpt) |
+| **HTTP SSE `C=2` Coding (Idle GPU A/B)** | `84.85/str`, `163.38 tok/s` agg E2E | **`95.09/str`, `180.38 tok/s` agg E2E** | **`+10.4%` agg E2E** | **2/2 EXACT vs OFF** |
+| **HTTP SSE `C=3` Coding (Idle GPU A/B)** | `55.04/str`, `149.96 tok/s` agg E2E | **`60.44/str`, `163.33 tok/s` agg E2E** | **`+8.9%` agg E2E** | **3/3 EXACT vs OFF** |
+| **HTTP SSE `C=4` Coding (Idle GPU A/B)** | `44.75/str`, `166.64 tok/s` agg E2E | **`47.03/str`, `175.06 tok/s` agg E2E** | **`+5.1%` agg E2E** | `3/4 EXACT vs OFF` (`M`-dep near-tie) |
+| **HTTP SSE `C=4 novel_mtp` (Idle GPU A/B)** | `35.66/str`, `127.99 tok/s` agg E2E | `34.32/str`, `121.11 tok/s` agg E2E | `-5.4%` agg E2E | `3/4 EXACT vs OFF` (`M`-dep near-tie) |
+| **HTTP SSE `C=4 temp=0.7` (Idle GPU A/B)** | `46.62/str`, `178.90 tok/s` agg E2E | **`47.68/str`, `182.40 tok/s` agg E2E** | **`+2.0%` agg E2E** | Stochastic (exact rejection sampling) |
+| **CLI Prefill `pp512 / pp2048 / pp16384` (Idle GPU)** | `801.7 / 949.7 / 916.2 tok/s` | **`810.1 / 945.9 / 908.5 tok/s`** | At `~96-97%` silicon ceiling | Exact token IDs |
+
 ### 2.3 OpenAI HTTP SSE Serving (`POST /v1/chat/completions`, `stream: true`)
 
 Measured end-to-end over HTTP SSE against live `qwen4_server` (`--kv-tokens 500000 --kv-quant q8 --mtp-draft 2`, `128` output tokens/request):
@@ -197,7 +220,7 @@ Generic inference engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`) typically re
   - Multi-way (`W = 2..4`, `W*(K+1) <= 16`) dynamic acceptance-gated multi-step `1207` MTP blended per-stream with Suffix-Lookup, keeping `M <= 16` on zero-SRAM `moe_grouped_decode_*` and preserving warm MTP KV across suffix rounds.
   - Exact stochastic rejection sampling (`min(1, p/q)` + residual `norm(max(0, p - q))`) with penalty support.
 - **Serving Runtime** (`tools/qwen4_server.cpp`, `src/cache/qwen4_kv_pool.cpp`):
-  - **500,000-token Paged Q8 KV Pool** (`5.36 GiB` Q8 vs. `9.84 GiB` BF16), continuous batching (`W = 1..8`), Copy-on-Write **Hybrid Prefix Trie** (periodic `8,192`-tok checkpoints for GDN/PLE recurrent state, QSA KV pages, and warm MTP Layer-0 KV up to `512` tokens), soft thinking-token budgets, and both **OpenAI (`/v1/chat/completions`)** and **Anthropic (`/v1/messages`)** SSE APIs.
+  - **500,000-token Paged Q8 KV Pool** (`5.36 GiB` Q8 vs. `9.84 GiB` BF16), continuous batching (`W = 1..8`), Copy-on-Write **3-Tier Hybrid Prefix Cache** (RAM CoW Trie + Apple NVMe SSD persistent store with `--ssd-cache-dir` / `--ssd-cache-gb`, IEEE 802.3 CRC32 integrity, atomic writes, and warm MTP Layer-0 KV up to `512` tokens), dedicated **Async SSE `StreamOutbox`** thread, soft thinking-token budgets, and both **OpenAI (`/v1/chat/completions`)** and **Anthropic (`/v1/messages`)** SSE APIs.
 - **Full Kill-Switch & Per-Path Toggles** (`src/core/qwen4_hlo_config.hpp`): set `QWEN4_REF=1` to bypass all HLO kernels and run the clean reference path.
 
 ---
@@ -207,7 +230,7 @@ Generic inference engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`) typically re
 Every optimization is gated by strict numerical and end-to-end parity checks:
 - **Perplexity (`--eval-ppl`, 917-tok prose)**: HLO `mean_nll=1.330262 / ppl=3.7820` vs `QWEN4_REF=1` `1.323800 / 3.7577` (within BF16/MMA rounding parity; `0` FP16 MMA in QSA).
 - **Greedy Speculative Parity**: `128/128` bit-exact match on `code_class_edit` and `agent_json_edit`; `4/4` streams exact on `--bench-spec-multi W=4`; `200K`-trial Monte Carlo rejection-sampling TVD `<= 0.0011`.
-- **Sanitizers & Server E2E**: Release and ASan+UBSan builds compile with **0 warnings**; `test_qwen4_kernels` passes **100%** under ASan+UBSan for both HLO ON and `QWEN4_REF=1` (`0` KV page leaks; LSan is unsupported on arm64 macOS); `tests/test_qwen4_server.py` passes **5/5** (`4/4` warm CoW prefix-cache outputs exact match vs. cold, `0` KV page leaks).
+- **Sanitizers & Server E2E**: Release and ASan+UBSan builds compile with **0 warnings**; `test_qwen4_kernels` passes **100%** under ASan+UBSan for both HLO ON and `QWEN4_REF=1` (including Wave M2 SSD Q8/BF16 round-trip, 1-byte CRC32 tamper rejection, transient OOM safety, and restart header scan, `0` KV page leaks; LSan is unsupported on arm64 macOS); `tests/test_qwen4_server.py` passes **100%** (`4/4` warm CoW prefix-cache outputs exact match vs. cold, `0` KV page leaks); live kill/restart SSD HTTP E2E passes with **100% bit-exact parity** (`18.87x` TTFT speedup on `5,966` tokens).
 
 ---
 
@@ -228,7 +251,8 @@ cmake --build build -j
   --model ./weights/Qwen4-35B-A3B-oQ4e-mtp \
   --host 127.0.0.1 --port 18090 \
   --kv-tokens 500000 --kv-quant q8 \
-  --mtp-draft 3 --default-reasoning-effort low
+  --mtp-draft 3 --default-reasoning-effort low \
+  --ssd-cache-dir ./ssd_prefix_cache --ssd-cache-gb 32
 ```
 
 - Health check: `curl -sf http://127.0.0.1:18090/health`

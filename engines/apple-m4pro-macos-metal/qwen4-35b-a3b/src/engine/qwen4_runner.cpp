@@ -438,7 +438,7 @@ void Qwen4StreamState::reset(const Qwen4Config& cfg) {
     mtp_pending_fill_tok = 0;
     mtp_pending_fill_pos = 0;
     mtp_warm_seq_pos = -1;
-    mtp_acc_ema = 0.72f;
+    mtp_acc_ema = 0.65f;
     suffix_index.reset();
     std::fill(qsa_pooled_blocks.begin(), qsa_pooled_blocks.end(), 0);
     ple_token_history[0] = cfg.eos_token_id;
@@ -2636,9 +2636,9 @@ bool Qwen4Runner::mtp_decode_step_multi(MultiMtpDecodeItem* items, int num_strea
                     //    so stay on fast K=1 unless all_suf_k2 (zero GPU draft cost).
                     //  - Greedy W=2..4 scales K by unbiased step-0 acceptance EMA (acc >= 1, identical across K=1..5,
                     //    preventing K=1<->K=2 oscillation on ~55% prose while keeping ~85% code/JSON at full K):
-                    //      avg_p >= 0.78 -> full K (W=2:5, W=3:4, W=4:3)
-                    //      avg_p >= 0.68 -> medium K (W=2:3, W=3:2, W=4:2)
-                    //      avg_p <  0.68 -> fast K=1 (M=2*W, avoids 102-expert MoE read bloat on hard prose!)
+                    //      avg_p >= 0.82 -> full K (W=2:5, W=3:4, W=4:3)
+                    //      avg_p >= 0.75 -> medium K (W=2:3, W=3:2, W=4:2)
+                    //      avg_p <  0.75 -> fast K=1 (M=2*W, avoids 102-expert MoE read bloat on hard prose!)
                     bool any_stoch = false;
                     float sum_p = 0.0f;
                     for (int s = 0; s < W; ++s) {
@@ -2646,7 +2646,7 @@ bool Qwen4Runner::mtp_decode_step_multi(MultiMtpDecodeItem* items, int num_strea
                         sum_p += suf_hit[s] ? 0.95f : items[s].state->mtp_acc_ema;
                     }
                     const float avg_p = sum_p / static_cast<float>(W);
-                    if (any_stoch || avg_p < 0.68f) {
+                    if (any_stoch || avg_p < 0.75f) {
                         if (all_suf_k2 && min_suf_got >= 2) {
                             run_k = min_suf_got;
                             all_suf_full = true;
@@ -2654,7 +2654,7 @@ bool Qwen4Runner::mtp_decode_step_multi(MultiMtpDecodeItem* items, int num_strea
                         } else {
                             run_k = 1;
                         }
-                    } else if (avg_p < 0.78f) {
+                    } else if (avg_p < 0.82f) {
                         run_k = std::min(run_k, (W == 2) ? 3 : 2);
                     }
                     // Ensure MTP KV room on all W streams
