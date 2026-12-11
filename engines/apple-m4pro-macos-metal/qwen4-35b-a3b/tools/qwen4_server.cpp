@@ -786,8 +786,8 @@ struct ServerConfig {
     int max_thinking_tokens = 0;  // 0 = unlimited, >0 = default soft thinking budget
     std::string default_reasoning_effort = "off";
     PleMode ple_mode = PleMode::kMmap;
-    std::string ssd_cache_dir;    // empty = off; directory for NVMe SSD 3-tier prefix cache
-    double ssd_cache_gb = 32.0;   // shared SSD cache budget in GiB (0 = off)
+    std::string ssd_cache_dir;    // empty/off = disabled; main() defaults to $HOME/.cache/qwen4-metal/kv_cache
+    double ssd_cache_gb = 10.0;   // shared SSD cache budget in GiB (0 = off)
 };
 
 class Qwen4ServerEngine {
@@ -2437,8 +2437,8 @@ void print_usage(const char* prog) {
         "  --decode-steps-per-chunk <N>     Decode steps run between interleaved prefill chunks (default: 4)\n"
         "  --prefix-cache-entries <N>       Max recurrent checkpoints in Hybrid Prefix Trie (default: 64)\n"
         "  --prefix-ckpt-stride <N>         Periodic checkpoint stride for long prompts, 0=off (default: 8192)\n"
-        "  --ssd-cache-dir <dir>            NVMe SSD 3-tier persistent prefix cache root directory (default: off)\n"
-        "  --ssd-cache-gb <G>               Shared NVMe SSD prefix cache budget in GiB (default: 32)\n"
+        "  --ssd-cache-dir <dir|off>        NVMe SSD 3-tier persistent prefix cache dir (default: ~/.cache/qwen4-metal/kv_cache, 'off' to disable)\n"
+        "  --ssd-cache-gb <G>               Shared NVMe SSD prefix cache budget in GiB, 0=off (default: 10)\n"
         "  --mtp-draft <0..4>               Adaptive 1-way MTP speculative draft tokens, 0=off (default: 3)\n"
         "  --max-thinking-tokens <N>        Default soft thinking token budget before </think>, 0=off (default: 0)\n"
         "  --default-reasoning-effort <L>   Default reasoning effort: off|low|high|xhigh (default: off)\n"
@@ -2457,6 +2457,7 @@ int main(int argc, char** argv) {
 
     ServerConfig scfg;
     bool chunk_explicit = false;
+    bool ssd_dir_explicit = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto need = [&](const char* opt) -> const char* {
@@ -2486,7 +2487,14 @@ int main(int argc, char** argv) {
         else if (a == "--decode-steps-per-chunk") scfg.decode_steps_per_chunk = std::atoi(need("--decode-steps-per-chunk"));
         else if (a == "--prefix-cache-entries") scfg.prefix_cache_entries = std::atoi(need("--prefix-cache-entries"));
         else if (a == "--prefix-ckpt-stride") scfg.prefix_ckpt_stride = std::atoi(need("--prefix-ckpt-stride"));
-        else if (a == "--ssd-cache-dir") scfg.ssd_cache_dir = need("--ssd-cache-dir");
+        else if (a == "--ssd-cache-dir") {
+            scfg.ssd_cache_dir = need("--ssd-cache-dir");
+            ssd_dir_explicit = true;
+            if (scfg.ssd_cache_dir == "off" || scfg.ssd_cache_dir == "OFF" ||
+                scfg.ssd_cache_dir == "none" || scfg.ssd_cache_dir == "NONE") {
+                scfg.ssd_cache_dir.clear();
+            }
+        }
         else if (a == "--ssd-cache-gb") scfg.ssd_cache_gb = std::atof(need("--ssd-cache-gb"));
         else if (a == "--mtp-draft") scfg.mtp_draft = std::atoi(need("--mtp-draft"));
         else if (a == "--max-thinking-tokens") scfg.max_thinking_tokens = std::atoi(need("--max-thinking-tokens"));
@@ -2503,6 +2511,11 @@ int main(int argc, char** argv) {
     if (scfg.model_dir.empty()) {
         print_usage(argv[0]);
         return 1;
+    }
+    if (!ssd_dir_explicit && scfg.ssd_cache_gb > 0.0) {
+        if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+            scfg.ssd_cache_dir = std::string(home) + "/.cache/qwen4-metal/kv_cache";
+        }
     }
 
     std::printf("[qwen4-server] Device: %s\n", metal_device_name().c_str());

@@ -85,6 +85,7 @@ def main():
             "--kv-tokens", str(args.kv_tokens),
             "--max-active", "8",
             "--chunk", "512",
+            "--ssd-cache-dir", "off",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

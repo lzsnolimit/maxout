@@ -252,8 +252,10 @@ cmake --build build -j
   --host 127.0.0.1 --port 18090 \
   --kv-tokens 500000 --kv-quant q8 \
   --mtp-draft 3 --default-reasoning-effort low \
-  --ssd-cache-dir ./ssd_prefix_cache --ssd-cache-gb 32
+  --ssd-cache-dir ~/.cache/qwen4-metal/kv_cache --ssd-cache-gb 10
 ```
+
+> By default `qwen4_server` enables the 3-tier NVMe SSD prefix cache at `~/.cache/qwen4-metal/kv_cache` (`10 GiB` shared budget; pass `--ssd-cache-dir off` or `--ssd-cache-gb 0` to disable, or point `--ssd-cache-dir` at an `ink4060-metal` `kv_cache` directory to share one global LRU pool).
 
 - Health check: `curl -sf http://127.0.0.1:18090/health`
 - OpenAI endpoint: `http://127.0.0.1:18090/v1/chat/completions` (Model ID: `Qwen4-35B-A3B`)
