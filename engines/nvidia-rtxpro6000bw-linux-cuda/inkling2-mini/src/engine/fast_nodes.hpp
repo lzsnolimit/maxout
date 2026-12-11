@@ -55,6 +55,12 @@ struct NodeSwitches {
     int64_t attn4_variant = -1;   // MX_FAST_ATTN4_VARIANT: shape of the far kernels, 0..4 (mx::attn4_part; same output);
                                   // not set (-1): the shape for the row count of the chunk (mx::attn4_shape)
     // N7 hook end
+    // N8 hook begin
+    bool n8 = true;               // MX_N8: attention version 2, local layer (engine/fast_nodes_attn5.hpp): 1 = the kernel of
+                                  // kernels/fast_nodes_attn5.cuh; 0 = k_fast_attn3r; same output
+    int64_t n8_shape = -1;        // MX_N8_SHAPE: CTA shape of that kernel, 0..3 (mx::attn5_rt; same output); not set (-1): the
+                                  // shape for the row count of the chunk (mx::attn5_shape)
+    // N8 hook end
 };
 
 // Rows of the logit buffer for chunks of up to max_chunk rows.
@@ -109,6 +115,13 @@ NodeSwitches read_node_switches(Get get) {
         s.attn4_variant = n;
     }
     // N7 hook end
+    // N8 hook begin
+    s.n8 = flag("MX_N8", true);
+    if (const int64_t n = number("MX_N8_SHAPE"); n >= 0) {
+        if (n > 3) throw std::runtime_error("MX_N8_SHAPE must be 0..3");
+        s.n8_shape = n;
+    }
+    // N8 hook end
     if (const int64_t n = number("MX_FAST_ATTN_WARPS"); n >= 0) {
         if (n < 1 || n > 32) throw std::runtime_error("MX_FAST_ATTN_WARPS must be 1..32");
         s.attn_warps = n;

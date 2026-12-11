@@ -369,3 +369,35 @@ The version 1 numbers of the same cells (tree 6324e5e, section above) and the ri
 Reading: the cells that were won with version 1 stay above the rival range with the final default (one run each, so they are survey values; the claim of the section above is a version 1 claim). The cold prefill is still LOST (cold TTFT p50 90.8 s against 42..43 s; cold aggregate 21.4 against 42.2..42.5). The session total rate moved from lost to inside the rival range (101.1 against 94.9..105.5: no provable difference with one run). The decode at about 19K is still behind the rival with its draft model (0.70x cold, 0.63x warm). Draft statistics of the agent64k run: 3.16 tokens per stream round, verify round 68.4 ms, draft step 8.2 ms.
 
 Memory: the server with no option at all (16 streams x 32,768, `--mem-limit-gib` default 80) starts with a pool of 524,288 tokens and 51.0 GiB on the card; with the old default 30 it did not start when the draft model was on.
+
+## Round of 2026-12-11: prefill nodes Q1 and N8
+
+Tree: branch `perf/rtxpro6000bw-inkling2-mini-prefill` (main f4fe12c + nodes Q1 and N8). Server defaults as in the section above (attention version 2 = attention with the rounding points of the publisher's transformers code; BF16 activations; BF16 KV). Both nodes change no output bit and are on by default (`MX_Q1=0`, `MX_N8=0` turn them off).
+
+Card checks of the nodes [M]: Q1: 18 of 18 kernel compares equal, 912 of 912 projection outputs equal on real data, dumps equal to `MX_REF=1`. N8: equal to the reference kernel `k_attn_v2` in 4 shapes, 144 of 144 compare runs on real data, dumps equal to `MX_REF=1`, 120 calls and 0 shape fallbacks in 3 chunks.
+
+Times [M], one prompt, chunks of 2,048 rows, switch off / on / off on an idle card:
+
+| Node | Isolated | In situ |
+|---|---|---|
+| Q1 | 496..537 -> 366..375 us per layer application (2,048 rows) | chunk at position 0: -7.68 ms; at 65,536: 315.45 -> 308.08 ms |
+| N8 | 0.936 -> 0.620 ms per local application (37.3 -> 24.8 ms per chunk); 1,024 rows 0.435 -> 0.379; 256 rows 0.383 -> 0.350 | prefill of 67,584 tokens 8,444 -> 7,997 ms (the two off runs: 8,444 and 8,454); chunk at 0: 178.0 -> 171.5; at 65,536: 321.2 -> 307.5 ms |
+
+Cells of the integrated tree, 1 run each, exclusive card (survey) [M]; the column "before" is the section above (tree 14a5994, 1 run); rival values as in the sections above (another VM of the same card type):
+
+| Cell and metric | this round | before | vLLM plain | vLLM draft |
+|---|---|---|---|---|
+| agent64k x 16, cold TTFT p50, s | 83.6 | 90.8 | 42..43 | - |
+| agent64k x 16, cold TTFT p95, s | 171.7 | 185.7 | - | - |
+| agent64k x 16, cold aggregate with TTFT, tokens/s | 23.0 | 21.4 | 42.2..42.5 | - |
+| agent64k x 16, cold all-streams decode, tokens/s | 555.7 | 574.6 | 357.7..362.3 | - |
+| agent64k x 16, warm all-streams decode, tokens/s | 557.1 | 556.3 | 364.9..366.1 | - |
+| agent64k x 16, warm TTFT p50, s | 0.14 | 0.14 | 4.18..5.65 | - |
+| session: generated tokens / session time, tokens/s | 108.2 | 101.1 | 94.9..105.5 (n = 5) | 107.5 (1 run) |
+| session: session time, s | 151.4 | 162.1 | 155.4..172.6 | - |
+| session: warm-turn TTFT p50 / p95, s | 0.70 / 1.57 | 0.70 / 1.50 | 2.66..2.78 / 5.32..5.49 | 3.05 / 8.55 |
+| session: first-turn TTFT p50 / p95, s | 14.8 / 101.1 | 16.2 / 109.6 | 12.0..25.6 / 50.4..51.0 | - |
+
+Reading: the prefill is about 8 % faster in the cell (cold TTFT p50 and p95). The cold prefill cells stay LOST. The session total rate is above the range of the rival's 5 plain runs with 1 own run (survey, not a claim) and at the rival's one run with its draft model. The decode numbers did not change in kind (no decode change; 555.7 against 574.6 is the spread of single cold windows of about 3 s).
+
+Removed in this round: node F1 (controllers, mixes, router): bit-identical but slower on the card (controllers 15.4 -> 21.9 ms per chunk).
