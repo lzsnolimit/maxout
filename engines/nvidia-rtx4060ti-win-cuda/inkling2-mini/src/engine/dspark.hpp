@@ -176,7 +176,7 @@ public:
     // INK4060_DRAFT_CONF_RULE (engine/draft_policy.hpp). Call before init(). -1 (default) = the environment (not set
     // = 3 with the row class), 0..3 = the bits of the switch (tests and tools: used as given, with no row class
     // guard; the caller must have one row class for decode launches of 1..16 rows in force).
-    void set_conf_rule(int flags) { conf_rule_cfg_ = flags < 0 ? -1 : (flags & 3); }
+    void set_conf_rule(int flags) { conf_rule_cfg_ = flags < 0 ? -1 : (flags & 7); }
     int conf_rule() const { return conf_cfg_.flags; }
     // Values in force of the two rules for rounds on `runner`. When the runner does not have one row class for
     // decode launches of 1..16 rows (ModelRunner::one_row_class(): process switches, model, KV layout, device,

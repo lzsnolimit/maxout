@@ -1782,7 +1782,9 @@ int test_conf_rule() {
     }
     // switch text, master switch, row class
     CHECK(conf_rule_in_force("1", nullptr, true) == 1 && conf_rule_in_force("2", nullptr, true) == 2 && conf_rule_in_force("3", "0", true) == 3);
-    CHECK(conf_rule_in_force("0", nullptr, true) == 0 && conf_rule_in_force("4", nullptr, true) == 0);
+    CHECK(conf_rule_in_force("0", nullptr, true) == 0 && conf_rule_in_force("8", nullptr, true) == 0);
+    // bit 2 (rounds of 4 streams) is not in the default; "4".."7" set it by name
+    CHECK(conf_rule_in_force("4", nullptr, true) == 4 && conf_rule_in_force("7", nullptr, true) == 7 && conf_rule_in_force("7", nullptr, false) == 0);
     // Not set: the default is both bits with the row class, off without it and with the master switch.
     CHECK(conf_rule_in_force(nullptr, nullptr, true) == 3 && conf_rule_in_force(nullptr, "0", true) == 3);
     CHECK(conf_rule_in_force(nullptr, nullptr, false) == 0 && conf_rule_in_force(nullptr, "1", true) == 0);
@@ -1790,8 +1792,8 @@ int test_conf_rule() {
     CHECK(conf_rule_in_force("3", "1", true) == 0 && conf_rule_in_force("3", nullptr, false) == 0);
     // configuration text
     {
-        const ConfRuleCfg d = conf_rule_cfg(7, nullptr, nullptr);
-        CHECK(d.flags == 3 && near(d.base_ms, 22.0f) && near(d.row_ms, 2.36f) && d.min_drafts == 1 && d.odd_counts);
+        const ConfRuleCfg d = conf_rule_cfg(15, nullptr, nullptr);
+        CHECK(d.flags == 7 && near(d.base_ms, 22.0f) && near(d.row_ms, 2.36f) && d.min_drafts == 1 && d.odd_counts);
         const ConfRuleCfg c = conf_rule_cfg(1, "0.1,,0.3,x,2,0.6", "20,3,0.5,9");
         CHECK(c.flags == 1 && near(c.acc[0], 0.1f) && near(c.acc[1], d.acc[1]) && near(c.acc[2], 0.3f) && near(c.acc[3], d.acc[3]));
         CHECK(near(c.acc[4], d.acc[4]) && near(c.acc[5], 0.6f) && near(c.acc[8], d.acc[8]));   // "2" is above 1: not taken
@@ -1864,6 +1866,44 @@ int test_conf_rule() {
         CHECK(conf_trim_round(m2, m, 2, ns1, cf, 0.0f, keep) == 4 && keep[0] == 1 && keep[1] == 3);   // 2 drafts, next odd count 3
         const int nsb[1] = {9};   // draft counts and stream counts outside the range are cut
         CHECK(conf_trim_round(c, m, 0, nsb, cf, 0.0f, keep) == 1 && keep[0] == 1);
+    }
+    // rows of a round of 4 streams (bit 2)
+    {
+        ConfRuleCfg c;
+        const int ns4[4] = {3, 3, 3, 3};
+        float cf[4][kSpecMaxDrafts] = {};
+        for (int s = 0; s < 4; ++s) for (int i = 0; i < kSpecMaxDrafts; ++i) cf[s][i] = 1.0f;
+        int keep[4] = {};
+        // all drafts sure: the round of today
+        CHECK(conf_trim_round4(c, 4, ns4, cf, 80.0f, keep) == 12 && keep[0] == 3 && keep[1] == 3 && keep[2] == 3 && keep[3] == 3);
+        // stream 1 has no chance after its first draft, stream 3 no chance at all: 1 draft each (a stream keeps 1 draft)
+        cf[1][1] = 0.0f;
+        for (int i = 0; i < kSpecMaxDrafts; ++i) cf[3][i] = 0.0f;
+        CHECK(conf_trim_round4(c, 4, ns4, cf, 80.0f, keep) == 8 && keep[0] == 3 && keep[1] == 1 && keep[2] == 3 && keep[3] == 1);
+        // no stream has a chance: 8 rows
+        for (int s = 0; s < 4; ++s) for (int i = 0; i < kSpecMaxDrafts; ++i) cf[s][i] = 0.0f;
+        CHECK(conf_trim_round4(c, 4, ns4, cf, 0.0f, keep) == 4 && keep[0] == 1 && keep[3] == 1);
+        // each count is possible without odd_counts: stream 0 breaks at position 3
+        ConfRuleCfg ex = c;
+        ex.odd_counts = false;
+        for (int s = 0; s < 4; ++s) for (int i = 0; i < kSpecMaxDrafts; ++i) cf[s][i] = 1.0f;
+        cf[0][2] = 0.0f;
+        CHECK(conf_trim_round4(ex, 4, ns4, cf, 80.0f, keep) == 11 && keep[0] == 2 && keep[1] == 3);
+        // the 16-row limit: 4 streams with 7 sure drafts each get 12 drafts (3 for each stream by odd steps)
+        const int ns7[4] = {7, 7, 7, 7};
+        for (int s = 0; s < 4; ++s) for (int i = 0; i < kSpecMaxDrafts; ++i) cf[s][i] = 1.0f;
+        CHECK(conf_trim_round4(c, 4, ns7, cf, 80.0f, keep) == 12 && keep[0] + keep[1] + keep[2] + keep[3] + 4 == 16);
+        // a row that costs more than the round gains: 1 draft for each stream
+        ConfRuleCfg hi = c;
+        hi.r4_row_ms = 1e5f;
+        CHECK(conf_trim_round4(hi, 4, ns4, cf, 80.0f, keep) == 4);
+        // counts outside the range are cut; INK4060_DRAFT_CONF4_COST
+        const int nsb[1] = {9};
+        CHECK(conf_trim_round4(c, 0, nsb, cf, 0.0f, keep) == 7 && keep[0] == 7);
+        const ConfRuleCfg k = conf_rule_cfg(7, nullptr, nullptr, "30.5,2.5,9");
+        CHECK(k.flags == 7 && k.r4_base_ms == 30.5f && k.r4_row_ms == 2.5f && k.base_ms == 22.0f);
+        const ConfRuleCfg k0 = conf_rule_cfg(4, nullptr, nullptr, "x,-1");
+        CHECK(k0.flags == 4 && k0.r4_base_ms == 28.0f && k0.r4_row_ms == 1.81f);
     }
     const std::string mt = conf_rule_metrics(3, 5, 6, 7, 8);
     CHECK(mt.find("ink4060_draft_conf_rule 3\n") != std::string::npos && mt.find("ink4060_draft_conf_steps_total 5\n") != std::string::npos &&
