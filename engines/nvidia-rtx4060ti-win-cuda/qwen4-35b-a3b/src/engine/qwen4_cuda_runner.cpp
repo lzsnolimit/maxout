@@ -22,9 +22,26 @@
 #include <windows.h>
 #endif
 
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+static inline void cpu_relax() { _mm_pause(); }
+#else
+static inline void cpu_relax() {}
+#endif
+
 namespace qwen4 {
 
 namespace {
+
+// Runs a callable at scope exit.
+template <typename F>
+struct ScopeExit {
+    explicit ScopeExit(F& fn) : fn_(fn) {}
+    ~ScopeExit() { fn_(); }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    F& fn_;
+};
 
 inline float fp16_bits_to_f32_runner(uint16_t h) {
     uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
@@ -225,6 +242,10 @@ void Qwen4CudaRunner::shutdown() {
         cudaFree(state_slab_);
         state_slab_ = nullptr;
     }
+    if (h_draft_mirror_) {
+        cudaFreeHost(h_draft_mirror_);
+        h_draft_mirror_ = nullptr;
+    }
     prefill_slab_bytes_ = 0;
     scratch_slab_bytes_ = 0;
     state_slab_bytes_ = 0;
@@ -298,6 +319,19 @@ bool Qwen4CudaRunner::init(
     use_cuda_graph_ = !(g_env && g_env[0] == '0');
     const char* s_env = std::getenv("QWEN4_SUFFIX_DRAFT");
     use_suffix_draft_ = !(s_env && s_env[0] == '0');
+    // Early PLE read of the draft tokens (QWEN4_PLE_EARLY=0 is the reference path: all draft rows behind layer 0).
+    const char* pe_env = std::getenv("QWEN4_PLE_EARLY");
+    ple_early_read_ = !(pe_env && pe_env[0] == '0');
+    if (ple_early_read_ && !h_draft_mirror_) {
+        void* hp = nullptr;
+        if (cudaMallocHost(&hp, kDraftMirrorInts * sizeof(int32_t)) == cudaSuccess) {
+            h_draft_mirror_ = static_cast<int32_t*>(hp);
+            for (int i = 0; i < kDraftMirrorInts; ++i) h_draft_mirror_[i] = -1;
+        } else {
+            (void)cudaGetLastError();
+            ple_early_read_ = false;
+        }
+    }
 
     // 4. Allocate multi-slot recurrent states + reusable activation scratch slab
     if (!alloc_state_and_scratch(err)) {
@@ -739,7 +773,6 @@ void Qwen4CudaRunner::sync_active_slot_to_table() {
     st.ple_token_hist[0] = ple_token_hist_[0];
     st.ple_token_hist[1] = ple_token_hist_[1];
     st.host_pages = host_pages_;
-    st.suffix_idx = suffix_idx_;
 }
 
 void Qwen4CudaRunner::sync_table_to_active_slot() {
@@ -751,7 +784,40 @@ void Qwen4CudaRunner::sync_table_to_active_slot() {
     ple_token_hist_[0] = st.ple_token_hist[0];
     ple_token_hist_[1] = st.ple_token_hist[1];
     host_pages_ = st.host_pages;
-    suffix_idx_ = st.suffix_idx;
+}
+
+// The draft graphs copy the tokens of each draft step to pinned host memory (h_draft_mirror_). The host reads the
+// mirror while the graph runs and starts the PLE read of a draft token before the draft is complete.
+void Qwen4CudaRunner::emit_draft_mirror_copy(const int32_t* d_tokens, int first, int count, int mirror_base) {
+    if (!ple_early_read_ || !h_draft_mirror_ || first < 0 || mirror_base + first + count > kDraftMirrorInts) return;
+    cudaMemcpyAsync(h_draft_mirror_ + mirror_base + first, d_tokens + first,
+                    static_cast<size_t>(count) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+}
+
+void Qwen4CudaRunner::reset_draft_mirror(int first, int count) {
+    if (!h_draft_mirror_) return;
+    for (int i = first; i < first + count && i < kDraftMirrorInts; ++i) h_draft_mirror_[i] = -1;
+}
+
+bool Qwen4CudaRunner::draft_mirror_ready(int first, int count) const {
+    if (!h_draft_mirror_ || first < 0 || first + count > kDraftMirrorInts) return false;
+    const volatile int32_t* m = h_draft_mirror_;
+    for (int i = first; i < first + count; ++i) {
+        if (m[i] < 0) return false;
+    }
+    return true;
+}
+
+// Spins until the tokens [first, first + count) are in the mirror. Returns false when the stream has no work
+// left and the tokens did not arrive (the caller then uses the normal copy after the stream sync).
+bool Qwen4CudaRunner::wait_draft_mirror(int first, int count) {
+    for (uint32_t spin = 0;; ++spin) {
+        if (draft_mirror_ready(first, count)) return true;
+        if ((spin & 255u) == 255u && cudaStreamQuery(stream_) == cudaSuccess) {
+            return draft_mirror_ready(first, count);
+        }
+        cpu_relax();
+    }
 }
 
 bool Qwen4CudaRunner::bind_slot(int slot_id) {
@@ -836,12 +902,7 @@ int Qwen4CudaRunner::slot_mtp_seq_pos(int slot_id) const {
 
 void Qwen4CudaRunner::seed_slot_suffix(int slot_id, const int32_t* tokens, int count) {
     if (slot_id < 0 || slot_id >= max_slots_ || !tokens || count <= 0) return;
-    if (slot_id == active_slot_) {
-        suffix_idx_.append_tokens(tokens, count);
-        slots_[slot_id].suffix_idx = suffix_idx_;
-    } else {
-        slots_[slot_id].suffix_idx.append_tokens(tokens, count);
-    }
+    slots_[slot_id].suffix_idx.append_tokens(tokens, count);
 }
 
 void Qwen4CudaRunner::reset_sequence() {
@@ -852,15 +913,15 @@ void Qwen4CudaRunner::reset_sequence() {
     seq_pos_ = 0;
     mtp_seq_pos_ = 0;
     has_mtp_prev_streams_ = false;
-    suffix_idx_.reset();
+    active_suffix().reset();
     ple_token_hist_[0] = cfg_.eos_token_id;
     ple_token_hist_[1] = cfg_.eos_token_id;
     if (state_slab_) {
         if (const char* env_mb = std::getenv("QWEN4_MTP_CORE_BLOCKS")) {
             int nb = std::atoi(env_mb);
-            if (nb >= 64) suffix_idx_.set_default_core_blocks(nb);
+            if (nb >= 64) active_suffix().set_default_core_blocks(nb);
         }
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
         // Zero recurrent states while keeping ple_head_bias intact
@@ -1073,7 +1134,7 @@ bool Qwen4CudaRunner::forward_tokens(
     bool fill_mtp_kv
 ) {
     if (T <= 0) return false;
-    suffix_idx_.append_tokens(tokens, T);
+    active_suffix().append_tokens(tokens, T);
     // Fast path 1: single-token decode via 2-Graph WDDM CUDA Graph + async overlapped Direct-NVMe PLE (0..300K ctx!)
     if (T == 1 && !fill_mtp_kv && use_cuda_graph_ && !profile_nodes && !exl3_force_reference()) {
         return forward_decode_m1_graph(tokens[0], out_next_token, out_last_logits_f16, err);
@@ -2549,7 +2610,7 @@ bool Qwen4CudaRunner::decode_mtp_round(
     int matched_ng = 0;
     if (use_suffix_draft_) {
         std::vector<int32_t> suf_drafts;
-        const int n_suf = suffix_idx_.draft(current_token, K, 4, suf_drafts, false, &matched_ng);
+        const int n_suf = active_suffix().draft(current_token, K, 4, suf_drafts, false, &matched_ng);
         if (n_suf >= K && matched_ng >= 4) {
             used_suffix = true;
             for (int k = 0; k < K; ++k) batch_tokens[static_cast<size_t>(k + 1)] = suf_drafts[static_cast<size_t>(k)];
@@ -2557,8 +2618,8 @@ bool Qwen4CudaRunner::decode_mtp_round(
     }
 
     if (!used_suffix) {
-        suffix_idx_.mark_vocab_token(current_token);
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        active_suffix().mark_vocab_token(current_token);
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
 
@@ -2643,9 +2704,9 @@ bool Qwen4CudaRunner::decode_mtp_round(
     }
 
     // 6. Update Suffix index, active vocab chunks, PLE 2-token history & drift-free sequence positions
-    suffix_idx_.append_tokens(batch_tokens.data(), n_acc + 1);
-    suffix_idx_.mark_vocab_token(verified[static_cast<size_t>(n_acc)]);
-    suffix_idx_.note_round_outcome(used_suffix, matched_ng, n_acc);
+    active_suffix().append_tokens(batch_tokens.data(), n_acc + 1);
+    active_suffix().mark_vocab_token(verified[static_cast<size_t>(n_acc)]);
+    active_suffix().note_round_outcome(used_suffix, matched_ng, n_acc);
 
     std::vector<int32_t> full_hist = {ple_token_hist_[0], ple_token_hist_[1]};
     for (int i = 0; i <= n_acc; ++i) full_hist.push_back(batch_tokens[static_cast<size_t>(i)]);
@@ -2782,6 +2843,7 @@ void Qwen4CudaRunner::emit_mtp_tree_phase1(int L1) {
             d_active_vocab_mask_,
             stream_
         );
+        emit_draft_mirror_copy(d_mtp_draft_tokens_, k + 1, 1, 0);
     }
 }
 
@@ -2833,6 +2895,7 @@ void Qwen4CudaRunner::emit_mtp_tree_phase2(int n_steps) {
                           d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
         launch_exl3_lm_head_masked_m1(weights_.lm_head(), d_mixed_, d_logits_, d_exl3_xh_, d_active_vocab_mask_, stream_);
         launch_argmax_f16_masked(d_logits_, d_mtp_p2_tokens_ + (k + 1), cfg_.vocab_size, d_active_vocab_mask_, stream_);
+        emit_draft_mirror_copy(d_mtp_p2_tokens_, k + 1, 1, kDraftMirrorP2Base);
         std::swap(cur_streams, next_streams);
     }
 }
@@ -3097,7 +3160,7 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     int rem_count = 0;
     if (use_suffix_draft_) {
         std::vector<int32_t> suf_drafts;
-        const int n_suf = suffix_idx_.draft(current_token, K, 4, suf_drafts, false, &matched_ng);
+        const int n_suf = active_suffix().draft(current_token, K, 4, suf_drafts, false, &matched_ng);
         if (n_suf >= K && matched_ng >= 4) {
             used_suffix = true;
             for (int k = 0; k < K; ++k) batch_tokens[k + 1] = suf_drafts[static_cast<size_t>(k)];
@@ -3106,8 +3169,8 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     }
 
     if (!used_suffix) {
-        suffix_idx_.mark_vocab_token(current_token);
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        active_suffix().mark_vocab_token(current_token);
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
 
@@ -3417,9 +3480,9 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     }
 
     // 6. Update Suffix index, active vocab, PLE 2-token history & sequence positions
-    suffix_idx_.append_tokens(win_toks, n_acc + 1);
-    suffix_idx_.mark_vocab_token(verified[cur]);
-    suffix_idx_.note_round_outcome(used_suffix, matched_ng, n_acc);
+    active_suffix().append_tokens(win_toks, n_acc + 1);
+    active_suffix().mark_vocab_token(verified[cur]);
+    active_suffix().note_round_outcome(used_suffix, matched_ng, n_acc);
 
     std::vector<int32_t> full_hist = {ple_token_hist_[0], ple_token_hist_[1]};
     for (int i = 0; i <= n_acc; ++i) full_hist.push_back(win_toks[i]);
@@ -3484,16 +3547,34 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
     comb_packed.reserve(static_cast<size_t>(kMaxT) * 16ULL * 65ULL);
     comb_uheads.reserve(static_cast<size_t>(kMaxT) * 16ULL);
 
-    auto fetch_ple_subset = [&](const int* nodes, int count) -> bool {
-        if (count <= 0) return true;
+    // Nodes whose PLE rows are read. With the early read, a draft node is read as soon as the draft graph has copied
+    // its token to the host mirror, while the later draft steps run.
+    // The reads of a part start at once (begin_gather) and run on the SSD while the host waits for the next tokens;
+    // collect_ple() takes all results before the upload for layer 1.
+    bool ple_done[kMaxT] = {};
+    struct PlePart { int ticket; int count; int nodes[kMaxT]; };
+    PlePart ple_parts[PleNvmeReader::kNumAsyncGathers];
+    int n_ple_parts = 0;
+    auto cancel_ple = [&]() {
+        for (int i = 0; i < n_ple_parts; ++i) ple_reader_.cancel_gather(ple_parts[i].ticket);
+        n_ple_parts = 0;
+    };
+    const ScopeExit ple_guard(cancel_ple);   // an error return must not leave a gather open
+    auto fetch_ple_new = [&](const int* nodes, int count) -> bool {
+        PlePart pp{};
+        for (int i = 0; i < count; ++i) {
+            if (!ple_done[nodes[i]]) {
+                pp.nodes[pp.count++] = nodes[i];
+                ple_done[nodes[i]] = true;
+            }
+        }
+        if (pp.count == 0) return true;
         std::vector<int64_t> sub_rids;
         std::vector<uint8_t> sub_hids;
-        sub_rids.reserve(static_cast<size_t>(count) * 16ULL);
-        sub_hids.reserve(static_cast<size_t>(count) * 16ULL);
         std::vector<int64_t> r16;
         std::vector<uint8_t> h16;
-        for (int i = 0; i < count; ++i) {
-            const int t = nodes[i];
+        for (int i = 0; i < pp.count; ++i) {
+            const int t = pp.nodes[i];
             const int p1 = static_cast<int>(parent[t]);
             const int32_t tok0 = batch_tokens[t];
             const int32_t tok1 = (p1 >= 0) ? batch_tokens[p1] : ple_token_hist_[1];
@@ -3504,21 +3585,40 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
             sub_rids.insert(sub_rids.end(), r16.begin(), r16.end());
             sub_hids.insert(sub_hids.end(), h16.begin(), h16.end());
         }
+        pp.ticket = ple_reader_.begin_gather(sub_rids, sub_hids, err);
+        if (pp.ticket < 0 || n_ple_parts >= PleNvmeReader::kNumAsyncGathers) {
+            if (pp.ticket >= 0) ple_reader_.cancel_gather(pp.ticket);
+            cancel_ple();
+            return false;
+        }
+        ple_parts[n_ple_parts++] = pp;
+        return true;
+    };
+    auto collect_ple = [&]() -> bool {
         std::vector<uint16_t> sp;
         std::vector<uint8_t> su;
         std::vector<int32_t> si;
-        if (!ple_reader_.gather_unique_rows(sub_rids, sub_hids, sp, su, si, 64, err)) return false;
-        const int32_t u_base = static_cast<int32_t>(comb_uheads.size());
-        comb_packed.insert(comb_packed.end(), sp.begin(), sp.end());
-        comb_uheads.insert(comb_uheads.end(), su.begin(), su.end());
-        for (int i = 0; i < count; ++i) {
-            const int t = nodes[i];
-            for (int h = 0; h < 16; ++h) {
-                comb_inv[static_cast<size_t>(t) * 16ULL + h] = u_base + si[static_cast<size_t>(i) * 16ULL + h];
+        for (int pi = 0; pi < n_ple_parts; ++pi) {
+            const PlePart& pp = ple_parts[pi];
+            if (!ple_reader_.finish_gather(pp.ticket, sp, su, si, err)) {
+                for (int j = pi + 1; j < n_ple_parts; ++j) ple_reader_.cancel_gather(ple_parts[j].ticket);
+                n_ple_parts = 0;
+                return false;
+            }
+            const int32_t u_base = static_cast<int32_t>(comb_uheads.size());
+            comb_packed.insert(comb_packed.end(), sp.begin(), sp.end());
+            comb_uheads.insert(comb_uheads.end(), su.begin(), su.end());
+            for (int i = 0; i < pp.count; ++i) {
+                for (int h = 0; h < 16; ++h) {
+                    comb_inv[static_cast<size_t>(pp.nodes[i]) * 16ULL + h] = u_base + si[static_cast<size_t>(i) * 16ULL + h];
+                }
             }
         }
+        n_ple_parts = 0;
         return true;
     };
+    const bool early = ple_early_read_;
+    int n_early = 0;
 
     auto t_ph0 = std::chrono::steady_clock::now();
 
@@ -3531,7 +3631,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
 
     if (use_suffix_draft_) {
         std::vector<int32_t> suf_drafts;
-        const int n_suf = suffix_idx_.draft(current_token, 8, 4, suf_drafts, false, &matched_ng);
+        const int n_suf = active_suffix().draft(current_token, 8, 4, suf_drafts, false, &matched_ng);
         if (n_suf >= 8 && matched_ng >= 4) {
             used_suffix = true;
             tier = 2; T = 9;
@@ -3541,8 +3641,8 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
     }
 
     if (!used_suffix) {
-        suffix_idx_.mark_vocab_token(current_token);
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        active_suffix().mark_vocab_token(current_token);
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
 
@@ -3550,6 +3650,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
         const int32_t mpos = mtp_seq_pos_;
         cudaMemcpyAsync(d_mtp_draft_tokens_, &current_token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(d_mtp_pos_, &mpos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        reset_draft_mirror(1, L1);
         if (!mtp_adapt_p1_graph_.is_captured()) {
             cudaStreamSynchronize(stream_);
             if (!mtp_adapt_p1_graph_.begin_capture(stream_, err)) return false;
@@ -3561,7 +3662,17 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
 
         // OVERLAP 1: Fetch root Token 0's PLE rows while L1=3 MTP runs (~1.25 ms)!
         const int root_only[1] = {0};
-        if (!fetch_ple_subset(root_only, 1)) return false;
+        if (!fetch_ple_new(root_only, 1)) return false;
+        if (early) {
+            // Nodes 1..L1-1 while the later Phase-1 steps run. Node L1 arrives with the end of the graph.
+            for (int k = 1; k < L1; ++k) {
+                if (!wait_draft_mirror(k, 1)) break;
+                batch_tokens[k] = h_draft_mirror_[k];
+                const int one[1] = {k};
+                if (!fetch_ple_new(one, 1)) return false;
+                ++n_early;
+            }
+        }
 
         int32_t top1_h[4] = {};
         int32_t top2_h[4] = {};
@@ -3571,7 +3682,13 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
         cudaMemcpyAsync(margins_h, d_mtp_margins_, 3ULL * sizeof(float), cudaMemcpyDeviceToHost, stream_);
         cudaStreamSynchronize(stream_);
 
-        for (int k = 1; k <= L1; ++k) batch_tokens[k] = top1_h[k];
+        for (int k = 1; k <= L1; ++k) {
+            if (ple_done[k] && batch_tokens[k] != top1_h[k]) {
+                if (err) *err = "decode_mtp_adapt_tree_round: host mirror of the draft tokens differs from the device";
+                return false;
+            }
+            batch_tokens[k] = top1_h[k];
+        }
 
         int b0 = 0;
         for (int k = 1; k < L1; ++k) {
@@ -3615,7 +3732,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
 
             // OVERLAP 2: Fetch PLE rows for {1, 2, 3, 5} during batched M=2 step!
             const int p1_nodes[4] = {1, 2, 3, 5};
-            if (!fetch_ple_subset(p1_nodes, 4)) return false;
+            if (!fetch_ple_new(p1_nodes, 4)) return false;
 
             int32_t p2_out[4] = {};
             cudaMemcpyAsync(p2_out, d_mtp_p2_tokens_, 4ULL * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
@@ -3639,6 +3756,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
             cudaMemcpyAsync(d_mtp_pos_, &p2_mtp_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
             auto& g2 = full_lin ? mtp_adapt_lin5_graph_ : mtp_adapt_lin4_graph_;
+            reset_draft_mirror(kDraftMirrorP2Base + 1, p2_steps);
             if (!g2.is_captured()) {
                 cudaStreamSynchronize(stream_);
                 if (!g2.begin_capture(stream_, err)) return false;
@@ -3649,12 +3767,26 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
             (void)cudaStreamQuery(stream_);
 
             const int p1_nodes[4] = {1, 2, 3, 8};
-            if (!fetch_ple_subset(p1_nodes, full_lin ? 3 : 4)) return false;
+            if (!fetch_ple_new(p1_nodes, full_lin ? 3 : 4)) return false;
+            if (early) {
+                // Phase-2 nodes 4..(4 + p2_steps - 2) while the later Phase-2 steps run.
+                for (int i = 0; i + 1 < p2_steps; ++i) {
+                    if (!wait_draft_mirror(kDraftMirrorP2Base + i + 1, 1)) break;
+                    batch_tokens[4 + i] = h_draft_mirror_[kDraftMirrorP2Base + i + 1];
+                    const int one[1] = {4 + i};
+                    if (!fetch_ple_new(one, 1)) return false;
+                    ++n_early;
+                }
+            }
 
             int32_t p2_out[6] = {};
             cudaMemcpyAsync(p2_out, d_mtp_p2_tokens_, static_cast<size_t>(p2_steps + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             cudaStreamSynchronize(stream_);
             for (int i = 0; i < p2_steps; ++i) {
+                if (ple_done[4 + i] && batch_tokens[4 + i] != p2_out[i + 1]) {
+                    if (err) *err = "decode_mtp_adapt_tree_round: host mirror of the Phase-2 tokens differs from the device";
+                    return false;
+                }
                 batch_tokens[4 + i] = p2_out[i + 1];
                 rem_nodes[rem_count++] = 4 + i;
             }
@@ -3682,7 +3814,13 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
     (void)cudaStreamQuery(stream_);
 
     // OVERLAP 3: Fetch remaining PLE rows while Layer 0 executes!
-    if (!fetch_ple_subset(rem_nodes, rem_count)) return false;
+    int n_late = 0;
+    for (int i = 0; i < rem_count; ++i) n_late += ple_done[rem_nodes[i]] ? 0 : 1;
+    if (!fetch_ple_new(rem_nodes, rem_count)) return false;
+    if (!collect_ple()) return false;
+    ple_early_stats_.rounds += 1;
+    ple_early_stats_.early_tokens += static_cast<uint64_t>(n_early);
+    ple_early_stats_.late_tokens += static_cast<uint64_t>(n_late);
 
     const size_t fixed_u = static_cast<size_t>(T) * 16ULL;
     const size_t got_u = comb_uheads.size();
@@ -3783,9 +3921,9 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
             cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
     }
 
-    suffix_idx_.append_tokens(win_toks, n_acc + 1);
-    suffix_idx_.mark_vocab_token(verified[cur]);
-    suffix_idx_.note_round_outcome(used_suffix, matched_ng, n_acc);
+    active_suffix().append_tokens(win_toks, n_acc + 1);
+    active_suffix().mark_vocab_token(verified[cur]);
+    active_suffix().note_round_outcome(used_suffix, matched_ng, n_acc);
 
     std::vector<int32_t> full_hist = {ple_token_hist_[0], ple_token_hist_[1]};
     for (int i = 0; i <= n_acc; ++i) full_hist.push_back(win_toks[i]);
@@ -4508,6 +4646,7 @@ void Qwen4CudaRunner::emit_multi_w_mtp_draft_chain(int W, int K) {
             weights_.lm_head(), d_mixed_, d_logits_, d_exl3_xh_, d_active_vocab_mask_, W, stream_);
         launch_argmax_f16_masked_batch(
             d_logits_, d_mtp_draft_tokens_ + (k + 1) * W, W, cfg_.vocab_size, d_active_vocab_mask_, stream_);
+        emit_draft_mirror_copy(d_mtp_draft_tokens_, (k + 1) * W, W, 0);
     }
 }
 
@@ -4672,6 +4811,161 @@ bool Qwen4CudaRunner::forward_batch_plain_w(
     return true;
 }
 
+// Shared by the greedy and the sampled multi-stream round: gets the draft tokens, starts layer 0 of the verify
+// pass, and reads the PLE rows of all M = W * (K + 1) rows.
+bool Qwen4CudaRunner::multi_w_draft_tokens_and_ple(
+    const int* slot_ids,
+    const int32_t* current_tokens,
+    int W,
+    int K,
+    bool all_suffix_hit,
+    const bool* suf_hit,
+    const std::vector<int32_t>* suf_drafts,
+    bool use_graph_a,
+    int32_t* batch_tokens,
+    std::vector<uint16_t>& comb_packed,
+    std::vector<uint8_t>& comb_uheads,
+    std::vector<int32_t>& comb_inv,
+    std::string* err
+) {
+    // PLE rows of the round. Row (w * T_w + k) is token k of stream w. The root rows (k = 0) are read while the draft
+    // runs. With the early read (ple_early_read_), the rows of draft step k are read as soon as the draft graph has
+    // copied the tokens of that step to the host mirror, thus while the later draft steps run. Without it, all
+    // draft rows are read behind layer 0 of the verify pass, which is shorter than the SSD read of new text.
+    const int T_w = K + 1;
+    const int M = W * T_w;
+    comb_packed.clear();
+    comb_uheads.clear();
+    comb_inv.assign(static_cast<size_t>(M) * 16ULL, 0);
+    for (int w = 0; w < W; ++w) batch_tokens[w * T_w + 0] = current_tokens[w];
+    // The reads of a part start at once and run on the SSD while the host waits for the next draft tokens.
+    struct Part { int ticket; int k_from; int k_to; };
+    Part parts[PleNvmeReader::kNumAsyncGathers];
+    int n_parts = 0;
+    auto cancel_parts = [&]() {
+        for (int i = 0; i < n_parts; ++i) ple_reader_.cancel_gather(parts[i].ticket);
+        n_parts = 0;
+    };
+    const ScopeExit parts_guard(cancel_parts);   // an error return must not leave a gather open
+    auto begin_steps = [&](int k_from, int k_to) -> bool {
+        if (k_from > k_to) return true;
+        std::vector<int64_t> rids;
+        std::vector<uint8_t> hids;
+        std::vector<int64_t> r16;
+        std::vector<uint8_t> h16;
+        const size_t n_tok = static_cast<size_t>(W) * static_cast<size_t>(k_to - k_from + 1);
+        rids.reserve(n_tok * 16ULL);
+        hids.reserve(n_tok * 16ULL);
+        for (int w = 0; w < W; ++w) {
+            const int s = slot_ids[w];
+            for (int k = k_from; k <= k_to; ++k) {
+                const int32_t t0 = batch_tokens[w * T_w + k];
+                const int32_t t1 = (k >= 1) ? batch_tokens[w * T_w + k - 1] : slots_[s].ple_token_hist[1];
+                const int32_t t2 = (k >= 2) ? batch_tokens[w * T_w + k - 2]
+                                            : ((k == 1) ? slots_[s].ple_token_hist[1] : slots_[s].ple_token_hist[0]);
+                const int32_t tri[3] = {t2, t1, t0};
+                ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
+                rids.insert(rids.end(), r16.begin(), r16.end());
+                hids.insert(hids.end(), h16.begin(), h16.end());
+            }
+        }
+        const int ticket = ple_reader_.begin_gather(rids, hids, err);
+        if (ticket < 0) {
+            cancel_parts();
+            return false;
+        }
+        parts[n_parts++] = Part{ticket, k_from, k_to};
+        return true;
+    };
+    auto collect_parts = [&]() -> bool {
+        std::vector<uint16_t> pk;
+        std::vector<uint8_t> uh;
+        std::vector<int32_t> inv;
+        for (int pi = 0; pi < n_parts; ++pi) {
+            const Part pt = parts[pi];
+            if (!ple_reader_.finish_gather(pt.ticket, pk, uh, inv, err)) {
+                for (int j = pi + 1; j < n_parts; ++j) ple_reader_.cancel_gather(parts[j].ticket);
+                n_parts = 0;
+                return false;
+            }
+            const int32_t u_base = static_cast<int32_t>(comb_uheads.size());
+            comb_packed.insert(comb_packed.end(), pk.begin(), pk.end());
+            comb_uheads.insert(comb_uheads.end(), uh.begin(), uh.end());
+            size_t di = 0;
+            for (int w = 0; w < W; ++w) {
+                for (int k = pt.k_from; k <= pt.k_to; ++k, ++di) {
+                    for (int h = 0; h < 16; ++h) {
+                        comb_inv[static_cast<size_t>(w * T_w + k) * 16ULL + h] = u_base + inv[di * 16ULL + h];
+                    }
+                }
+            }
+        }
+        n_parts = 0;
+        return true;
+    };
+
+    // OVERLAP 1: root rows while the draft runs.
+    if (!begin_steps(0, 0)) return false;
+
+    // OVERLAP 1b: rows of the draft steps 1..K-1 while the later draft steps run.
+    int next_k = 1;
+    const bool early = ple_early_read_ && use_cuda_graph_ && !all_suffix_hit;
+    if (early) {
+        while (next_k < K && n_parts < PleNvmeReader::kNumAsyncGathers - 1) {
+            if (!wait_draft_mirror(next_k * W, W)) break;          // stream idle and no tokens: leave to the sync below
+            for (int w = 0; w < W; ++w) {
+                batch_tokens[w * T_w + next_k] = suf_hit[w] ? suf_drafts[w][static_cast<size_t>(next_k - 1)]
+                                                            : h_draft_mirror_[next_k * W + w];
+            }
+            if (!begin_steps(next_k, next_k)) return false;
+            ple_early_stats_.early_tokens += static_cast<uint64_t>(W);
+            ++next_k;
+        }
+    }
+
+    int32_t draft_h[kMaxSpecT] = {};
+    if (!all_suffix_hit) {
+        cudaMemcpyAsync(draft_h, d_mtp_draft_tokens_, static_cast<size_t>((K + 1) * W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+    }
+
+    // Build flat Verify batch [W * (K+1)]: row (w * T_w + k) = token k of stream w
+    for (int w = 0; w < W; ++w) {
+        for (int k = 1; k <= K; ++k) {
+            const int32_t tk = suf_hit[w] ? suf_drafts[w][static_cast<size_t>(k - 1)] : draft_h[k * W + w];
+            if (k < next_k && batch_tokens[w * T_w + k] != tk) {
+                if (err) *err = "multi_w_draft_tokens_and_ple: host mirror of the draft tokens differs from the device";
+                cancel_parts();
+                return false;
+            }
+            batch_tokens[w * T_w + k] = tk;
+        }
+    }
+
+    // 2. Phase 2: Fused M = W * (K+1) <= 16 Trunk Verify 2-Graph (overlapping draft PLE fetch behind Layer 0!)
+    cudaMemcpyAsync(d_token_ids_, batch_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    auto& va = multi_verify_a_[W - 1];
+    if (use_graph_a) {
+        if (!va.is_captured()) {
+            cudaStreamSynchronize(stream_);
+            if (!va.begin_capture(stream_, err)) { cancel_parts(); return false; }
+            emit_multi_w_embed_and_layer0(W, T_w);
+            if (!va.end_capture(stream_, 70 + W, err)) { cancel_parts(); return false; }
+        }
+        if (!va.launch(stream_, err)) { cancel_parts(); return false; }
+        (void)cudaStreamQuery(stream_);
+    } else {
+        emit_multi_w_embed_and_layer0(W, T_w);
+    }
+
+    // OVERLAP 2: the draft rows that are not read yet, while Layer 0 runs on the GPU.
+    if (!begin_steps(next_k, K)) return false;
+    if (!collect_parts()) return false;
+    ple_early_stats_.late_tokens += static_cast<uint64_t>(W) * static_cast<uint64_t>(K - next_k + 1);
+    ple_early_stats_.rounds += 1;
+    return true;
+}
+
 bool Qwen4CudaRunner::decode_mtp_batch_w_round(
     const int* slot_ids,
     const int32_t* current_tokens,
@@ -4771,6 +5065,7 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
         }
 
         auto& gd = multi_mtp_draft_[W - 1];
+        reset_draft_mirror(W, K * W);
         if (use_cuda_graph_) {
             if (!gd.is_captured()) {
                 cudaStreamSynchronize(stream_);
@@ -4785,93 +5080,15 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_round(
         }
     }
 
-    // OVERLAP 1: Fetch root tokens' PLE rows (W tokens) while batched M=W MTP draft runs!
-    std::vector<int64_t> root_rids;
-    std::vector<uint8_t> root_hids;
-    std::vector<int64_t> r16;
-    std::vector<uint8_t> h16;
-    for (int w = 0; w < W; ++w) {
-        const int s = slot_ids[w];
-        const int32_t tri[3] = {slots_[s].ple_token_hist[0], slots_[s].ple_token_hist[1], current_tokens[w]};
-        ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
-        root_rids.insert(root_rids.end(), r16.begin(), r16.end());
-        root_hids.insert(root_hids.end(), h16.begin(), h16.end());
-    }
+    int32_t batch_tokens[kMaxSpecT] = {};
     std::vector<uint16_t> comb_packed;
     std::vector<uint8_t> comb_uheads;
-    std::vector<int32_t> root_inv;
-    if (!ple_reader_.gather_unique_rows(root_rids, root_hids, comb_packed, comb_uheads, root_inv, 64, err)) return false;
-
-    int32_t draft_h[kMaxSpecT] = {};
-    if (!all_suffix_hit) {
-        cudaMemcpyAsync(draft_h, d_mtp_draft_tokens_, static_cast<size_t>((K + 1) * W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
+    std::vector<int32_t> comb_inv;
+    if (!multi_w_draft_tokens_and_ple(slot_ids, current_tokens, W, K, all_suffix_hit, suf_hit, suf_drafts,
+                                      use_cuda_graph_, batch_tokens, comb_packed, comb_uheads, comb_inv, err)) {
+        return false;
     }
-
-    // Build flat Verify batch [W * (K+1)]: row (w * T_w + k) = token k of stream w
-    int32_t batch_tokens[kMaxSpecT] = {};
-    for (int w = 0; w < W; ++w) {
-        batch_tokens[w * T_w + 0] = current_tokens[w];
-        for (int k = 1; k <= K; ++k) {
-            batch_tokens[w * T_w + k] = suf_hit[w] ? suf_drafts[w][static_cast<size_t>(k - 1)] : draft_h[k * W + w];
-        }
-    }
-
-    // 2. Phase 2: Fused M = W * (K+1) <= 16 Trunk Verify 2-Graph (overlapping draft PLE fetch behind Layer 0!)
-    cudaMemcpyAsync(d_token_ids_, batch_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    auto& va = multi_verify_a_[W - 1];
     auto& vb = multi_verify_b_[W - 1];
-    if (use_cuda_graph_) {
-        if (!va.is_captured()) {
-            cudaStreamSynchronize(stream_);
-            if (!va.begin_capture(stream_, err)) return false;
-            emit_multi_w_embed_and_layer0(W, T_w);
-            if (!va.end_capture(stream_, 70 + W, err)) return false;
-        }
-        if (!va.launch(stream_, err)) return false;
-        (void)cudaStreamQuery(stream_);
-    } else {
-        emit_multi_w_embed_and_layer0(W, T_w);
-    }
-
-    // OVERLAP 2: Fetch draft tokens' PLE rows (W * K tokens) while Layer 0 runs on GPU!
-    std::vector<int64_t> dr_rids;
-    std::vector<uint8_t> dr_hids;
-    dr_rids.reserve(static_cast<size_t>(W * K) * 16ULL);
-    dr_hids.reserve(static_cast<size_t>(W * K) * 16ULL);
-    for (int w = 0; w < W; ++w) {
-        const int s = slot_ids[w];
-        int32_t hseq[kMaxSpecT + 2];
-        hseq[0] = slots_[s].ple_token_hist[0];
-        hseq[1] = slots_[s].ple_token_hist[1];
-        for (int k = 0; k <= K; ++k) hseq[k + 2] = batch_tokens[w * T_w + k];
-        for (int k = 1; k <= K; ++k) {
-            const int32_t tri[3] = {hseq[k], hseq[k + 1], hseq[k + 2]};
-            ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
-            dr_rids.insert(dr_rids.end(), r16.begin(), r16.end());
-            dr_hids.insert(dr_hids.end(), h16.begin(), h16.end());
-        }
-    }
-    std::vector<uint16_t> dr_packed;
-    std::vector<uint8_t> dr_uheads;
-    std::vector<int32_t> dr_inv;
-    if (!ple_reader_.gather_unique_rows(dr_rids, dr_hids, dr_packed, dr_uheads, dr_inv, 64, err)) return false;
-
-    const int32_t u_base = static_cast<int32_t>(comb_uheads.size());
-    comb_packed.insert(comb_packed.end(), dr_packed.begin(), dr_packed.end());
-    comb_uheads.insert(comb_uheads.end(), dr_uheads.begin(), dr_uheads.end());
-    std::vector<int32_t> comb_inv(static_cast<size_t>(M) * 16ULL, 0);
-    for (int w = 0; w < W; ++w) {
-        for (int h = 0; h < 16; ++h) {
-            comb_inv[static_cast<size_t>(w * T_w + 0) * 16ULL + h] = root_inv[static_cast<size_t>(w) * 16ULL + h];
-        }
-        for (int k = 1; k <= K; ++k) {
-            const int di = w * K + (k - 1);
-            for (int h = 0; h < 16; ++h) {
-                comb_inv[static_cast<size_t>(w * T_w + k) * 16ULL + h] = u_base + dr_inv[static_cast<size_t>(di) * 16ULL + h];
-            }
-        }
-    }
 
     cudaMemcpyAsync(d_ple_packed_, comb_packed.data(), comb_packed.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(d_ple_uheads_, comb_uheads.data(), comb_uheads.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_);
@@ -5050,6 +5267,7 @@ void Qwen4CudaRunner::emit_multi_w_mtp_draft_chain_sampled(int W, int K) {
             d_draft_probs_ + static_cast<size_t>(k * W) * V,
             d_mtp_draft_tokens_ + (k + 1) * W,
             d_smeta, d_sample_pen_ids_, d_sample_pen_counts_, W, k, stream_);
+        emit_draft_mirror_copy(d_mtp_draft_tokens_, (k + 1) * W, W, 0);
     }
 }
 
@@ -5282,6 +5500,7 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_sampled_round(
         }
 
         auto& gd = multi_mtp_draft_sampled_[W - 1];
+        reset_draft_mirror(W, K * W);
         if (use_graph) {
             if (!gd.is_captured()) {
                 cudaStreamSynchronize(stream_);
@@ -5296,92 +5515,15 @@ bool Qwen4CudaRunner::decode_mtp_batch_w_sampled_round(
         }
     }
 
-    // OVERLAP 1: Fetch root tokens' PLE rows while stochastic MTP draft runs on GPU!
-    std::vector<int64_t> root_rids;
-    std::vector<uint8_t> root_hids;
-    std::vector<int64_t> r16;
-    std::vector<uint8_t> h16;
-    for (int w = 0; w < W; ++w) {
-        const int s = slot_ids[w];
-        const int32_t tri[3] = {slots_[s].ple_token_hist[0], slots_[s].ple_token_hist[1], current_tokens[w]};
-        ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
-        root_rids.insert(root_rids.end(), r16.begin(), r16.end());
-        root_hids.insert(root_hids.end(), h16.begin(), h16.end());
-    }
+    int32_t batch_tokens[kMaxSpecT] = {};
     std::vector<uint16_t> comb_packed;
     std::vector<uint8_t> comb_uheads;
-    std::vector<int32_t> root_inv;
-    if (!ple_reader_.gather_unique_rows(root_rids, root_hids, comb_packed, comb_uheads, root_inv, 64, err)) return false;
-
-    int32_t draft_h[kMaxSpecT] = {};
-    if (!all_suffix_hit) {
-        cudaMemcpyAsync(draft_h, d_mtp_draft_tokens_, static_cast<size_t>((K + 1) * W) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
+    std::vector<int32_t> comb_inv;
+    if (!multi_w_draft_tokens_and_ple(slot_ids, current_tokens, W, K, all_suffix_hit, suf_hit, suf_drafts,
+                                      use_graph, batch_tokens, comb_packed, comb_uheads, comb_inv, err)) {
+        return false;
     }
-
-    int32_t batch_tokens[kMaxSpecT] = {};
-    for (int w = 0; w < W; ++w) {
-        batch_tokens[w * T_w + 0] = current_tokens[w];
-        for (int k = 1; k <= K; ++k) {
-            batch_tokens[w * T_w + k] = suf_hit[w] ? suf_drafts[w][static_cast<size_t>(k - 1)] : draft_h[k * W + w];
-        }
-    }
-
-    // 2. Phase 2: Shared Static 2-Graph Trunk Verify (unmasked full-vocab d_logits_ [M, V], 0..268K ctx!)
-    cudaMemcpyAsync(d_token_ids_, batch_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    auto& va = multi_verify_a_[W - 1];
     auto& vb = multi_verify_b_[W - 1];
-    if (use_graph) {
-        if (!va.is_captured()) {
-            cudaStreamSynchronize(stream_);
-            if (!va.begin_capture(stream_, err)) return false;
-            emit_multi_w_embed_and_layer0(W, T_w);
-            if (!va.end_capture(stream_, 70 + W, err)) return false;
-        }
-        if (!va.launch(stream_, err)) return false;
-        (void)cudaStreamQuery(stream_);
-    } else {
-        emit_multi_w_embed_and_layer0(W, T_w);
-    }
-
-    // OVERLAP 2: Fetch draft tokens' PLE rows while Layer 0 runs on GPU!
-    std::vector<int64_t> dr_rids;
-    std::vector<uint8_t> dr_hids;
-    dr_rids.reserve(static_cast<size_t>(W * K) * 16ULL);
-    dr_hids.reserve(static_cast<size_t>(W * K) * 16ULL);
-    for (int w = 0; w < W; ++w) {
-        const int s = slot_ids[w];
-        int32_t hseq[kMaxSpecT + 2];
-        hseq[0] = slots_[s].ple_token_hist[0];
-        hseq[1] = slots_[s].ple_token_hist[1];
-        for (int k = 0; k <= K; ++k) hseq[k + 2] = batch_tokens[w * T_w + k];
-        for (int k = 1; k <= K; ++k) {
-            const int32_t tri[3] = {hseq[k], hseq[k + 1], hseq[k + 2]};
-            ple_reader_.compute_ngram_ids(tri, 3, 1, r16, h16);
-            dr_rids.insert(dr_rids.end(), r16.begin(), r16.end());
-            dr_hids.insert(dr_hids.end(), h16.begin(), h16.end());
-        }
-    }
-    std::vector<uint16_t> dr_packed;
-    std::vector<uint8_t> dr_uheads;
-    std::vector<int32_t> dr_inv;
-    if (!ple_reader_.gather_unique_rows(dr_rids, dr_hids, dr_packed, dr_uheads, dr_inv, 64, err)) return false;
-
-    const int32_t u_base = static_cast<int32_t>(comb_uheads.size());
-    comb_packed.insert(comb_packed.end(), dr_packed.begin(), dr_packed.end());
-    comb_uheads.insert(comb_uheads.end(), dr_uheads.begin(), dr_uheads.end());
-    std::vector<int32_t> comb_inv(static_cast<size_t>(M) * 16ULL, 0);
-    for (int w = 0; w < W; ++w) {
-        for (int h = 0; h < 16; ++h) {
-            comb_inv[static_cast<size_t>(w * T_w + 0) * 16ULL + h] = root_inv[static_cast<size_t>(w) * 16ULL + h];
-        }
-        for (int k = 1; k <= K; ++k) {
-            const int di = w * K + (k - 1);
-            for (int h = 0; h < 16; ++h) {
-                comb_inv[static_cast<size_t>(w * T_w + k) * 16ULL + h] = u_base + dr_inv[static_cast<size_t>(di) * 16ULL + h];
-            }
-        }
-    }
 
     cudaMemcpyAsync(d_ple_packed_, comb_packed.data(), comb_packed.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(d_ple_uheads_, comb_uheads.data(), comb_uheads.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_);

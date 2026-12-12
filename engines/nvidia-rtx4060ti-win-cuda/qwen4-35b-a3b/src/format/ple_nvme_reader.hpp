@@ -73,6 +73,29 @@ public:
         std::string* err = nullptr
     );
 
+    // Split form of gather_unique_rows for the decode rounds. begin_gather() removes duplicates, takes the cache hits,
+    // starts the SSD reads of the misses and returns at once; finish_gather() waits for the reads and gives the same
+    // outputs as gather_unique_rows. The caller can thus start the read of a draft token while the GPU still makes the
+    // next draft tokens, and the reads of several open gathers run on the SSD at the same time. All calls come from
+    // one thread. Returns a ticket >= 0, or -1 on an error. When no ticket is free, begin_gather() does the complete
+    // read before it returns (same result).
+    static constexpr int kNumAsyncGathers = 16;
+    int begin_gather(
+        const std::vector<int64_t>& row_ids,
+        const std::vector<uint8_t>& head_ids,
+        std::string* err = nullptr
+    );
+    bool finish_gather(
+        int ticket,
+        std::vector<uint16_t>& out_packed_rows,
+        std::vector<uint8_t>& out_unique_heads,
+        std::vector<int32_t>& out_inverse,
+        std::string* err = nullptr
+    );
+
+    // Waits for the reads of an open gather and drops its result (error paths of the caller).
+    void cancel_gather(int ticket);
+
     // Statistics for HLO node profiling.
     struct Stats {
         uint64_t total_batches = 0;
@@ -124,6 +147,15 @@ private:
     };
     std::vector<HotPleEntry> hot_cache_;
     size_t hot_cache_mask_ = 0;
+
+    // Open gathers of begin_gather(): each has its own file handle, completion port and bounce buffer, so that
+    // its completions cannot mix with the ones of gather_unique_rows or of another open gather.
+    struct AsyncGather;
+    std::unique_ptr<AsyncGather[]> async_;
+    void* async_file_handles_[kNumAsyncGathers] = {};
+    void* async_iocp_handles_[kNumAsyncGathers] = {};
+    void* async_bufs_[kNumAsyncGathers] = {};
+    bool drain_async(AsyncGather& g, int slot_idx, bool wait_all, std::string* err);
 
     // Persistent background I/O worker pool (zero per-call thread creation overhead!)
     struct WorkerPool;
