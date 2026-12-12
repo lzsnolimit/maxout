@@ -801,13 +801,6 @@ __device__ __forceinline__ uint32_t f32_to_ordered_u32(float v) {
     return u ^ mask;
 }
 
-// Deterministic 256-thread Top-K selector. Output: the block_topk blocks with the highest scores, in strictly
-// ascending block-index order (b_0 < b_1 < ... < b_{K-1}); equal scores at the threshold go to the lowest indices.
-//   1. Threshold = K-th largest ordered-uint32 score, found by a 4-pass MSB-first radix histogram (8 bits per pass).
-//      The histogram counts are integers, so the shared-memory atomicAdd does not change the result.
-//   2. Emission in 2 passes: each thread owns one contiguous index range, counts its picks, gets its output
-//      offset from a prefix sum over the threads, then writes its picks in index order.
-// The selected set and its order are the same as those of the 32-step binary search that this replaces.
 __device__ __forceinline__ int qsa_block_excl_scan256(int v, int* s_wtot) {
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -829,6 +822,54 @@ __device__ __forceinline__ int qsa_block_excl_scan256(int v, int* s_wtot) {
     return lower + inc - v;
 }
 
+// Order-preserving emission with contiguous per-thread index ranges: selects every value above the threshold
+// and the first `need_eq` values equal to it (lowest indices first).
+__device__ __forceinline__ void qsa_select_emit_ordered(
+    const float* __restrict__ sc,
+    int32_t* __restrict__ out,
+    int valid_blocks,
+    int block_topk,
+    uint32_t thresh_u,
+    int need_eq,
+    int* s_wtot
+) {
+    const int tid = threadIdx.x;
+    const int span = (valid_blocks + 255) >> 8;
+    const int b_begin = min(tid * span, valid_blocks);
+    const int b_end = min(b_begin + span, valid_blocks);
+    int gt_l = 0;
+    int eq_l = 0;
+    for (int b = b_begin; b < b_end; ++b) {
+        const uint32_t u = f32_to_ordered_u32(sc[b]);
+        gt_l += (u > thresh_u) ? 1 : 0;
+        eq_l += (u == thresh_u) ? 1 : 0;
+    }
+    const int eq_before = qsa_block_excl_scan256(eq_l, s_wtot);
+    const int take_eq = max(0, min(eq_l, need_eq - eq_before));
+    int o = qsa_block_excl_scan256(gt_l + take_eq, s_wtot);
+    int e = 0;
+    for (int b = b_begin; b < b_end; ++b) {
+        const uint32_t u = f32_to_ordered_u32(sc[b]);
+        bool take = (u > thresh_u);
+        if (u == thresh_u) {
+            take = (e < take_eq);
+            ++e;
+        }
+        if (take) {
+            if (o < block_topk) out[o] = b;
+            ++o;
+        }
+    }
+}
+
+
+// Deterministic 256-thread Top-K selector (production). Output: the block_topk blocks with the highest scores, in strictly
+// ascending block-index order (b_0 < b_1 < ... < b_{K-1}); equal scores at the threshold go to the lowest indices.
+//   1. Threshold = K-th largest ordered-uint32 score, found by a 4-pass MSB-first radix histogram (8 bits per pass).
+//      The histogram counts are integers, so the shared-memory atomicAdd does not change the result.
+//   2. Emission in 2 passes: each thread owns one contiguous index range, counts its picks, gets its output
+//      offset from a prefix sum over the threads, then writes its picks in index order.
+// The selected set and its order are the same as those of the 32-step binary search that this replaces.
 __device__ void qsa_select_topk_det_block(
     const float* __restrict__ sc,
     int32_t* __restrict__ out,
@@ -892,35 +933,145 @@ __device__ void qsa_select_topk_det_block(
         __syncthreads();
     }
 
-    const uint32_t thresh_u = prefix;
-    const int need_eq = need;   // number of values equal to the threshold that are selected (lowest indices first)
+    qsa_select_emit_ordered(sc, out, valid_blocks, block_topk, prefix, need, s_wtot);
+}
 
-    // 2. Order-preserving emission with contiguous per-thread index ranges.
-    const int span = (valid_blocks + 255) >> 8;
-    const int b_begin = min(tid * span, valid_blocks);
-    const int b_end = min(b_begin + span, valid_blocks);
-    int gt_l = 0;
-    int eq_l = 0;
-    for (int b = b_begin; b < b_end; ++b) {
-        const uint32_t u = f32_to_ordered_u32(sc[b]);
-        gt_l += (u > thresh_u) ? 1 : 0;
-        eq_l += (u == thresh_u) ? 1 : 0;
+// Reference selector (the selector before the radix one; used only by the selector test and benchmark):
+// 100% deterministic, zero-atomicAdd 256-thread Top-K selector!
+// Exact 32-bit ordered-uint32 binary search + single-pass warp-ballot prefix-sum emission in strictly
+// ascending block-index order (b_0 < b_1 < ... < b_{K-1}) with deterministic lowest-index tie breaking.
+__device__ void qsa_select_topk_bsearch_block(
+    const float* __restrict__ sc,
+    int32_t* __restrict__ out,
+    int valid_blocks,
+    int block_topk
+) {
+    const int tid = threadIdx.x;   // 0..255
+    const int warp_id = tid >> 5;  // 0..7
+    const int lane = tid & 31;     // 0..31
+
+    if (valid_blocks <= block_topk) {
+        for (int b = tid; b < block_topk; b += 256) {
+            out[b] = (b < valid_blocks) ? b : -1;
+        }
+        return;
     }
-    const int eq_before = qsa_block_excl_scan256(eq_l, s_wtot);
-    const int take_eq = max(0, min(eq_l, need_eq - eq_before));
-    int o = qsa_block_excl_scan256(gt_l + take_eq, s_wtot);
-    int e = 0;
-    for (int b = b_begin; b < b_end; ++b) {
-        const uint32_t u = f32_to_ordered_u32(sc[b]);
-        bool take = (u > thresh_u);
-        if (u == thresh_u) {
-            take = (e < take_eq);
-            ++e;
+
+    __shared__ uint32_t s_min_u[8];
+    __shared__ uint32_t s_max_u[8];
+    __shared__ int s_cnt[8];
+    __shared__ int s_eq_cnt[8];
+    __shared__ uint32_t s_lo_u, s_hi_u;
+    __shared__ int s_hi_gt_cnt;
+
+    uint32_t lo_v = 0xffffffffu;
+    uint32_t hi_v = 0u;
+    for (int b = tid; b < valid_blocks; b += 256) {
+        uint32_t u = f32_to_ordered_u32(sc[b]);
+        if (u < lo_v) lo_v = u;
+        if (u > hi_v) hi_v = u;
+    }
+    #pragma unroll
+    for (int s = 16; s >= 1; s >>= 1) {
+        uint32_t olo = __shfl_xor_sync(0xffffffffu, lo_v, s);
+        uint32_t ohi = __shfl_xor_sync(0xffffffffu, hi_v, s);
+        if (olo < lo_v) lo_v = olo;
+        if (ohi > hi_v) hi_v = ohi;
+    }
+    if (lane == 0) {
+        s_min_u[warp_id] = lo_v;
+        s_max_u[warp_id] = hi_v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t mn = s_min_u[0], mx = s_max_u[0];
+        for (int i = 1; i < 8; ++i) {
+            if (s_min_u[i] < mn) mn = s_min_u[i];
+            if (s_max_u[i] > mx) mx = s_max_u[i];
         }
+        s_lo_u = mn;
+        s_hi_u = mx;
+        s_hi_gt_cnt = 0;  // count(u > max_u) == 0
+    }
+    __syncthreads();
+
+    // Exact binary search on uint32_t (<= 32 steps, terminates early when s_lo_u == s_hi_u):
+    // Invariants: count(u > s_hi_u) == s_hi_gt_cnt <= block_topk, and count(u >= s_lo_u) >= block_topk.
+    for (int it = 0; it < 32; ++it) {
+        const uint32_t cur_lo = s_lo_u;
+        const uint32_t cur_hi = s_hi_u;
+        if (cur_lo >= cur_hi) break;
+        const uint32_t mid = cur_lo + ((cur_hi - cur_lo) >> 1);
+        int c = 0;
+        for (int b = tid; b < valid_blocks; b += 256) {
+            if (f32_to_ordered_u32(sc[b]) > mid) ++c;
+        }
+        #pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) c += __shfl_xor_sync(0xffffffffu, c, s);
+        if (lane == 0) s_cnt[warp_id] = c;
+        __syncthreads();
+        if (tid == 0) {
+            int tot = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3] + s_cnt[4] + s_cnt[5] + s_cnt[6] + s_cnt[7];
+            if (tot > block_topk) {
+                s_lo_u = mid + 1u;
+            } else {
+                s_hi_u = mid;
+                s_hi_gt_cnt = tot;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh_u = s_hi_u;
+    const int need_eq = block_topk - s_hi_gt_cnt;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+
+    // Single-pass deterministic emission in strictly ascending block-index order (0 atomicAdd!):
+    int out_seen = 0;
+    int eq_seen = 0;
+    for (int base = 0; base < valid_blocks; base += 256) {
+        if (out_seen >= block_topk) break;
+        const int b = base + tid;
+        bool is_gt = false;
+        bool is_eq = false;
+        if (b < valid_blocks) {
+            const uint32_t u = f32_to_ordered_u32(sc[b]);
+            is_gt = (u > thresh_u);
+            is_eq = (u == thresh_u);
+        }
+        const uint32_t eq_ballot = __ballot_sync(0xffffffffu, is_eq);
+        const int eq_lane_off = __popc(eq_ballot & lane_mask);
+        if (lane == 0) s_eq_cnt[warp_id] = __popc(eq_ballot);
+        __syncthreads();
+        int eq_warp_off = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp_id) eq_warp_off += s_eq_cnt[w];
+        }
+        const int eq_chunk_tot = s_eq_cnt[0] + s_eq_cnt[1] + s_eq_cnt[2] + s_eq_cnt[3] +
+                                 s_eq_cnt[4] + s_eq_cnt[5] + s_eq_cnt[6] + s_eq_cnt[7];
+        const bool take = is_gt || (is_eq && (eq_seen + eq_warp_off + eq_lane_off < need_eq));
+        const uint32_t tk_ballot = __ballot_sync(0xffffffffu, take);
+        const int tk_lane_off = __popc(tk_ballot & lane_mask);
+        if (lane == 0) s_cnt[warp_id] = __popc(tk_ballot);
+        __syncthreads();
+        int tk_warp_off = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp_id) tk_warp_off += s_cnt[w];
+        }
+        const int tk_chunk_tot = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3] +
+                                 s_cnt[4] + s_cnt[5] + s_cnt[6] + s_cnt[7];
         if (take) {
-            if (o < block_topk) out[o] = b;
-            ++o;
+            const int dst = out_seen + tk_warp_off + tk_lane_off;
+            if (dst < block_topk) out[dst] = b;
         }
+        out_seen += tk_chunk_tot;
+        eq_seen += eq_chunk_tot;
+        __syncthreads();
+    }
+    for (int i = out_seen + tid; i < block_topk; i += 256) {
+        out[i] = -1;
     }
 }
 
@@ -2457,6 +2608,22 @@ void launch_qsa_indexer_topk(
     );
 }
 
+__global__ void qsa_indexer_select_topk_reference_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ sel_blocks,
+    int T,
+    int pos_offset,
+    int max_blocks,
+    int block_topk
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int valid_blocks = (pos_offset + t + 1) >> 2;
+    const float* sc = scores + static_cast<size_t>(t) * max_blocks;
+    int32_t* out = sel_blocks + static_cast<size_t>(t) * block_topk;
+    qsa_select_topk_bsearch_block(sc, out, valid_blocks, block_topk);
+}
+
 void launch_qsa_select_topk_only(
     const float* scores,
     int32_t* sel_blocks_out,
@@ -2464,12 +2631,19 @@ void launch_qsa_select_topk_only(
     int pos_offset,
     int max_blocks,
     int block_topk,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int variant
 ) {
     if (T <= 0 || max_blocks <= 0) return;
-    qsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
-        scores, sel_blocks_out, T, pos_offset, max_blocks, block_topk
-    );
+    if (variant == 0) {
+        qsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
+            scores, sel_blocks_out, T, pos_offset, max_blocks, block_topk
+        );
+    } else {
+        qsa_indexer_select_topk_reference_kernel<<<T, 256, 0, stream>>>(
+            scores, sel_blocks_out, T, pos_offset, max_blocks, block_topk
+        );
+    }
 }
 
 // High-speed GQA 8:1 Shared-KV Tiled QSA Prefill FlashAttention (1 block = 8 warps = all 8 Q heads per KV head!).

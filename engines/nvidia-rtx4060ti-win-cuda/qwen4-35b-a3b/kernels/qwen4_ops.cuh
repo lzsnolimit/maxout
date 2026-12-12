@@ -230,7 +230,8 @@ void launch_qsa_select_topk_only(
     int pos_offset,
     int max_blocks,
     int block_topk,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int variant = 0   // 0 = production (radix histogram), 1 = reference (binary search)
 );
 
 // Decode / verify QSA sparse FlashAttention over paged k4v4 KV pool with output sigmoid gate:

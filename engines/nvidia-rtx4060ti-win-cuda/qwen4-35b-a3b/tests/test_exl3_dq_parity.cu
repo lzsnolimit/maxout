@@ -33,6 +33,71 @@ int main(int argc, char** argv) {
     std::cout << "[OK] Config loaded: layers=" << cfg.num_hidden_layers
               << " (GDN=" << cfg.num_linear_layers() << ", QSA=" << cfg.num_full_layers() << ")\n";
 
+    // Selector micro-benchmark (no model load): `test_exl3_dq_parity <model_dir> --select-bench`.
+    // Times the production top-K selector and the reference selector on scores with the shape of real indexer scores (sum of 4 ReLU
+    // terms), for one small launch (latency, 5 queries) and one full launch (throughput, 1024 queries).
+    if (argc > 2 && std::string(argv[2]) == "--select-bench") {
+        cudaStream_t bs = nullptr;
+        cudaStreamCreate(&bs);
+        const int topk = 512;
+        bool same = true;
+        uint32_t rng = 0x9e3779b9u;
+        auto uni = [&]() { rng = rng * 1664525u + 1013904223u; return static_cast<float>(rng >> 8) * (1.0f / 16777216.0f); };
+        for (const int valid : {2048, 8192, 49152, 75008}) {
+            for (const int T : {5, 1024}) {
+                const int pos_offset = valid * 4 - T;
+                const int max_blocks = (pos_offset + T + 3) >> 2;
+                std::vector<float> h_sc(static_cast<size_t>(T) * max_blocks);
+                for (auto& v : h_sc) {
+                    float acc = 0.0f;
+                    for (int h = 0; h < 4; ++h) {
+                        float g = 0.0f;
+                        for (int k = 0; k < 6; ++k) g += uni();
+                        g = (g - 3.0f) * 1.4f + 0.3f;
+                        acc += (g > 0.0f) ? g : 0.0f;
+                    }
+                    v = acc * 0.0883883f;
+                }
+                float* d_sc = nullptr;
+                int32_t* d_sel[2] = {nullptr, nullptr};
+                cudaMalloc(&d_sc, h_sc.size() * sizeof(float));
+                cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+                double ms[2] = {0.0, 0.0};
+                std::vector<int32_t> h_sel[2];
+                for (int v = 0; v < 2; ++v) {
+                    cudaMalloc(&d_sel[v], static_cast<size_t>(T) * topk * sizeof(int32_t));
+                    qwen4::launch_qsa_select_topk_only(d_sc, d_sel[v], T, pos_offset, max_blocks, topk, bs, v);
+                    cudaStreamSynchronize(bs);
+                    const int reps = (T <= 16) ? 200 : 10;
+                    cudaEvent_t e0, e1;
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, bs);
+                    for (int r = 0; r < reps; ++r) {
+                        qwen4::launch_qsa_select_topk_only(d_sc, d_sel[v], T, pos_offset, max_blocks, topk, bs, v);
+                    }
+                    cudaEventRecord(e1, bs);
+                    cudaEventSynchronize(e1);
+                    float el = 0.0f;
+                    cudaEventElapsedTime(&el, e0, e1);
+                    ms[v] = static_cast<double>(el) / reps;
+                    cudaEventDestroy(e0);
+                    cudaEventDestroy(e1);
+                    h_sel[v].resize(static_cast<size_t>(T) * topk);
+                    cudaMemcpy(h_sel[v].data(), d_sel[v], h_sel[v].size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                }
+                const bool eq = (h_sel[0] == h_sel[1]);
+                same &= eq;
+                std::printf("[SELECT-BENCH] valid_blocks=%6d T=%4d  radix=%8.4f ms  bsearch=%8.4f ms  same=%d\n",
+                            valid, T, ms[0], ms[1], eq ? 1 : 0);
+                cudaFree(d_sc);
+                for (int v = 0; v < 2; ++v) cudaFree(d_sel[v]);
+            }
+        }
+        cudaStreamDestroy(bs);
+        return same ? 0 : 1;
+    }
+
     // 1. Test PleNvmeReader direct NVMe I/O (0 MiB VRAM, 0 MiB RAM cache)
     qwen4::PleNvmeReader ple;
     std::string ngram_path = model_dir + "\\ngram_embedding.safetensors";
@@ -889,7 +954,7 @@ int main(int argc, char** argv) {
         cudaFree(d_kp); cudaFree(d_vp); cudaFree(d_bt); cudaFree(d_sel);
     }
 
-    // 12. Radix top-K block selector: exact match with a CPU sort (highest scores, ties to the lowest index,
+    // 12. Top-K block selector (production radix selector and reference binary search): exact match with a CPU sort (highest scores, ties to the lowest index,
     //     ascending output), for few / many blocks, ties at the threshold, masked and negative scores.
     {
         struct SelCase { const char* name; int valid; int topk; int mode; };
@@ -904,6 +969,8 @@ int main(int argc, char** argv) {
             {"neg_and_masked", 20000, 512, 3}, // negative scores and -1e30 masks, fewer real values than topk
             {"two_values", 70001, 512, 4},     // threshold value has thousands of copies
             {"small_topk", 1000, 7, 0},
+            {"full_range", 9000, 512, 5},      // values over the whole float range, both signs
+            {"real_shape_49k", 49152, 512, 6}, // sum of ReLU terms, as the indexer makes
         };
         bool sel_ok = true;
         uint32_t rng = 0x1234567u;
@@ -922,7 +989,19 @@ int main(int argc, char** argv) {
                         case 1: v = static_cast<float>((r >> 9) % 64u) * 0.125f; break;
                         case 2: v = 1.5f; break;
                         case 3: v = ((r >> 7) % 50u == 0u) ? (static_cast<float>((r >> 12) % 1000u) * 0.01f - 5.0f) : -1e30f; break;
-                        default: v = ((r >> 11) & 1u) ? 2.0f : -0.0f; break;
+                        case 4: v = ((r >> 11) & 1u) ? 2.0f : -0.0f; break;
+                        case 5: {
+                            uint32_t bits = r;
+                            if ((bits & 0x7f800000u) == 0x7f800000u) bits &= 0xff7fffffu;   // no inf / nan
+                            std::memcpy(&v, &bits, sizeof(v));
+                            break;
+                        }
+                        default: {
+                            const float a = static_cast<float>((r >> 8) & 0xfffu) * (1.0f / 4096.0f) - 0.4f;
+                            const float b2 = static_cast<float>((r >> 20) & 0xfffu) * (1.0f / 4096.0f) - 0.6f;
+                            v = ((a > 0.0f) ? a : 0.0f) + ((b2 > 0.0f) ? b2 : 0.0f);
+                            break;
+                        }
                     }
                     h_sc[static_cast<size_t>(t) * max_blocks + b] = v;
                 }
@@ -933,11 +1012,15 @@ int main(int argc, char** argv) {
             cudaMalloc(&d_sel, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
             cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
             cudaMemset(d_sel, 0x7f, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
-            qwen4::launch_qsa_select_topk_only(d_sc, d_sel, T, pos_offset, max_blocks, c.topk, stream);
-            const cudaError_t ce = cudaStreamSynchronize(stream);
+            int bad_rows = 0;
+            cudaError_t ce = cudaSuccess;
+            for (int variant = 0; variant < 2; ++variant) {
+            cudaMemset(d_sel, 0x7f, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
+            qwen4::launch_qsa_select_topk_only(d_sc, d_sel, T, pos_offset, max_blocks, c.topk, stream, variant);
+            const cudaError_t ce_v = cudaStreamSynchronize(stream);
+            if (ce_v != cudaSuccess) ce = ce_v;
             std::vector<int32_t> h_sel(static_cast<size_t>(T) * c.topk);
             cudaMemcpy(h_sel.data(), d_sel, h_sel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
-            int bad_rows = 0;
             for (int t = 0; t < T; ++t) {
                 const int valid = (pos_offset + t + 1) >> 2;
                 const float* row = h_sc.data() + static_cast<size_t>(t) * max_blocks;
@@ -963,7 +1046,8 @@ int main(int argc, char** argv) {
                 }
                 if (!std::equal(expect.begin(), expect.end(), h_sel.begin() + static_cast<size_t>(t) * c.topk)) ++bad_rows;
             }
-            std::printf("[QSA RADIX TOP-K] case=%s valid=%d topk=%d bad_rows=%d cuda_ok=%d\n",
+            }
+            std::printf("[QSA TOP-K SELECT x2] case=%s valid=%d topk=%d bad_rows=%d cuda_ok=%d\n",
                         c.name, c.valid, c.topk, bad_rows, (ce == cudaSuccess) ? 1 : 0);
             sel_ok &= (bad_rows == 0 && ce == cudaSuccess);
             cudaFree(d_sc); cudaFree(d_sel);
