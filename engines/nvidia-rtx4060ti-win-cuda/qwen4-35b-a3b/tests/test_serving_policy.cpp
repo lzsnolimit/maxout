@@ -96,13 +96,15 @@ void test_prefill_pick() {
     // New rule: fewest remaining tokens; a tie goes to the earliest admission.
     auto p1 = pick_prefill_slot(c, true, 100.0);
     CHECK(p1.slot_id == 3 && !p1.aged && p1.reordered);
-    // A slot that waited more than 1 s goes first (the longest wait).
-    const std::vector<PrefillCand> d = {{0, 60000, 10.0, 90.0}, {1, 70000, 5.0, 20.0}, {2, 400, 50.0, 1500.0}};
-    auto p2 = pick_prefill_slot(d, true, 1600.0);
+    // A slot that waited more than 5 s goes first (the longest wait).
+    const std::vector<PrefillCand> d = {{0, 60000, 10.0, 90.0}, {1, 70000, 5.0, 20.0}, {2, 400, 50.0, 5500.0}};
+    auto p2 = pick_prefill_slot(d, true, 5600.0);
     CHECK(p2.slot_id == 1 && p2.aged && p2.reordered);
     // The aged slot is also the shortest one: not counted as aged.
-    const std::vector<PrefillCand> e = {{0, 100, 10.0, 90.0}, {1, 70000, 5.0, 1500.0}};
-    auto p3 = pick_prefill_slot(e, true, 1600.0);
+    const std::vector<PrefillCand> e = {{0, 100, 10.0, 90.0}, {1, 70000, 5.0, 5500.0}};
+    auto p3 = pick_prefill_slot(e, true, 5600.0);
+    // Below the limit no slot is aged.
+    CHECK(!pick_prefill_slot(d, true, 1600.0).aged && pick_prefill_slot(d, true, 1600.0).slot_id == 2);
     CHECK(p3.slot_id == 0 && !p3.aged && !p3.reordered);
     // One candidate.
     auto p4 = pick_prefill_slot({{2, 5, 0.0, 0.0}}, true, 10.0);

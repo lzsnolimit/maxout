@@ -2391,7 +2391,7 @@ void scheduler_loop(ServerContext* ctx) {
         bool did_prefill = false;
         // Which prefilling slot gets the chunk of this tick. Old rule: the lowest slot id. New rule: the slot with
         // the fewest remaining prompt tokens (a short warm turn does not wait behind a long cold prompt); a slot
-        // that got no chunk for 1 s goes first, so a long prompt cannot starve.
+        // that got no chunk for 5 s goes first, so a long prompt cannot starve.
         int pf_pick = -1;
         {
             std::vector<qwen4::serving::PrefillCand> cands;

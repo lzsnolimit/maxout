@@ -122,7 +122,7 @@ struct PrefillPick {
 // (ties: the earliest admission), so a short warm turn does not wait behind a long cold prompt. A candidate that
 // got no chunk for more than age_limit_ms goes first (the one that waited longest), so a long prompt cannot starve.
 inline PrefillPick pick_prefill_slot(
-    const std::vector<PrefillCand>& cands, bool srpt, double now_ms, double age_limit_ms = 1000.0
+    const std::vector<PrefillCand>& cands, bool srpt, double now_ms, double age_limit_ms = 5000.0
 ) {
     PrefillPick pick;
     if (cands.empty()) return pick;
