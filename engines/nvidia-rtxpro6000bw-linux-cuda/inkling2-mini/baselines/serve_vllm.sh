@@ -4,7 +4,11 @@
 # The defaults give the commands of RESULTS.md (measured on this card on 2026-12-09; defaults set 2026-12-09
 # after the review: before, the defaults lacked the memory, length and text-only flags and the start failed).
 # Change them here:
-#   MODEL_REVISION    default fcd43a42 (the commit of RESULTS.md); "main" leaves --revision out
+#   MODEL_REVISION    default fcd43a42 (the commit of RESULTS.md). The script gives vLLM the snapshot directory of
+#                     this revision in the local cache (resolve_snapshot in common.sh) and --served-model-name
+#                     $MODEL_ID, so vLLM does no hub lookup (a short hash such as fcd43a42 is not found by the
+#                     offline lookup of huggingface_hub without a refs/fcd43a42 file). With HF_HUB_OFFLINE=0 and no
+#                     snapshot in the cache: $MODEL_ID and --revision (none for "main"), as before.
 #   VLLM_BASE_FLAGS   flags of every variant (default: --tensor-parallel-size 1 --reasoning-parser inkling
 #                     --max-model-len 131072 --max-num-seqs 16 --gpu-memory-utilization 0.93
 #                     --limit-mm-per-prompt {"image":0,"video":0}; text only: the vision path fails on this driver)
@@ -30,8 +34,17 @@ export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 [ -x "$VLLM_VENV/bin/vllm" ] || die "no vLLM in $VLLM_VENV; run setup_vllm.sh first"
 
 read -r -a base <<< "$VLLM_BASE_FLAGS"
-cmd=("$VLLM_VENV/bin/vllm" serve "$MODEL_ID" ${base[@]+"${base[@]}"} --host 127.0.0.1 --port "$VLLM_PORT")
-[ "$MODEL_REVISION" = main ] || cmd+=(--revision "$MODEL_REVISION")
+rev=()
+if model_dir=$(resolve_snapshot "$MODEL_ID" "$MODEL_REVISION"); then
+  model=("$model_dir" --served-model-name "$MODEL_ID")
+elif [ "$HF_HUB_OFFLINE" = 1 ]; then
+  die "$MODEL_ID revision $MODEL_REVISION is not in the cache; run MODEL_REVISION=$MODEL_REVISION download_model.sh"
+else
+  model=("$MODEL_ID")
+  [ "$MODEL_REVISION" = main ] || rev=(--revision "$MODEL_REVISION")
+fi
+cmd=("$VLLM_VENV/bin/vllm" serve "${model[@]}" ${base[@]+"${base[@]}"} --host 127.0.0.1 --port "$VLLM_PORT")
+cmd+=(${rev[@]+"${rev[@]}"})
 case "$VARIANT" in
   plain|plain-fp8kv) ;;
   dspark|dspark-fp8kv) cmd+=(--speculative-config "$VLLM_SPEC_CONFIG") ;;

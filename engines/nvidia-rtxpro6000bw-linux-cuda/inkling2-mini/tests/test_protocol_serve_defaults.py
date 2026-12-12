@@ -1,6 +1,8 @@
 """The default command lines of baselines/serve_vllm.sh and serve_sglang.sh equal the commands of
 baselines/RESULTS.md (review of 2026-12-09, item N9), and run_baselines.sh defaults to the protocol cells
-(256 tokens, ignore_eos, warm pass).
+(256 tokens, ignore_eos, warm pass). Since 2026-12-12 serve_vllm.sh gives vLLM the snapshot directory of the
+revision in the local cache and --served-model-name in place of the model id and --revision (the offline hub
+lookup does not find a short hash); the flags are the same.
 
 The scripts run with BASELINES_DIR pointing to a copy of common.sh and a stub serve_lib.sh that prints the
 command instead of starting a server; a fake venv holds the executables that the scripts check.
@@ -18,10 +20,10 @@ start_server() { shift 3; printf '%s\\n' "$@" > "$SERVER_DIR/argv.txt"; mkdir -p
 wait_healthy() { :; }
 """
 
-VLLM_RESULTS = ["serve", "thinkingmachines/Inkling-2-Mini", "--tensor-parallel-size", "1", "--reasoning-parser",
-                "inkling", "--max-model-len", "131072", "--max-num-seqs", "16", "--gpu-memory-utilization", "0.93",
-                "--limit-mm-per-prompt", '{"image":0,"video":0}', "--host", "127.0.0.1", "--port", "8000",
-                "--revision", "fcd43a42"]
+COMMIT = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
+VLLM_FLAGS = ["--tensor-parallel-size", "1", "--reasoning-parser", "inkling", "--max-model-len", "131072",
+              "--max-num-seqs", "16", "--gpu-memory-utilization", "0.93", "--limit-mm-per-prompt",
+              '{"image":0,"video":0}', "--host", "127.0.0.1", "--port", "8000"]
 SGL_RESULTS = ["serve", "--model-path", "thinkingmachines/Inkling-2-Mini", "--tp", "1", "--ep", "1",
                "--attention-backend", "fa4", "--dtype", "bfloat16", "--page-size", "128", "--grammar-backend",
                "xgrammar", "--reasoning-parser", "inkling", "--tool-call-parser", "inkling2", "--host", "127.0.0.1",
@@ -42,8 +44,20 @@ def setup(tmp_path):
         p.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("VLLM_", "SGL_", "MODEL_"))}
     env.update(BASELINES_DIR=str(d), BASE_DIR=str(tmp_path), SERVER_DIR=str(tmp_path / "srv"))
+    env.pop("HF_HOME", None)
+    env.pop("HF_HUB_CACHE", None)
+    env.pop("HF_HUB_OFFLINE", None)
     (tmp_path / "srv").mkdir()
+    repo = tmp_path / "hf_home" / "hub" / "models--thinkingmachines--Inkling-2-Mini"
+    (repo / "snapshots" / COMMIT).mkdir(parents=True)
+    (repo / "snapshots" / COMMIT / "config.json").write_text("{}")
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(COMMIT)
     return env
+
+
+def snapshot(tmp_path):
+    return str(tmp_path / "hf_home" / "hub" / "models--thinkingmachines--Inkling-2-Mini" / "snapshots" / COMMIT)
 
 
 def argv(tmp_path, env, script, *args, **extra):
@@ -55,10 +69,11 @@ def argv(tmp_path, env, script, *args, **extra):
 
 def test_vllm_defaults_equal_results_md(tmp_path):
     env = setup(tmp_path)
+    vllm_results = ["serve", snapshot(tmp_path), "--served-model-name", "thinkingmachines/Inkling-2-Mini"] + VLLM_FLAGS
     cmd = argv(tmp_path, env, "serve_vllm.sh")
-    assert cmd[0].endswith("venv-vllm/bin/vllm") and cmd[1:] == VLLM_RESULTS
+    assert cmd[0].endswith("venv-vllm/bin/vllm") and cmd[1:] == vllm_results
     ds = argv(tmp_path, env, "serve_vllm.sh", "dspark")
-    assert ds[1:] == VLLM_RESULTS + ["--speculative-config",
+    assert ds[1:] == vllm_results + ["--speculative-config",
                                      '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}']
     k = argv(tmp_path, env, "serve_vllm.sh", VLLM_EXTRA_FLAGS="--gpu-memory-utilization 0.97", MODEL_REVISION="main")
     assert "--revision" not in k and k[-2:] == ["--gpu-memory-utilization", "0.97"]
