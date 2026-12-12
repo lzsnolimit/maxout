@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,9 @@ private:
     std::unique_ptr<WorkerPool> pool_;
 
     Stats stats_;
+    // One gather at a time: the worker pool, the bounce buffers, the hot cache and the statistics are shared.
+    // A prefill lookahead gather on another thread and a decode gather then run one after the other.
+    std::mutex gather_mu_;
 };
 
 }  // namespace qwen4

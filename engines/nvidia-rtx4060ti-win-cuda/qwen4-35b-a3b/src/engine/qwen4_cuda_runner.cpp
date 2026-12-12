@@ -235,6 +235,8 @@ void Qwen4CudaRunner::shutdown() {
         slots_[s].mtp_seq_pos = 0;
         slots_[s].has_mtp_prev_streams = false;
     }
+    if (ple_lookahead_.valid && ple_lookahead_.fut.valid()) ple_lookahead_.fut.wait();
+    ple_lookahead_ = PleLookahead{};
     kv_pool_.shutdown();
     ple_reader_.close();
     weights_.unload();
@@ -1070,7 +1072,8 @@ bool Qwen4CudaRunner::forward_tokens(
     std::vector<uint16_t>* out_last_logits_f16,
     bool profile_nodes,
     std::string* err,
-    bool fill_mtp_kv
+    bool fill_mtp_kv,
+    int lookahead_tokens
 ) {
     if (T <= 0) return false;
     suffix_idx_.append_tokens(tokens, T);
@@ -1088,21 +1091,7 @@ bool Qwen4CudaRunner::forward_tokens(
         }
 
         auto launch_ple_async = [&](const int32_t* chunk_toks, int chunk_len, int32_t h0, int32_t h1) {
-            std::vector<int32_t> hist(static_cast<size_t>(chunk_len + 2));
-            hist[0] = h0;
-            hist[1] = h1;
-            std::memcpy(hist.data() + 2, chunk_toks, static_cast<size_t>(chunk_len) * sizeof(int32_t));
-            return std::async(std::launch::async, [this, hist = std::move(hist), chunk_len]() mutable -> PleBatch {
-                PleBatch b;
-                auto t0 = std::chrono::steady_clock::now();
-                std::vector<int64_t> rids;
-                std::vector<uint8_t> hids;
-                ple_reader_.compute_ngram_ids(hist.data(), chunk_len + 2, chunk_len, rids, hids);
-                b.ok = ple_reader_.gather_unique_rows(rids, hids, b.packed, b.uheads, b.inv, 128, &b.err);
-                auto t1 = std::chrono::steady_clock::now();
-                b.io_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                return b;
-            });
+            return launch_ple_gather_async(chunk_toks, chunk_len, h0, h1);
         };
 
         // Full 1024-token chunks avoid extra EXL3 weight reads (with 544 MiB Hot-PLE cache, ple_nvme wait is 0.01 ms);
@@ -1130,7 +1119,24 @@ bool Qwen4CudaRunner::forward_tokens(
         const int first_step = next_step_for(0);
         int32_t h0 = ple_token_hist_[0];
         int32_t h1 = ple_token_hist_[1];
-        std::future<PleBatch> cur_ple_fut = launch_ple_async(tokens, first_step, h0, h1);
+        // Use the lookahead gather of the call before when it is for exactly these tokens at this position.
+        std::future<PleBatch> cur_ple_fut;
+        if (ple_lookahead_.valid) {
+            PleLookahead& la = ple_lookahead_;
+            const bool match = la.slot == active_slot_ && la.seq_pos == seq_pos_ && la.h0 == h0 && la.h1 == h1 &&
+                               static_cast<int>(la.toks.size()) == first_step &&
+                               std::memcmp(la.toks.data(), tokens, static_cast<size_t>(first_step) * sizeof(int32_t)) == 0;
+            if (match) {
+                cur_ple_fut = std::move(la.fut);
+                ++ple_lookahead_hits_;
+            } else {
+                if (la.fut.valid()) la.fut.wait();
+                ++ple_lookahead_misses_;
+            }
+            la = PleLookahead{};
+        }
+        if (!cur_ple_fut.valid()) cur_ple_fut = launch_ple_async(tokens, first_step, h0, h1);
+        const int call_start_pos = seq_pos_;
 
         // Keep double-buffered host PleBatch alive until its async H2D DMA completes (prevents stack UAF on multi-chunk prefill!)
         PleBatch ple_hold[2];
@@ -1144,9 +1150,12 @@ bool Qwen4CudaRunner::forward_tokens(
             if (ple_ev[1]) cudaEventDestroy(ple_ev[1]);
         };
 
+        const bool trace_chunks = (std::getenv("QWEN4_PREFILL_TRACE") != nullptr);
         int chunk_idx = 0;
         while (offset < T) {
             const int step = next_step_for(offset);
+            const auto trace_t0 = std::chrono::steady_clock::now();
+            const int trace_pos = seq_pos_;
             const bool is_last = (offset + step == T);
             const int pslot = chunk_idx & 1;
             if (ple_ev_armed[pslot]) {
@@ -1168,6 +1177,17 @@ bool Qwen4CudaRunner::forward_tokens(
                     const int next_step = next_step_for(next_off);
                     next_ple_fut = launch_ple_async(tokens + next_off, next_step, next_h0, next_h1);
                     started_next = true;
+                } else if (lookahead_tokens > 8) {
+                    // The reader is idle now: read the PLE rows of the first chunk of the next call.
+                    const int la_len = std::min(lookahead_tokens, first_cap);
+                    PleLookahead& la = ple_lookahead_;
+                    la.slot = active_slot_;
+                    la.seq_pos = call_start_pos + T;
+                    la.h0 = next_h0;
+                    la.h1 = next_h1;
+                    la.toks.assign(tokens + T, tokens + T + la_len);
+                    la.fut = launch_ple_async(tokens + T, la_len, next_h0, next_h1);
+                    la.valid = true;
                 }
             };
 
@@ -1181,6 +1201,11 @@ bool Qwen4CudaRunner::forward_tokens(
                 return false;
             }
             ple_ev_armed[pslot] = true;
+            if (trace_chunks) {
+                cudaStreamSynchronize(stream_);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - trace_t0).count();
+                std::printf("[PF-TRACE] pos=%d T=%d ms=%.2f\n", trace_pos, step, ms);
+            }
             if (started_next) cur_ple_fut = std::move(next_ple_fut);
             h0 = next_h0;
             h1 = next_h1;
@@ -1202,6 +1227,26 @@ bool Qwen4CudaRunner::forward_tokens(
         offset += step;
     }
     return true;
+}
+
+std::future<Qwen4CudaRunner::PleBatch> Qwen4CudaRunner::launch_ple_gather_async(
+    const int32_t* chunk_toks, int chunk_len, int32_t h0, int32_t h1
+) {
+    std::vector<int32_t> hist(static_cast<size_t>(chunk_len + 2));
+    hist[0] = h0;
+    hist[1] = h1;
+    std::memcpy(hist.data() + 2, chunk_toks, static_cast<size_t>(chunk_len) * sizeof(int32_t));
+    return std::async(std::launch::async, [this, hist = std::move(hist), chunk_len]() mutable -> PleBatch {
+        PleBatch b;
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<int64_t> rids;
+        std::vector<uint8_t> hids;
+        ple_reader_.compute_ngram_ids(hist.data(), chunk_len + 2, chunk_len, rids, hids);
+        b.ok = ple_reader_.gather_unique_rows(rids, hids, b.packed, b.uheads, b.inv, 128, &b.err);
+        auto t1 = std::chrono::steady_clock::now();
+        b.io_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return b;
+    });
 }
 
 bool Qwen4CudaRunner::forward_prefill_chunk(
@@ -1266,7 +1311,12 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
     half*    pf_q         = reinterpret_cast<half*>(U + (10ULL << 20));                    // 4M [512, 4096] (after proj)
     half*    pf_q_gate    = reinterpret_cast<half*>(U + (14ULL << 20));                    // 4M [512, 4096]
     half*    pf_idx_q     = reinterpret_cast<half*>(U + (18ULL << 20));                    // 512K
-    float*   pf_idx_sc    = reinterpret_cast<float*>(U + (0ULL << 20));                    // 4M (dead pf_qkv!)
+    // Indexer scores: [18.5M .. 28M) is free in the QSA phase (9.5 MiB). The old 4 MiB view at [0 .. 4M) made the
+    // query batch smaller than one 64-row Tensor Core tile above 64K context tokens (QWEN4_IDX_SCRATCH_OLD=1).
+    static const bool idx_scratch_old = (std::getenv("QWEN4_IDX_SCRATCH_OLD") != nullptr);
+    float*   pf_idx_sc    = idx_scratch_old ? reinterpret_cast<float*>(U + (0ULL << 20))
+                                            : reinterpret_cast<float*>(U + (18ULL << 20) + (512ULL << 10));
+    const size_t pf_idx_sc_elems = idx_scratch_old ? (1ULL << 20) : ((19ULL << 19) / sizeof(float));  // 4 MiB or 9.5 MiB
     int32_t* pf_sel_blk   = reinterpret_cast<int32_t*>(U + (4ULL << 20));                  // 1M [512, 512]
     half*    pf_qsa_z     = reinterpret_cast<half*>(U + (5ULL << 20));                     // 4M [512, 4096]
     half*    pf_qsa_xh_o  = reinterpret_cast<half*>(U + (10ULL << 20));                    // 4M [512, 4096]
@@ -1429,8 +1479,14 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
                     const int kv_len_max = slice_pos + st;
                     const int32_t* sel_ptr = nullptr;
                     if (kv_len_max > cfg_.indexer_budget) {
+                        ScopedGpuTimer tm_idx(profile_nodes, stream_, &timing_.qsa_idx);
                         const int max_blocks = (kv_len_max + 3) >> 2;
-                        const int t_batch = std::max(1, std::min(st, static_cast<int>((1ULL << 20) / std::max(max_blocks, 1))));
+                        int t_batch = std::max(1, std::min(st, static_cast<int>(pf_idx_sc_elems / static_cast<size_t>(std::max(max_blocks, 1)))));
+                        if (!idx_scratch_old) {
+                            // Whole 64-row tiles, or one half tile of 32 rows (the kernel skips the idle half).
+                            if (t_batch >= 64) t_batch &= ~63;
+                            else if (t_batch >= 32) t_batch = 32;
+                        }
                         for (int t0 = 0; t0 < st; t0 += t_batch) {
                             const int tb = std::min(t_batch, st - t0);
                             launch_qsa_indexer_topk(
@@ -1517,10 +1573,24 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
 
     // Optional: populate 1207 MTP KV cache across prompt pairs in batched M<=16 slices (disjoint scratch_slab_!)
     if (fill_mtp_kv && weights_.mtp().loaded) {
+        // Tokens [0, skip) of this chunk are older than the MTP ring window that the caller needs (set_mtp_fill_from):
+        // their MTP positions advance without a KV write.
+        const int chunk_start = seq_pos_ - T;
+        const int skip = std::max(0, std::min(T, mtp_fill_from_abs_ - chunk_start));
         if (has_mtp_prev_streams_) {
-            fill_mtp_kv_token(d_pf_token_ids_, mtp_seq_pos_++, d_mtp_prev_streams_);
+            if (skip == 0) {
+                fill_mtp_kv_token(d_pf_token_ids_, mtp_seq_pos_, d_mtp_prev_streams_);
+            } else {
+                mtp_fill_skipped_tokens_ += 1;
+            }
+            ++mtp_seq_pos_;
         }
         int i = 0;
+        if (skip > 1) {
+            i = skip - 1;
+            mtp_seq_pos_ += i;
+            mtp_fill_skipped_tokens_ += static_cast<uint64_t>(i);
+        }
         while (i + 1 < T) {
             const int b = std::min(kMaxSpecT, (T - 1) - i);
             fill_mtp_kv_batch(d_pf_token_ids_ + (i + 1), mtp_seq_pos_,

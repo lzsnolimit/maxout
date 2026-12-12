@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
     bool bench_4way = false;
     int bench_long_ctx = 0;
     int prefill_tokens = 0;
+    bool test_prefill_paths = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -174,6 +175,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp" && i + 1 < argc) mtp_k = std::atoi(argv[++i]);
         else if (a == "--prefill" && i + 1 < argc) prefill_tokens = std::atoi(argv[++i]);
         else if (a == "--no-profile") profile = false;
+        else if (a == "--test-prefill-paths") test_prefill_paths = true;
         else if (a == "--debug-layers") debug_layers = true;
         else if (a == "--suite") run_suite = true;
         else if (a == "--bench-4way") { bench_4way = true; if (max_slots < 4) max_slots = 4; }
@@ -224,6 +226,77 @@ int main(int argc, char** argv) {
         run_parity_check(runner, parity_bin);
     }
 
+    if (test_prefill_paths) {
+        // Self-test of the two prefill serving paths: MTP tail fill and PLE lookahead across calls.
+        // Each path must give the same next token, the same greedy MTP decode and the same accepted-draft counts
+        // as the reference (one call, every MTP position filled).
+        const int ring = runner.mtp_ring_tokens();
+        const int N = ring + 1500;
+        std::vector<int32_t> ids(static_cast<size_t>(N));
+        for (int i = 0; i < N; ++i) ids[static_cast<size_t>(i)] = 2610 + ((i * 131 + (i / 97) * 17) % 3000);
+        struct PathResult { int32_t next = -1; std::vector<int32_t> seq; std::vector<int> acc; bool ok = false; };
+        auto decode_some = [&](PathResult& r) {
+            r.seq.push_back(r.next);
+            for (int round = 0; round < 24; ++round) {
+                std::vector<int32_t> em;
+                int acc = 0;
+                if (!runner.decode_mtp_round(r.seq.back(), 4, em, acc, &err)) return false;
+                r.seq.insert(r.seq.end(), em.begin(), em.end());
+                r.acc.push_back(acc);
+            }
+            return true;
+        };
+        auto run_path = [&](int mode) {
+            PathResult r;
+            runner.reset_sequence();
+            runner.set_mtp_fill_from(mode == 1 ? (N - ring - 16) : 0);
+            if (mode <= 1) {
+                r.ok = runner.forward_tokens(ids.data(), N, r.next, nullptr, false, &err, true);
+            } else {
+                // mode 2: calls of 1024 tokens with the correct lookahead. mode 3: the second call is shorter
+                // than the lookahead (512), so the lookahead result does not match and is not used.
+                int off = 0;
+                int call = 0;
+                r.ok = true;
+                while (off < N && r.ok) {
+                    int len = std::min(1024, N - off);
+                    if (mode == 3 && call == 1) len = std::min(512, N - off);
+                    const int next_len = std::min(1024, N - off - len);
+                    r.ok = runner.forward_tokens(ids.data() + off, len, r.next, nullptr, false, &err, true, next_len);
+                    off += len;
+                    ++call;
+                }
+            }
+            runner.set_mtp_fill_from(0);
+            if (r.ok) r.ok = decode_some(r);
+            return r;
+        };
+        const uint64_t skip0 = runner.mtp_fill_skipped_tokens();
+        const PathResult ref = run_path(0);
+        const PathResult tail = run_path(1);
+        const uint64_t skipped = runner.mtp_fill_skipped_tokens() - skip0;
+        const uint64_t h0 = runner.ple_lookahead_hits(), m0 = runner.ple_lookahead_misses();
+        const PathResult la = run_path(2);
+        const uint64_t h1 = runner.ple_lookahead_hits(), m1 = runner.ple_lookahead_misses();
+        const PathResult mis = run_path(3);
+        const uint64_t h2 = runner.ple_lookahead_hits(), m2 = runner.ple_lookahead_misses();
+        auto same = [&](const PathResult& r) { return r.ok && ref.ok && r.next == ref.next && r.seq == ref.seq && r.acc == ref.acc; };
+        const int n_calls = (N + 1023) / 1024;
+        const bool tail_ok = same(tail) && skipped > 0;
+        const bool la_ok = same(la) && (h1 - h0) == static_cast<uint64_t>(n_calls - 1) && (m1 - m0) == 0;
+        const bool mis_ok = same(mis) && (m2 - m1) >= 1;
+        std::printf("[PREFILL-PATHS] N=%d ring=%d ref_ok=%d next=%d decoded=%zu\n", N, ring, ref.ok ? 1 : 0, ref.next, ref.seq.size());
+        std::printf("[PREFILL-PATHS] mtp_tail_fill: same=%d skipped_tokens=%llu -> %s\n", same(tail) ? 1 : 0,
+                    static_cast<unsigned long long>(skipped), tail_ok ? "OK" : "FAIL");
+        std::printf("[PREFILL-PATHS] ple_lookahead: same=%d hits=%llu (expect %d) misses=%llu -> %s\n", same(la) ? 1 : 0,
+                    static_cast<unsigned long long>(h1 - h0), n_calls - 1, static_cast<unsigned long long>(m1 - m0), la_ok ? "OK" : "FAIL");
+        std::printf("[PREFILL-PATHS] ple_lookahead_mismatch: same=%d hits=%llu misses=%llu -> %s\n", same(mis) ? 1 : 0,
+                    static_cast<unsigned long long>(h2 - h1), static_cast<unsigned long long>(m2 - m1), mis_ok ? "OK" : "FAIL");
+        const bool all_ok = tail_ok && la_ok && mis_ok;
+        std::printf("%s\n", all_ok ? "[PASS] prefill paths" : "[FAIL] prefill paths");
+        return all_ok ? 0 : 1;
+    }
+
     if (prefill_tokens > 0) {
         std::vector<int32_t> pp_ids(static_cast<size_t>(prefill_tokens));
         for (int i = 0; i < prefill_tokens; ++i) pp_ids[static_cast<size_t>(i)] = 2610 + (i % 500);
@@ -239,8 +312,12 @@ int main(int argc, char** argv) {
         }
         runner.reset_sequence();
         int32_t ptok = 0;
+        // Diagnosis: QWEN4_BENCH_FILL_MTP=1 fills the MTP KV as the server does (2 = only the last ring of tokens).
+        int bench_fill_mtp = 0;
+        if (const char* e = std::getenv("QWEN4_BENCH_FILL_MTP")) bench_fill_mtp = std::atoi(e);
+        if (bench_fill_mtp == 2) runner.set_mtp_fill_from(prefill_tokens - runner.mtp_ring_tokens() - 16);
         auto tp0 = std::chrono::steady_clock::now();
-        if (!runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok, nullptr, false, &err)) {
+        if (!runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok, nullptr, false, &err, bench_fill_mtp != 0)) {
             std::cerr << "[FAIL] prefill: " << err << "\n";
             return 1;
         }
@@ -252,12 +329,17 @@ int main(int argc, char** argv) {
                     runner.ple_reader().ram_cache_bytes() / (1024.0 * 1024.0),
                     static_cast<unsigned long long>(ps_ple.total_cache_hits),
                     static_cast<unsigned long long>(ps_ple.total_nvme_reads));
+        if (bench_fill_mtp != 0) {
+            std::printf("[PREFILL-MTP] fill_mode=%d skipped_tokens=%llu mtp_pos=%d\n", bench_fill_mtp,
+                        static_cast<unsigned long long>(runner.mtp_fill_skipped_tokens()), runner.slot_mtp_seq_pos(0));
+        }
 
         if (profile) {
             runner.reset_sequence();
             runner.reset_node_timing();
+            qwen4::kprof_reset();
             int32_t ptok2 = 0;
-            if (runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok2, nullptr, true, &err)) {
+            if (runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok2, nullptr, true, &err, bench_fill_mtp != 0)) {
                 const auto& nt = runner.node_timing();
                 std::printf("\n=== Per-Node Prefill Profile (pp%d) ===\n", prefill_tokens);
                 std::printf("  embed      : %7.2f ms\n", nt.embed);
@@ -268,6 +350,7 @@ int main(int argc, char** argv) {
                 std::printf("  gdn_rec    : %7.2f ms\n", nt.gdn_rec);
                 std::printf("  qsa_proj   : %7.2f ms\n", nt.qsa_proj);
                 std::printf("  qsa_attn   : %7.2f ms\n", nt.qsa_attn);
+                std::printf("    of which qsa_idx : %7.2f ms\n", nt.qsa_idx);
                 std::printf("  moe_router : %7.2f ms\n", nt.moe_router);
                 std::printf("  moe_routed : %7.2f ms\n", nt.moe_routed);
                 std::printf("  moe_shared : %7.2f ms\n", nt.moe_shared);
@@ -276,6 +359,7 @@ int main(int argc, char** argv) {
                             1000.0 * prefill_tokens / std::max(nt.total(), 1e-6));
             }
         }
+        qwen4::kprof_dump();
         const auto& cnt = qwen4::exl3_counters();
         std::printf("[COUNTERS] gemv_fast=%llu gemm_recon_cublas=%llu moe_fused=%llu ref_fallbacks=%llu\n",
                     static_cast<unsigned long long>(cnt.gemv_fast),

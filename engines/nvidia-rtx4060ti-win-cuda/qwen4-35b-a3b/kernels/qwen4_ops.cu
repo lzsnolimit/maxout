@@ -801,9 +801,34 @@ __device__ __forceinline__ uint32_t f32_to_ordered_u32(float v) {
     return u ^ mask;
 }
 
-// 100% deterministic, zero-atomicAdd 256-thread Top-K selector!
-// Exact 32-bit ordered-uint32 binary search + single-pass warp-ballot prefix-sum emission in strictly
-// ascending block-index order (b_0 < b_1 < ... < b_{K-1}) with deterministic lowest-index tie breaking.
+// Deterministic 256-thread Top-K selector. Output: the block_topk blocks with the highest scores, in strictly
+// ascending block-index order (b_0 < b_1 < ... < b_{K-1}); equal scores at the threshold go to the lowest indices.
+//   1. Threshold = K-th largest ordered-uint32 score, found by a 4-pass MSB-first radix histogram (8 bits per pass).
+//      The histogram counts are integers, so the shared-memory atomicAdd does not change the result.
+//   2. Emission in 2 passes: each thread owns one contiguous index range, counts its picks, gets its output
+//      offset from a prefix sum over the threads, then writes its picks in index order.
+// The selected set and its order are the same as those of the 32-step binary search that this replaces.
+__device__ __forceinline__ int qsa_block_excl_scan256(int v, int* s_wtot) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    int inc = v;
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const int o = __shfl_up_sync(0xffffffffu, inc, s);
+        if (lane >= s) inc += o;
+    }
+    if (lane == 31) s_wtot[warp_id] = inc;
+    __syncthreads();
+    int lower = 0;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp_id) lower += s_wtot[w];
+    }
+    __syncthreads();
+    return lower + inc - v;
+}
+
 __device__ void qsa_select_topk_det_block(
     const float* __restrict__ sc,
     int32_t* __restrict__ out,
@@ -821,125 +846,85 @@ __device__ void qsa_select_topk_det_block(
         return;
     }
 
-    __shared__ uint32_t s_min_u[8];
-    __shared__ uint32_t s_max_u[8];
-    __shared__ int s_cnt[8];
-    __shared__ int s_eq_cnt[8];
-    __shared__ uint32_t s_lo_u, s_hi_u;
-    __shared__ int s_hi_gt_cnt;
+    __shared__ int s_hist[256];
+    __shared__ int s_wtot[8];
+    __shared__ int s_sel_bin;
+    __shared__ int s_sel_gt;
 
-    uint32_t lo_v = 0xffffffffu;
-    uint32_t hi_v = 0u;
-    for (int b = tid; b < valid_blocks; b += 256) {
-        uint32_t u = f32_to_ordered_u32(sc[b]);
-        if (u < lo_v) lo_v = u;
-        if (u > hi_v) hi_v = u;
-    }
-    #pragma unroll
-    for (int s = 16; s >= 1; s >>= 1) {
-        uint32_t olo = __shfl_xor_sync(0xffffffffu, lo_v, s);
-        uint32_t ohi = __shfl_xor_sync(0xffffffffu, hi_v, s);
-        if (olo < lo_v) lo_v = olo;
-        if (ohi > hi_v) hi_v = ohi;
-    }
-    if (lane == 0) {
-        s_min_u[warp_id] = lo_v;
-        s_max_u[warp_id] = hi_v;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t mn = s_min_u[0], mx = s_max_u[0];
-        for (int i = 1; i < 8; ++i) {
-            if (s_min_u[i] < mn) mn = s_min_u[i];
-            if (s_max_u[i] > mx) mx = s_max_u[i];
-        }
-        s_lo_u = mn;
-        s_hi_u = mx;
-        s_hi_gt_cnt = 0;  // count(u > max_u) == 0
-    }
-    __syncthreads();
-
-    // Exact binary search on uint32_t (<= 32 steps, terminates early when s_lo_u == s_hi_u):
-    // Invariants: count(u > s_hi_u) == s_hi_gt_cnt <= block_topk, and count(u >= s_lo_u) >= block_topk.
-    for (int it = 0; it < 32; ++it) {
-        const uint32_t cur_lo = s_lo_u;
-        const uint32_t cur_hi = s_hi_u;
-        if (cur_lo >= cur_hi) break;
-        const uint32_t mid = cur_lo + ((cur_hi - cur_lo) >> 1);
-        int c = 0;
+    // 1. Radix select: after pass p the top 8*(p+1) bits of the K-th largest value are known.
+    uint32_t prefix = 0u;
+    uint32_t pmask = 0u;
+    int need = block_topk;   // rank of the threshold among the values that match the prefix
+    #pragma unroll 1
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - (pass << 3);
+        s_hist[tid] = 0;
+        __syncthreads();
         for (int b = tid; b < valid_blocks; b += 256) {
-            if (f32_to_ordered_u32(sc[b]) > mid) ++c;
-        }
-        #pragma unroll
-        for (int s = 16; s >= 1; s >>= 1) c += __shfl_xor_sync(0xffffffffu, c, s);
-        if (lane == 0) s_cnt[warp_id] = c;
-        __syncthreads();
-        if (tid == 0) {
-            int tot = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3] + s_cnt[4] + s_cnt[5] + s_cnt[6] + s_cnt[7];
-            if (tot > block_topk) {
-                s_lo_u = mid + 1u;
-            } else {
-                s_hi_u = mid;
-                s_hi_gt_cnt = tot;
-            }
-        }
-        __syncthreads();
-    }
-
-    const uint32_t thresh_u = s_hi_u;
-    const int need_eq = block_topk - s_hi_gt_cnt;
-    const uint32_t lane_mask = (1u << lane) - 1u;
-
-    // Single-pass deterministic emission in strictly ascending block-index order (0 atomicAdd!):
-    int out_seen = 0;
-    int eq_seen = 0;
-    for (int base = 0; base < valid_blocks; base += 256) {
-        if (out_seen >= block_topk) break;
-        const int b = base + tid;
-        bool is_gt = false;
-        bool is_eq = false;
-        if (b < valid_blocks) {
             const uint32_t u = f32_to_ordered_u32(sc[b]);
-            is_gt = (u > thresh_u);
-            is_eq = (u == thresh_u);
+            if ((u & pmask) == prefix) atomicAdd(&s_hist[(u >> shift) & 255u], 1);
         }
-        const uint32_t eq_ballot = __ballot_sync(0xffffffffu, is_eq);
-        const int eq_lane_off = __popc(eq_ballot & lane_mask);
-        if (lane == 0) s_eq_cnt[warp_id] = __popc(eq_ballot);
         __syncthreads();
-        int eq_warp_off = 0;
+        const int own = s_hist[tid];
+        int suf = own;       // sum of the bins [tid .. end of warp]
+        #pragma unroll
+        for (int s = 1; s < 32; s <<= 1) {
+            const int o = __shfl_down_sync(0xffffffffu, suf, s);
+            if (lane + s < 32) suf += o;
+        }
+        if (lane == 0) s_wtot[warp_id] = suf;
+        __syncthreads();
+        int higher = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (w < warp_id) eq_warp_off += s_eq_cnt[w];
+            if (w > warp_id) higher += s_wtot[w];
         }
-        const int eq_chunk_tot = s_eq_cnt[0] + s_eq_cnt[1] + s_eq_cnt[2] + s_eq_cnt[3] +
-                                 s_eq_cnt[4] + s_eq_cnt[5] + s_eq_cnt[6] + s_eq_cnt[7];
-        const bool take = is_gt || (is_eq && (eq_seen + eq_warp_off + eq_lane_off < need_eq));
-        const uint32_t tk_ballot = __ballot_sync(0xffffffffu, take);
-        const int tk_lane_off = __popc(tk_ballot & lane_mask);
-        if (lane == 0) s_cnt[warp_id] = __popc(tk_ballot);
+        const int cnt_ge = suf + higher;     // values in bins >= tid
+        const int cnt_gt = cnt_ge - own;     // values in bins >  tid
+        if (cnt_gt < need && need <= cnt_ge) {
+            s_sel_bin = tid;
+            s_sel_gt = cnt_gt;
+        }
         __syncthreads();
-        int tk_warp_off = 0;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            if (w < warp_id) tk_warp_off += s_cnt[w];
-        }
-        const int tk_chunk_tot = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3] +
-                                 s_cnt[4] + s_cnt[5] + s_cnt[6] + s_cnt[7];
-        if (take) {
-            const int dst = out_seen + tk_warp_off + tk_lane_off;
-            if (dst < block_topk) out[dst] = b;
-        }
-        out_seen += tk_chunk_tot;
-        eq_seen += eq_chunk_tot;
+        prefix |= static_cast<uint32_t>(s_sel_bin) << shift;
+        pmask |= 0xffu << shift;
+        need -= s_sel_gt;
         __syncthreads();
     }
-    for (int i = out_seen + tid; i < block_topk; i += 256) {
-        out[i] = -1;
+
+    const uint32_t thresh_u = prefix;
+    const int need_eq = need;   // number of values equal to the threshold that are selected (lowest indices first)
+
+    // 2. Order-preserving emission with contiguous per-thread index ranges.
+    const int span = (valid_blocks + 255) >> 8;
+    const int b_begin = min(tid * span, valid_blocks);
+    const int b_end = min(b_begin + span, valid_blocks);
+    int gt_l = 0;
+    int eq_l = 0;
+    for (int b = b_begin; b < b_end; ++b) {
+        const uint32_t u = f32_to_ordered_u32(sc[b]);
+        gt_l += (u > thresh_u) ? 1 : 0;
+        eq_l += (u == thresh_u) ? 1 : 0;
+    }
+    const int eq_before = qsa_block_excl_scan256(eq_l, s_wtot);
+    const int take_eq = max(0, min(eq_l, need_eq - eq_before));
+    int o = qsa_block_excl_scan256(gt_l + take_eq, s_wtot);
+    int e = 0;
+    for (int b = b_begin; b < b_end; ++b) {
+        const uint32_t u = f32_to_ordered_u32(sc[b]);
+        bool take = (u > thresh_u);
+        if (u == thresh_u) {
+            take = (e < take_eq);
+            ++e;
+        }
+        if (take) {
+            if (o < block_topk) out[o] = b;
+            ++o;
+        }
     }
 }
 
-// Fast 256-thread deterministic zero-atomicAdd top-K selector (<0.03 ms even at 300K!).
+// 256-thread deterministic top-K selector: one block for each query.
 __global__ void qsa_indexer_select_topk_kernel(
     const float* __restrict__ scores,
     int32_t* __restrict__ sel_blocks,
@@ -2150,6 +2135,7 @@ void launch_hc_mix_f16(
 ) {
     const bool has_inj = (post_out_f32 != nullptr && hc.block_inject.ptr != nullptr);
     const bool fuse_inj = has_inj && !exl3_force_reference();
+    KPROF_BEGIN(kp_n, "hc.norm(+inj)", stream);
     hc_norm_f32_to_f16_kernel<<<M * 4, 256, 0, stream>>>(
         streams_f32, hc.hc_norm.ptr, scratch_normed,
         fuse_inj ? reinterpret_cast<const half*>(hc.block_inject.ptr) : nullptr,
@@ -2161,6 +2147,7 @@ void launch_hc_mix_f16(
             reinterpret_cast<const float*>(scratch_inj), post_out_f32, M
         );
     }
+    KPROF_END(kp_n);
     if (M <= 16 && !exl3_force_reference()) {
         // Wave D4: Unified BM=16 Tensor-Core HC Down + Up-Collapse for M=1..16 (saturates 288 GB/s, bit-identical!)
         float* splits_f32 = reinterpret_cast<float*>(scratch_up);
@@ -2182,12 +2169,16 @@ void launch_hc_mix_f16(
             cudaFuncSetAttribute(hc_up_collapse_mma_prefill_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
             hc_prefill_carveout = true;
         }
+        KPROF_BEGIN(kp_d, "hc.down_silu_mma", stream);
         hc_down_silu_mma_prefill_kernel<<<dim3(4, (M + 63) / 64), 256, 0, stream>>>(
             scratch_normed, reinterpret_cast<const half*>(hc.input_mix_down.ptr), scratch_lowrank, M
         );
+        KPROF_END(kp_d);
+        KPROF_BEGIN(kp_u, "hc.up_collapse_mma", stream);
         hc_up_collapse_mma_prefill_kernel<<<dim3(32, (M + 63) / 64), 256, 0, stream>>>(
             scratch_normed, scratch_lowrank, reinterpret_cast<const half*>(hc.input_mix_up.ptr), mixed_out_f16, M
         );
+        KPROF_END(kp_u);
     } else {
         launch_dense_linear_f16(cublas, scratch_normed, reinterpret_cast<const half*>(hc.input_mix_down.ptr),
                                 scratch_lowrank, M, 8192, 256, stream);
@@ -2322,6 +2313,7 @@ void launch_qsa_prep_and_write_k4v4(
     float eps,
     cudaStream_t stream
 ) {
+    KProfScope kp_prep("qsa.prep_write_kv", stream);
     dim3 grid(T, 22);
     qsa_qkv_prep_k4v4_kernel<<<grid, 256, 0, stream>>>(
         q_proj_in, k_proj_in, v_proj_in, idx_qk_in,
@@ -2436,6 +2428,7 @@ void launch_qsa_indexer_topk(
 ) {
     const int max_blocks = (pos_offset + T + 3) >> 2;
     if (max_blocks <= 0) return;
+    KPROF_BEGIN(kp_sc, (T >= 16 && !exl3_force_reference()) ? "qsa.idx_score_tc" : "qsa.idx_score_scalar", stream);
     if (T >= 16 && !exl3_force_reference()) {
         static bool idx_tc_carveout = false;
         if (!idx_tc_carveout) {
@@ -2457,8 +2450,25 @@ void launch_qsa_indexer_topk(
             idx_q, pk_pool_layer, block_table, scores_scratch, T, pos_offset, max_blocks
         );
     }
+    KPROF_END(kp_sc);
+    KProfScope kp_sel("qsa.idx_select_topk", stream);
     qsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
         scores_scratch, sel_blocks_out, T, pos_offset, max_blocks, block_topk
+    );
+}
+
+void launch_qsa_select_topk_only(
+    const float* scores,
+    int32_t* sel_blocks_out,
+    int T,
+    int pos_offset,
+    int max_blocks,
+    int block_topk,
+    cudaStream_t stream
+) {
+    if (T <= 0 || max_blocks <= 0) return;
+    qsa_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
+        scores, sel_blocks_out, T, pos_offset, max_blocks, block_topk
     );
 }
 
@@ -2759,16 +2769,19 @@ __global__ void __launch_bounds__(256, 2) qsa_indexer_score_tc_kernel(
 
         float dot0[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
         float dot1[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-        #pragma unroll
-        for (int k_off = 0; k_off < 128; k_off += 16) {
-            uint32_t b0r, b1r, b2r, b3r;
-            ldmatrix_m8n8_x4_shared_ops(b0r, b1r, b2r, b3r, &s_pk[nw * 16 + ld_b_r][k_off + ld_b_c]);
+        // A warp whose 32 query rows are all padding (row >= T) has no result to store: it skips the MMA loop.
+        if (t0 + mw * 32 < T) {
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                uint32_t a0r, a1r, a2r, a3r;
-                ldmatrix_m8n8_x4_shared_ops(a0r, a1r, a2r, a3r, &s_q[mw * 32 + mi * 16 + ld_a_r][k_off + ld_a_c]);
-                mma_m16n8k16_ops(dot0[mi][0], dot0[mi][1], dot0[mi][2], dot0[mi][3], a0r, a1r, a2r, a3r, b0r, b1r);
-                mma_m16n8k16_ops(dot1[mi][0], dot1[mi][1], dot1[mi][2], dot1[mi][3], a0r, a1r, a2r, a3r, b2r, b3r);
+            for (int k_off = 0; k_off < 128; k_off += 16) {
+                uint32_t b0r, b1r, b2r, b3r;
+                ldmatrix_m8n8_x4_shared_ops(b0r, b1r, b2r, b3r, &s_pk[nw * 16 + ld_b_r][k_off + ld_b_c]);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    uint32_t a0r, a1r, a2r, a3r;
+                    ldmatrix_m8n8_x4_shared_ops(a0r, a1r, a2r, a3r, &s_q[mw * 32 + mi * 16 + ld_a_r][k_off + ld_a_c]);
+                    mma_m16n8k16_ops(dot0[mi][0], dot0[mi][1], dot0[mi][2], dot0[mi][3], a0r, a1r, a2r, a3r, b0r, b1r);
+                    mma_m16n8k16_ops(dot1[mi][0], dot1[mi][1], dot1[mi][2], dot1[mi][3], a0r, a1r, a2r, a3r, b2r, b3r);
+                }
             }
         }
         #pragma unroll
@@ -4268,6 +4281,7 @@ void launch_qsa_attn_k4v4_paged(
 ) {
     if (T >= 16 && !exl3_force_reference()) {
         const bool any_sparse = (sel_blocks != nullptr) && ((pos_offset + T) > block_topk * 4);
+        KProfScope kp_at(any_sparse ? "qsa.attn_sparse_v2" : "qsa.attn_dense_tc", stream);
         if (!any_sparse) {
             static bool qsa_dense_carveout = false;
             if (!qsa_dense_carveout) {
@@ -4364,6 +4378,7 @@ void launch_hc_apply_and_mix_f16(
 ) {
     const bool has_inj = (post_out_f32 != nullptr && hc.block_inject.ptr != nullptr);
     const bool fuse_inj = has_inj && !exl3_force_reference();
+    KPROF_BEGIN(kp_n, "hc.apply_norm(+inj)", stream);
     hc_apply_and_norm_f32_to_f16_kernel<<<M * 4, 256, 0, stream>>>(
         streams_f32_io, prev_branch_f16, prev_post_f32, hc.hc_norm.ptr, scratch_normed,
         fuse_inj ? reinterpret_cast<const half*>(hc.block_inject.ptr) : nullptr,
@@ -4375,6 +4390,7 @@ void launch_hc_apply_and_mix_f16(
             reinterpret_cast<const float*>(scratch_inj), post_out_f32, M
         );
     }
+    KPROF_END(kp_n);
     if (M <= 16 && !exl3_force_reference()) {
         float* splits_f32 = reinterpret_cast<float*>(scratch_up);
         hc_down_mma_m16_kernel<<<dim3(16, 8), 128, 0, stream>>>(
@@ -4394,12 +4410,16 @@ void launch_hc_apply_and_mix_f16(
             cudaFuncSetAttribute(hc_up_collapse_mma_prefill_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
             hc_prefill_carveout = true;
         }
+        KPROF_BEGIN(kp_d, "hc.down_silu_mma", stream);
         hc_down_silu_mma_prefill_kernel<<<dim3(4, (M + 63) / 64), 256, 0, stream>>>(
             scratch_normed, reinterpret_cast<const half*>(hc.input_mix_down.ptr), scratch_lowrank, M
         );
+        KPROF_END(kp_d);
+        KPROF_BEGIN(kp_u, "hc.up_collapse_mma", stream);
         hc_up_collapse_mma_prefill_kernel<<<dim3(32, (M + 63) / 64), 256, 0, stream>>>(
             scratch_normed, scratch_lowrank, reinterpret_cast<const half*>(hc.input_mix_up.ptr), mixed_out_f16, M
         );
+        KPROF_END(kp_u);
     } else {
         launch_dense_linear_f16(cublas, scratch_normed, reinterpret_cast<const half*>(hc.input_mix_down.ptr),
                                 scratch_lowrank, M, 8192, 256, stream);
@@ -9138,6 +9158,7 @@ void launch_gdn_recurrence_chunk64_wy(
     }
 
     int c0 = 0;
+    KProfScope kp_wy("gdn.wy_recurrence(all)", stream);
 
     // Wave P3.5: NC=4 Batched-Across-Chunks WY-GDN (100% exact FP32 accum across all 30 GDN layers!)
     if (scratch_small_64kb != nullptr && T >= 256) {
@@ -9169,10 +9190,13 @@ void launch_gdn_recurrence_chunk64_wy(
             const half* b_b   = in_b + static_cast<size_t>(c0) * 32ULL;
             half* y_b         = y_out + static_cast<size_t>(c0) * 4096ULL;
 
-            gdn_wy_prep_f16_64_batched_kernel<<<dim3(32, 4), 256, 0, stream>>>(
-                qkv_b, a_b, b_b, A_log_bf16, dt_bias_bf16,
-                B_Qn, B_Qd, B_Kn, B_Ke, B_Ks, B_Vs, d_G, d_beta, d_G_end
-            );
+            {
+                KProfScope kp_pr("gdn.wy_prep(sub)", stream);
+                gdn_wy_prep_f16_64_batched_kernel<<<dim3(32, 4), 256, 0, stream>>>(
+                    qkv_b, a_b, b_b, A_log_bf16, dt_bias_bf16,
+                    B_Qn, B_Qd, B_Kn, B_Ke, B_Ks, B_Vs, d_G, d_beta, d_G_end
+                );
+            }
             cublasGemmStridedBatchedEx(
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128, &one,
                 B_Kn, CUDA_R_16F, 128, st_64_128,
@@ -9200,9 +9224,12 @@ void launch_gdn_recurrence_chunk64_wy(
                 B_Mf16, CUDA_R_16F, 64, st_64_64,
                 &zero, B_U, CUDA_R_16F, 128, st_64_128, 128, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
             );
-            gdn_wy_state_loop_chunks_kernel<<<dim3(4, 32), 128, 0, stream>>>(
-                ssm_state_io, B_W, B_U, B_Qd, B_Ke, B_QKf16, y_b, d_G_end, 4
-            );
+            {
+                KProfScope kp_sl("gdn.wy_state_loop(sub)", stream);
+                gdn_wy_state_loop_chunks_kernel<<<dim3(4, 32), 128, 0, stream>>>(
+                    ssm_state_io, B_W, B_U, B_Qd, B_Ke, B_QKf16, y_b, d_G_end, 4
+                );
+            }
         }
     }
 
@@ -9816,9 +9843,11 @@ void launch_moe_top8_prefill_mma(
     float* out_f32 = reinterpret_cast<float*>(ab + (0ULL << 20));
 
     // 1. GPU-side bucket sort into <= 64-row tiles per expert (0 host syncs!)
+    KPROF_BEGIN(kp_sort, "moe.bucket_sort", stream);
     moe_bucket_sort_tiles_kernel<<<1, 256, 0, stream>>>(
         top8_ids, top8_weights, d_num_tiles, d_tiles, d_sorted_tok, d_sorted_w, d_sorted_eid, d_sorted_k, mk
     );
+    KPROF_END(kp_sort);
 
     // 2. BM=64 x BN=128 Fused Pre-WHT128 + Gate/Up Tensor-Core MMA (100 KiB smem carveout -> 3-4 blocks/SM!)
     static bool moe_carveout_set = false;
@@ -9832,6 +9861,7 @@ void launch_moe_top8_prefill_mma(
         moe_carveout_set = true;
     }
     dim3 gu_grid(4, 2 * max_tiles);
+    KPROF_BEGIN(kp_gu, "moe.gate_up_mma", stream);
     if (moe.expert_k_x2 == 5) {
         moe_grouped_gate_up_fused_pre_mma_kernel<5><<<gu_grid, 256, 0, stream>>>(
             x_in, d_num_tiles, d_tiles, d_sorted_tok, moe.experts_dev, yh_g, yh_u, max_tiles);
@@ -9846,14 +9876,18 @@ void launch_moe_top8_prefill_mma(
             x_in, d_num_tiles, d_tiles, d_sorted_tok, moe.experts_dev, yh_g, yh_u, max_tiles);
     }
 
+    KPROF_END(kp_gu);
     // 3. Post-WHT128 Gate/Up + SiLU*Up + Pre-WHT128 Down -> xh_d
     const int mid_grid = (mk * 4 + 7) / 8;
+    KPROF_BEGIN(kp_mid, "moe.mid_silu_wht", stream);
     moe_bucketed_post_silu_pre_down_kernel<<<mid_grid, 256, 0, stream>>>(
         yh_g, yh_u, d_sorted_eid, moe.experts_dev, xh_d, mk
     );
+    KPROF_END(kp_mid);
 
     // 4. BM=64 x BN=128 Fused Down TC MMA + Epilogue Post-WHT128
     dim3 dn_grid(16, max_tiles);
+    KPROF_BEGIN(kp_dn, "moe.down_mma+sum", stream);
     if (T <= 256) {
         // 100% deterministic zero-atomicAdd path (det_out_f16 [T*8, 2048] <= 8 MiB aliases dead yh_g!)
         if (moe.expert_k_x2 == 5) {
@@ -9889,6 +9923,7 @@ void launch_moe_top8_prefill_mma(
         const int n_vec4 = T * 512;
         f32_to_f16_vec4_kernel<<<(n_vec4 + 255) / 256, 256, 0, stream>>>(out_f32, out_f16, n_vec4);
     }
+    KPROF_END(kp_dn);
     exl3_counters().moe_fused += 1;
 }
 

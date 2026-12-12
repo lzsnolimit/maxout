@@ -723,9 +723,10 @@ int main(int argc, char** argv) {
         cudaFree(d_dtok); cudaFree(d_btok); cudaFree(d_em); cudaFree(d_na); cudaFree(d_sm);
     }
 
-    // 10. Wave S5 Parity: Batched sm_89 TC QSA Indexer Scoring (IdxQ @ PK^T) vs scalar reference
+    // 10. Wave S5 Parity: Batched sm_89 TC QSA Indexer Scoring (IdxQ @ PK^T) vs scalar reference.
+    //     T = 32 and T = 40 have a 64-row tile whose second half is all or part padding (idle-warp skip).
+    for (const int T : {128, 32, 40})
     {
-        const int T = 128;
         const int pos_offset = 4096;
         const int max_blocks = (pos_offset + T + 3) >> 2;  // 1056 blocks
         const int num_pages = (max_blocks + 3) >> 2;       // 264 pages
@@ -886,6 +887,88 @@ int main(int argc, char** argv) {
 
         cudaFree(d_q); cudaFree(d_g); cudaFree(d_out_v2); cudaFree(d_out_ref);
         cudaFree(d_kp); cudaFree(d_vp); cudaFree(d_bt); cudaFree(d_sel);
+    }
+
+    // 12. Radix top-K block selector: exact match with a CPU sort (highest scores, ties to the lowest index,
+    //     ascending output), for few / many blocks, ties at the threshold, masked and negative scores.
+    {
+        struct SelCase { const char* name; int valid; int topk; int mode; };
+        const SelCase cases[] = {
+            {"few_le_topk", 300, 512, 0},      // valid <= topk: identity + -1 fill
+            {"eq_topk", 512, 512, 0},
+            {"topk_plus1", 513, 512, 0},
+            {"random_4k", 4096, 512, 0},
+            {"random_75k", 75008, 512, 0},
+            {"ties_64", 4099, 512, 1},         // 64 distinct values: many ties at the threshold
+            {"all_equal", 3001, 512, 2},       // every score equal: lowest indices win
+            {"neg_and_masked", 20000, 512, 3}, // negative scores and -1e30 masks, fewer real values than topk
+            {"two_values", 70001, 512, 4},     // threshold value has thousands of copies
+            {"small_topk", 1000, 7, 0},
+        };
+        bool sel_ok = true;
+        uint32_t rng = 0x1234567u;
+        auto next_u = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+        for (const SelCase& c : cases) {
+            const int T = 3;
+            const int pos_offset = c.valid * 4 - 1 - (T - 1);   // row t has ((pos_offset + t + 1) >> 2) valid blocks
+            const int max_blocks = (pos_offset + T + 3) >> 2;
+            std::vector<float> h_sc(static_cast<size_t>(T) * max_blocks);
+            for (int t = 0; t < T; ++t) {
+                for (int b = 0; b < max_blocks; ++b) {
+                    float v = 0.0f;
+                    const uint32_t r = next_u();
+                    switch (c.mode) {
+                        case 0: v = static_cast<float>(r >> 8) * (1.0f / 16777216.0f) * 37.0f; break;
+                        case 1: v = static_cast<float>((r >> 9) % 64u) * 0.125f; break;
+                        case 2: v = 1.5f; break;
+                        case 3: v = ((r >> 7) % 50u == 0u) ? (static_cast<float>((r >> 12) % 1000u) * 0.01f - 5.0f) : -1e30f; break;
+                        default: v = ((r >> 11) & 1u) ? 2.0f : -0.0f; break;
+                    }
+                    h_sc[static_cast<size_t>(t) * max_blocks + b] = v;
+                }
+            }
+            float* d_sc = nullptr;
+            int32_t* d_sel = nullptr;
+            cudaMalloc(&d_sc, h_sc.size() * sizeof(float));
+            cudaMalloc(&d_sel, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
+            cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemset(d_sel, 0x7f, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
+            qwen4::launch_qsa_select_topk_only(d_sc, d_sel, T, pos_offset, max_blocks, c.topk, stream);
+            const cudaError_t ce = cudaStreamSynchronize(stream);
+            std::vector<int32_t> h_sel(static_cast<size_t>(T) * c.topk);
+            cudaMemcpy(h_sel.data(), d_sel, h_sel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            int bad_rows = 0;
+            for (int t = 0; t < T; ++t) {
+                const int valid = (pos_offset + t + 1) >> 2;
+                const float* row = h_sc.data() + static_cast<size_t>(t) * max_blocks;
+                std::vector<int32_t> expect(static_cast<size_t>(c.topk), -1);
+                if (valid <= c.topk) {
+                    for (int b = 0; b < valid; ++b) expect[static_cast<size_t>(b)] = b;
+                } else {
+                    std::vector<int32_t> idx(static_cast<size_t>(valid));
+                    for (int b = 0; b < valid; ++b) idx[static_cast<size_t>(b)] = b;
+                    // The kernel orders scores by their ordered-uint32 bit pattern: -0.0f < +0.0f.
+                    auto key = [&](int b) {
+                        uint32_t u = 0;
+                        std::memcpy(&u, &row[b], sizeof(u));
+                        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+                    };
+                    std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+                        const uint32_t ka = key(a), kb = key(b);
+                        if (ka != kb) return ka > kb;
+                        return a < b;
+                    });
+                    std::copy(idx.begin(), idx.begin() + c.topk, expect.begin());
+                    std::sort(expect.begin(), expect.end());
+                }
+                if (!std::equal(expect.begin(), expect.end(), h_sel.begin() + static_cast<size_t>(t) * c.topk)) ++bad_rows;
+            }
+            std::printf("[QSA RADIX TOP-K] case=%s valid=%d topk=%d bad_rows=%d cuda_ok=%d\n",
+                        c.name, c.valid, c.topk, bad_rows, (ce == cudaSuccess) ? 1 : 0);
+            sel_ok &= (bad_rows == 0 && ce == cudaSuccess);
+            cudaFree(d_sc); cudaFree(d_sel);
+        }
+        ok &= sel_ok;
     }
 
     cublasDestroy(cublas);

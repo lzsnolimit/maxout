@@ -221,6 +221,18 @@ void launch_qsa_indexer_topk(
     cudaStream_t stream
 );
 
+// Top-K block selection only (no scoring): row t of `scores` has `max_blocks` values, of which the first
+// (pos_offset + t + 1) / 4 are valid. Output row t: `block_topk` block indices in ascending order, -1 for no block.
+void launch_qsa_select_topk_only(
+    const float* scores,
+    int32_t* sel_blocks_out,
+    int T,
+    int pos_offset,
+    int max_blocks,
+    int block_topk,
+    cudaStream_t stream
+);
+
 // Decode / verify QSA sparse FlashAttention over paged k4v4 KV pool with output sigmoid gate:
 //   out[t, h, d] = attn_out[t, h, d] * sigmoid(gate[t, h, d])
 void launch_qsa_attn_k4v4_paged(
