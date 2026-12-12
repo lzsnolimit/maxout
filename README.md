@@ -39,6 +39,18 @@ Direct same-machine, same-weights comparison against installed **`oMLX` (Apple M
 | **Warm `10.7K` Multi-Turn TTFT** | Cold re-prefill (`~12.6 s` - `26 s`) | **`154.1 ms`** (`99.7%` CoW Hybrid Prefix Trie hit) | **`82.1x`** faster TTFT |
 | **Quality Parity (Multi-Domain PPL)** | `7.7996` (`oMLX` same-machine) | **`7.6005`** (`Top-1 95.7%`, Needle `PASS`, bit-exact greedy spec) | **Zero quality loss** |
 
+### 1.1.1 Apple M4 Pro 48 GiB (`Inkling-2-Mini`) -- Same-Machine Comparison vs `oMLX`
+
+Same machine, run one after the other, same prompts, greedy decoding (details and caveats: [`engines/apple-m4pro-macos-metal/inkling2-mini/README.md`](engines/apple-m4pro-macos-metal/inkling2-mini/README.md), section 4). The weights are not the same quantization (`12g-tight-dq6-pi` vs `oQ4e-a6h6-pi-mtp`).
+
+| Workload / Metric | `oMLX` | **`maxout`** | Speedup |
+| :--- | :---: | :---: | :---: |
+| 1-way decode | `59.95 tok/s` | `52.38 tok/s` | `0.87x` (slower) |
+| 4-way aggregate | `86.73 tok/s` | **`89.45 tok/s`** | `1.03x` |
+| 6-way aggregate (TTFT) | `78.95 tok/s` (`4867 ms`) | **`99.82 tok/s`** (`1039 ms`) | **`1.26x`** (`4.68x` faster TTFT) |
+| 8-way aggregate (TTFT) | `86.80 tok/s` (`7072 ms`) | **`114.14 tok/s`** (`1211 ms`) | **`1.31x`** (`5.84x` faster TTFT) |
+| 4-way pi-agent turn 1 TTFT | `10,690 ms` | **`3,141 ms`** | **`3.40x`** |
+
 ### 1.2 NVIDIA RTX 4060 Ti 16 GB (`Inkling-2-Mini-Unbound 26.4B`) -- Same-Card Comparison
 
 Direct same-card comparison on Windows 11 WDDM against reference runtime **`Strata 0.1.67`** (`SQ-10` & `SQ-15`, details: [`engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md`](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md)):

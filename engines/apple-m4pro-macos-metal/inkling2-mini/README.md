@@ -39,6 +39,26 @@ Profile: `ink4060-12g-tight-dq6-pi.ik4060`, `--kv-mib 6144 --chunk 2048`, `KV=bf
 | **`C=1` Cold -> Warm `12.2K` Multi-Turn** | `12,198` | **`12,160` (`99.7%`)** | `23,434 ->` **`301.5 ms` (`77.7x`)** | `20.49 ms/tok` | `48.82 tok/s` | -- |
 | **`C=1` Cold -> Warm `28.8K` Multi-Turn** | `28,838` | **`28,800` (`99.9%`)** | `60,205 ->` **`337.1 ms` (`178.6x`)** | `23.93 ms/tok` | `41.79 tok/s` | -- |
 
+### 4. Head-to-Head vs `oMLX` (Same Machine, 2026-12-11)
+
+Same M4 Pro 48 GiB, run one after the other (each engine alone on the GPU), same prompts, greedy decoding, `256` output tokens per stream. Script: `tests/metal/bench_vs_omlx.py`. The engine runs `12g-tight-dq6-pi` + `k8v4` (`--kv-mib 6144 --chunk 2048`, DSpark on). `oMLX` runs `Inkling-2-Mini-oQ4e-a6h6-pi-mtp` (its own MLX quantization with MTP) with its production settings. The weights are not the same quantization. One run of each cell; the concurrent cells are the mean of 2 rounds, the 1-way cell the mean of 4 prompts.
+
+| Metric | `oMLX` | **Engine** | Engine vs `oMLX` |
+| :--- | :---: | :---: | :---: |
+| 1-way decode | `59.95 tok/s` | `52.38 tok/s` | `0.87x` (slower) |
+| 1-way TTFT | `421.6 ms` | **`290.1 ms`** | `1.45x` faster |
+| 2-way aggregate | `63.87 tok/s` | `64.76 tok/s` | `1.01x` |
+| 4-way aggregate (TTFT) | `86.73 tok/s` (`1181 ms`) | **`89.45 tok/s`** (`908 ms`) | `1.03x` (`1.30x` faster TTFT) |
+| 6-way aggregate (TTFT) | `78.95 tok/s` (`4867 ms`) | **`99.82 tok/s`** (`1039 ms`) | **`1.26x`** (`4.68x` faster TTFT) |
+| 8-way aggregate (TTFT) | `86.80 tok/s` (`7072 ms`) | **`114.14 tok/s`** (`1211 ms`) | **`1.31x`** (`5.84x` faster TTFT) |
+| 4 x 8K long cold prefill | `491.8 tok/s` | **`531.0 tok/s`** | `1.08x` |
+| 4 x 8K long warm decode (TTFT) | `58.98 tok/s` (`1907 ms`) | `63.36 tok/s` (`1932 ms`) | `1.07x` (TTFT equal) |
+| 4-way pi-agent aggregate | `47.13 tok/s` | **`51.12 tok/s`** | `1.08x` |
+| 4-way pi-agent turn 1 TTFT | `10,690 ms` | **`3,141 ms`** | **`3.40x`** faster |
+| 4-way pi-agent turn 2-3 TTFT | `1,178 ms` | **`877 ms`** | `1.34x` faster |
+
+Reading: the engine is slower than `oMLX` for one stream (`MTP` on `oMLX` is strong at `M = 1`). It is equal at 2 to 4 streams, and ahead at 6 to 8 streams (`1.26x - 1.31x` throughput) and on time to first token everywhere except the warm long-context cell.
+
 ## Build & Run
 
 ```bash
