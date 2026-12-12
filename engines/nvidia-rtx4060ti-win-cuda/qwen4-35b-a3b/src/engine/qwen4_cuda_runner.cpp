@@ -298,6 +298,12 @@ bool Qwen4CudaRunner::init(
     use_cuda_graph_ = !(g_env && g_env[0] == '0');
     const char* s_env = std::getenv("QWEN4_SUFFIX_DRAFT");
     use_suffix_draft_ = !(s_env && s_env[0] == '0');
+    // Reference switches of the slot table (host bookkeeping only; kernel inputs are the same on both paths).
+    const char* ls_env = std::getenv("QWEN4_SLOT_SYNC_LEGACY");
+    legacy_slot_sync_ = (ls_env && ls_env[0] == '1');
+    const char* lg_env = std::getenv("QWEN4_GRAPH_SLOT_LAZY");
+    lazy_graph_slot_ = !(lg_env && lg_env[0] == '0');
+    serving_counters_ = ServingCounters{};
 
     // 4. Allocate multi-slot recurrent states + reusable activation scratch slab
     if (!alloc_state_and_scratch(err)) {
@@ -739,7 +745,10 @@ void Qwen4CudaRunner::sync_active_slot_to_table() {
     st.ple_token_hist[0] = ple_token_hist_[0];
     st.ple_token_hist[1] = ple_token_hist_[1];
     st.host_pages = host_pages_;
-    st.suffix_idx = suffix_idx_;
+    if (legacy_slot_sync_) {
+        st.suffix_idx = suffix_idx_legacy_;
+        serving_counters_.suffix_sync_copies += 1;
+    }
 }
 
 void Qwen4CudaRunner::sync_table_to_active_slot() {
@@ -751,7 +760,10 @@ void Qwen4CudaRunner::sync_table_to_active_slot() {
     ple_token_hist_[0] = st.ple_token_hist[0];
     ple_token_hist_[1] = st.ple_token_hist[1];
     host_pages_ = st.host_pages;
-    suffix_idx_ = st.suffix_idx;
+    if (legacy_slot_sync_) {
+        suffix_idx_legacy_ = st.suffix_idx;
+        serving_counters_.suffix_sync_copies += 1;
+    }
 }
 
 bool Qwen4CudaRunner::bind_slot(int slot_id) {
@@ -779,10 +791,7 @@ bool Qwen4CudaRunner::bind_slot(int slot_id) {
     d_mtp_prev_streams_ = d_mtp_prev_streams_pool_ + s * 8192ULL;
     d_mtp_bt_ = d_mtp_bt_base_ + s * static_cast<size_t>(mtp_ring_stride_ / 16);
 
-    if (captured_single_slot_ != -1 && captured_single_slot_ != active_slot_) {
-        invalidate_single_stream_graphs();
-    }
-    captured_single_slot_ = active_slot_;
+    if (!lazy_graph_slot_) claim_single_stream_graphs();
 
     // Keep single-stream GDN commit table pointed at active_slot_!
     if (state_slab_ && d_gdn_commit_entries_) {
@@ -811,6 +820,14 @@ bool Qwen4CudaRunner::bind_slot(int slot_id) {
     return true;
 }
 
+void Qwen4CudaRunner::claim_single_stream_graphs() {
+    if (captured_single_slot_ != -1 && captured_single_slot_ != active_slot_) {
+        invalidate_single_stream_graphs();
+        serving_counters_.single_graph_invalidations += 1;
+    }
+    captured_single_slot_ = active_slot_;
+}
+
 void Qwen4CudaRunner::reset_slot(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots_) return;
     const int prev_slot = active_slot_;
@@ -836,9 +853,10 @@ int Qwen4CudaRunner::slot_mtp_seq_pos(int slot_id) const {
 
 void Qwen4CudaRunner::seed_slot_suffix(int slot_id, const int32_t* tokens, int count) {
     if (slot_id < 0 || slot_id >= max_slots_ || !tokens || count <= 0) return;
-    if (slot_id == active_slot_) {
-        suffix_idx_.append_tokens(tokens, count);
-        slots_[slot_id].suffix_idx = suffix_idx_;
+    if (legacy_slot_sync_ && slot_id == active_slot_) {
+        suffix_idx_legacy_.append_tokens(tokens, count);
+        slots_[slot_id].suffix_idx = suffix_idx_legacy_;
+        serving_counters_.suffix_sync_copies += 1;
     } else {
         slots_[slot_id].suffix_idx.append_tokens(tokens, count);
     }
@@ -852,15 +870,15 @@ void Qwen4CudaRunner::reset_sequence() {
     seq_pos_ = 0;
     mtp_seq_pos_ = 0;
     has_mtp_prev_streams_ = false;
-    suffix_idx_.reset();
+    active_suffix().reset();
     ple_token_hist_[0] = cfg_.eos_token_id;
     ple_token_hist_[1] = cfg_.eos_token_id;
     if (state_slab_) {
         if (const char* env_mb = std::getenv("QWEN4_MTP_CORE_BLOCKS")) {
             int nb = std::atoi(env_mb);
-            if (nb >= 64) suffix_idx_.set_default_core_blocks(nb);
+            if (nb >= 64) active_suffix().set_default_core_blocks(nb);
         }
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
         // Zero recurrent states while keeping ple_head_bias intact
@@ -1073,7 +1091,7 @@ bool Qwen4CudaRunner::forward_tokens(
     bool fill_mtp_kv
 ) {
     if (T <= 0) return false;
-    suffix_idx_.append_tokens(tokens, T);
+    active_suffix().append_tokens(tokens, T);
     // Fast path 1: single-token decode via 2-Graph WDDM CUDA Graph + async overlapped Direct-NVMe PLE (0..300K ctx!)
     if (T == 1 && !fill_mtp_kv && use_cuda_graph_ && !profile_nodes && !exl3_force_reference()) {
         return forward_decode_m1_graph(tokens[0], out_next_token, out_last_logits_f16, err);
@@ -1691,6 +1709,7 @@ bool Qwen4CudaRunner::forward_decode_m1_graph(
     std::vector<uint16_t>* out_last_logits_f16,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     if (!ensure_pages_for(seq_pos_ + 1, err)) return false;
 
     int32_t hist[3] = {ple_token_hist_[0], ple_token_hist_[1], token_id};
@@ -2333,6 +2352,7 @@ bool Qwen4CudaRunner::forward_verify_batch(
     std::vector<int32_t>& out_verified_tokens,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     if (T < 1 || T > kMaxSpecT) {
         if (err) *err = "forward_verify_batch: invalid T";
         return false;
@@ -2517,6 +2537,7 @@ bool Qwen4CudaRunner::decode_mtp_round(
     int& accepted_drafts,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     out_emitted.clear();
     accepted_drafts = 0;
     if (!weights_.mtp().loaded || !has_mtp_prev_streams_ || k_draft <= 0) {
@@ -2549,7 +2570,7 @@ bool Qwen4CudaRunner::decode_mtp_round(
     int matched_ng = 0;
     if (use_suffix_draft_) {
         std::vector<int32_t> suf_drafts;
-        const int n_suf = suffix_idx_.draft(current_token, K, 4, suf_drafts, false, &matched_ng);
+        const int n_suf = active_suffix().draft(current_token, K, 4, suf_drafts, false, &matched_ng);
         if (n_suf >= K && matched_ng >= 4) {
             used_suffix = true;
             for (int k = 0; k < K; ++k) batch_tokens[static_cast<size_t>(k + 1)] = suf_drafts[static_cast<size_t>(k)];
@@ -2557,8 +2578,8 @@ bool Qwen4CudaRunner::decode_mtp_round(
     }
 
     if (!used_suffix) {
-        suffix_idx_.mark_vocab_token(current_token);
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        active_suffix().mark_vocab_token(current_token);
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
 
@@ -2643,9 +2664,9 @@ bool Qwen4CudaRunner::decode_mtp_round(
     }
 
     // 6. Update Suffix index, active vocab chunks, PLE 2-token history & drift-free sequence positions
-    suffix_idx_.append_tokens(batch_tokens.data(), n_acc + 1);
-    suffix_idx_.mark_vocab_token(verified[static_cast<size_t>(n_acc)]);
-    suffix_idx_.note_round_outcome(used_suffix, matched_ng, n_acc);
+    active_suffix().append_tokens(batch_tokens.data(), n_acc + 1);
+    active_suffix().mark_vocab_token(verified[static_cast<size_t>(n_acc)]);
+    active_suffix().note_round_outcome(used_suffix, matched_ng, n_acc);
 
     std::vector<int32_t> full_hist = {ple_token_hist_[0], ple_token_hist_[1]};
     for (int i = 0; i <= n_acc; ++i) full_hist.push_back(batch_tokens[static_cast<size_t>(i)]);
@@ -3012,6 +3033,7 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     std::string* err,
     int tree_t
 ) {
+    claim_single_stream_graphs();
     const int T = (tree_t == 9) ? 9 : 13;
     const int K = T - 1;
     const int L1 = (T == 9) ? 5 : 4;
@@ -3097,7 +3119,7 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     int rem_count = 0;
     if (use_suffix_draft_) {
         std::vector<int32_t> suf_drafts;
-        const int n_suf = suffix_idx_.draft(current_token, K, 4, suf_drafts, false, &matched_ng);
+        const int n_suf = active_suffix().draft(current_token, K, 4, suf_drafts, false, &matched_ng);
         if (n_suf >= K && matched_ng >= 4) {
             used_suffix = true;
             for (int k = 0; k < K; ++k) batch_tokens[k + 1] = suf_drafts[static_cast<size_t>(k)];
@@ -3106,8 +3128,8 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     }
 
     if (!used_suffix) {
-        suffix_idx_.mark_vocab_token(current_token);
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        active_suffix().mark_vocab_token(current_token);
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
 
@@ -3417,9 +3439,9 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     }
 
     // 6. Update Suffix index, active vocab, PLE 2-token history & sequence positions
-    suffix_idx_.append_tokens(win_toks, n_acc + 1);
-    suffix_idx_.mark_vocab_token(verified[cur]);
-    suffix_idx_.note_round_outcome(used_suffix, matched_ng, n_acc);
+    active_suffix().append_tokens(win_toks, n_acc + 1);
+    active_suffix().mark_vocab_token(verified[cur]);
+    active_suffix().note_round_outcome(used_suffix, matched_ng, n_acc);
 
     std::vector<int32_t> full_hist = {ple_token_hist_[0], ple_token_hist_[1]};
     for (int i = 0; i <= n_acc; ++i) full_hist.push_back(win_toks[i]);
@@ -3448,6 +3470,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
     int& accepted_drafts,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     constexpr int kMaxT = 9;
     constexpr int L1 = 3;
     if (!weights_.mtp().loaded || !has_mtp_prev_streams_ || !use_cuda_graph_ ||
@@ -3531,7 +3554,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
 
     if (use_suffix_draft_) {
         std::vector<int32_t> suf_drafts;
-        const int n_suf = suffix_idx_.draft(current_token, 8, 4, suf_drafts, false, &matched_ng);
+        const int n_suf = active_suffix().draft(current_token, 8, 4, suf_drafts, false, &matched_ng);
         if (n_suf >= 8 && matched_ng >= 4) {
             used_suffix = true;
             tier = 2; T = 9;
@@ -3541,8 +3564,8 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
     }
 
     if (!used_suffix) {
-        suffix_idx_.mark_vocab_token(current_token);
-        cudaMemcpyAsync(d_active_vocab_mask_, suffix_idx_.active_vocab_blocks(),
+        active_suffix().mark_vocab_token(current_token);
+        cudaMemcpyAsync(d_active_vocab_mask_, active_suffix().active_vocab_blocks(),
                         static_cast<size_t>(maxout::SuffixDraftIndex::kVocabBlockWords) * sizeof(uint64_t),
                         cudaMemcpyHostToDevice, stream_);
 
@@ -3783,9 +3806,9 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
             cfg_.rope_theta, cfg_.rms_norm_eps, stream_);
     }
 
-    suffix_idx_.append_tokens(win_toks, n_acc + 1);
-    suffix_idx_.mark_vocab_token(verified[cur]);
-    suffix_idx_.note_round_outcome(used_suffix, matched_ng, n_acc);
+    active_suffix().append_tokens(win_toks, n_acc + 1);
+    active_suffix().mark_vocab_token(verified[cur]);
+    active_suffix().note_round_outcome(used_suffix, matched_ng, n_acc);
 
     std::vector<int32_t> full_hist = {ple_token_hist_[0], ple_token_hist_[1]};
     for (int i = 0; i <= n_acc; ++i) full_hist.push_back(win_toks[i]);

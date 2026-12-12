@@ -62,3 +62,8 @@ target_link_libraries(qwen4_cuda_server PRIVATE qwen4_cuda_runtime)
 if (WIN32)
     target_link_libraries(qwen4_cuda_server PRIVATE ws2_32)
 endif()
+
+# CPU-only unit test of the serving policy of the HTTP server (no GPU, no model files).
+add_executable(test_serving_policy tests/test_serving_policy.cpp)
+enable_testing()
+add_test(NAME serving_policy COMMAND test_serving_policy)

@@ -108,6 +108,12 @@ public:
     void reset_slot(int slot_id);
     bool bind_slot(int slot_id);
     int active_slot() const { return active_slot_; }
+    // Host-side counters of the slot table (read by the server status).
+    struct ServingCounters {
+        uint64_t suffix_sync_copies = 0;          // deep copies of a suffix index (legacy slot sync only)
+        uint64_t single_graph_invalidations = 0;  // single-stream graph sets dropped because the slot changed
+    };
+    const ServingCounters& serving_counters() const { return serving_counters_; }
     int max_slots() const { return max_slots_; }
     int slot_seq_pos(int slot_id) const;
     int slot_mtp_seq_pos(int slot_id) const;
@@ -511,7 +517,19 @@ private:
     int mtp_seq_pos_ = 0;
     bool profile_mtp_ = false;
     bool use_suffix_draft_ = true;
-    maxout::SuffixDraftIndex suffix_idx_;
+    // Suffix index of the active slot. Default: the entry of the slot table, so a slot switch or a multi-slot
+    // round copies nothing. QWEN4_SLOT_SYNC_LEGACY=1 keeps the separate copy (reference path).
+    maxout::SuffixDraftIndex suffix_idx_legacy_;
+    bool legacy_slot_sync_ = false;
+    maxout::SuffixDraftIndex& active_suffix() {
+        return legacy_slot_sync_ ? suffix_idx_legacy_ : slots_[active_slot_].suffix_idx;
+    }
+    // Single-stream graphs hold the buffers of one slot. Default: a graph is dropped only when a single-stream
+    // round runs on another slot (a prefill chunk of another slot keeps it). QWEN4_GRAPH_SLOT_LAZY=0 drops the
+    // graphs at each slot switch (reference path).
+    bool lazy_graph_slot_ = true;
+    void claim_single_stream_graphs();
+    ServingCounters serving_counters_;
 
     // Compact phase-aliased prefill slab (C=1024 MoE with 512-sliced non-MoE phases; 24 MiB union!)
     static constexpr int kPrefillChunk = 1024;

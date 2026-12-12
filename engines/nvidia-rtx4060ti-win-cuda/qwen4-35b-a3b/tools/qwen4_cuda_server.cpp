@@ -17,6 +17,7 @@
 #include "maxout/json_lite.hpp"
 #include "maxout/sampling.hpp"
 #include "tokenizer/qwen4_tokenizer.hpp"
+#include "serving_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -57,6 +58,7 @@ static constexpr SocketFd kInvalidSocket = -1;
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -76,6 +78,8 @@ using maxout::parse_json;
 using qwen4::Qwen4CudaRunner;
 using qwen4::Qwen4Tokenizer;
 using SlotCheckpoint = qwen4::Qwen4CudaRunner::SlotCheckpoint;
+using qwen4::serving::CkptKind;
+using qwen4::serving::common_prefix_len;
 
 std::atomic<bool> g_stop{false};
 std::atomic<SocketFd> g_listen_fd{kInvalidSocket};
@@ -531,7 +535,8 @@ std::vector<int32_t> encode_messages_qwen4(
     const std::vector<std::string>& tool_defs_json,
     bool enable_thinking,
     const std::string& reasoning_effort,
-    std::vector<int>* out_turn_boundaries = nullptr
+    std::vector<int>* out_turn_boundaries = nullptr,
+    int* out_root_boundary = nullptr
 ) {
     std::vector<int32_t> ids;
     auto push_seg = [&](const std::string& s, bool allow_sp) {
@@ -571,8 +576,14 @@ std::vector<int32_t> encode_messages_qwen4(
         push_seg("</tool_call>", true);
     };
 
+    bool in_leading_system = true;
     for (size_t i = 0; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
+        // Root of the prompt: the end of the leading system messages (effort line, tools, system prompt).
+        if (in_leading_system && m.role != "system") {
+            in_leading_system = false;
+            if (out_root_boundary) *out_root_boundary = static_cast<int>(ids.size());
+        }
         if (m.role == "system") {
             push_seg("<|im_start|>system\n", true);
             push_seg(m.content, false);
@@ -802,7 +813,16 @@ struct HybridPrefixEntry {
     std::vector<int32_t> tokens;
     SlotCheckpoint ckpt;
     uint64_t lru_tick = 0;
+    CkptKind kind = CkptKind::kRoot;
 };
+
+// Identity of one RAM checkpoint (length + token hash); len 0 = none.
+struct CkptRef {
+    size_t len = 0;
+    uint64_t hash = 0;
+    CkptKind kind = CkptKind::kRoot;
+};
+
 
 struct SsdPrefixEntry {
     std::vector<int32_t> tokens;
@@ -1004,9 +1024,30 @@ public:
         ram_used_bytes_ = 0;
     }
 
+    // Length of the longest RAM / SSD prefix that restore_longest_match() can use for this prompt (no side effect).
+    size_t longest_match_len(const std::vector<int32_t>& prompt_ids) const {
+        size_t best = 0;
+        for (const auto& e : entries_) {
+            const size_t n = e.tokens.size();
+            if (n == 0 || n >= prompt_ids.size() || n <= best) continue;
+            if (std::memcmp(e.tokens.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) best = n;
+        }
+        if (ssd_enabled_) {
+            std::lock_guard<std::mutex> lk(ssd_index_mu_);
+            for (const auto& se : ssd_entries_) {
+                const size_t n = se.tokens.size();
+                if (n == 0 || n >= prompt_ids.size() || n <= best) continue;
+                if (std::memcmp(se.tokens.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) best = n;
+            }
+        }
+        return best;
+    }
+
     // Restore longest exact prefix strictly shorter than prompt across Tier-1/2 RAM and Tier-3 SSD!
-    // Returns cached token count (>0 on hit, 0 on miss).
-    int restore_longest_match(Qwen4CudaRunner& runner, int slot_id, const std::vector<int32_t>& prompt_ids) {
+    // Returns cached token count (>0 on hit, 0 on miss). out_ref gets the identity of the RAM entry that was used.
+    int restore_longest_match(Qwen4CudaRunner& runner, int slot_id, const std::vector<int32_t>& prompt_ids,
+                              CkptRef* out_ref = nullptr) {
+        if (out_ref) *out_ref = CkptRef{};
         auto find_best_ram = [&]() -> HybridPrefixEntry* {
             HybridPrefixEntry* best = nullptr;
             size_t best_len = 0;
@@ -1097,6 +1138,11 @@ public:
             std::string rerr;
             if (runner.restore_slot_checkpoint(slot_id, best_ram->ckpt, &rerr)) {
                 best_ram->lru_tick = ++tick_;
+                if (out_ref) {
+                    out_ref->len = ram_len;
+                    out_ref->hash = Qwen4CudaRunner::hash_tokens_fnv1a(best_ram->tokens.data(), ram_len);
+                    out_ref->kind = best_ram->kind;
+                }
                 runner.seed_slot_suffix(slot_id, best_ram->tokens.data(), static_cast<int>(ram_len));
                 ++hits_;
                 reused_tokens_ += ram_len;
@@ -1108,13 +1154,15 @@ public:
         return 0;
     }
 
-    bool insert(Qwen4CudaRunner& runner, int slot_id, const std::vector<int32_t>& prefix_tokens) {
+    bool insert(Qwen4CudaRunner& runner, int slot_id, const std::vector<int32_t>& prefix_tokens,
+                CkptKind kind = CkptKind::kRoot) {
         if ((ram_budget_bytes_ == 0 && !ssd_enabled_) || prefix_tokens.size() < 16) return false;
 
         SlotCheckpoint* existing_ram = nullptr;
         for (auto& e : entries_) {
             if (e.tokens == prefix_tokens) {
                 e.lru_tick = ++tick_;
+                if (static_cast<uint8_t>(kind) < static_cast<uint8_t>(e.kind)) e.kind = kind;
                 existing_ram = &e.ckpt;
                 break;
             }
@@ -1139,15 +1187,52 @@ public:
             evict_oldest(runner);
         }
         ram_used_bytes_ += bytes;
-        entries_.push_back(HybridPrefixEntry{prefix_tokens, std::move(ckpt), ++tick_});
+        entries_.push_back(HybridPrefixEntry{prefix_tokens, std::move(ckpt), ++tick_, kind});
         return true;
     }
 
+    // Drops the RAM entry with this identity if it is a tail checkpoint (a newer tail of the same conversation
+    // replaces it). Returns true if an entry was dropped.
+    bool erase_tail(Qwen4CudaRunner& runner, const CkptRef& ref) {
+        if (ref.len == 0) return false;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            auto& e = entries_[i];
+            if (e.kind != CkptKind::kTail || e.tokens.size() != ref.len) continue;
+            if (Qwen4CudaRunner::hash_tokens_fnv1a(e.tokens.data(), e.tokens.size()) != ref.hash) continue;
+            const size_t bytes = e.ckpt.host_bytes();
+            runner.release_checkpoint(e.ckpt);
+            ram_used_bytes_ = (ram_used_bytes_ >= bytes) ? (ram_used_bytes_ - bytes) : 0;
+            entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(i));
+            ++tail_replacements_;
+            return true;
+        }
+        return false;
+    }
+
+    // Frees KV pages: evicts RAM checkpoints and parked slots, the least recently used first.
     void ensure_free_kv_pages(Qwen4CudaRunner& runner, int min_free_pages) {
-        while (!entries_.empty() && runner.kv_pool().free_page_count() < min_free_pages) {
-            evict_oldest(runner);
+        while (runner.kv_pool().free_page_count() < min_free_pages) {
+            uint64_t entry_tick = UINT64_MAX;
+            for (const auto& e : entries_) entry_tick = std::min(entry_tick, e.lru_tick);
+            const uint64_t parked_tick = parked_oldest_tick ? parked_oldest_tick() : UINT64_MAX;
+            if (entry_tick == UINT64_MAX && parked_tick == UINT64_MAX) break;
+            if (parked_tick < entry_tick) {
+                if (!parked_evict_oldest || !parked_evict_oldest()) {
+                    if (entries_.empty()) break;
+                    evict_oldest(runner);
+                }
+            } else {
+                evict_oldest(runner);
+            }
         }
     }
+
+    // Parked slots share the LRU clock of the RAM checkpoints (set by the scheduler).
+    std::function<uint64_t()> parked_oldest_tick;
+    std::function<bool()> parked_evict_oldest;
+    uint64_t bump_tick() { return ++tick_; }
+    uint64_t ram_evictions() const { return ram_evictions_; }
+    uint64_t tail_replacements() const { return tail_replacements_; }
 
     size_t entry_count() const { return entries_.size(); }
     size_t ram_used_bytes() const { return ram_used_bytes_; }
@@ -1367,6 +1452,7 @@ private:
         if (ram_used_bytes_ >= bytes) ram_used_bytes_ -= bytes;
         else ram_used_bytes_ = 0;
         entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(victim));
+        ++ram_evictions_;
     }
 
     size_t ram_budget_bytes_ = 0;
@@ -1375,6 +1461,8 @@ private:
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t reused_tokens_ = 0;
+    uint64_t ram_evictions_ = 0;
+    uint64_t tail_replacements_ = 0;
     std::vector<HybridPrefixEntry> entries_;
 
     // Tier-3 SSD state
@@ -1420,6 +1508,7 @@ struct PendingRequest {
     std::string model_name;
     std::vector<int32_t> prompt_ids;
     std::vector<int> turn_boundaries;
+    int root_boundary = -1;   // end of the leading system messages of a chat prompt
     int max_tokens = 256;
     SamplingParams sp{};
     std::vector<std::string> stop_seqs;
@@ -1439,6 +1528,28 @@ struct PendingRequest {
     int completion_tokens = 0;
     double ttft_ms = 0.0;
     double total_ms = 0.0;
+
+    // Per-request timeline (written by the handler thread before the enqueue, then by the scheduler thread).
+    struct Trace {
+        size_t body_bytes = 0;
+        double recv_ms = 0.0;        // accept -> body complete
+        double parse_ms = 0.0;       // JSON parse
+        double tokenize_ms = 0.0;    // chat template + tokenizer
+        double admit_at_ms = 0.0;    // enqueue -> slot assigned
+        double admit_ms = 0.0;       // page eviction + restore / reset at admission
+        int reuse_kind = 0;          // 0 none, 1 RAM/SSD checkpoint, 2 parked slot, 3 checkpoint found at the first chunk
+        int chunks = 0;
+        double prefill_ms = 0.0;     // sum of forward_tokens of this request
+        int prefill_tokens = 0;
+        int ckpts = 0;
+        double ckpt_ms = 0.0;        // sum of checkpoint inserts
+        double prefill_done_at_ms = 0.0;  // enqueue -> last prefill chunk done
+        uint64_t rounds = 0;
+        double decode_call_ms = 0.0; // sum of the decode calls this request was part of
+        int park_cand_lcp = 0;       // best parked slot: common prefix with this prompt
+        int park_cand_hist = 0;      //   its token history length
+        int park_cand_prompt = 0;    //   the prompt length of the request that it served
+    } tr;
 };
 
 enum class SlotPhase { kIdle, kPrefilling, kDecoding };
@@ -1451,6 +1562,7 @@ struct ActiveSlot {
     std::shared_ptr<PendingRequest> req;
     int prefill_cursor = 0;
     std::vector<int> ckpt_targets;
+    std::vector<CkptKind> ckpt_kinds;
     size_t ckpt_idx = 0;
     int32_t current_tok = 0;
     int generated_tokens = 0;
@@ -1470,6 +1582,42 @@ struct ActiveSlot {
     double start_ms = 0.0;
     double first_tok_ms = 0.0;
     bool got_first_tok = false;
+
+    // Tokens that the model state of this slot has consumed after the prompt (decode rounds).
+    std::vector<int32_t> gen_fed;
+    bool prefill_started = false;
+    double last_prefill_ms = 0.0;
+    CkptRef prev_tail;            // tail checkpoint that this conversation continues from
+    // Parked slot: the request ended, the model state is kept for the next turn of the same conversation.
+    bool parked = false;
+    std::vector<int32_t> hist;    // all tokens in the kept state
+    int hist_prompt_len = 0;
+    uint64_t park_tick = 0;
+};
+
+// Scheduler counters (scheduler thread; a copy goes to ServerStats).
+struct SchedCounters {
+    uint64_t ticks = 0;
+    uint64_t prefill_chunks = 0;
+    uint64_t prefill_tokens = 0;
+    double prefill_ms = 0.0;
+    uint64_t dec_rounds[5] = {};      // by number of streams in the call (index 1..4)
+    uint64_t dec_tokens[5] = {};
+    double dec_ms[5] = {};
+    uint64_t c1_rounds_after_prefill = 0;  // 1-stream rounds in a tick that also ran a prefill chunk
+    double c1_ms_after_prefill = 0.0;
+    double admit_ms = 0.0;
+    double ckpt_ms = 0.0;
+    uint64_t ckpts = 0;
+    double finish_ms = 0.0;
+    uint64_t park_hits = 0;
+    uint64_t park_reused_tokens = 0;
+    uint64_t park_stores = 0;
+    uint64_t park_evictions = 0;
+    uint64_t park_state_mismatch = 0;
+    uint64_t late_probe_hits = 0;
+    uint64_t srpt_picks = 0;          // prefill chunks given to a slot that is not the first prefilling slot
+    uint64_t aged_picks = 0;
 };
 
 struct ServerStats {
@@ -1500,6 +1648,12 @@ struct ServerStats {
     uint64_t ple_cache_hits = 0;
     uint64_t ple_nvme_reads = 0;
     SsdCacheTelemetry ssd;
+    SchedCounters sched;
+    uint64_t prefix_ram_evictions = 0;
+    uint64_t prefix_tail_replacements = 0;
+    uint64_t suffix_sync_copies = 0;
+    uint64_t single_graph_invalidations = 0;
+    int parked_slots = 0;
 };
 
 struct OutboxItem {
@@ -1521,6 +1675,16 @@ struct ServerContext {
     std::string default_reasoning_effort = "off";
     int default_max_thinking_tokens = 0;
     int32_t think_end_id = -1;
+
+    // Serving policy switches (each has a reference value that gives the old behaviour).
+    bool park_slots = false;      // keep the model state of an ended request for the next turn (off: reset the slot)
+    bool prefill_srpt = true;     // prefill the slot with the fewest remaining tokens first (off: lowest slot id)
+    int ckpt_policy = 1;          // 1: root + 16K milestones + tail, tail replaces the older tail; 0: old rule
+    bool late_probe = true;       // look in the prefix cache again before the first prefill chunk of a request
+    HybridPrefixCache* prefix_cache = nullptr;  // owned by the scheduler thread
+    SchedCounters sched;                        // scheduler thread only
+    std::mutex trace_mu;
+    std::FILE* trace_file = nullptr;
 
     std::atomic<uint64_t> next_req_id{1};
     std::mutex queue_mu;
@@ -1838,6 +2002,30 @@ bool ingest_generated_token(ServerContext& ctx, ActiveSlot& sl, int32_t tok_id) 
     return false;
 }
 
+void write_trace_line(ServerContext& ctx, const ActiveSlot& sl, const PendingRequest& req, bool ok, bool parked) {
+    if (!ctx.trace_file) return;
+    const auto& t = req.tr;
+    std::lock_guard<std::mutex> lk(ctx.trace_mu);
+    std::fprintf(ctx.trace_file,
+        "{\"id\":%llu,\"slot\":%d,\"ok\":%d,\"finish\":\"%s\",\"prompt\":%d,\"cached\":%d,\"reuse\":%d,"
+        "\"gen\":%d,\"body_bytes\":%zu,\"recv_ms\":%.2f,\"parse_ms\":%.2f,\"tok_ms\":%.2f,"
+        "\"admit_at_ms\":%.2f,\"admit_ms\":%.2f,\"chunks\":%d,\"prefill_tokens\":%d,\"prefill_ms\":%.2f,"
+        "\"ckpts\":%d,\"ckpt_ms\":%.2f,\"prefill_done_at_ms\":%.2f,\"ttft_ms\":%.2f,\"total_ms\":%.2f,"
+        "\"rounds\":%llu,\"decode_call_ms\":%.2f,\"parked\":%d,"
+        "\"park_cand_lcp\":%d,\"park_cand_hist\":%d,\"park_cand_prompt\":%d}\n",
+        static_cast<unsigned long long>(req.req_id), sl.slot_id, ok ? 1 : 0, req.finish_reason.c_str(),
+        req.prompt_tokens, req.cached_tokens, t.reuse_kind, req.completion_tokens, t.body_bytes,
+        t.recv_ms, t.parse_ms, t.tokenize_ms, t.admit_at_ms, t.admit_ms, t.chunks, t.prefill_tokens, t.prefill_ms,
+        t.ckpts, t.ckpt_ms, t.prefill_done_at_ms, req.ttft_ms, req.total_ms,
+        static_cast<unsigned long long>(t.rounds), t.decode_call_ms, parked ? 1 : 0,
+        t.park_cand_lcp, t.park_cand_hist, t.park_cand_prompt);
+    std::fflush(ctx.trace_file);
+}
+
+void note_fed_tokens(ActiveSlot& sl, int32_t fed_first, const int32_t* emitted, size_t n_emitted) {
+    qwen4::serving::append_fed_tokens(sl.gen_fed, fed_first, emitted, n_emitted);
+}
+
 void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string& err_msg = "") {
     auto req = sl.req;
     if (!req) {
@@ -1845,6 +2033,7 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
         sl.phase = SlotPhase::kIdle;
         return;
     }
+    const double fin0_ms = now_ms();
 
     // Flush any remaining buffered text on normal finish
     if (ok && !req->cancelled.load()) {
@@ -1913,7 +2102,37 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
         ctx.stats.total_generated_tokens += static_cast<uint64_t>(sl.generated_tokens);
     }
 
-    ctx.runner.reset_slot(sl.slot_id);
+    // Park the slot: keep the model state for the next turn of this conversation. The state is used again only
+    // if its token history is an exact prefix of a later prompt. A request that failed in the engine is not kept.
+    bool parked = false;
+    if (ctx.park_slots && (ok || req->cancelled.load()) &&
+        (sl.phase == SlotPhase::kPrefilling || sl.phase == SlotPhase::kDecoding)) {
+        const size_t n_prompt = (sl.phase == SlotPhase::kDecoding)
+                                    ? req->prompt_ids.size()
+                                    : static_cast<size_t>(std::max(0, sl.prefill_cursor));
+        const size_t n_hist = n_prompt + ((sl.phase == SlotPhase::kDecoding) ? sl.gen_fed.size() : 0);
+        if (n_hist >= 16 && static_cast<size_t>(ctx.runner.slot_seq_pos(sl.slot_id)) == n_hist) {
+            sl.hist.assign(req->prompt_ids.begin(), req->prompt_ids.begin() + static_cast<ptrdiff_t>(n_prompt));
+            if (sl.phase == SlotPhase::kDecoding) sl.hist.insert(sl.hist.end(), sl.gen_fed.begin(), sl.gen_fed.end());
+            sl.hist_prompt_len = static_cast<int>(n_prompt);
+            sl.park_tick = ctx.prefix_cache ? ctx.prefix_cache->bump_tick() : 0;
+            sl.parked = true;
+            parked = true;
+            ctx.sched.park_stores += 1;
+        } else if (n_hist >= 16) {
+            ctx.sched.park_state_mismatch += 1;
+        }
+    }
+    if (!parked) {
+        ctx.runner.reset_slot(sl.slot_id);
+        sl.parked = false;
+        sl.hist.clear();
+        sl.prev_tail = CkptRef{};
+    }
+    write_trace_line(ctx, sl, *req, ok, parked);
+    sl.gen_fed.clear();
+    sl.prefill_started = false;
+    ctx.sched.finish_ms += now_ms() - fin0_ms;
     sl.req.reset();
     sl.busy = false;
     sl.phase = SlotPhase::kIdle;
@@ -1943,6 +2162,47 @@ void scheduler_loop(ServerContext* ctx) {
     }
     std::vector<ActiveSlot> slots(static_cast<size_t>(ctx->max_slots));
     for (int i = 0; i < ctx->max_slots; ++i) slots[static_cast<size_t>(i)].slot_id = i;
+    ctx->prefix_cache = &prefix_cache;
+    SchedCounters& sc = ctx->sched;
+
+    // Parked slots are part of the LRU order of the prefix cache: a parked slot holds KV pages.
+    auto evict_parked = [&](ActiveSlot& sl) {
+        ctx->runner.reset_slot(sl.slot_id);
+        sl.parked = false;
+        sl.hist.clear();
+        sl.hist_prompt_len = 0;
+        sl.prev_tail = CkptRef{};
+        sc.park_evictions += 1;
+    };
+    prefix_cache.parked_oldest_tick = [&]() -> uint64_t {
+        uint64_t best = UINT64_MAX;
+        for (const auto& sl : slots) if (sl.parked && !sl.busy) best = std::min(best, sl.park_tick);
+        return best;
+    };
+    prefix_cache.parked_evict_oldest = [&]() -> bool {
+        ActiveSlot* victim = nullptr;
+        for (auto& sl : slots) {
+            if (sl.parked && !sl.busy && (!victim || sl.park_tick < victim->park_tick)) victim = &sl;
+        }
+        if (!victim) return false;
+        evict_parked(*victim);
+        return true;
+    };
+
+    // Checkpoint targets of one request from its prefill cursor (rule: serving_policy.hpp).
+    auto build_ckpt_targets = [&](ActiveSlot& sl) {
+        const auto& req = sl.req;
+        const auto targets = qwen4::serving::build_ckpt_targets(
+            req->turn_boundaries, static_cast<int>(req->prompt_ids.size()), sl.prefill_cursor,
+            ctx->ckpt_policy, req->root_boundary);
+        sl.ckpt_targets.clear();
+        sl.ckpt_kinds.clear();
+        for (const auto& t : targets) {
+            sl.ckpt_targets.push_back(t.pos);
+            sl.ckpt_kinds.push_back(t.kind);
+        }
+        sl.ckpt_idx = 0;
+    };
 
     std::vector<float> logits_f32(static_cast<size_t>(ctx->runner.config().vocab_size));
 
@@ -1965,6 +2225,14 @@ void scheduler_loop(ServerContext* ctx) {
         ctx->stats.ple_cache_hits = ctx->runner.ple_reader().stats().total_cache_hits;
         ctx->stats.ple_nvme_reads = ctx->runner.ple_reader().stats().total_nvme_reads;
         ctx->stats.ssd = std::move(ssd_t);
+        ctx->stats.sched = sc;
+        ctx->stats.prefix_ram_evictions = prefix_cache.ram_evictions();
+        ctx->stats.prefix_tail_replacements = prefix_cache.tail_replacements();
+        ctx->stats.suffix_sync_copies = ctx->runner.serving_counters().suffix_sync_copies;
+        ctx->stats.single_graph_invalidations = ctx->runner.serving_counters().single_graph_invalidations;
+        int n_parked = 0;
+        for (const auto& s : slots) if (s.parked && !s.busy) ++n_parked;
+        ctx->stats.parked_slots = n_parked;
     };
 
     while (!g_stop.load()) {
@@ -1973,7 +2241,9 @@ void scheduler_loop(ServerContext* ctx) {
         for (const auto& s : slots) if (s.busy) ++active_cnt;
 
         std::vector<std::pair<int, std::shared_ptr<PendingRequest>>> newly_admitted;
+        std::vector<std::shared_ptr<PendingRequest>> popped;
         size_t queued_after = 0;
+        sc.ticks += 1;
         {
             std::unique_lock<std::mutex> lk(ctx->queue_mu);
             if (active_cnt == 0 && ctx->queue.empty()) {
@@ -1984,8 +2254,8 @@ void scheduler_loop(ServerContext* ctx) {
                 if (g_stop.load()) break;
             }
 
-            for (auto& sl : slots) {
-                if (sl.busy || ctx->queue.empty()) continue;
+            const size_t idle_cnt = slots.size() - active_cnt;
+            while (popped.size() < idle_cnt && !ctx->queue.empty()) {
                 auto req = ctx->queue.front();
                 ctx->queue.pop_front();
                 if (req->cancelled.load()) {
@@ -1995,91 +2265,116 @@ void scheduler_loop(ServerContext* ctx) {
                     req->done_cv.notify_all();
                     continue;
                 }
-                sl.busy = true;
-                newly_admitted.emplace_back(sl.slot_id, std::move(req));
-                ++active_cnt;
+                popped.push_back(std::move(req));
             }
             queued_after = ctx->queue.size();
         }
 
-        for (auto& [sid, req] : newly_admitted) {
-            auto& sl = slots[static_cast<size_t>(sid)];
-            const int need_pages = (static_cast<int>(req->prompt_ids.size()) + req->max_tokens + 63) / 16 + 16;
-            prefix_cache.ensure_free_kv_pages(ctx->runner, std::min(need_pages, 512));
-
-            sl.phase = SlotPhase::kPrefilling;
-            sl.sse_started = false;
-            sl.req = req;
-            sl.start_ms = now_ms();
-            sl.generated_tokens = 0;
-    sl.decode_rounds = 0;
-            sl.token_counts.clear();
-            sl.utf8_buf.clear();
-            sl.stop_hold_buf.clear();
-            sl.full_text.clear();
-            sl.tag_buf.clear();
-            sl.finish_reason = "stop";
-            sl.in_thinking = (req->is_chat && req->enable_thinking);
-            sl.thinking_budget_open = (req->is_chat && req->enable_thinking);
-            sl.thinking_tokens = 0;
-            sl.force_think_end = false;
-            sl.in_tool_call = false;
-            sl.got_first_tok = false;
-            sl.max_stop_len = 0;
-            for (const auto& st : req->stop_seqs) {
-                sl.max_stop_len = std::max(sl.max_stop_len, st.size());
+        // Slot choice. A request goes to the parked slot whose token history is a prefix of its prompt, when that
+        // history is not shorter than the best checkpoint. The other requests take the idle slots in id order
+        // (slots that are not parked first), then the least recently used parked slot.
+        if (!popped.empty()) {
+            const double adm0_ms = now_ms();
+            std::vector<qwen4::serving::SlotView> views;
+            for (const auto& sl : slots) {
+                views.push_back({sl.slot_id, sl.busy, sl.parked, sl.park_tick, &sl.hist});
+            }
+            std::vector<qwen4::serving::ReqView> rviews;
+            for (const auto& req : popped) {
+                rviews.push_back({&req->prompt_ids, prefix_cache.longest_match_len(req->prompt_ids)});
+            }
+            const auto choices = qwen4::serving::choose_slots(views, rviews);
+            std::vector<int> chosen(popped.size(), -1);
+            std::vector<char> park_hit(popped.size(), 0);
+            for (size_t r = 0; r < popped.size(); ++r) {
+                chosen[r] = choices[r].slot_id;
+                park_hit[r] = choices[r].park_hit ? 1 : 0;
+                if (choices[r].cand_slot >= 0) {
+                    const auto& cs = slots[static_cast<size_t>(choices[r].cand_slot)];
+                    popped[r]->tr.park_cand_lcp = static_cast<int>(choices[r].cand_lcp);
+                    popped[r]->tr.park_cand_hist = static_cast<int>(cs.hist.size());
+                    popped[r]->tr.park_cand_prompt = cs.hist_prompt_len;
+                }
             }
 
-            // 3-Tier CoW Hybrid Prefix Cache lookup (RAM CoW -> Shared NVMe SSD -> Cold)
-            const int cached = prefix_cache.restore_longest_match(ctx->runner, sl.slot_id, req->prompt_ids);
-            if (cached > 0) {
-                sl.prefill_cursor = cached;
-                req->cached_tokens = cached;
-            } else {
-                ctx->runner.reset_slot(sl.slot_id);
-                sl.prefill_cursor = 0;
-                req->cached_tokens = 0;
-            }
+            for (size_t r = 0; r < popped.size(); ++r) {
+                auto& req = popped[r];
+                if (chosen[r] < 0) {
+                    // Cannot happen (popped.size() <= idle slots); keep the request rather than lose it.
+                    std::lock_guard<std::mutex> lk(ctx->queue_mu);
+                    ctx->queue.push_front(req);
+                    continue;
+                }
+                auto& sl = slots[static_cast<size_t>(chosen[r])];
+                const double a0_ms = now_ms();
+                sl.busy = true;
+                ++active_cnt;
+                const bool hit_parked = (park_hit[r] != 0);
+                if (sl.parked && !hit_parked) evict_parked(sl);
+                sl.parked = false;
 
-            // Smart Claude Code checkpoint selection:
-            //   1) System+tools boundary (reused across all sessions & subagents)
-            //   2) Intermediate long-prefill milestones every >= 16,384 tokens
-            //   3) Final turn boundary (exact tail right before <|im_start|>assistant\n for 99.9% next-turn hit!)
-            sl.ckpt_targets.clear();
-            const int total_p = static_cast<int>(req->prompt_ids.size());
-            if (!req->turn_boundaries.empty()) {
-                std::vector<int> eligible;
-                for (int b : req->turn_boundaries) {
-                    if (b > sl.prefill_cursor && b < total_p) eligible.push_back(b);
+                const int need_pages = (static_cast<int>(req->prompt_ids.size()) + req->max_tokens + 63) / 16 + 16;
+                prefix_cache.ensure_free_kv_pages(ctx->runner, std::min(need_pages, 512));
+
+                sl.phase = SlotPhase::kPrefilling;
+                sl.sse_started = false;
+                sl.req = req;
+                sl.start_ms = now_ms();
+                sl.generated_tokens = 0;
+                sl.decode_rounds = 0;
+                sl.token_counts.clear();
+                sl.utf8_buf.clear();
+                sl.stop_hold_buf.clear();
+                sl.full_text.clear();
+                sl.tag_buf.clear();
+                sl.finish_reason = "stop";
+                sl.in_thinking = (req->is_chat && req->enable_thinking);
+                sl.thinking_budget_open = (req->is_chat && req->enable_thinking);
+                sl.thinking_tokens = 0;
+                sl.force_think_end = false;
+                sl.in_tool_call = false;
+                sl.got_first_tok = false;
+                sl.gen_fed.clear();
+                sl.prefill_started = false;
+                sl.last_prefill_ms = sl.start_ms;
+                sl.max_stop_len = 0;
+                for (const auto& st : req->stop_seqs) {
+                    sl.max_stop_len = std::max(sl.max_stop_len, st.size());
                 }
-                if (!eligible.empty()) {
-                    // System/tools prefix (first boundary >= 32 tok if present, else first)
-                    int sys_b = eligible.front();
-                    for (int b : eligible) {
-                        if (b >= 32) { sys_b = b; break; }
-                    }
-                    sl.ckpt_targets.push_back(sys_b);
-                    int last_kept = sys_b;
-                    for (size_t i = 0; i + 1 < eligible.size(); ++i) {
-                        if (eligible[i] >= last_kept + 16384) {
-                            sl.ckpt_targets.push_back(eligible[i]);
-                            last_kept = eligible[i];
-                        }
-                    }
-                    if (eligible.back() > last_kept) {
-                        sl.ckpt_targets.push_back(eligible.back());
+
+                if (hit_parked) {
+                    // The slot already holds the state of hist: no restore, no copy.
+                    sl.prefill_cursor = static_cast<int>(sl.hist.size());
+                    req->cached_tokens = sl.prefill_cursor;
+                    req->tr.reuse_kind = 2;
+                    sc.park_hits += 1;
+                    sc.park_reused_tokens += static_cast<uint64_t>(sl.prefill_cursor);
+                } else {
+                    // 3-Tier CoW Hybrid Prefix Cache lookup (RAM CoW -> Shared NVMe SSD -> Cold)
+                    CkptRef used{};
+                    const int cached = prefix_cache.restore_longest_match(ctx->runner, sl.slot_id, req->prompt_ids, &used);
+                    if (cached > 0) {
+                        sl.prefill_cursor = cached;
+                        req->cached_tokens = cached;
+                        req->tr.reuse_kind = 1;
+                        sl.prev_tail = (used.kind == CkptKind::kTail) ? used : CkptRef{};
+                    } else {
+                        ctx->runner.reset_slot(sl.slot_id);
+                        sl.prefill_cursor = 0;
+                        req->cached_tokens = 0;
+                        sl.prev_tail = CkptRef{};
                     }
                 }
-            } else if (total_p >= 256 && total_p - 1 > sl.prefill_cursor) {
-                // Raw /v1/completions long-prompt checkpointing (every 16K + tail - 1)
-                int m = ((sl.prefill_cursor / 16384) + 1) * 16384;
-                while (m < total_p - 1) {
-                    sl.ckpt_targets.push_back(m);
-                    m += 16384;
-                }
-                sl.ckpt_targets.push_back(total_p - 1);
+                sl.hist.clear();
+                sl.hist_prompt_len = 0;
+
+                build_ckpt_targets(sl);
+                const double a1_ms = now_ms();
+                req->tr.admit_at_ms = a0_ms - req->enqueue_ms;
+                req->tr.admit_ms = a1_ms - a0_ms;
+                newly_admitted.emplace_back(sl.slot_id, req);
             }
-            sl.ckpt_idx = 0;
+            sc.admit_ms += now_ms() - adm0_ms;
         }
         if (!newly_admitted.empty()) {
             refresh_stats(active_cnt, queued_after);
@@ -2094,10 +2389,55 @@ void scheduler_loop(ServerContext* ctx) {
 
         // 2. Step ONE chunk on any prefilling slot (interleaved cleanly with decode!)
         bool did_prefill = false;
+        // Which prefilling slot gets the chunk of this tick. Old rule: the lowest slot id. New rule: the slot with
+        // the fewest remaining prompt tokens (a short warm turn does not wait behind a long cold prompt); a slot
+        // that got no chunk for 1 s goes first, so a long prompt cannot starve.
+        int pf_pick = -1;
+        {
+            std::vector<qwen4::serving::PrefillCand> cands;
+            for (const auto& sl : slots) {
+                if (!sl.busy || sl.phase != SlotPhase::kPrefilling) continue;
+                cands.push_back({sl.slot_id, static_cast<int>(sl.req->prompt_ids.size()) - sl.prefill_cursor,
+                                 sl.start_ms, sl.last_prefill_ms});
+            }
+            const auto pick = qwen4::serving::pick_prefill_slot(cands, ctx->prefill_srpt, now_ms());
+            pf_pick = pick.slot_id;
+            if (pick.reordered) sc.srpt_picks += 1;
+            if (pick.aged) sc.aged_picks += 1;
+        }
         for (auto& sl : slots) {
-            if (!sl.busy || sl.phase != SlotPhase::kPrefilling) continue;
+            if (sl.slot_id != pf_pick) continue;
             auto& req = *sl.req;
             const int total_p = static_cast<int>(req.prompt_ids.size());
+            // A request that was admitted beside others can find a longer prefix now: the leader of a group of
+            // requests with the same system + tools prefix has made its root checkpoint in the meantime.
+            if (ctx->late_probe && !sl.prefill_started && req.tr.reuse_kind != 2) {
+                const size_t avail = prefix_cache.longest_match_len(req.prompt_ids);
+                if (avail > static_cast<size_t>(sl.prefill_cursor)) {
+                    const double lp0_ms = now_ms();
+                    CkptRef used{};
+                    const int cached = prefix_cache.restore_longest_match(ctx->runner, sl.slot_id, req.prompt_ids, &used);
+                    if (cached > 0) {
+                        // The slot now holds the state of the restored prefix, whatever its length.
+                        sl.prefill_cursor = cached;
+                        req.cached_tokens = cached;
+                        req.tr.reuse_kind = 3;
+                        sl.prev_tail = (used.kind == CkptKind::kTail) ? used : CkptRef{};
+                        build_ckpt_targets(sl);
+                        sc.late_probe_hits += 1;
+                    } else {
+                        // The restore did not work (for example no free KV pages): start again from a clean slot.
+                        ctx->runner.reset_slot(sl.slot_id);
+                        sl.prefill_cursor = 0;
+                        req.cached_tokens = 0;
+                        req.tr.reuse_kind = 0;
+                        sl.prev_tail = CkptRef{};
+                        build_ckpt_targets(sl);
+                    }
+                    req.tr.admit_ms += now_ms() - lp0_ms;
+                }
+            }
+            sl.prefill_started = true;
             int end_pos = std::min(total_p, sl.prefill_cursor + ctx->prefill_chunk);
             bool do_ckpt = false;
             while (sl.ckpt_idx < sl.ckpt_targets.size() && sl.ckpt_targets[sl.ckpt_idx] <= sl.prefill_cursor) {
@@ -2140,12 +2480,38 @@ void scheduler_loop(ServerContext* ctx) {
             }
             sl.prefill_cursor = end_pos;
             did_prefill = true;
+            sl.last_prefill_ms = now_ms();
+            req.tr.chunks += 1;
+            req.tr.prefill_tokens += chunk_len;
+            req.tr.prefill_ms += psec * 1000.0;
+            sc.prefill_chunks += 1;
+            sc.prefill_tokens += static_cast<uint64_t>(chunk_len);
+            sc.prefill_ms += psec * 1000.0;
 
             if (do_ckpt) {
+                const double ck0_ms = now_ms();
+                const CkptKind kind = (sl.ckpt_idx < sl.ckpt_kinds.size()) ? sl.ckpt_kinds[sl.ckpt_idx] : CkptKind::kRoot;
                 std::vector<int32_t> pfx(req.prompt_ids.begin(), req.prompt_ids.begin() + end_pos);
-                prefix_cache.insert(ctx->runner, sl.slot_id, pfx);
+                const bool stored = prefix_cache.insert(ctx->runner, sl.slot_id, pfx, kind);
+                if (stored && ctx->ckpt_policy != 0 && kind == CkptKind::kTail) {
+                    // The new tail has all tokens of the older tail of this conversation: drop the older one.
+                    CkptRef now_ref;
+                    now_ref.len = pfx.size();
+                    now_ref.hash = Qwen4CudaRunner::hash_tokens_fnv1a(pfx.data(), pfx.size());
+                    now_ref.kind = CkptKind::kTail;
+                    if (sl.prev_tail.len > 0 && sl.prev_tail.len < now_ref.len) {
+                        prefix_cache.erase_tail(ctx->runner, sl.prev_tail);
+                    }
+                    sl.prev_tail = now_ref;
+                }
                 ++sl.ckpt_idx;
+                const double ck_ms = now_ms() - ck0_ms;
+                req.tr.ckpts += 1;
+                req.tr.ckpt_ms += ck_ms;
+                sc.ckpts += 1;
+                sc.ckpt_ms += ck_ms;
             }
+            if (is_final_chunk) req.tr.prefill_done_at_ms = now_ms() - req.enqueue_ms;
 
             if (is_final_chunk) {
                 if (req.sp.needs_host_sampling() && logits_f16.size() == logits_f32.size()) {
@@ -2203,13 +2569,21 @@ void scheduler_loop(ServerContext* ctx) {
                 if (!sl.force_think_end && sl.req->sp.needs_host_sampling()) any_needs_logits = true;
             }
             std::string derr;
+            const double pb0_ms = now_ms();
             if (!ctx->runner.forward_batch_plain_w(
                     sids, ctoks, W, gtoks, any_needs_logits ? logits_per_stream : nullptr, &derr)) {
                 for (int w = 0; w < W; ++w) finish_slot(*ctx, slots[static_cast<size_t>(sids[w])], false, derr);
             } else {
+                const double pb_ms = now_ms() - pb0_ms;
+                sc.dec_rounds[W] += 1;
+                sc.dec_tokens[W] += static_cast<uint64_t>(W);
+                sc.dec_ms[W] += pb_ms;
                 for (int w = 0; w < W; ++w) {
                     auto& sl = slots[static_cast<size_t>(sids[w])];
                     sl.decode_rounds += 1;
+                    sl.req->tr.rounds += 1;
+                    sl.req->tr.decode_call_ms += pb_ms;
+                    note_fed_tokens(sl, ctoks[w], nullptr, 0);
                     int32_t out_tok = gtoks[w];
                     if (sl.force_think_end && ctx->think_end_id >= 0) {
                         out_tok = ctx->think_end_id;
@@ -2251,10 +2625,12 @@ void scheduler_loop(ServerContext* ctx) {
                 std::vector<int32_t> em;
                 int acc = 0;
                 std::string derr;
+                const int32_t fed_first = sl.current_tok;
                 if (!ctx->runner.decode_mtp_adapt_tree_round(sl.current_tok, em, acc, &derr)) {
                     finish_slot(*ctx, sl, false, derr);
                 } else {
                     sl.decode_rounds += 1;
+                    note_fed_tokens(sl, fed_first, em.data(), em.size());
                     emitted_total = static_cast<int>(em.size());
                     bool finished = false;
                     for (int32_t t : em) {
@@ -2279,6 +2655,7 @@ void scheduler_loop(ServerContext* ctx) {
                     for (int w = 0; w < W; ++w) {
                         auto& sl = slots[static_cast<size_t>(sids[w])];
                         sl.decode_rounds += 1;
+                        note_fed_tokens(sl, ctoks[w], em[w].data(), em[w].size());
                         emitted_total += static_cast<int>(em[w].size());
                         bool finished = false;
                         for (int32_t t : em[w]) {
@@ -2304,6 +2681,7 @@ void scheduler_loop(ServerContext* ctx) {
                     for (int w = 0; w < W; ++w) {
                         auto& sl = slots[static_cast<size_t>(sids[w])];
                         sl.decode_rounds += 1;
+                        note_fed_tokens(sl, ctoks[w], nullptr, 0);
                         sl.current_tok = ntoks[w];
                         if (ingest_generated_token(*ctx, sl, ntoks[w])) finish_slot(*ctx, sl, true);
                     }
@@ -2312,6 +2690,22 @@ void scheduler_loop(ServerContext* ctx) {
 
             auto td1 = std::chrono::steady_clock::now();
             const double dsec = std::chrono::duration<double>(td1 - td0).count();
+            if (emitted_total > 0) {
+                sc.dec_rounds[W] += 1;
+                sc.dec_tokens[W] += static_cast<uint64_t>(emitted_total);
+                sc.dec_ms[W] += dsec * 1000.0;
+                if (W == 1 && did_prefill) {
+                    sc.c1_rounds_after_prefill += 1;
+                    sc.c1_ms_after_prefill += dsec * 1000.0;
+                }
+                for (int sid : greedy_slots) {
+                    auto& sl = slots[static_cast<size_t>(sid)];
+                    if (sl.busy && sl.req) {
+                        sl.req->tr.rounds += 1;
+                        sl.req->tr.decode_call_ms += dsec * 1000.0;
+                    }
+                }
+            }
             if (emitted_total > 0 && dsec > 1e-6) {
                 const double agg = emitted_total / dsec;
                 std::lock_guard<std::mutex> lk(ctx->stats.mu);
@@ -2353,6 +2747,7 @@ void scheduler_loop(ServerContext* ctx) {
                 } else {
                     for (int w = 0; w < W; ++w) {
                         auto& sl = slots[static_cast<size_t>(sids[w])];
+                        note_fed_tokens(sl, ctoks[w], em[w].data(), em[w].size());
                         emitted_total += static_cast<int>(em[w].size());
                         bool finished = false;
                         for (int32_t t : em[w]) {
@@ -2379,6 +2774,7 @@ void scheduler_loop(ServerContext* ctx) {
                     for (int w = 0; w < W; ++w) {
                         auto& sl = slots[static_cast<size_t>(sids[w])];
                         sl.decode_rounds += 1;
+                        note_fed_tokens(sl, ctoks[w], nullptr, 0);
                         for (size_t i = 0; i < logits_f32.size(); ++i) {
                             logits_f32[i] = fp16_bits_to_f32(logits_per_stream[w][i]);
                         }
@@ -2394,6 +2790,18 @@ void scheduler_loop(ServerContext* ctx) {
 
             auto td1 = std::chrono::steady_clock::now();
             const double dsec = std::chrono::duration<double>(td1 - td0).count();
+            if (emitted_total > 0) {
+                sc.dec_rounds[W] += 1;
+                sc.dec_tokens[W] += static_cast<uint64_t>(emitted_total);
+                sc.dec_ms[W] += dsec * 1000.0;
+                for (int sid : sampled_slots) {
+                    auto& sl = slots[static_cast<size_t>(sid)];
+                    if (sl.busy && sl.req) {
+                        sl.req->tr.rounds += 1;
+                        sl.req->tr.decode_call_ms += dsec * 1000.0;
+                    }
+                }
+            }
             if (emitted_total > 0 && dsec > 1e-6) {
                 const double agg = emitted_total / dsec;
                 std::lock_guard<std::mutex> lk(ctx->stats.mu);
@@ -2401,6 +2809,17 @@ void scheduler_loop(ServerContext* ctx) {
                 ctx->stats.last_decode_stream_tps = agg / W;
                 ctx->stats.last_decode_ways = W;
             }
+        }
+
+        if ((sc.ticks & 63ULL) == 0) {
+            size_t busy_now = 0;
+            for (const auto& s : slots) if (s.busy) ++busy_now;
+            size_t q_now = 0;
+            {
+                std::lock_guard<std::mutex> lk(ctx->queue_mu);
+                q_now = ctx->queue.size();
+            }
+            refresh_stats(busy_now, q_now);
         }
 
         if (!did_prefill && greedy_slots.empty() && sampled_slots.empty() && plain_budget_slots.empty()) {
@@ -2436,6 +2855,7 @@ void scheduler_loop(ServerContext* ctx) {
         }
     }
     prefix_cache.shutdown(ctx->runner);
+    ctx->prefix_cache = nullptr;
 }
 
 // -----------------------------------------------------------------------------
@@ -2503,6 +2923,41 @@ std::string build_status_json(ServerContext& ctx) {
         << "\"total_prompt_tokens\":" << ctx.stats.total_prompt_tokens << ","
         << "\"total_reused_tokens\":" << ctx.stats.total_reused_tokens << ","
         << "\"total_generated_tokens\":" << ctx.stats.total_generated_tokens
+        << "},"
+        << "\"sched\":{"
+        << "\"park_slots\":" << (ctx.park_slots ? 1 : 0) << ","
+        << "\"prefill_srpt\":" << (ctx.prefill_srpt ? 1 : 0) << ","
+        << "\"ckpt_policy\":" << ctx.ckpt_policy << ","
+        << "\"late_probe\":" << (ctx.late_probe ? 1 : 0) << ","
+        << "\"ticks\":" << ctx.stats.sched.ticks << ","
+        << "\"prefill_chunks\":" << ctx.stats.sched.prefill_chunks << ","
+        << "\"prefill_tokens\":" << ctx.stats.sched.prefill_tokens << ","
+        << "\"prefill_ms\":" << ctx.stats.sched.prefill_ms << ","
+        << "\"decode_rounds_by_ways\":[" << ctx.stats.sched.dec_rounds[1] << "," << ctx.stats.sched.dec_rounds[2] << ","
+        << ctx.stats.sched.dec_rounds[3] << "," << ctx.stats.sched.dec_rounds[4] << "],"
+        << "\"decode_tokens_by_ways\":[" << ctx.stats.sched.dec_tokens[1] << "," << ctx.stats.sched.dec_tokens[2] << ","
+        << ctx.stats.sched.dec_tokens[3] << "," << ctx.stats.sched.dec_tokens[4] << "],"
+        << "\"decode_ms_by_ways\":[" << ctx.stats.sched.dec_ms[1] << "," << ctx.stats.sched.dec_ms[2] << ","
+        << ctx.stats.sched.dec_ms[3] << "," << ctx.stats.sched.dec_ms[4] << "],"
+        << "\"c1_rounds_after_prefill\":" << ctx.stats.sched.c1_rounds_after_prefill << ","
+        << "\"c1_ms_after_prefill\":" << ctx.stats.sched.c1_ms_after_prefill << ","
+        << "\"admit_ms\":" << ctx.stats.sched.admit_ms << ","
+        << "\"checkpoints\":" << ctx.stats.sched.ckpts << ","
+        << "\"checkpoint_ms\":" << ctx.stats.sched.ckpt_ms << ","
+        << "\"finish_ms\":" << ctx.stats.sched.finish_ms << ","
+        << "\"parked_slots\":" << ctx.stats.parked_slots << ","
+        << "\"park_stores\":" << ctx.stats.sched.park_stores << ","
+        << "\"park_hits\":" << ctx.stats.sched.park_hits << ","
+        << "\"park_reused_tokens\":" << ctx.stats.sched.park_reused_tokens << ","
+        << "\"park_evictions\":" << ctx.stats.sched.park_evictions << ","
+        << "\"park_state_mismatch\":" << ctx.stats.sched.park_state_mismatch << ","
+        << "\"late_probe_hits\":" << ctx.stats.sched.late_probe_hits << ","
+        << "\"srpt_picks\":" << ctx.stats.sched.srpt_picks << ","
+        << "\"aged_picks\":" << ctx.stats.sched.aged_picks << ","
+        << "\"prefix_ram_evictions\":" << ctx.stats.prefix_ram_evictions << ","
+        << "\"prefix_tail_replacements\":" << ctx.stats.prefix_tail_replacements << ","
+        << "\"suffix_sync_copies\":" << ctx.stats.suffix_sync_copies << ","
+        << "\"single_graph_invalidations\":" << ctx.stats.single_graph_invalidations
         << "},"
         << "\"memory\":{"
         << "\"vram_used_mib\":" << vram_used_mib << ","
@@ -2597,8 +3052,10 @@ void handle_client(ServerContext* ctx, SocketFd fd) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 
+    const double t_accept_ms = now_ms();
     HttpRequest hreq;
     if (!read_http_request(fd, hreq)) return;
+    const double t_body_ms = now_ms();
 
     if (hreq.method == "OPTIONS") {
         send_http_no_content(fd);
@@ -2644,6 +3101,9 @@ void handle_client(ServerContext* ctx, SocketFd fd) {
     req->client_fd = fd;
     req->is_chat = is_chat;
     req->enqueue_ms = now_ms();
+    req->tr.body_bytes = hreq.body.size();
+    req->tr.recv_ms = t_body_ms - t_accept_ms;
+    req->tr.parse_ms = req->enqueue_ms - t_body_ms;
     req->model_name = ctx->model_id;
     if (const auto* mv = jbody.get("model"); mv && mv->is_string() && !mv->as_string().empty()) {
         req->model_name = mv->as_string();
@@ -2786,7 +3246,8 @@ void handle_client(ServerContext* ctx, SocketFd fd) {
         req->max_thinking_tokens = enable_thinking ? eff_budget : 0;
 
         req->prompt_ids = encode_messages_qwen4(
-            ctx->tok, msgs, tool_defs, enable_thinking, reasoning_effort, &req->turn_boundaries);
+            ctx->tok, msgs, tool_defs, enable_thinking, reasoning_effort, &req->turn_boundaries,
+            &req->root_boundary);
     } else {
         std::string prompt;
         if (const auto* pv = jbody.get("prompt")) {
@@ -2807,6 +3268,7 @@ void handle_client(ServerContext* ctx, SocketFd fd) {
         return;
     }
     req->prompt_tokens = static_cast<int>(req->prompt_ids.size());
+    req->tr.tokenize_ms = now_ms() - req->enqueue_ms;
 
     {
         std::lock_guard<std::mutex> lk(ctx->queue_mu);
@@ -2900,6 +3362,17 @@ int main(int argc, char** argv) {
     bool load_mtp = true;
     std::string default_reasoning_effort = "off";
     int default_max_thinking_tokens = 0;
+    auto env_int = [](const char* name, int def) -> int {
+        const char* v = std::getenv(name);
+        return (v && v[0] != '\0') ? std::atoi(v) : def;
+    };
+    // Serving policy: flag > environment > default. Value 0 of each switch gives the old behaviour.
+    int park_slots = env_int("QWEN4_SRV_PARK", 0);
+    int prefill_srpt = env_int("QWEN4_SRV_SRPT", 1);
+    int ckpt_policy = env_int("QWEN4_SRV_CKPT_POLICY", 1);
+    int late_probe = env_int("QWEN4_SRV_LATE_PROBE", 1);
+    std::string trace_path;
+    if (const char* tp = std::getenv("QWEN4_SRV_TRACE")) trace_path = tp;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2921,6 +3394,11 @@ int main(int argc, char** argv) {
         } else if (a == "--max-thinking-tokens" && i + 1 < argc) {
             default_max_thinking_tokens = std::max(0, std::atoi(argv[++i]));
         } else if (a == "--no-mtp") load_mtp = false;
+        else if (a == "--park-slots" && i + 1 < argc) park_slots = std::atoi(argv[++i]);
+        else if (a == "--prefill-srpt" && i + 1 < argc) prefill_srpt = std::atoi(argv[++i]);
+        else if (a == "--ckpt-policy" && i + 1 < argc) ckpt_policy = std::atoi(argv[++i]);
+        else if (a == "--late-probe" && i + 1 < argc) late_probe = std::atoi(argv[++i]);
+        else if (a == "--trace-file" && i + 1 < argc) trace_path = argv[++i];
     }
 
 #ifdef _WIN32
@@ -2946,6 +3424,14 @@ int main(int argc, char** argv) {
                                      : static_cast<uint64_t>(std::llround(ssd_cache_gb * 1024.0 * 1024.0 * 1024.0));
     ctx.default_reasoning_effort = default_reasoning_effort;
     ctx.default_max_thinking_tokens = default_max_thinking_tokens;
+    ctx.park_slots = (park_slots != 0);
+    ctx.prefill_srpt = (prefill_srpt != 0);
+    ctx.ckpt_policy = (ckpt_policy != 0) ? 1 : 0;
+    ctx.late_probe = (late_probe != 0);
+    if (!trace_path.empty()) {
+        ctx.trace_file = std::fopen(trace_path.c_str(), "ab");
+        if (!ctx.trace_file) std::cerr << "[WARN] cannot open trace file: " << trace_path << "\n";
+    }
 
     std::string err;
     if (!ctx.runner.init(model_dir, kv_tokens, load_mtp, 16, &err, ctx.max_slots)) {
@@ -2963,6 +3449,9 @@ int main(int argc, char** argv) {
 
     size_t vram_free = 0, vram_total = 0;
     cudaMemGetInfo(&vram_free, &vram_total);
+    std::printf("[SERVER] Serving policy: park_slots=%d prefill_srpt=%d ckpt_policy=%d late_probe=%d trace=%s\n",
+                ctx.park_slots ? 1 : 0, ctx.prefill_srpt ? 1 : 0, ctx.ckpt_policy, ctx.late_probe ? 1 : 0,
+                trace_path.empty() ? "off" : trace_path.c_str());
     std::printf("[SERVER] Ready on http://%s:%d | model=%s | max_slots=%d | kv=%d+%d | prefix_ram=%d MiB | effort=%s | max_think=%d (end_id=%d) | VRAM=%.1f/%.1f MiB | RSS=%.1f MiB\n",
                 host.c_str(), port, ctx.model_id.c_str(), ctx.max_slots,
                 ctx.runner.kv_pool().capacity_tokens(),
@@ -3043,6 +3532,10 @@ int main(int argc, char** argv) {
     }
     close_socket(g_listen_fd.exchange(kInvalidSocket));
     ctx.runner.shutdown();
+    if (ctx.trace_file) {
+        std::fclose(ctx.trace_file);
+        ctx.trace_file = nullptr;
+    }
 #ifdef _WIN32
     WSACleanup();
 #endif
