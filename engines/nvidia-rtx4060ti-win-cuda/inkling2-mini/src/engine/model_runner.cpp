@@ -2020,6 +2020,12 @@ void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& 
     if (!pair_ok) {
         // Same calls as the scheduler makes without the switch; each call reports its own error.
         for (int s = 0; s < 2; ++s) {
+            if (self && s == 1 && !sl[0]->ok) {
+                // Self pair: chunk B starts where chunk A ends; without A it does not run.
+                sl[1]->ok = false;
+                sl[1]->err = sl[0]->err;
+                continue;
+            }
             sl[s]->err.clear();
             sl[s]->ok = sl[s]->seq && prefill_with_taps(*sl[s]->seq, sl[s]->tokens, sl[s]->num_tokens, false, sl[s]->tap_cb,
                                                         nullptr, nullptr, &sl[s]->err);
