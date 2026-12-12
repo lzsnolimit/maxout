@@ -32,6 +32,10 @@
 // --real-engine exists in a build with the CUDA engine (cmake/n1.cmake defines MX_HAVE_REAL_ENGINE): the
 // multi-stream engine core (src/sched/real_engine.hpp). Its KV pool is the largest pool below --mem-limit-gib
 // (--kv-tokens is not used); a stream can have --stream-ctx positions at most.
+// S1 hook (prefill node S1, src/engine/s1_prefill.hpp; environment switches MX_S1_SCRATCH and MX_S1_CHUNK): with
+// --real-engine a prefill chunk has MX_S1_CHUNK rows (default 4096; 0 = off) while no stream decodes, when the
+// engine can take it; --chunk stays the size while streams decode (MX_S1_BUSY=1, default 0: the larger chunk then
+// too, when the step has the chunks left). The line "s1_prefill: {...}" prints the plan.
 // Port 0 lets the system choose a free port; the program prints "listening on HOST:PORT" and, with --port-file,
 // writes the port number to that file. SIGINT or SIGTERM ends it.
 #include <algorithm>
@@ -237,6 +241,7 @@ int main(int argc, char** argv) {
                                 : expert_weights == "bf16" ? mx::ExpertWeightDef::kBf16 : mx::ExpertWeightDef::kHfLoader;
             bo.kv_backend = kv_backend == "mapped" ? 1 : kv_backend == "fixed" ? 2 : 0;
             bo.attn_def = attn_def;   // both adapters below get this copy of the options
+            bo.idle_chunk = true;     // S1 hook (prefill node S1): the engine takes the larger chunk when its plan permits
 #ifdef MX_BATCH_HAS_CHECKPOINT
             // Prefix cache on the device: one shadow slab per slot (0.158 GiB), allocated before the pool plan.
             bo.checkpoints = sc.prefix_cache;
@@ -260,6 +265,9 @@ int main(int argc, char** argv) {
                 engine = std::move(re);
             }
             kv_tokens = pool_ptr->tokens_total();
+            sc.chunk_tokens_idle = be->idle_chunk();   // S1 hook (prefill node S1): 0 = off
+            sc.chunk_idle_busy = be->idle_chunk_busy();
+            std::printf("s1_prefill: %s\n", be->s1_stats().c_str());
             const mx::BatchMemReport mr = be->memory();   // A3 hook
             std::printf("memory: weights_gib=%.2f work_gib=%.2f slabs_gib=%.2f pool_gib=%.2f total_gib=%.2f card_used_gib=%.2f "
                         "pool_tokens=%lld pool_pages=%lld page_tokens=%lld stream_ctx=%lld backend=%s note=\"%s\"\n",

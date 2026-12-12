@@ -12,6 +12,9 @@
 //      prefilling stream that was admitted first. When no stream decodes, the loop runs steps back to back, so
 //      chunks run without pause. With `first_burst` B > 0, a step runs one chunk only while a decoding stream
 //      has fewer than B tokens, and the chunk loop of a step ends at the last chunk of a prompt.
+//      Prefill node S1: with `chunk_tokens_idle` I > `chunk_tokens`, a chunk has at most I tokens while no stream
+//      decodes (prefill_chunk_limit); such a chunk counts as ceil(n / chunk_tokens) chunks of `chunks_per_step`
+//      and has at most the tokens of the chunks that the step has left (so I needs `chunks_per_step` >= 2).
 //   5. Decode round: every stream that has its first token (and has not ended) gives one row; rows in slot
 //      order. A stream whose prefill ended in this step joins this round. A stream that ends leaves at once.
 //   5a. Prefix cache (`prefix_cache`, off by default): after the last prefill chunk of every request the engine
@@ -49,6 +52,10 @@ constexpr int kMaxStreams = 64;  // upper bound of the configuration value; the 
 struct SchedConfig {
     int max_streams = 16;       // N: resident streams (slots)
     int chunk_tokens = 2048;    // C: largest prefill chunk
+    int chunk_tokens_idle = 0;  // S1 hook (prefill node S1). I > C: largest prefill chunk while no stream decodes
+                                // (the engine must take chunks of I tokens); 0: off, C in each state
+    bool chunk_idle_busy = false;   // S1 hook. true: chunks of I tokens while streams decode too, when the step has
+                                    // the chunks left (not in a step of the first burst, which has one chunk)
     int chunks_per_step = 1;    // P: prefill chunks between two decode rounds while streams decode
     int max_queue = 1024;       // queued requests (not admitted yet)
     int max_new_per_row = 1;    // tokens one row may give in a round (> 1 with speculative decode)
@@ -66,6 +73,13 @@ struct SchedConfig {
                                 // bit-equal to a cold prefill.
     void validate() const;
 };
+
+// S1 hook (prefill node S1): most tokens of the next prefill chunk. `chunk` while a stream decodes (a round waits
+// for the chunk); `idle_chunk` (when it is above `chunk`) while no stream decodes.
+constexpr int prefill_chunk_limit(int chunk, int idle_chunk, bool any_decoding) { return !any_decoding && idle_chunk > chunk ? idle_chunk : chunk; }
+// Chunks of `chunks_per_step` that a chunk of n tokens counts for: ceil(n / chunk), so the tokens of one step do
+// not grow with the larger chunk.
+constexpr int prefill_chunk_cost(int n, int chunk) { return n > chunk ? (n + chunk - 1) / chunk : 1; }
 
 enum class FinishReason { Length, Stop, Cancelled, Error };
 const char* finish_reason_name(FinishReason r);
@@ -95,6 +109,9 @@ struct StreamRequest {
 
 struct SchedCounters {
     int64_t steps = 0, rounds = 0, rows = 0, decode_tokens = 0, prefill_chunks = 0, prefill_tokens = 0;
+    // S1 hook (prefill node S1): chunks above chunk_tokens and their tokens (part of the two counters above); chunks
+    // that had more than chunk_tokens tokens left and got chunk_tokens because a stream decoded.
+    int64_t prefill_idle_chunks = 0, prefill_idle_tokens = 0, prefill_busy_chunks = 0;
     int64_t submitted = 0, admitted = 0, refused = 0, finished_length = 0, finished_stop = 0, cancelled = 0,
             errors = 0;
     int64_t admit_waits = 0;      // steps in which the queue head waited for KV

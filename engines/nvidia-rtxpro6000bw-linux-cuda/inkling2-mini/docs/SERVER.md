@@ -121,6 +121,14 @@ Stated property of the prefix cache: it has NO per-user key. Every client of one
   equal to a cold prefill for 3 conversations (2.8K, 22.0K, 17.3K tokens across 16,384), draft and plain
   server. Default off until the task owner decides. The sampling rule is not compared: the first token comes
   from the new prefill, so a request with a penalty or another seed also extends a parked slot (review R7-N7).
+- Prefill node S1 (environment switches, `docs/idea-log-S1.md`): `MX_S1_CHUNK` (rows, default 4096, 0 = off): while no
+  stream decodes, a prefill chunk has this number of rows; `--chunk` stays the size while streams decode. A larger
+  chunk counts as `ceil(rows / --chunk)` chunks of `--chunks-per-step`. `MX_S1_SCRATCH` (default 1): the attention
+  key scratch of the engine has the rows of a round, not of a chunk, when no prefill kernel reads it (attention
+  definition 2 with its default kernels); with 0 the larger chunk is off too. The start line `s1_prefill: {...}`
+  prints the plan; `GET /api/status` has `chunk_tokens_idle`, `prefill_idle_chunks`, `prefill_idle_tokens` and
+  `prefill_busy_chunks`. `MX_S1_BUSY=1` (default 0): the larger chunk while streams decode too, inside the chunks that a
+  step has left. State: built and checked on the host, not run on the card.
 - If `Engine::rewind` throws during admission (a driver fault), the slot is taken out of use until the restart
   (counter `slots_lost` of the scheduler) and the request runs as a miss on another slot; the other streams go
   on (review R6-N1). When every slot is lost, queued and new requests end with an error (finish reason

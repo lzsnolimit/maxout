@@ -1,5 +1,5 @@
 // Host test of node E2 with the CUDA emulation (tests/cpp/cuda_emu.hpp): the kernel k_nvp
-// (kernels/fast_gemm_rowsp.cuh) against the present kernel k_nvr (the two variants of the engine rule) and against
+// (kernels/fast_gemm_rowsp.cuh) and the forms of k_nvq (kernels/fast_gemm_rowsq.cuh, node H1b) against the present kernel k_nvr (the two variants of the engine rule) and against
 // the reference kernels (dequantise to a scratch, k_gemm_group), the table kernels, the operand function for each
 // stored byte, and the host rules of src/engine/e2_plan.hpp.
 // What this test can show: each operand register of the weights has the two BF16 values that the table of single
@@ -33,6 +33,7 @@
 #include "kernels/fast_gemm_rows16.cuh"
 #include "kernels/fast_gemm_rowsn.cuh"
 #include "kernels/fast_gemm_rowsp.cuh"
+#include "kernels/fast_gemm_rowsq.cuh"
 #undef volatile
 #undef asm
 
@@ -181,10 +182,11 @@ void code_cases() {
     }
 }
 
-int g_runs[kE2KernelCount] = {0, 0};
+int g_runs[kE2KernelCount] = {};
 
 // One grouped expert GEMM with the outer scale inside the weight: the reference kernels, the present kernel
-// (k_nvr, the variant of the engine rule) and k_nvp with the same tiles and grid.
+// (k_nvr, the variant of the engine rule or the variant whose tiles the kernel has) and each kernel of the node
+// (k_nvp, k_nvq) with the same tiles and grid.
 // gate_up: the rows read the token rows through rowtok; else row r reads A row r. code_lo, code_n: range of the
 // block scale codes.
 void gemm_case(const std::vector<int>& counts, int topk, int N, int K, bool gate_up, int code_lo, int code_n) {
@@ -232,8 +234,13 @@ void gemm_case(const std::vector<int>& counts, int topk, int N, int K, bool gate
     const Tables t = make_tables(outer, sc, static_cast<int64_t>(N) * scale_per_row);
     CHECK(t.bad == 0);
     for (int k = 0; k < kE2KernelCount; ++k) {
-        const int nvr = k == kE2R4K64 ? 36 : 37;
-        CHECK(e2_kernel_of(kNvr[nvr]) == k);
+        // The k_nvr variant with the tiles of the kernel (variant 20: row tiles of 128 rows), and the form of node
+        // H1b that gives the kernel.
+        const int form = k == kE2Q8 ? 1 : (k == kE2Q8W4 ? 2 : (k == kE2Q4M3 ? 3 : 0));
+        const int nvr = (k == kE2R4K64 || k == kE2Q4M3) ? 36 : (k == kE2R2K128 ? 37 : 20);
+        if (form) CHECK(e2_form_kernel(form) == k && e2_form_rows(form) == nvr_rows(kNvr[nvr]) && nvr_cols(kNvr[nvr]) == nvr_cols(kNvr[36]));
+        else CHECK(e2_kernel_of(kNvr[nvr]) == k);
+        const unsigned threads = static_cast<unsigned>(e2_kernel_threads(k));
         if (K % kNvr[nvr].kc != 0) continue;
         std::vector<GemmTile> tiles;
         make_row_tiles(rows.offs, nullptr, nvr_rows(kNvr[nvr]), tiles);
@@ -241,12 +248,18 @@ void gemm_case(const std::vector<int>& counts, int topk, int N, int K, bool gate
         std::vector<uint16_t> c_old(static_cast<size_t>(R) * c_stride, 0x1234), c_new(static_cast<size_t>(R) * c_stride, 0x4321);
         mxf::FastGemmArgs a{A.data(), a_stride, rowidx, w.data(), sc.data(), 0, N, K, c_old.data(), c_stride, 1, 0};
         const mxf::Nv16Args q_old{a, nullptr, nullptr, nullptr, t.nvs.data()};
-        if (k == kE2R4K64) mx_emu::launch(grid, 32 * 8, [&] { mxf::k_nvr<4, 8, 2, 64, 5>(q_old, tiles.data()); });
-        else mx_emu::launch(grid, 32 * 8, [&] { mxf::k_nvr<2, 8, 2, 128, 5>(q_old, tiles.data()); });
+        if (nvr == 36) mx_emu::launch(grid, 32 * 8, [&] { mxf::k_nvr<4, 8, 2, 64, 5>(q_old, tiles.data()); });
+        else if (nvr == 37) mx_emu::launch(grid, 32 * 8, [&] { mxf::k_nvr<2, 8, 2, 128, 5>(q_old, tiles.data()); });
+        else mx_emu::launch(grid, 32 * 8, [&] { mxf::k_nvr<8, 8, 2, 64, 4>(q_old, tiles.data()); });
         a.C = c_new.data();
         const mxf::NvpArgs q_new{a, t.mag8()};
-        if (k == kE2R4K64) mx_emu::launch(grid, 32 * 8, [&] { mxf::k_nvp<4, 8, 2, 64>(q_new, tiles.data()); });
-        else mx_emu::launch(grid, 32 * 8, [&] { mxf::k_nvp<2, 8, 2, 128>(q_new, tiles.data()); });
+        switch (k) {
+            case kE2R4K64: mx_emu::launch(grid, threads, [&] { mxf::k_nvp<4, 8, 2, 64>(q_new, tiles.data()); }); break;
+            case kE2R2K128: mx_emu::launch(grid, threads, [&] { mxf::k_nvp<2, 8, 2, 128>(q_new, tiles.data()); }); break;
+            case kE2Q8: mx_emu::launch(grid, threads, [&] { mxf::k_nvq<8, 8, 2, 64, 2>(q_new, tiles.data()); }); break;
+            case kE2Q8W4: mx_emu::launch(grid, threads, [&] { mxf::k_nvq<8, 4, 4, 64, 2>(q_new, tiles.data()); }); break;
+            default: mx_emu::launch(grid, threads, [&] { mxf::k_nvq<4, 8, 2, 64, 3>(q_new, tiles.data()); }); break;
+        }
         CHECK(c_old == c_ref);
         CHECK(c_new == c_old);
         CHECK(c_new == c_ref);
@@ -265,6 +278,23 @@ void rule_cases() {
     CHECK(!read_e2_switch(env("0")).on);
     CHECK_THROWS(read_e2_switch(env("2")));
     CHECK_THROWS(read_e2_switch(env("on")));
+    auto env2 = [](const char* e2, const char* q) {
+        return [e2, q](const char* name) -> const char* { return std::strcmp(name, "MX_E2") == 0 ? e2 : (std::strcmp(name, "MX_E2_Q") == 0 ? q : nullptr); };
+    };
+    auto qq = [&](const char* e2, const char* q) {
+        const E2Switch s = read_e2_switches(env2(e2, q));
+        return (s.on ? 100 : 0) + 10 * s.q[kE2MatGateUp] + s.q[kE2MatDown];
+    };
+    // MX_E2_Q: not set, empty or 1 = the two constants; 0 = off; two digits = the forms of gate/up and down.
+    const int dflt = 100 + 10 * kE2QFormGateUp + kE2QFormDown;
+    CHECK(kE2QFormGateUp >= 0 && kE2QFormGateUp < kE2QFormCount && kE2QFormDown >= 0 && kE2QFormDown < kE2QFormCount);
+    CHECK(E2Switch{}.on && E2Switch{}.q[kE2MatGateUp] == kE2QFormGateUp && E2Switch{}.q[kE2MatDown] == kE2QFormDown);
+    CHECK(qq(nullptr, nullptr) == dflt && qq("1", "") == dflt && qq(nullptr, "1") == dflt);
+    CHECK(qq(nullptr, "0") == 100 && qq("1", "0") == 100 && qq(nullptr, "00") == 100);
+    CHECK(qq(nullptr, "12") == 112 && qq(nullptr, "30") == 130 && qq(nullptr, "03") == 103 && qq(nullptr, "33") == 133 && qq(nullptr, "21") == 121);
+    CHECK(qq("0", "23") == 23 && qq("0", nullptr) == dflt - 100);
+    for (const char* bad : {"2", "3", "4", "/", "40", "04", "1/", "/1", "111", "1 ", " 1", "on", "-1"}) CHECK_THROWS(read_e2_switches(env2(nullptr, bad)));
+    CHECK_THROWS(read_e2_switches(env2("2", "1")));
 
     int forms = 0;
     for (int v = 0; v < kNvrCount; ++v) {
@@ -286,6 +316,18 @@ void rule_cases() {
     CHECK(form(8, 8, 2, 64, 5) == -1);    // other row tile
     CHECK(form(4, 8, 2, 128, 5) == -1);   // other K step for the row tile
     CHECK(form(2, 8, 2, 64, 5) == -1);
+    CHECK(form(8, 8, 2, 64, 4) == -1);    // the variant with row tiles of 128 rows has no kernel by the engine rule
+    volatile int fa[4] = {0, 1, 2, 3};
+    CHECK(e2_form_kernel(fa[1]) == kE2Q8 && e2_form_kernel(fa[2]) == kE2Q8W4 && e2_form_kernel(fa[3]) == kE2Q4M3);
+    CHECK(e2_form_rows(fa[1]) == 128 && e2_form_rows(fa[2]) == 128 && e2_form_rows(fa[3]) == 64);
+    volatile int64_t shp[4] = {2304, 1152, 2305, 64};
+    CHECK(e2_matrix_of(shp[0], shp[0]) == kE2MatGateUp && e2_matrix_of(shp[0], shp[1]) == kE2MatDown);
+    CHECK(e2_matrix_of(shp[0], shp[2]) == kE2MatGateUp && e2_matrix_of(shp[2], shp[0]) == kE2MatDown && e2_matrix_of(shp[3], shp[3]) == kE2MatGateUp);
+    volatile int thr_arg[6] = {kE2R4K64, kE2R2K128, kE2Q8, kE2Q8W4, kE2Q4M3, -1};
+    CHECK(e2_kernel_threads(thr_arg[0]) == 256 && e2_kernel_threads(thr_arg[1]) == 256 && e2_kernel_threads(thr_arg[2]) == 256);
+    CHECK(e2_kernel_threads(thr_arg[3]) == 128 && e2_kernel_threads(thr_arg[4]) == 256);
+    CHECK(std::string(e2_kernel_name(thr_arg[2])) == "e2q8w8c2k64" && std::string(e2_kernel_name(thr_arg[3])) == "e2q8w4c4k64");
+    CHECK(std::string(e2_kernel_name(thr_arg[4])) == "e2q4w8c2k64m3" && std::string(e2_kernel_name(thr_arg[5])) == "?");
     volatile int name_arg[6] = {kE2R4K64, kE2R2K128, 7, kE2SkipSwitch, -1, kE2SkipCount};
     CHECK(std::string(e2_kernel_name(name_arg[0])) == "e2r4w8c2k64");
     CHECK(std::string(e2_kernel_name(name_arg[1])) == "e2r2w8c2");
@@ -310,25 +352,73 @@ void rule_cases() {
     CHECK(e2_decide(on, false, 8, false, false) == -(1 + kE2SkipRound));
     CHECK(e2_decide(on, true, 8, false, false) == -(1 + kE2SkipVariant));
     CHECK(e2_decide(on, true, 37, false, false) == -(1 + kE2SkipWdef));
+    // Node H1b: the form of a call. sq(g, d): the switch with the forms g and d.
+    auto sq = [](int g, int d, bool e2_on = true) {
+        E2Switch s;
+        s.on = e2_on;
+        s.q[kE2MatGateUp] = g;
+        s.q[kE2MatDown] = d;
+        return s;
+    };
+    volatile int64_t R = 16384, U = 128, D = 2304, J = 1152;
+    const int no_sw = -(1 + kE2QSkipSwitch), no_mean = -(1 + kE2QSkipMean);
+    for (int g = 0; g < kE2QFormCount; ++g) {
+        for (int d = 0; d < kE2QFormCount; ++d) {
+            const E2Switch s = sq(g, d);
+            CHECK(e2_q_form(s, true, 36, true, D, D, R, U) == (g ? g : no_sw));   // gate/up
+            CHECK(e2_q_form(s, true, 36, true, D, J, R, U) == (d ? d : no_sw));   // down
+            // Each call that node E2 does not run with k_nvp<4, 8, 2, 64>: 0, and the decision of node E2 does not change.
+            CHECK(e2_q_form(s, false, 36, true, D, D, R, U) == 0 && e2_decide(s, false, 36, true, true) == -(1 + kE2SkipRound));
+            CHECK(e2_q_form(s, true, 36, false, D, D, R, U) == 0 && e2_decide(s, true, 36, false, true) == -(1 + kE2SkipWdef));
+            CHECK(e2_q_form(sq(g, d, false), true, 36, true, D, D, R, U) == 0 && e2_decide(sq(g, d, false), true, 36, true, true) == -(1 + kE2SkipSwitch));
+            CHECK(e2_q_form(s, true, 37, true, D, D, R, U) == 0 && e2_decide(s, true, 37, true, true) == kE2R2K128);
+            CHECK(e2_q_form(s, true, 20, true, D, D, R, U) == 0 && e2_decide(s, true, 20, true, true) == -(1 + kE2SkipVariant));
+            CHECK(e2_q_form(s, true, -1, true, D, D, R, U) == 0 && e2_q_form(s, true, kNvrCount, true, D, D, R, U) == 0 && e2_q_form(s, true, 8, true, D, D, R, U) == 0);
+            CHECK(e2_decide(s, true, 36, true, true) == kE2R4K64 && e2_decide(s, true, 36, true, false) == -(1 + kE2SkipTable));
+        }
+    }
+    // The mean: kE2QMinMean rows or more for each expert with rows. The switch comes before the mean.
+    static_assert(kE2QMinMean == 128, "the cases below");
+    CHECK(e2_q_form(sq(1, 2), true, 36, true, D, D, 128 * U, U) == 1 && e2_q_form(sq(1, 2), true, 36, true, D, D, 128 * U - 1, U) == no_mean);
+    CHECK(e2_q_form(sq(1, 2), true, 36, true, D, J, 128 * 97, 97) == 2 && e2_q_form(sq(1, 2), true, 36, true, D, J, 128 * 97 - 1, 97) == no_mean);
+    CHECK(e2_q_form(sq(3, 3), true, 36, true, D, D, 128, 1) == 3 && e2_q_form(sq(3, 3), true, 36, true, D, D, 127, 1) == no_mean);
+    CHECK(e2_q_form(sq(1, 1), true, 36, true, D, D, 4 * R, U) == 1 && e2_q_form(sq(1, 1), true, 36, true, D, D, R, 0) == no_mean);
+    CHECK(e2_q_form(sq(0, 1), true, 36, true, D, D, 1, U) == no_sw && e2_q_form(sq(1, 0), true, 36, true, D, J, 1, U) == no_sw);
+    CHECK(e2_q_form(sq(4, -1), true, 36, true, D, D, R, U) == no_sw && e2_q_form(sq(4, -1), true, 36, true, D, J, R, U) == no_sw);   // not a form
+    {
+        E2Counters qc;
+        CHECK(e2_q_count(qc, 0) == 0 && e2_q_count(qc, 1) == 1 && e2_q_count(qc, 2) == 2 && e2_q_count(qc, 3) == 3);
+        CHECK(e2_q_count(qc, no_sw) == 0 && e2_q_count(qc, no_mean) == 0 && e2_q_count(qc, no_mean) == 0);
+        CHECK_THROWS(e2_q_count(qc, -(1 + kE2QSkipCount)));
+        CHECK(qc.q_skip[kE2QSkipSwitch] == 1 && qc.q_skip[kE2QSkipMean] == 2 && qc.calls == 0 && qc.skips() == 0);
+        volatile int qn[4] = {kE2QSkipSwitch, kE2QSkipMean, kE2QSkipCount, -1};
+        CHECK(std::string(e2_q_skip_name(qn[0])) == "switch" && std::string(e2_q_skip_name(qn[1])) == "mean");
+        CHECK(std::string(e2_q_skip_name(qn[2])) == "?" && std::string(e2_q_skip_name(qn[3])) == "?");
+    }
 
     E2Counters c;
     CHECK(e2_count(c, kE2R4K64) && e2_count(c, kE2R2K128) && e2_count(c, kE2R4K64));
+    CHECK(e2_count(c, kE2Q8) && e2_count(c, kE2Q8W4) && e2_count(c, kE2Q4M3) && e2_count(c, kE2Q8));
     for (int s = 0; s < kE2SkipCount; ++s)
         for (int i = 0; i <= s; ++i) CHECK(!e2_count(c, -(1 + s)));
     CHECK_THROWS(e2_count(c, kE2KernelCount));
     CHECK_THROWS(e2_count(c, -(1 + kE2SkipCount)));
-    CHECK(c.calls == 3 && c.launches[kE2R4K64] == 2 && c.launches[kE2R2K128] == 1);
+    CHECK(c.calls == 7 && c.launches[kE2R4K64] == 2 && c.launches[kE2R2K128] == 1);
+    CHECK(c.launches[kE2Q8] == 2 && c.launches[kE2Q8W4] == 1 && c.launches[kE2Q4M3] == 1);
     CHECK(c.skip[kE2SkipSwitch] == 1 && c.skip[kE2SkipRound] == 2 && c.skip[kE2SkipVariant] == 3 && c.skip[kE2SkipWdef] == 4 && c.skip[kE2SkipTable] == 5);
     CHECK(c.skips() == 15);
     c.tables = 40;
     c.table_bytes = 40ull * 128 * 4096;
     c.tables_bad = 1;
-    CHECK(e2_counters_json(on, c) ==
-          "{\"mx_e2_stats\": 1, \"MX_E2\": 1, \"calls\": 3, \"e2r4w8c2k64\": 2, \"e2r2w8c2\": 1, \"skip_switch\": 1, \"skip_round\": 2, "
-          "\"skip_variant\": 3, \"skip_wdef\": 4, \"skip_table\": 5, \"tables\": 40, \"table_bytes\": 20971520, \"tables_bad\": 1}");
+    c.q_skip[kE2QSkipSwitch] = 6;
+    c.q_skip[kE2QSkipMean] = 9;
+    CHECK(e2_counters_json(sq(2, 3), c) ==
+          "{\"mx_e2_stats\": 1, \"MX_E2\": 1, \"MX_E2_Q\": 23, \"calls\": 7, \"e2r4w8c2k64\": 2, \"e2r2w8c2\": 1, \"e2q8w8c2k64\": 2, "
+          "\"e2q8w4c4k64\": 1, \"e2q4w8c2k64m3\": 1, \"skip_switch\": 1, \"skip_round\": 2, "
+          "\"skip_variant\": 3, \"skip_wdef\": 4, \"skip_table\": 5, \"q_skip_switch\": 6, \"q_skip_mean\": 9, \"tables\": 40, \"table_bytes\": 20971520, \"tables_bad\": 1}");
     c.clear();
-    CHECK(c.calls == 0 && c.skips() == 0 && c.tables == 0 && c.table_bytes == 0 && c.tables_bad == 0);
-    CHECK(e2_counters_json(off, c).find("\"MX_E2\": 0, \"calls\": 0,") != std::string::npos);
+    CHECK(c.calls == 0 && c.skips() == 0 && c.tables == 0 && c.table_bytes == 0 && c.tables_bad == 0 && c.q_skip[kE2QSkipSwitch] == 0 && c.q_skip[kE2QSkipMean] == 0);
+    CHECK(e2_counters_json(sq(0, 0, false), c).find("\"MX_E2\": 0, \"MX_E2_Q\": 0, \"calls\": 0,") != std::string::npos);
 
     CHECK(e2_code_blocks(1, 64) == 1 && e2_code_blocks(16384, 64) == 1 && e2_code_blocks(16385, 64) == 2);
     CHECK(e2_code_blocks(static_cast<int64_t>(2304) * 144, mxf::kE2CodeStrip) == 21);   // gate/up of the model: 331,776 codes for each expert
@@ -355,8 +445,12 @@ int main(int, char**) {
     gemm_case({3, 0, 17, 4}, 4, 40, 640, true, 79, 48);
     gemm_case({2, 16, 0, 6}, 2, 24, 1152, false, 79, 48);        // K of the down matrix
     gemm_case({1, 3}, 2, 24, 2304, true, 79, 48);                // K of the gate/up matrix: 36 and 18 K steps
-    CHECK(g_runs[kE2R4K64] == 10);
-    CHECK(g_runs[kE2R2K128] == 7);   // the cases with K a multiple of 128
+    // Row tiles of 128 rows: full tiles, part tiles with 1, 96, 97 and 127 rows, 2 column blocks with a part block.
+    gemm_case({257, 96, 128, 127, 0, 97, 7}, 8, 136, 128, false, 79, 48);
+    gemm_case({128, 113, 15}, 8, 131, 192, true, 0x08, 0x68);    // N = 131: odd column count in the second block
+    CHECK(g_runs[kE2R4K64] == 12);
+    CHECK(g_runs[kE2R2K128] == 8);   // the cases with K a multiple of 128
+    CHECK(g_runs[kE2Q8] == 12 && g_runs[kE2Q8W4] == 12 && g_runs[kE2Q4M3] == 12);
     std::printf("emulated warp instructions: %llu\n", static_cast<unsigned long long>(mx_emu::g_instructions));
     return test_result("test_e2_emu");
 }

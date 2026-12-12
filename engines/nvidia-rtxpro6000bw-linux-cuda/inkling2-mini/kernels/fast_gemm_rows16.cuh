@@ -103,6 +103,7 @@ __global__ void k_nv16(Nv16Args q, const mx::GemmTile* tiles) {
 
     const FastGemmArgs& p = q.g;
     const mx::GemmTile t = tiles[blockIdx.y];
+    if (t.rows <= 0) return;   // G1 hook: a tile with no rows (the fixed tile list of a round) has no work; each thread of the CTA returns
     const int row0 = t.row0, rows = t.rows, expert = t.slot;
     const float scale = t.scale;
     const int n0 = blockIdx.x * NC;

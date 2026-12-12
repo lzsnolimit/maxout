@@ -26,6 +26,7 @@ void SchedConfig::validate() const {
     if (max_new_per_row < 1) throw std::invalid_argument("max_new_per_row must be >= 1");
     if (prefix_extend && !prefix_cache) throw std::invalid_argument("prefix_extend needs prefix_cache");
     if (first_burst < 0) throw std::invalid_argument("first_burst must be >= 0");
+    if (chunk_tokens_idle != 0 && chunk_tokens_idle <= chunk_tokens) throw std::invalid_argument("chunk_tokens_idle must be 0 or above chunk_tokens");   // S1 hook
 }
 
 const char* finish_reason_name(FinishReason r) {
@@ -341,7 +342,16 @@ bool Scheduler::step() {
             if (a.req && !a.decoding && (!p || a.admit_seq < p->admit_seq)) p = &a;
         if (!p) break;
         const int64_t total = static_cast<int64_t>(p->req->prompt.size());
-        const int n = static_cast<int>(std::min<int64_t>(cfg_.chunk_tokens, total - p->prefilled));
+        // S1 hook begin (prefill node S1): the larger chunk while no stream decodes.
+        bool any_decoding = false;
+        for (const auto& a : slots_) any_decoding = any_decoding || (a.req && a.decoding);
+        any_decoding = any_decoding && !cfg_.chunk_idle_busy;
+        // The chunk fits in the chunks that this step has left, so the tokens of a step do not grow.
+        const int64_t limit = std::min<int64_t>(prefill_chunk_limit(cfg_.chunk_tokens, cfg_.chunk_tokens_idle, any_decoding),
+                                                static_cast<int64_t>(chunk_budget - k) * cfg_.chunk_tokens);
+        const int n = static_cast<int>(std::min<int64_t>(limit, total - p->prefilled));
+        k += prefill_chunk_cost(n, cfg_.chunk_tokens) - 1;
+        // S1 hook end
         PrefillChunk ch;
         ch.slot = p->slot;
         ch.ids = p->req->prompt.data() + p->prefilled;
@@ -363,6 +373,13 @@ bool Scheduler::step() {
         p->prefilled += n;
         ++c_.prefill_chunks;
         c_.prefill_tokens += n;
+        // S1 hook (prefill node S1)
+        if (n > cfg_.chunk_tokens) {
+            ++c_.prefill_idle_chunks;
+            c_.prefill_idle_tokens += n;
+        } else if (cfg_.chunk_tokens_idle > cfg_.chunk_tokens && any_decoding && total - (p->prefilled - n) > cfg_.chunk_tokens) {
+            ++c_.prefill_busy_chunks;
+        }
         work = true;
         c_.ns_prefill += lap(t);
         if (ch.last) {

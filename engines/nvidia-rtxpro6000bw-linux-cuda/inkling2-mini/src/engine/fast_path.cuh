@@ -396,6 +396,7 @@ inline bool launch_cw(int v, dim3 grid, const mxf::Gemm2Args& a, int abl = 0) {
 static_assert(kDenseCwCount == 6, "launch_cw lists each variant");
 
 class FastPath {
+    friend class G1Path;   // G1 hook: the launch code of node G1 reads the decode tables (src/engine/g1_path.cuh)
 public:
     FastSwitches sw;
     FastCounters cnt;
@@ -693,18 +694,22 @@ public:
             // registers one time for the RT instruction tiles (node N5).
             const int nr = mxfp8 ? -1 : (force_nvr >= 0 ? force_nvr : ((force_nvr == -1 && force_expert2 < 0 && force_nv16 < 0) ? nvr_rule_id(sw, rows, used, K) : -1));
             if (nr >= 0 && d_tiles2_ && d_dec_nv4_ && fast2_scale_ok(reinterpret_cast<uintptr_t>(sc), K / 16)) {
-                make_row_tiles(offs, inw ? nullptr : scale, nvr_rows(kNvr[nr]), h_tiles2_);
+                // E2 hook (node H1b): the form of k_nvq for the call, asked before the tiles are made (0: the tiles of the variant).
+                const uint16_t* nvs = inw ? scaled_tables(w, scale, static_cast<int>(offs.size()) - 1) : nullptr;
+                const int e2q = (abl == 0 && force_nvr == -1)
+                                    ? e2.form(nr, inw, a, rows, used, w, sc, scale, static_cast<int>(offs.size()) - 1, static_cast<int64_t>(N) * (K / 16), nvs) : 0;
+                const int e2rows = e2q > 0 ? e2_form_rows(e2q) : nvr_rows(kNvr[nr]);   // E2 hook end
+                make_row_tiles(offs, inw ? nullptr : scale, e2rows, h_tiles2_);
                 if (static_cast<int64_t>(h_tiles2_.size()) <= cap2_) {
-                    const uint16_t* nvs = inw ? scaled_tables(w, scale, static_cast<int>(offs.size()) - 1) : nullptr;
                     if (cudaMemcpy(d_tiles2_, h_tiles2_.data(), h_tiles2_.size() * sizeof(GemmTile), cudaMemcpyHostToDevice) != cudaSuccess)
                         throw std::runtime_error("FastPath: copy of the tile list failed");
                     const int cols = nvr_cols(kNvr[nr]);
                     const dim3 gridr(static_cast<unsigned>((N + cols - 1) / cols), static_cast<unsigned>(h_tiles2_.size()));
                     // E2 hook: the same tiles and grid with the decode of kernels/fast_gemm_rowsp.cuh; false = k_nvr runs the call.
                     if (abl == 0 && force_nvr == -1 &&
-                        e2.run(nr, inw, gridr, a, d_tiles2_, w, sc, scale, static_cast<int>(offs.size()) - 1, static_cast<int64_t>(N) * (K / 16), nvs)) {
+                        e2.run(nr, inw, gridr, a, d_tiles2_, w, sc, scale, static_cast<int>(offs.size()) - 1, static_cast<int64_t>(N) * (K / 16), nvs, e2q)) {
                         cnt.calls[k]++;
-                        cnt.launches2[k][nvr_rows(kNvr[nr]) <= 64 ? kS2Mid : kS2Big]++;
+                        cnt.launches2[k][e2rows <= 64 ? kS2Mid : kS2Big]++;
                         last_shape = e2.last_name;
                         return 1;
                     }   // E2 hook end

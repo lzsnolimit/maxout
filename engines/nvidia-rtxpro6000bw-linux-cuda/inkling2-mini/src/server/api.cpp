@@ -228,6 +228,8 @@ std::string ApiServer::status_json() const {
     Json cfg = Json::object();
     cfg.set("max_streams", Json::integer(sc.max_streams));
     cfg.set("chunk_tokens", Json::integer(sc.chunk_tokens));
+    cfg.set("chunk_tokens_idle", Json::integer(sc.chunk_tokens_idle));   // S1 hook (prefill node S1)
+    cfg.set("chunk_idle_busy", Json::integer(sc.chunk_idle_busy ? 1 : 0));
     cfg.set("chunks_per_step", Json::integer(sc.chunks_per_step));
     cfg.set("first_burst", Json::integer(sc.first_burst));
     cfg.set("prefix_cache", Json::integer(sc.prefix_cache ? 1 : 0));
@@ -241,6 +243,9 @@ std::string ApiServer::status_json() const {
     put("decode_tokens", c.decode_tokens);
     put("prefill_chunks", c.prefill_chunks);
     put("prefill_tokens", c.prefill_tokens);
+    put("prefill_idle_chunks", c.prefill_idle_chunks);   // S1 hook (prefill node S1)
+    put("prefill_idle_tokens", c.prefill_idle_tokens);
+    put("prefill_busy_chunks", c.prefill_busy_chunks);
     put("submitted", c.submitted);
     put("admitted", c.admitted);
     put("refused", c.refused);

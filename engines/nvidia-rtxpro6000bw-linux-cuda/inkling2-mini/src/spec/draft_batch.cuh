@@ -19,6 +19,7 @@
 #include "kernels/spec_sample.cuh"   // node S1: sampled drafts
 #include "spec/draft_batch_long.cuh"   // node D6: the global layer at long context
 #include "spec/draft_math.hpp"
+#include "spec/g2_graphs.hpp"   // node G2: the draft step as a recorded launch graph
 
 namespace mx {
 
@@ -60,6 +61,10 @@ struct DraftBatchT {
     DraftLongCounters long_cnt;
     DraftProf prof;   // MX_DRAFT_PROF=1
     float* segmax = nullptr;   // stripe maxima [max_streams * 8 * heads, kDraftLongMaxNs]
+    // Node G2: the launches of a draft step as one recorded graph per key (src/spec/g2_graphs.hpp). MX_G2_DRAFT=0:
+    // direct launches. The output bits are the same (the same kernels with the same arguments).
+    G2Switches g2_sw;
+    G2DraftCache g2;
     // Node S1: sampled drafts. The weights and the descriptor of the draft distribution of each step and stream,
     // [step * max_streams + stream] (the accept kernel reads them). Allocated at the first sampled draft step:
     // 7 x max_streams x 200,058 x 4 B (89.6 MB for 16 streams).
@@ -119,6 +124,8 @@ struct DraftBatchT {
         d_info = core.template alloc<mxd::DraftStreamInfo>(3 * S);
         long_sw = read_draft_long_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); });
         segmax = core.template alloc<float>(R8 * Dr::kHeads * kDraftLongMaxNs);
+        g2_sw = read_g2_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); });   // node G2
+        g2.max_entries = 16 * S;   // keys: stream count x (context class, attention forms, greedy or sampled)
         const size_t C = static_cast<size_t>(max_commit);
         d_crow = core.template alloc<mxd::DraftCommitRow>(C);
         d_fsrc = core.template alloc<int32_t>(static_cast<size_t>(slots));
@@ -143,6 +150,7 @@ struct DraftBatchT {
     }
 
     ~DraftBatchT() {
+        G2Capture::destroy(g2);   // node G2
         if (long_sw.stats) std::fprintf(stderr, "%s\n", draft_long_counters_json(long_sw, long_cnt).c_str());
         if (long_sw.stats && long_sw.prof) std::fprintf(stderr, "%s\n", draft_prof_json(prof).c_str());
     }
@@ -246,6 +254,23 @@ struct DraftBatchT {
         cu(cudaMemcpy(d_frow, slot, static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice), "draft slots");
         cu(cudaMemcpy(cos_sin, h_cs.data(), static_cast<size_t>(R8) * Dr::kHeadDim * 4, cudaMemcpyHostToDevice), "draft rotary table");
         cu(cudaMemcpy(d_info, h_info.data(), h_info.size() * sizeof(mxd::DraftStreamInfo), cudaMemcpyHostToDevice), "draft stream info");
+        // G2 hook (src/spec/g2_graphs.hpp): the launches from here to the last pick kernel are fixed for a fixed
+        // key; the host terms above and the sample jobs are data in device buffers. kG2Direct: the present path.
+#ifdef MX_G2_CAN_RECORD
+        const bool g2_can = true;
+#else
+        const bool g2_can = false;
+#endif
+        const G2DraftMode g2m = g2.next(g2_sw, g2_can, long_sw.prof, g2_draft_key(S, short_ctx, use_long, use_long_local, jobs != nullptr));
+        if (jobs && g2m != kG2Direct) {   // before the recording: an allocation and a host copy cannot be recorded
+            sample_buffers();
+            cu(cudaMemcpy(d_job, jobs, static_cast<size_t>(ST) * max_streams * sizeof(spec::SsRowJob), cudaMemcpyHostToDevice), "draft sample jobs");
+        }
+        G2Capture g2c;
+        if (g2m == kG2Replay) G2Capture::launch(g2.exec());
+        else {
+        if (g2m == kG2Record) g2c.begin();
+        // G2 hook end
         mxk::k_embed_norm<<<S, 256>>>(d_anchor, core.embed, core.embed_norm, anc, DD, Model::kRmsEps);
         mxd::k_draft_block_in<<<blocks_of(static_cast<int64_t>(R8) * DD, 256), 256>>>(anc, w.mask_embed, x, S, DD);
         const float scaling = 1.0f / std::sqrt(static_cast<float>(Dr::kHeadDim));
@@ -287,7 +312,7 @@ struct DraftBatchT {
         gemm(cat, 2 * DD, w.rnn_ctx_w, R7, Dr::kRnnOut, 2 * DD, ctx, Dr::kRnnOut, false);
         mxd::k_add_bias<<<blocks_of(static_cast<int64_t>(R7) * Dr::kRnnOut, 256), 256>>>(ctx, w.rnn_bias, R7, Dr::kRnnOut);
         cu(cudaMemsetAsync(state, 0, static_cast<size_t>(S) * RK * 2), "draft state");
-        if (jobs) {
+        if (jobs && g2m == kG2Direct) {   // G2 hook: a recorded step made this copy before the recording
             sample_buffers();
             cu(cudaMemcpy(d_job, jobs, static_cast<size_t>(ST) * max_streams * sizeof(spec::SsRowJob), cudaMemcpyHostToDevice), "draft sample jobs");
         }
@@ -306,6 +331,13 @@ struct DraftBatchT {
             mxd::k_draft_pick_b<<<S, 1024>>>(base, Model::kVocabPadded, bias_sum, w.fold_b, tok, V, Dr::kLogitCap, i);
             prev = tok;
         }
+        if (g2m == kG2Record) {   // G2 hook: the recorded launches did not run; make the graph and start it
+            const auto g2t = std::chrono::steady_clock::now();
+            void* ex = g2c.end();
+            g2.store(ex, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g2t).count());
+            G2Capture::launch(ex);
+        }
+        }   // G2 hook end
         part(kDpSteps);
         cu(cudaMemcpy(h_tok.data(), d_tok, static_cast<size_t>(ST) * max_streams * 4, cudaMemcpyDeviceToHost), "draft tokens");
         part(kDpOut);

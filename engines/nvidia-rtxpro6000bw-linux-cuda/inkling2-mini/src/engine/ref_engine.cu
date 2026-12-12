@@ -23,6 +23,7 @@
 #include "engine/round_attn_long.cuh"  // D3 hook: attention of a decode round at long context behind MX_ATTN_LONG (docs/idea-log-D3.md)
 #include "engine/round_attn_spec.cuh"  // D4 hook: attention of a verify round at long context behind MX_ATTN_SPEC (docs/idea-log-D4.md)
 #include "engine/round_attn_v2.cuh"    // D5 hook: attention of a round with attn_def 2 (docs/idea-log-D5.md)
+#include "engine/g1_path.cuh"   // G1 hook: the row plan of the experts of a round on the device behind MX_G1 (docs/idea-log-G1.md)
 #include "engine/native_path.cuh"   // X1 hook: native path of the expert GEMMs behind MX_NATIVE (default off; docs/NATIVE_PATH.md)
 
 namespace mx {
@@ -121,6 +122,24 @@ struct RefEngine::Impl {
     uint16_t *b_yk = nullptr, *b_yv = nullptr, *b_kc = nullptr, *b_vc = nullptr, *b_ao = nullptr;
     uint16_t *attn_partial = nullptr, *attn_out = nullptr, *mlp_in = nullptr, *moe_out = nullptr, *final_hidden = nullptr;
     float *b_rlog = nullptr, *d_gamma = nullptr, *d_tau = nullptr, *attn_scratch = nullptr, *d_logits = nullptr;
+    // S1 guard (MX_S1_GUARD=1): see the allocation of attn_scratch.
+    static constexpr size_t kS1GuardFloats = 262144;   // 1 MiB on each side; keeps the 16-byte alignment of the scratch
+    static constexpr int kS1GuardByte = 0xA5;
+    float* s1_guard_base = nullptr;
+    size_t s1_guard_n = 0;
+    void s1_guard_report() const {
+        if (!s1_guard_base) return;
+        std::vector<unsigned char> h(2 * kS1GuardFloats * sizeof(float));
+        const size_t gb = kS1GuardFloats * sizeof(float);
+        size_t bad = 0;
+        if (cudaMemcpy(h.data(), s1_guard_base, gb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h.data() + gb, s1_guard_base + kS1GuardFloats + s1_guard_n, gb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::fprintf(stderr, "{\"mx_s1_guard\": 1, \"read_error\": 1}\n");
+            return;
+        }
+        for (unsigned char c : h) bad += c != kS1GuardByte;
+        std::fprintf(stderr, "{\"mx_s1_guard\": 1, \"guard_bytes\": %zu, \"changed_bytes\": %zu, \"scratch_floats\": %zu}\n", h.size(), bad, s1_guard_n);
+    }
     int32_t *d_tok = nullptr, *d_ids = nullptr, *d_rowtok = nullptr, *d_rowflat = nullptr, *d_src2dst = nullptr, *d_slot_expert = nullptr;
     GemmTile* d_tiles = nullptr;
     int wslots = 0;
@@ -227,6 +246,15 @@ struct RefEngine::Impl {
     AttnProjStack q1;   // Q1 hook: switch and counters of the stacked projection launch of a prefill chunk
     bool q1_attn_proj(const LayerW& lw, const uint16_t* xq, const uint16_t* xk, const uint16_t* xv, int T);   // Q1 hook (src/engine/attn_proj_stack_hooks.cuh)
     void n1_cap(bool begin);
+    // G1 hook: the row plan of the experts of a round on the device (src/engine/g1_hooks.cuh).
+    G1Path g1;
+    void g1_init(int max_round_rows);
+    int g1_round_begin(int T);
+    void g1_route(const LayerW& lw, int T, bool count_only);
+    bool g1_expert(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K, uint16_t* C, int64_t c_stride,
+                   bool count_only);
+    void g1_count_round(int T);
+    // G1 hook end
     void n1_replay(const int32_t* tokens, int T);
 
     template <class T>
@@ -504,7 +532,22 @@ void RefEngine::Impl::alloc_buffers() {
     d_inexact = alloc_zero<unsigned int>(1);
     d_sum = alloc_zero<unsigned long long>(1);
     maxkeys = std::max<int64_t>(Model::kWindow, opt.max_ctx);
-    attn_scratch = alloc<float>((n1.scratch_rows > 0 ? static_cast<size_t>(n1.scratch_rows) : Tm) * Model::kHeads * static_cast<size_t>(maxkeys));   // N1 hook
+    {   // N1 hook; S1 guard: with MX_S1_GUARD=1 a small key scratch gets a region of kS1GuardFloats floats with a fixed
+        // byte pattern before and after it; s1_guard_report() counts the changed bytes (a test aid: a write beyond
+        // the small scratch must not stay silent).
+        const size_t n_scr = (n1.scratch_rows > 0 ? static_cast<size_t>(n1.scratch_rows) : Tm) * Model::kHeads * static_cast<size_t>(maxkeys);
+        const char* g = std::getenv("MX_S1_GUARD");
+        if (n1.scratch_rows > 0 && g && g[0] == '1' && g[1] == 0) {
+            s1_guard_base = alloc<float>(n_scr + 2 * kS1GuardFloats);
+            s1_guard_n = n_scr;
+            if (cudaMemset(s1_guard_base, kS1GuardByte, kS1GuardFloats * sizeof(float)) != cudaSuccess ||
+                cudaMemset(s1_guard_base + kS1GuardFloats + n_scr, kS1GuardByte, kS1GuardFloats * sizeof(float)) != cudaSuccess)
+                throw std::runtime_error("S1 guard: cudaMemset");
+            attn_scratch = s1_guard_base + kS1GuardFloats;
+        } else {
+            attn_scratch = alloc<float>(n_scr);
+        }
+    }
     d_logits = alloc<float>(nodes.logit_rows(opt.max_chunk) * Model::kVocabPadded);   // P2 hook: MX_LOGIT_ROWS (default: Tm rows)
     for (int v = 0; v < Model::kVisits; ++v) {
         if (n1.batch) break;   // N1 hook: the stream slots hold the caches and the convolution state
@@ -708,6 +751,7 @@ void RefEngine::Impl::attention(int v, const LayerW& lw, const uint16_t* xq, con
             if (const int nl = nodes.attn_v2(a, T); nl > 0) {   // fast kernels of version 2; 0 = the reference kernel runs
                 for (int i = 0; i < nl; ++i) count();
             } else {
+                if (n1.scratch_rows > 0 && T > n1.scratch_rows) throw std::runtime_error("attention: the reference kernel needs a key scratch of more rows");   // S1 hook: the scratch can have the rows of a round (src/engine/s1_prefill.hpp)
                 mxk::k_attn_v2<<<dim3(H, T), 128>>>(a);
                 count();
             }
@@ -797,6 +841,14 @@ void RefEngine::Impl::gemm_group(const uint16_t* A, int64_t a_stride, const int3
 // condition not met); then the caller runs the reference kernels.
 bool RefEngine::Impl::fast_expert(const LayerW& lw, bool w13, const uint16_t* A, int64_t a_stride, const int32_t* rowidx, int N, int K,
                                   uint16_t* C, int64_t c_stride) {
+    if (g1.round) {   // G1 hook: the tile list of the device plan and a fixed grid; false = the kernel did not start
+        if (g1_expert(lw, w13, A, a_stride, rowidx, N, K, C, c_stride, false)) return true;
+        if (n1.recording) throw std::runtime_error("node G1: an expert kernel did not start inside a recording");
+        g1.round = false;   // direct launches: the present path does this call and the rest of the round
+        g1.broken = true;
+        g1.cnt.skip[kG1SkipLaunch]++;
+        moe_route_host(n1.round_rows);
+    }   // G1 hook end
     if (opt.scalar_gemm) return false;
     if (x1.mode == 1) return x1_native(lw, w13, A, a_stride, rowidx, N, K, C, c_stride);   // X1 hook: native path (default off)
     // N3 hook. NVFP4 weight definition: kExact: the kernel applies the FP32 outer scale to the sum. kHfLoader, kBf16:
@@ -878,13 +930,16 @@ void RefEngine::Impl::moe(const LayerW& lw, const uint16_t* x, int T, uint16_t* 
         } else   // D1 hook end
         mxk::k_route<<<(T + 63) / 64, 64>>>(b_rlog, lw.router_b, d_ids, d_gamma, T, E, Model::kRouteScale);
         count();
+        if (g1.round) g1_route(lw, T, false);   // G1 hook: the row plan on the device; no host step and no end of the recording
+        else {
         n1_cap(false);   // N1 hook: a recorded launch segment of a round ends before the host reads the ids
         moe_route_host(T);
+        }   // G1 hook end
     }
     moe_experts(lw, x, T);
     {
         Scope s(this, kNodeExpDown);
-        n1_cap(true);   // N1 hook: the next recorded segment starts
+        if (!g1.round) n1_cap(true);   // N1 hook: the next recorded segment starts (G1 hook: one recording for the round)
         const int64_t total = static_cast<int64_t>(T) * D;
         if (!(n1.round_rows && n1.fuse)) {   // N1 hook: the convolution launch of a round makes the sum too (n1_sconv)
         mxk::k_combine<<<static_cast<unsigned>((total + 255) / 256), 256>>>(b_down, d_src2dst, out, T, D);
@@ -1113,6 +1168,7 @@ RefEngine::RefEngine(const EngineOptions& opt) : impl_(std::make_unique<Impl>())
 }
 
 RefEngine::~RefEngine() {
+    impl_->s1_guard_report();   // S1 guard: one line on stderr when MX_S1_GUARD=1
     for (void* p : impl_->allocs) cudaFree(p);
 }
 
@@ -1253,4 +1309,5 @@ GemmSelfTest RefEngine::gemm_self_test() {
 #include "engine/batch_engine.cuh"   // N1 hook: the multi-stream engine core (BatchEngine) on this forward code
 #include "engine/attn_proj_stack_hooks.cuh"   // Q1 hook: the stacked projection launch with the buffers of the engine
 #include "engine/round_fused_hooks.cuh"   // D1 hook: the kernels of node D1 that use the buffers of the engine
+#include "engine/g1_hooks.cuh"   // G1 hook: the device row plan of a round inside the engine
 #include "engine/native_path_hooks.cuh"   // X1 hook: the native path of the expert GEMMs inside the engine

@@ -1,6 +1,7 @@
-// Launch code of node E2 (kernels/fast_gemm_rowsp.cuh): tables, switch, counters. Include this file in a CUDA
-// translation unit; src/engine/fast_path.cuh includes it and FastPath::expert asks E2Path::run for each NVFP4 call
-// that the engine rule gave to k_nvr (hook lines with the mark "E2 hook").
+// Launch code of node E2 (kernels/fast_gemm_rowsp.cuh) and of node H1b (kernels/fast_gemm_rowsq.cuh): tables,
+// switch, counters. Include this file in a CUDA translation unit; src/engine/fast_path.cuh includes it and
+// FastPath::expert asks E2Path::form (before it makes the row tiles) and E2Path::run for each NVFP4 call that the
+// engine rule gave to k_nvr (hook lines with the mark "E2 hook").
 #pragma once
 #include <cuda_runtime.h>
 
@@ -14,6 +15,7 @@
 
 #include "engine/e2_plan.hpp"
 #include "kernels/fast_gemm_rowsp.cuh"
+#include "kernels/fast_gemm_rowsq.cuh"
 
 namespace mx {
 
@@ -27,7 +29,7 @@ public:
     bool chunk = false;
     const char* last_name = "";
 
-    E2Path() : sw(read_e2_switch([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) {
+    E2Path() : sw(read_e2_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) {
         const char* s = std::getenv("MX_FAST_STATS");
         stats = s && s[0] == '1' && s[1] == 0;
     }
@@ -75,22 +77,45 @@ public:
         return t.ok ? t.d_mag : nullptr;
     }
 
+    // Node H1b. The form of k_nvq (1..3) for one NVFP4 expert call with `rows` sorted rows of `experts_used` experts
+    // that the engine rule gave to the k_nvr variant `nvr`, or 0. The caller asks BEFORE it makes the row tiles:
+    // for a form it makes row tiles of e2_form_rows(form) rows (the grid columns are those of the variant) and gives
+    // the form to run(). 0: the caller makes the tiles of the variant, as without this node. A form is given only
+    // when each condition of run() holds and the table passed its check, so run() then launches the kernel of the
+    // form; the reason of a 0 is counted (q_skip_*, or by run()).
+    int form(int nvr, bool scale_in_weight, const mxf::FastGemmArgs& a, int64_t rows, int64_t experts_used, const uint8_t* w, const uint8_t* sc,
+             const float* outer, int experts, int64_t scales_per_expert, const uint16_t* nvs) {
+        const bool inw = scale_in_weight && a.use_scale == 0 && nvs != nullptr;
+        q_mag_ = nullptr;
+        const int f = e2_q_count(cnt, e2_q_form(sw, chunk, nvr, inw, a.N, a.K, rows, experts_used));
+        if (f == 0) return 0;
+        q_mag_ = table(w, sc, outer, experts, scales_per_expert, nvs);
+        return q_mag_ ? f : 0;   // no table: run() counts skip_table and the present kernel runs the call
+    }
+
     // One NVFP4 expert call that the engine rule gave to the k_nvr variant `nvr` with the grid `grid` and the tile
     // list `tiles` (row tiles of nvr_rows(kNvr[nvr]) rows; the tile scale is 1). Returns true when a kernel of this
     // node was launched; false: the caller launches k_nvr (the reason is counted).
+    // q_form: the value that form() gave for this call (1..3: the tiles have e2_form_rows(q_form) rows).
     bool run(int nvr, bool scale_in_weight, dim3 grid, const mxf::FastGemmArgs& a, const GemmTile* tiles, const uint8_t* w, const uint8_t* sc,
-             const float* outer, int experts, int64_t scales_per_expert, const uint16_t* nvs) {
+             const float* outer, int experts, int64_t scales_per_expert, const uint16_t* nvs, int q_form = 0) {
         const bool inw = scale_in_weight && a.use_scale == 0 && nvs != nullptr;   // the kernels have no output scale
-        int d = e2_decide(sw, chunk, nvr, inw, true);
-        const uint8_t* mag = nullptr;
-        if (d >= 0) {
+        int d = q_form > 0 ? e2_form_kernel(q_form) : e2_decide(sw, chunk, nvr, inw, true);
+        const uint8_t* mag = q_form > 0 ? q_mag_ : nullptr;
+        if (d >= 0 && q_form <= 0) {
             mag = table(w, sc, outer, experts, scales_per_expert, nvs);
             d = e2_decide(sw, chunk, nvr, inw, mag != nullptr);
         }
         if (!e2_count(cnt, d)) return false;
         const mxf::NvpArgs q{a, mag};
-        if (d == kE2R4K64) mxf::k_nvp<4, 8, 2, 64><<<grid, 32 * 8>>>(q, tiles);
-        else mxf::k_nvp<2, 8, 2, 128><<<grid, 32 * 8>>>(q, tiles);
+        const unsigned threads = static_cast<unsigned>(e2_kernel_threads(d));
+        switch (d) {
+            case kE2R4K64: mxf::k_nvp<4, 8, 2, 64><<<grid, threads>>>(q, tiles); break;
+            case kE2R2K128: mxf::k_nvp<2, 8, 2, 128><<<grid, threads>>>(q, tiles); break;
+            case kE2Q8: mxf::k_nvq<8, 8, 2, 64, 2><<<grid, threads>>>(q, tiles); break;
+            case kE2Q8W4: mxf::k_nvq<8, 4, 4, 64, 2><<<grid, threads>>>(q, tiles); break;
+            default: mxf::k_nvq<4, 8, 2, 64, 3><<<grid, threads>>>(q, tiles); break;   // kE2Q4M3
+        }
         last_name = e2_kernel_name(d);
         return true;
     }
@@ -102,6 +127,7 @@ private:
         bool ok = false;             // the sign check passed
     };
     std::unordered_map<const uint8_t*, Tab> tabs_;
+    const uint8_t* q_mag_ = nullptr;   // the table of the call that form() gave a form
 };
 
 }  // namespace mx

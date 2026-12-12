@@ -16,6 +16,7 @@
 #include "engine/stream_layout.hpp"
 #include "engine/stream_vmm.hpp"
 #include "engine/batch_ckpt.cuh"   // C1 hook
+#include "engine/s1_prefill.hpp"   // S1 hook (prefill)
 #include "kernels/decode_round.cuh"
 #include "spec/draft_batch.cuh"
 #include "spec/sample_keys.hpp"   // node S1
@@ -369,6 +370,11 @@ void RefEngine::Impl::n1_replay(const int32_t* tokens, int T) {
     cu(cudaMemcpy(d_tok, tokens, static_cast<size_t>(T) * 4, cudaMemcpyHostToDevice), "copy tokens");
     for (int t = 0; t < T; ++t) h_tau[t] = log_scale_tau(n1.h_pos[t]);
     cu(cudaMemcpy(d_tau, h_tau.data(), static_cast<size_t>(T) * 4, cudaMemcpyHostToDevice), "copy tau");
+    if (g1.round) {   // G1 hook: the round is one graph (the row plans and the expert launches are inside it)
+        cur_visit = Model::kVisits;
+        cu(cudaGraphLaunch(seg[0], cudaStreamPerThread), "cudaGraphLaunch");
+        g1_count_round(T);
+    } else {
     for (int v = 0; v < Model::kVisits; ++v) {
         cur_visit = v;
         cu(cudaGraphLaunch(seg[static_cast<size_t>(v)], cudaStreamPerThread), "cudaGraphLaunch");
@@ -377,6 +383,7 @@ void RefEngine::Impl::n1_replay(const int32_t* tokens, int T) {
     }
     cur_visit = Model::kVisits;
     cu(cudaGraphLaunch(seg[Model::kVisits], cudaStreamPerThread), "cudaGraphLaunch");
+    }   // G1 hook end
     cu(cudaMemcpy(n1.h_greedy, n1.d_greedy, static_cast<size_t>(T) * 4, cudaMemcpyDeviceToHost), "copy greedy tokens");
     prof.host_syncs++;
     cu(cudaDeviceSynchronize(), "round");
@@ -449,6 +456,18 @@ struct BatchCore {
     bool graph_on = false, spec_graph_on = false;
     uint64_t replayed = 0, recorded = 0;
     BatchCkpt ckpt;   // C1 hook: checkpoint and rewind of a slot
+    // Node G2 (src/spec/g2_graphs.hpp): a verify round with short runs gets padding rows and uses the launch graph
+    // of its run count. MX_G2_SHORT=0: the present path.
+    G2Switches g2_sw;
+    G2ShortCounters g2_cnt;
+    G2ShortPlan<RoundRow> g2_plan;
+    // S1 hook (prefill node S1, src/engine/s1_prefill.hpp): rows of the key scratch and the larger prefill chunk.
+    S1Switches s1_sw;
+    S1Facts s1_facts;
+    S1Plan s1_plan_;
+    S1Counters s1_cnt;
+    std::string s1_json() const { return s1_stats_json(s1_sw, s1_facts, s1_plan_, s1_cnt, core.maxkeys); }
+    // S1 hook end
     // Node S1: sampled speculative rounds (kernels/spec_sample.cuh). Target weights and descriptors per round row,
     // the runs of the accept kernel and their results. Allocated at the first use: max_round_rows x 200,058 x 4 B.
     float* ss_wp = nullptr;
@@ -486,7 +505,23 @@ struct BatchCore {
         if (opt.streams < 1 || opt.max_chunk < 1 || opt.stream_ctx < 1) throw std::runtime_error("BatchEngine: streams, max_chunk and stream_ctx must be positive");
         if (opt.max_round_rows <= 0) opt.max_round_rows = opt.spec ? opt.streams * 8 : opt.streams;
         lay = StreamLayout::make(opt.streams, opt.stream_ctx, opt.page_tokens);
-        max_rows = std::max(opt.max_chunk, opt.max_round_rows);
+        // S1 hook begin: the plan of prefill node S1. Without it: max_rows = max(max_chunk, max_round_rows).
+        s1_sw = read_s1_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); });
+        s1_facts.attn_def = opt.attn_def;
+        s1_facts.attn_on = core.nodes.sw.on[kNkAttn];
+        s1_facts.attn3_reg = core.nodes.sw.attn3_reg;
+        s1_facts.check = core.nodes.sw.check;
+        s1_facts.heads = Model::kHeads;
+        s1_facts.kv_heads = Model::kKvHeads;
+        s1_facts.window = Model::kWindow;
+        s1_facts.local_cap = Model::kWindow;
+        s1_facts.stream_ctx = lay.stream_ctx;
+        s1_facts.max_chunk = opt.max_chunk;
+        s1_facts.max_round_rows = opt.max_round_rows;
+        s1_facts.idle_chunk = opt.idle_chunk;
+        s1_plan_ = s1_plan(s1_sw, s1_facts);
+        max_rows = s1_plan_.max_rows;
+        // S1 hook end
         const int64_t limit = static_cast<int64_t>(opt.mem_limit_gib * 1073741824.0);
 
         EngineOptions& eo = core.opt;
@@ -538,15 +573,18 @@ struct BatchCore {
             if (e && !((e[0] >= '0' && e[0] <= '2') && e[1] == 0)) throw std::runtime_error("MX_DEC_ATTN must be 0, 1 or 2");
             core.n1.attn_kind = core.nodes.sw.ref ? 0 : (e ? e[0] - '0' : 2);
         }
-        // The key scratch has one row of heads x keys floats per chunk row: the reference attention kernel and
-        // the fast attention kernel of the prefill both keep the key weights of each row there.
-        core.n1.scratch_rows = max_rows;
+        // The key scratch has one row of heads x keys floats per row. The reference attention kernel and the fast
+        // attention kernels of definition 1 keep the key weights of each chunk row there; the round kernels use the
+        // rows of a round. S1 hook: the rows of the plan of prefill node S1 (the round rows when no prefill kernel
+        // reads the scratch; else max_rows, as before).
+        core.n1.scratch_rows = s1_plan_.scratch_rows;
         // The reference expert path needs a scratch of 128 dequantised experts (1.36 GB). The fast expert kernels
         // decode the stored weights; they compute the kExact definition. When they are on, one slot is enough
         // (a layer application that still takes the reference path with more slots stops with an error).
         core.n1.one_wslot = !opt.scalar_gemm && opt.expert_weights == ExpertWeightDef::kExact && core.fast.sw.on[kFastExpertNvfp4] &&
                             core.fast.sw.on[kFastExpertMxfp8];
         core.alloc_buffers();
+        core.g1_init(opt.max_round_rows);   // G1 hook: the device buffers of the row plan of a round (about 30 KiB)
         if (opt.attn_def == 2) core.d5.init();   // D5 hook: the round buffers of the version 2 attention kernels
 
         d_rowinfo = core.alloc<int64_t>(3 * static_cast<size_t>(opt.max_round_rows));
@@ -627,13 +665,15 @@ struct BatchCore {
         }
         // Plain rounds: one set of graphs per attention form of the global layers (short or long context, node D3).
         // A recorded graph holds the kernels of the form of its recording, so the form is part of the index.
-        graphs.resize(2 * (static_cast<size_t>(opt.max_round_rows) + 1));
-        spec_graphs.resize(static_cast<size_t>(opt.max_round_rows) + 1);
+        // G1 hook: a second set of each for the rounds with the device row plan (one graph for a round).
+        graphs.resize(4 * (static_cast<size_t>(opt.max_round_rows) + 1));
+        spec_graphs.resize(2 * (static_cast<size_t>(opt.max_round_rows) + 1));
         {
             const char* e = std::getenv("MX_SPEC_GRAPH");   // 0: no launch graphs for verify rounds
             if (e && !((e[0] == '0' || e[0] == '1') && e[1] == 0)) throw std::runtime_error("MX_SPEC_GRAPH must be 0 or 1");
             spec_graph_on = !(e && e[0] == '0');
         }
+        g2_sw = read_g2_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); });   // node G2
         if (const char* e = std::getenv("MX_SPEC_DRAFT_T")) {   // node S1: draft temperature factor of sampled rounds (default 1)
             draft_t_factor = static_cast<float>(std::atof(e));
             if (!(draft_t_factor >= 0.05f && draft_t_factor <= 4.0f)) throw std::runtime_error("MX_SPEC_DRAFT_T must be in 0.05..4");
@@ -696,12 +736,15 @@ struct BatchCore {
 
     ~BatchCore() {
         cudaDeviceSynchronize();
+        if (g2_sw.stats) std::fprintf(stderr, "%s\n", g2_stats_json(g2_sw, g2_cnt, draft ? &draft->g2 : nullptr).c_str());   // node G2
+        if (core.nodes.sw.stats) std::fprintf(stderr, "%s\n", s1_json().c_str());   // S1 hook
         drop_graphs();
         if (mapped) {
             for (size_t s = 0; s < slots.size(); ++s)
                 if (slots[s].open) unmap_slot(static_cast<int>(s));
             free_mapped();
         }
+        core.s1_guard_report();   // S1 guard: one line on stderr when MX_S1_GUARD=1
         for (void* p : core.allocs) cudaFree(p);
         if (pin) cudaFreeHost(pin);
     }
@@ -792,7 +835,7 @@ struct BatchCore {
 
     const float* prefill_chunk(int s, const int32_t* ids, int n, bool want_logits) {
         Slot& sl = open_slot(s);
-        if (n < 1 || n > opt.max_chunk) throw std::runtime_error("BatchEngine: prefill rows out of range");
+        if (n < 1 || n > std::max(opt.max_chunk, s1_plan_.idle_chunk)) throw std::runtime_error("BatchEngine: prefill rows out of range");   // S1 hook: the larger chunk
         grow(s, n);
         bind(s);
         core.pos = sl.pos;
@@ -812,6 +855,13 @@ struct BatchCore {
             draft->commit(taps, dc_src.data(), dc_slot.data(), dc_pos.data(), n);
         }
         sl.pos += n;
+        // S1 hook: counters of the prefill chunks.
+        ++s1_cnt.chunks;
+        s1_cnt.rows += static_cast<uint64_t>(n);
+        if (n > opt.max_chunk) {
+            ++s1_cnt.big_chunks;
+            s1_cnt.big_rows += static_cast<uint64_t>(n);
+        }
         return lg;
     }
 
@@ -856,6 +906,7 @@ struct BatchCore {
             core.d_src2dst = d_rplan + 16 * static_cast<size_t>(R);
         }
         auto restore = [&]() {
+            core.g1.round = false;   // G1 hook
             core.n1.round_rows = 0;
             core.d_rowtok = keep[0];
             core.d_rowflat = keep[1];
@@ -863,7 +914,10 @@ struct BatchCore {
         };
         const float* lg = nullptr;
         const size_t long_set = (core.d3.sw.on && core.n1.max_pos + 1 >= core.d3.sw.min_keys) ? static_cast<size_t>(opt.max_round_rows) + 1 : 0;
-        RoundGraphs* rg = (graph_on && greedy_out && !host_logits && !core.prof.enabled) ? &graphs[long_set + static_cast<size_t>(R)] : nullptr;
+        core.g1_round_begin(R);   // G1 hook: sets core.g1.round (the row plan of the experts on the device, one graph for the round)
+        const size_t g1_set = core.g1.round ? 2 * (static_cast<size_t>(opt.max_round_rows) + 1) : 0;
+        const int want_segs = core.g1.round ? 1 : Model::kVisits + 1;   // G1 hook end
+        RoundGraphs* rg = (graph_on && greedy_out && !host_logits && !core.prof.enabled) ? &graphs[g1_set + long_set + static_cast<size_t>(R)] : nullptr;
         try {
             if (rg && rg->ready) {
                 core.n1.play = &rg->seg;
@@ -878,7 +932,7 @@ struct BatchCore {
                 lg = core.forward(h_tokens.data(), R, RefEngine::kAllRows);
                 if (core.n1.recording) {
                     core.n1.recording = false;
-                    if (core.n1.in_segment || static_cast<int>(rg->seg.size()) != Model::kVisits + 1) throw std::runtime_error("launch graph: unexpected number of segments");
+                    if (core.n1.in_segment || static_cast<int>(rg->seg.size()) != want_segs) throw std::runtime_error("launch graph: unexpected number of segments");
                     rg->ready = true;
                     ++recorded;
                 }
@@ -918,6 +972,19 @@ struct BatchCore {
     const float* verify_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits) {
         if (!opt.spec) throw std::runtime_error("BatchEngine: verify_round needs BatchOptions::spec");
         if (R < 1 || R > opt.max_round_rows) throw std::runtime_error("BatchEngine: round rows out of range");
+        // G2 hook (src/spec/g2_graphs.hpp): a round with short runs that can use a launch graph runs with padding
+        // rows (each run 8 rows). The rows of the caller keep their bits; `runs` gets the true lengths at the end.
+        const int g2_R0 = R;
+        const uint64_t g2_rep0 = replayed;
+        const G2ShortResult g2_res = g2_short_plan(
+            g2_sw, graph_on && spec_graph_on && greedy_out && !host_logits && !core.prof.enabled, rows, R, opt.max_round_rows, lay.streams,
+            [&](int s) { return slots[static_cast<size_t>(s)].open ? lay.stream_ctx - slots[static_cast<size_t>(s)].pos : int64_t{0}; }, g2_plan);
+        if (g2_res == kG2Padded) {
+            rows = g2_plan.rows.data();
+            R = static_cast<int>(g2_plan.rows.size());
+        }
+        g2_cnt.add(g2_res, R - g2_R0);
+        // G2 hook end
         const size_t M = static_cast<size_t>(opt.max_round_rows);
         std::vector<char> seen(static_cast<size_t>(lay.streams), 0);
         runs.clear();
@@ -997,6 +1064,7 @@ struct BatchCore {
             core.d_src2dst = d_rplan + 16 * static_cast<size_t>(R);
         }
         auto restore = [&]() {
+            core.g1.round = false;   // G1 hook
             core.n1.round_rows = 0;
             core.n1.spec = false;
             core.d_rowtok = keep[0];
@@ -1008,7 +1076,10 @@ struct BatchCore {
         // used for rounds in which each run has 8 rows (R then gives the runs); other rounds launch directly.
         bool full_runs = true;
         for (const Run& run : runs) full_runs = full_runs && run.len == 8;
-        RoundGraphs* rg = (graph_on && spec_graph_on && full_runs && greedy_out && !host_logits && !core.prof.enabled) ? &spec_graphs[static_cast<size_t>(R)] : nullptr;
+        core.g1_round_begin(R);   // G1 hook: sets core.g1.round (the row plan of the experts on the device, one graph for the round)
+        const size_t g1_set = core.g1.round ? static_cast<size_t>(opt.max_round_rows) + 1 : 0;
+        const int want_segs = core.g1.round ? 1 : Model::kVisits + 1;   // G1 hook end
+        RoundGraphs* rg = (graph_on && spec_graph_on && full_runs && greedy_out && !host_logits && !core.prof.enabled) ? &spec_graphs[g1_set + static_cast<size_t>(R)] : nullptr;
         try {
             if (rg && rg->ready) {
                 core.n1.play = &rg->seg;
@@ -1023,7 +1094,7 @@ struct BatchCore {
                 lg = core.forward(h_tokens.data(), R, RefEngine::kAllRows);
                 if (core.n1.recording) {
                     core.n1.recording = false;
-                    if (core.n1.in_segment || static_cast<int>(rg->seg.size()) != Model::kVisits + 1) throw std::runtime_error("launch graph: unexpected number of segments");
+                    if (core.n1.in_segment || static_cast<int>(rg->seg.size()) != want_segs) throw std::runtime_error("launch graph: unexpected number of segments");
                     rg->ready = true;
                     ++recorded;
                 }
@@ -1041,6 +1112,13 @@ struct BatchCore {
             throw;
         }
         restore();
+        if (g2_res == kG2Padded) {   // G2 hook: the true run lengths for the commit and the accept rules; the tokens of the rows of the caller
+            g2_short_finish(g2_plan, runs, h_greedy.data(), greedy_out);
+            g2_cnt.padded_replayed += replayed - g2_rep0;
+            runs_open = true;
+            last_round_rows = R;
+            return nullptr;
+        }   // G2 hook end
         runs_open = true;
         last_round_rows = R;   // node S1
         if (greedy_out) memcpy(greedy_out, h_greedy.data(), static_cast<size_t>(R) * 4);
@@ -1275,6 +1353,9 @@ void BatchEngine::release(int slot) { impl_->core.release(slot); }
 int64_t BatchEngine::position(int slot) const { return impl_->core.open_slot(slot).pos; }
 int64_t BatchEngine::pool_tokens_total() const { return impl_->core.plan.pool_tokens; }
 int64_t BatchEngine::pool_tokens_free() const { return impl_->core.pool->pages_admissible() * impl_->core.lay.page_tokens; }
+int BatchEngine::idle_chunk() const { return impl_->core.s1_plan_.idle_chunk; }   // S1 hook
+bool BatchEngine::idle_chunk_busy() const { return impl_->core.s1_sw.busy; }      // S1 hook
+std::string BatchEngine::s1_stats() const { return impl_->core.s1_json(); }       // S1 hook
 const float* BatchEngine::prefill_chunk(int slot, const int32_t* ids, int n, bool want_logits) {
     return impl_->core.prefill_chunk(slot, ids, n, want_logits);
 }
@@ -1292,16 +1373,43 @@ bool BatchEngine::set_round_variant(int cls, int variant) {
 int BatchEngine::round_variant_count(int cls) { return cls >= 0 && cls < 4 ? kDense2Count : (cls == 4 || cls == 5 ? kExpert2Count : 0); }
 double BatchEngine::take_mean_experts() {
     auto& n = impl_->core.core.n1;
+    {   // G1 hook: the layer applications with the device plan are counted on the device
+        G1Path& g = impl_->core.core.g1;
+        g.read_device();
+        n.moe_calls += g.cnt.dev[kG1StatPlans] - g.taken[0];
+        n.moe_experts += g.cnt.dev[kG1StatUsed] - g.taken[1];
+        g.taken[0] = g.cnt.dev[kG1StatPlans];
+        g.taken[1] = g.cnt.dev[kG1StatUsed];
+    }   // G1 hook end
     const double m = n.moe_calls ? static_cast<double>(n.moe_experts) / static_cast<double>(n.moe_calls) : 0.0;
     n.moe_calls = n.moe_experts = 0;
     return m;
 }
 uint64_t BatchEngine::replayed_rounds() const { return impl_->core.replayed; }
+// G1 hook: the switch of node G1 at run time (each state has its own launch graphs) and its counters.
+bool BatchEngine::set_g1(bool on) {
+    G1Path& g = impl_->core.core.g1;
+    const bool was = g.on;
+    g.on = on && g.ready();
+    return was;
+}
+std::string BatchEngine::g1_stats_json() { return impl_->core.core.g1.json(); }
 const float* BatchEngine::verify_round(const RoundRow* rows, int R, int32_t* greedy_out, bool host_logits) {
     return impl_->core.verify_round(rows, R, greedy_out, host_logits);
 }
 void BatchEngine::commit_round(const int* keep, int runs) { impl_->core.commit_round(keep, runs); }
 const uint16_t* BatchEngine::taps_device() const { return impl_->core.taps; }
+// Node G2.
+int BatchEngine::run_row0(int run) const {
+    const auto& r = impl_->core.runs;
+    if (run < 0 || run >= static_cast<int>(r.size())) throw std::runtime_error("BatchEngine: run_row0: no such run");
+    return r[static_cast<size_t>(run)].t0;
+}
+void BatchEngine::set_g2(bool short_on, bool draft_on) {
+    impl_->core.g2_sw.short_on = short_on;
+    impl_->core.g2_sw.draft_on = draft_on;   // the counter line prints this copy
+    if (impl_->core.draft) impl_->core.draft->g2_sw.draft_on = draft_on;
+}
 const uint16_t* BatchEngine::shared_weight(int which) const {
     const auto& c = impl_->core.core;
     return which == 0 ? c.embed : (which == 1 ? c.embed_norm : (which == 2 ? c.unembed : nullptr));

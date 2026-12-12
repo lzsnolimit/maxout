@@ -342,6 +342,7 @@ __global__ void k_gemm2(Gemm2Args q, const mx::GemmTile* tiles) {
     float scale = 1.0f;
     if (tiles) {
         const mx::GemmTile t = tiles[blockIdx.y];
+        if (t.rows <= 0) return;   // G1 hook: a tile with no rows (the fixed tile list of a round) has no work; each thread of the CTA returns
         row0 = t.row0;
         rows = t.rows;
         expert = t.slot;

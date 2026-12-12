@@ -3,7 +3,7 @@
 // model (128 experts, 8 experts for each token; gate/up: N = 2,304, K = 2,304, rows through the token map; down:
 // N = 2,304, K = 1,152), NVFP4 weights with the outer scale inside the weight (definition `hf`), block scale codes
 // 79..126 (the range of the checkpoint). Compiled as CUDA (cmake/e2.cmake).
-// Usage: test_e2_card [--rows LIST] [--reps K] [--seed S] [--no-check] [--no-bench] [--no-ref] [--nan]
+// Usage: test_e2_card [--rows LIST] [--reps K] [--seed S] [--no-check] [--no-bench] [--no-ref] [--nan] [--ab]
 //   Each call goes through mx::FastPath::expert (the launch code of the engine): "old" = the call of a round
 //   (E2Path::chunk false: the present kernel k_nvr), "new" = the call of a prefill chunk (node E2).
 //   check  for each chunk row count of LIST (default 2048,512,300) and for the routes `skew` (expert weights that
@@ -32,10 +32,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+//   --ab      node H1b (MX_E2_Q, kernels/fast_gemm_rowsq.cuh): one more launch object `base` that is made with
+//             MX_FAST_NVR not set and MX_E2_Q=0 (node E2 with the default map, without node H1b). check: one more
+//             line for each case "check_ab MATRIX rows R route NAME new_base D of N kernel_base NAME kernel_new NAME"
+//             (the chunk call of the environment against the chunk call of `base`, bit for bit). bench: the two
+//             `old` passes are chunk calls of `base` (order base, new, base), so the ratio is the kernel of the
+//             environment against the kernel of node E2.
+//   Node H1b in each check: the field "q_form F" is the form that the rule gives the call (0: none), and the kernel
+//   of the chunk call must be the kernel of that form (F = 0: no kernel of k_nvq). The line "counters" has q_calls
+//   (launches of k_nvq) and its expected value.
 #include "core/numeric.hpp"
 #include "kernels/ref_kernels.cuh"
 #include "engine/fast_path.cuh"
@@ -162,7 +172,7 @@ int main(int argc, char** argv) {
     std::vector<int> rows_list = {2048, 512, 300};
     int reps = 12;
     uint64_t seed = 1;
-    bool check = true, bench = true, ref = true, nan_case = false;
+    bool check = true, bench = true, ref = true, nan_case = false, ab = false;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string k = argv[i];
@@ -184,6 +194,7 @@ int main(int argc, char** argv) {
             else if (k == "--no-bench") bench = false;
             else if (k == "--no-ref") ref = false;
             else if (k == "--nan") nan_case = true;
+            else if (k == "--ab") ab = true;
             else throw std::runtime_error("unknown option " + k);
         }
         if (rows_list.empty() || reps < 1) throw std::runtime_error("bad number");
@@ -218,10 +229,37 @@ int main(int argc, char** argv) {
         GemmTile* d_ref_tiles = dev<GemmTile>(max_R);
         sync("setup");
 
+        // --ab: the launch object of node E2 with the default map and without node H1b (MX_E2_Q=0).
+        std::unique_ptr<FastPath> base;
+        uint16_t* c_base = nullptr;
+        if (ab) {
+            const char* names[2] = {"MX_FAST_NVR", "MX_E2_Q"};
+            std::string saved[2];
+            bool had[2] = {false, false};
+            for (int i = 0; i < 2; ++i) {
+                const char* v = std::getenv(names[i]);
+                had[i] = v != nullptr;
+                if (v) saved[i] = v;
+                unsetenv(names[i]);
+            }
+            setenv("MX_E2_Q", "0", 1);
+            base = std::make_unique<FastPath>();
+            base->init(static_cast<int64_t>(max_R), kE);
+            unsetenv("MX_E2_Q");
+            for (int i = 0; i < 2; ++i)
+                if (had[i]) setenv(names[i], saved[i].c_str(), 1);
+            c_base = dev<uint16_t>(out_n);
+        }
         FastPath fast;   // the switches of the environment (default: the rule of the engine, MX_E2 on)
         fast.init(static_cast<int64_t>(max_R), kE);
+        std::printf("switches: MX_E2 %d q_form gate_up %d down %d (built in: %d %d) min_mean %d ab %d\n", fast.e2.sw.on ? 1 : 0, fast.e2.sw.q[kE2MatGateUp],
+                    fast.e2.sw.q[kE2MatDown], kE2QFormGateUp, kE2QFormDown, kE2QMinMean, ab ? 1 : 0);
         int bad = 0;
-        uint64_t want_new = 0, want_old = 0, want_tables = 0;
+        uint64_t want_new = 0, want_old = 0, want_tables = 0, want_q = 0;
+        auto q_launches = [&]() { return fast.e2.cnt.launches[kE2Q8] + fast.e2.cnt.launches[kE2Q8W4] + fast.e2.cnt.launches[kE2Q4M3]; };
+        auto is_q_name = [](const char* n) {
+            return std::strcmp(n, e2_kernel_name(kE2Q8)) == 0 || std::strcmp(n, e2_kernel_name(kE2Q8W4)) == 0 || std::strcmp(n, e2_kernel_name(kE2Q4M3)) == 0;
+        };
 
         auto make_plan = [&](int tokens, bool skew) {
             Plan p;
@@ -234,12 +272,13 @@ int main(int argc, char** argv) {
             return p;
         };
         // One call through the launch code of the engine. as_chunk: the call of a prefill chunk (node E2).
-        auto call = [&](const Matrix& m, const Plan& p, uint16_t* C, bool as_chunk) {
-            fast.e2.chunk = as_chunk;
-            const int launches = fast.expert(false, m.gate_up ? a_gu : a_dn, m.gate_up ? kD : kJ, m.gate_up ? p.d_rowtok : nullptr, m.w, m.sc, p.rows.offs,
+        auto call_on = [&](FastPath& f, const Matrix& m, const Plan& p, uint16_t* C, bool as_chunk) {
+            f.e2.chunk = as_chunk;
+            const int launches = f.expert(false, m.gate_up ? a_gu : a_dn, m.gate_up ? kD : kJ, m.gate_up ? p.d_rowtok : nullptr, m.w, m.sc, p.rows.offs,
                                              m.outer.data(), m.N, m.K, C, m.N, true);
             if (launches != 1) throw std::runtime_error("FastPath::expert did not make one launch");
         };
+        auto call = [&](const Matrix& m, const Plan& p, uint16_t* C, bool as_chunk) { call_on(fast, m, p, C, as_chunk); };
         auto reference = [&](const Matrix& m, const Plan& p) {
             std::vector<GemmTile> tiles;
             std::vector<int32_t> slot_expert;
@@ -290,9 +329,23 @@ int main(int argc, char** argv) {
                             d_or = diffs(h_old, h_ref);
                         }
                         const size_t d_no = diffs(h_new, h_old);
-                        std::printf("check %s rows %d route %s experts %d new_ref %zu old_ref %zu new_old %zu of %zu kernel %s e2 %d\n", m.name, tokens,
-                                    skew ? "skew" : "uniform", used, d_nr, d_or, d_no, n, kernel, ran_new ? 1 : 0);
-                        if (d_nr || d_or || d_no || ran_new != (ran_old && fast.e2.sw.on)) bad = 1;
+                        // Node H1b: the form that the rule gives this call, and the kernel that ran it.
+                        const int qf = ran_old ? std::max(0, e2_q_form(fast.e2.sw, true, nvr_rule_id(fast.sw, p.R, used, m.K), true, m.N, m.K, p.R, used)) : 0;
+                        const bool q_ok = qf > 0 ? std::strcmp(kernel, e2_kernel_name(e2_form_kernel(qf))) == 0 : !is_q_name(kernel);
+                        want_q += qf > 0 ? 1 : 0;
+                        std::printf("check %s rows %d route %s experts %d new_ref %zu old_ref %zu new_old %zu of %zu kernel %s q_form %d q_ok %d e2 %d\n", m.name, tokens,
+                                    skew ? "skew" : "uniform", used, d_nr, d_or, d_no, n, kernel, qf, q_ok ? 1 : 0, ran_new ? 1 : 0);
+                        if (d_nr || d_or || d_no || !q_ok || ran_new != (ran_old && fast.e2.sw.on)) bad = 1;
+                        if (ab) {
+                            cu(cudaMemset(c_base, 0x69, n * 2), "fill");
+                            call_on(*base, m, p, c_base, true);
+                            const char* kernel_base = base->last_shape;
+                            sync("base call");
+                            const size_t d_nb = diffs(h_new, host(c_base, n));
+                            std::printf("check_ab %s rows %d route %s new_base %zu of %zu kernel_base %s kernel_new %s\n", m.name, tokens, skew ? "skew" : "uniform", d_nb, n,
+                                        kernel_base, kernel);
+                            if (d_nb) bad = 1;
+                        }
                     }
                     cudaFree(p.d_rowtok);
                 }
@@ -312,7 +365,12 @@ int main(int argc, char** argv) {
             cu(cudaMemset(c_new, 0x5a, n * 2), "fill");
             cu(cudaMemset(c_old, 0x3c, n * 2), "fill");
             const uint64_t bad_before = fast.e2.cnt.tables_bad, skip_before = fast.e2.cnt.skip[kE2SkipTable], e2_before = fast.e2.cnt.calls;
+            const uint64_t q_before = q_launches();
             call(m, p, c_new, true);
+            // Node H1b: a call that node E2 ran (the table passed its check) has the form of the rule.
+            if (fast.e2.cnt.calls == e2_before + 1 && q_launches() == q_before + 1) want_q += 1;
+            if (fast.e2.cnt.calls == e2_before + 1 && (q_launches() == q_before + 1) != (fast.e2.sw.q[kE2MatDown] > 0)) bad = 1;
+            if (fast.e2.cnt.calls == e2_before && q_launches() != q_before) bad = 1;
             call(m, p, c_old, false);
             sync("nan case");
             const size_t d = diffs(host(c_new, n), host(c_old, n));
@@ -330,6 +388,10 @@ int main(int argc, char** argv) {
             const E2Counters& c = fast.e2.cnt;
             const uint64_t e2_want = (fast.e2.sw.on ? want_new : 0) + nan_new;
             const uint64_t nvr_want = want_old + (fast.e2.sw.on ? 0 : want_new) + nan_nvr;
+            std::printf("counters q_calls %llu expect_q_calls %llu q_skip_switch %llu q_skip_mean %llu\n", static_cast<unsigned long long>(q_launches()),
+                        static_cast<unsigned long long>(want_q), static_cast<unsigned long long>(c.q_skip[kE2QSkipSwitch]),
+                        static_cast<unsigned long long>(c.q_skip[kE2QSkipMean]));
+            if (q_launches() != want_q) bad = 1;
             std::printf("counters e2_calls %llu nvr_calls %llu fallbacks %llu v2_to_v1 %llu skips_not_round %llu tables %llu tables_bad %llu table_bytes %llu "
                         "expect e2_calls %llu nvr_calls %llu tables %llu tables_bad %llu\n",
                         static_cast<unsigned long long>(c.calls), static_cast<unsigned long long>(fast.cnt.nvr_calls),
@@ -351,7 +413,8 @@ int main(int argc, char** argv) {
                 for (int skew = 1; skew >= 0; --skew) {
                     const Plan p = make_plan(tokens, skew != 0);
                     for (const Matrix& m : mats) {
-                        // Order: old, new, old. Each pass: 2 warm-up calls, then `reps` timed calls.
+                        // Order: old, new, old (--ab: base, new, base). Each pass: 2 warm-up calls, then `reps` timed calls.
+                        const char* kernel_old = "";
                         std::vector<double> t[3];
                         for (int pass = 0; pass < 3; ++pass) {
                             const bool as_chunk = pass == 1;
@@ -359,7 +422,13 @@ int main(int argc, char** argv) {
                                 k_flush<<<1024, 256>>>(d_flush, static_cast<int64_t>(flush_words), d_flush_out);
                                 sync("flush");
                                 const auto t0 = std::chrono::steady_clock::now();
-                                call(m, p, as_chunk ? c_new : c_old, as_chunk);
+                                if (as_chunk || !ab) {
+                                    call(m, p, as_chunk ? c_new : c_old, as_chunk);
+                                    if (!as_chunk) kernel_old = fast.last_shape;
+                                } else {
+                                    call_on(*base, m, p, c_old, true);
+                                    kernel_old = base->last_shape;
+                                }
                                 sync("timed call");
                                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                                 if (r >= 0) t[pass].push_back(us);
@@ -367,9 +436,9 @@ int main(int argc, char** argv) {
                             std::sort(t[pass].begin(), t[pass].end());
                         }
                         const double old_min = std::min(t[0].front(), t[2].front());
-                        std::printf("bench %s rows %d route %s old1 %.1f new %.1f old2 %.1f (minimum, us) ratio %.4f median %.1f %.1f %.1f kernel_new %s\n", m.name, tokens,
+                        std::printf("bench %s rows %d route %s old1 %.1f new %.1f old2 %.1f (minimum, us) ratio %.4f median %.1f %.1f %.1f kernel_new %s kernel_old %s\n", m.name, tokens,
                                     skew ? "skew" : "uniform", t[0].front(), t[1].front(), t[2].front(), t[1].front() / old_min, t[0][t[0].size() / 2],
-                                    t[1][t[1].size() / 2], t[2][t[2].size() / 2], fast.e2.last_name);
+                                    t[1][t[1].size() / 2], t[2][t[2].size() / 2], fast.e2.last_name, kernel_old);
                     }
                     cudaFree(p.d_rowtok);
                 }

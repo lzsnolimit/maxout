@@ -48,6 +48,10 @@ struct BatchOptions {
     // decode rounds and verify rounds run kernels/decode_attn_v2.cuh (the bits of k_attn_v2). The draft model keeps
     // its own attention.
     int attn_def = 1;
+    // S1 hook (prefill node S1, src/engine/s1_prefill.hpp). true: the caller can send prefill chunks of
+    // BatchEngine::idle_chunk() rows (MX_S1_CHUNK, default 4096) when that value is above max_chunk. The engine
+    // sizes its work buffers for them. false (default): chunks of max_chunk rows at most, as before.
+    bool idle_chunk = false;
 };
 
 struct RoundRow {
@@ -83,7 +87,16 @@ public:
     int64_t pool_tokens_total() const;
     int64_t pool_tokens_free() const;     // tokens that a new reservation can get
 
-    // One prefill chunk of one stream at its position (1 <= n <= max_chunk). Returns the soft-capped FP32
+    // S1 hook: rows of the larger prefill chunk that the engine takes (above max_chunk), or 0 when it takes chunks of
+    // max_chunk rows only (BatchOptions::idle_chunk false, MX_S1_CHUNK=0, or the key scratch has the chunk rows).
+    int idle_chunk() const;
+    // S1 hook: MX_S1_BUSY=1 (default 0): the caller can send the larger chunk while streams decode too.
+    bool idle_chunk_busy() const;
+    // S1 hook: one JSON line with the switches, the plan (rows and GiB of the key scratch, the reasons) and the
+    // counters of prefill node S1.
+    std::string s1_stats() const;
+
+    // One prefill chunk of one stream at its position (1 <= n <= max(max_chunk, idle_chunk())). Returns the soft-capped FP32
     // logits of the last row on the host ([kVocab], valid until the next call) when want_logits, else nullptr.
     const float* prefill_chunk(int slot, const int32_t* ids, int n, bool want_logits);
 
@@ -109,6 +122,12 @@ public:
     // applications 5, 23, 41 and the final normalised hidden state) for each row of the last prefill chunk or
     // round. Valid until the next forward call. nullptr without BatchOptions::spec.
     const uint16_t* taps_device() const;
+    // Node G2 (src/spec/g2_graphs.hpp). The engine can give a verify round with short runs padding rows; then the
+    // device rows of run i (taps_device, debug_sample_row, sample_rows) start at run_row0(i), not at the row of
+    // the caller. run_row0: first device row of run i of the last verify round. set_g2: the two switches of the
+    // node at run time (a measurement aid: off / on / off in one process); the output does not change.
+    int run_row0(int run) const;
+    void set_g2(bool short_on, bool draft_on);
     // Device pointers of weights that the draft model shares: 0 embedding, 1 embedding norm, 2 unembedding.
     const uint16_t* shared_weight(int which) const;
     // Milliseconds in commit_round since the last call of this function.
@@ -180,6 +199,13 @@ public:
     double take_mean_experts();
     // Decode rounds that ran from recorded launch graphs (0 in a build without them).
     uint64_t replayed_rounds() const;
+    // G1 hook (node G1, docs/idea-log-G1.md): the row plan of the experts of a round on the device and one launch
+    // graph for the round. set_g1: on or off for the next rounds (the output does not change; each state keeps its
+    // own launch graphs); returns the state before. An engine that started with MX_G1=0 has no buffers for the
+    // device plan and stays off. g1_stats_json: the counters as one JSON object (reads the device counters: not
+    // inside a round).
+    bool set_g1(bool on);
+    std::string g1_stats_json();
 
     Profile& profile();
     BatchMemReport memory() const;

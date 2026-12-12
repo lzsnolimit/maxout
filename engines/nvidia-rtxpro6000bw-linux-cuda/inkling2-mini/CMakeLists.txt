@@ -56,6 +56,7 @@ enable_testing()
 # Parts with their own rule files.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/spec.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/server.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/s1.cmake OPTIONAL)   # S1 hook (prefill)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/p1.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/p2.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/q1.cmake OPTIONAL)   # Q1 hook
@@ -70,6 +71,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n7.cmake OPTIONAL)   # N7 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n8.cmake OPTIONAL)   # N8 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/x1.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/e2.cmake OPTIONAL)   # E2 hook
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/g1.cmake OPTIONAL)   # G1 hook
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/g2.cmake OPTIONAL)   # G2 hook
 
 foreach (t numeric safetensors kv_ring io config expert_plan kv_pool fast_plan)
     add_executable(test_${t} tests/cpp/test_${t}.cpp)

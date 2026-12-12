@@ -83,6 +83,8 @@ Gate results [M, card, 2026-12-10, fast kernels, `hf`, chunk 256, end token rule
 | Variable | Default | Meaning |
 |---|---|---|
 | `MX_SPEC_GRAPH` | 1 | launch graphs for verify rounds in which each run has 8 rows (tool `mx_decode_pt`, engine library `mx_n1_engine`); 0: direct launches |
+| `MX_G2_SHORT` | 1 | node G2 (`docs/idea-log-G2.md`): a verify round with short runs gets padding rows (each run 8 rows) and uses the launch graph of its run count; at most `MX_G2_SHORT_PAD` padding rows in a round (default 16); 0: such a round launches direct. Not verified on the card at the time of writing |
+| `MX_G2_DRAFT` | 1 | node G2: the launches of a draft step as one recorded graph for each key (stream count, attention forms, greedy or sampled), recorded after `MX_G2_DRAFT_AFTER` direct steps of the key (default 15); 0: direct launches. Not verified on the card at the time of writing |
 | `MX_SPEC_PAR` | 1 | launches with no data dependency get no edge in the launch graph (idea L2); 0: a chain |
 | `MX_SPEC_FUSE` | 1 | fused K/V and combine + convolution launches (idea F4) |
 | `MX_SPEC_MGEMM` | 1 | fused controller launches above 16 rows (idea F3a); 2: the projections too (slower, idea F3); 0: off |
@@ -155,8 +157,8 @@ Only the draft tokens (7 x 4 B per stream) and the result (8 B per run) go to th
 - Penalties: plain rounds. A logit row with no finite value gives token 0.
 - The device `expf` is not the host `expf`, so a weight can differ in the last bit from the host rule; the card check (`--sample-check`) compares tokens and kept sets, and a uniform value closer than about 1e-7 (relative) to a boundary of the running sum can give another token than the host rule. The distribution error from this is below the FP32 rounding of the plain rule itself.
 - Memory, allocated at the first sampled call and not in the plan of `mem_limit_gib`: 7 x streams x 200,058 x 4 B for the draft weights, max_round_rows x 200,058 x 4 B for the target weights.
-- The draft step has no launch graph. A bisection pass of top-k / top-p reads all 200,058 weights of the row (idea, not built: a list of the weights above a floor per thread, so that a pass reads a few values).
-- A round with fewer than 7 drafts per stream (`mx_decode --drafts K`) is not faster: the verify step did not get shorter with 64 rows in place of 128 and such a round has no launch graph (measured: 800.9 against 861.8 tokens/s at 16 streams, K = 3).
+- The draft step has a launch graph with node G2 (`MX_G2_DRAFT`, `docs/idea-log-G2.md`); its launches are still a chain (no group without edges). A bisection pass of top-k / top-p reads all 200,058 weights of the row (idea, not built: a list of the weights above a floor per thread, so that a pass reads a few values).
+- A round with fewer than 7 drafts per stream (`mx_decode --drafts K`) is not faster: the verify step did not get shorter with 64 rows in place of 128 and such a round had no launch graph (measured before node G2: 800.9 against 861.8 tokens/s at 16 streams, K = 3; with node G2 a round with at most 16 padding rows uses a launch graph).
 
 ### 7.4 Measured (card, exclusive lock, 1 run per cell, agent text unless a line says another text; plain rounds of the same process)
 

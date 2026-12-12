@@ -1,5 +1,7 @@
 # Node E2: the NVFP4 expert GEMM of a prefill chunk with the decode in registers by byte permutes
 # (kernels/fast_gemm_rowsp.cuh, src/engine/e2_plan.hpp, src/engine/e2_path.cuh). Notes and numbers: docs/idea-log-E2.md.
+# Node H1b (kernels/fast_gemm_rowsq.cuh, the forms with row tiles of 128 rows) uses the same files and targets:
+# docs/idea-log-H1b.md.
 #
 # The main CMakeLists.txt needs one line, after enable_testing() (the line needs the target mx_host):
 #   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/e2.cmake OPTIONAL)   # E2 hook

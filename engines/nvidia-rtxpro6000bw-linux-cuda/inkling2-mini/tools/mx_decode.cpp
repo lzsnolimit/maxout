@@ -47,6 +47,12 @@
 //                                    --plain-rounds K (with --bench --spec): after the speculative rounds of a
 //                                    stream count, K plain greedy rounds of the same streams in the same process
 //                                    (round time without the context commit of the draft model).
+//                                    --g1-aba K (G1 hook, with --bench --spec; docs/idea-log-G1.md): after the
+//                                    speculative rounds of a stream count, in the same process: the bit checks
+//                                    of node G1 (the logits of verify rounds and of plain rounds with the device
+//                                    row plan against the host row plan; lines "g1_bits:") and the round time
+//                                    with node G1 off / on / off (4 warm rounds and K timed rounds for each
+//                                    state; lines "g1_aba:"), then the counters (line "g1_stats:").
 //   --ckpt --streams N --trace-dir DIR [--ckpt-cases C] [--ckpt-ext E] [--ckpt-reps R] [--spec]
 //                                    (C1 hook) card check of checkpoint and rewind of a slot. The first C
 //                                    sequences (default 1) are cases, the next ones (at most N - 1) are
@@ -68,8 +74,16 @@
 //                                    and compared with the device result. With --bench --plain-rounds K: also K
 //                                    plain sampled rounds with the device sampler and K with host sampling.
 //   --drafts K                       with --spec: at most K drafts per stream and round (1..7, default 7): rounds of
-//                                    streams x (K + 1) rows. Rounds with fewer than 8 rows per stream do not run
-//                                    from launch graphs.
+//                                    streams x (K + 1) rows. Rounds with fewer than 8 rows per stream run from
+//                                    launch graphs only with padding rows (node G2: at most MX_G2_SHORT_PAD
+//                                    padding rows in a round, default 16).
+//   --short-runs K                   (node G2) with --bench --spec: in each round K streams (another set in each
+//                                    round) can emit 1..7 tokens only, so the round has K short runs, as the
+//                                    last rounds of a request in the server. Default 0.
+//   --g2-ab                          (node G2) with --bench --spec: after the rounds of a stream count, three more
+//                                    phases of --rounds rounds each in the same process: node G2 off, on, off
+//                                    (BatchEngine::set_g2). One line g2_ab per phase: mean and p50 of the verify
+//                                    round and the mean draft step.
 //   --eos                            with --batch: a sequence ends after the end token (Model::kEosToken)
 //   --eos-id ID                      --eos with another token id as the end token (a test of the end token rule
 //                                    on texts that do not hold the real end token)
@@ -118,7 +132,10 @@ struct Args {
     int ckpt_cases = 1, ckpt_ext = 300, ckpt_reps = 0;
     mx::SamplingParams sp;   // node S1: temperature 0 = greedy
     int sample_check = 0, drafts = 7;
+    int short_runs = 0;   // node G2: --short-runs
+    bool g2_ab = false;   // node G2: --g2-ab
     int attn_def = 1;   // D5 hook: --attn-def 1|2
+    int g1_aba = 0;     // G1 hook: --g1-aba K
     std::vector<Seq> seqs;
 };
 
@@ -186,7 +203,10 @@ Args parse(int argc, char** argv) {
         else if (k == "--seed") a.sp.seed = std::strtoull(val().c_str(), nullptr, 10);
         else if (k == "--sample-check") a.sample_check = std::atoi(val().c_str());
         else if (k == "--drafts") a.drafts = std::atoi(val().c_str());
+        else if (k == "--short-runs") a.short_runs = std::atoi(val().c_str());
+        else if (k == "--g2-ab") a.g2_ab = true;
         else if (k == "--attn-def") a.attn_def = std::atoi(val().c_str());   // D5 hook
+        else if (k == "--g1-aba") a.g1_aba = std::atoi(val().c_str());   // G1 hook
         else usage(("unknown option " + k).c_str());
     }
     if (a.model.empty() || a.ids.empty()) usage("--model and --ids are necessary");
@@ -256,7 +276,8 @@ int64_t bench_budget(const Args& a) {
     const int64_t sweeps = static_cast<int64_t>(mx::parse_token_ids(a.sweep_n).size());
     int64_t variants = 1;
     for (int c = 0; c < 6; ++c) variants += mx::BatchEngine::round_variant_count(c);
-    return counts * (a.warm + a.rounds + a.prof_rounds + (a.plain_rounds > 0 ? (a.plain_rounds + 11) / 8 + 1 : 0)) + sweeps * variants * 14 + 8;
+    const int64_t g1 = a.g1_aba > 0 ? 3 * (4 + static_cast<int64_t>(a.g1_aba)) + 4 : 0;   // G1 hook: the rounds of --g1-aba
+    return counts * (a.warm + a.rounds + a.prof_rounds + g1 + (a.g2_ab ? 3 * (a.rounds + 4) : 0) + (a.plain_rounds > 0 ? (a.plain_rounds + 11) / 8 + 1 : 0)) + sweeps * variants * 14 + 8;
 }
 
 int64_t longest(const Args& a) {
@@ -601,7 +622,7 @@ struct SpecDriver {
             if (check_rounds > 0) {
                 --check_rounds;
                 for (size_t i = 0; i < run_slot.size(); ++i)
-                    if (s_acc[i] >= 0) check_run(static_cast<int>(i), run_t0[i], run_len[i] - 1, drafts[static_cast<size_t>(run_slot[i])].data(), s_acc[i], s_tok[i]);
+                    if (s_acc[i] >= 0) check_run(static_cast<int>(i), eng.run_row0(static_cast<int>(i)), run_len[i] - 1, drafts[static_cast<size_t>(run_slot[i])].data(), s_acc[i], s_tok[i]);
             }
         }
         for (size_t i = 0; i < run_slot.size(); ++i) {
@@ -635,7 +656,7 @@ struct SpecDriver {
         t = Clock::now();
         if (draft_ref)
             for (size_t i = 0; i < run_slot.size(); ++i)
-                dr.commit_context_device(run_slot[i], eng.taps_device() + static_cast<size_t>(run_t0[i]) * 4 * mx::Model::kHidden, keep[i]);
+                dr.commit_context_device(run_slot[i], eng.taps_device() + static_cast<size_t>(eng.run_row0(static_cast<int>(i))) * 4 * mx::Model::kHidden, keep[i]);
         dcommit_ms += draft_ref ? ms_since(t) : eng.take_draft_ms(1);
         ++rounds;
     }
@@ -780,6 +801,141 @@ int run_spec_batch(const Args& a, const std::vector<int32_t>& file) {
 
 double pct(std::vector<double> v, double p);
 
+// G1 hook (node G1, docs/idea-log-G1.md): the bit checks and the timing off / on / off of the device row plan of a
+// round, in one process. n streams (slots 0 .. n - 1) with the anchors of the last round. Returns the number of
+// bit cases that are not equal.
+//   Bit cases. The reference of each case is the same verify round with node G1 off, direct launches, logits on the
+//   host. A verify round changes no state, so the same rows can run again.
+//     verify_full_direct   n runs of 8 rows, node G1 on, direct launches, logits on the host
+//     verify_full_graph    the same rows 4 times with greedy tokens only (direct, recorded, replayed, replayed); the
+//                          device logits of each run are read after it
+//     verify_short_direct  runs of 8, 5, 1 and 3 rows (a verify round gets a launch graph only when each run has 8 rows)
+//     verify_one_direct    n runs of 1 row (the row count of a plain round: the MXFP8 kernel of small rounds)
+//     plain_graph          6 plain rounds with node G1 on (they move the streams); the reference of each is the
+//                          verify round of the same n rows with node G1 off (the engine gives a verify row the bits
+//                          of the plain row)
+int g1_cell(const Args& a, mx::BatchEngine& eng, SpecDriver& sd, const std::vector<int>& act, std::vector<int32_t>& anchor, const std::vector<int>& budget) {
+    const int n = static_cast<int>(act.size()), V = mx::Model::kVocab;
+    const bool was = eng.set_g1(true);
+    if (!eng.set_g1(true)) {
+        std::printf("g1_bits_summary: cases=0 failed=1 note=node_G1_is_not_available_in_this_engine(MX_G1=0)\n");
+        eng.set_g1(was);
+        return 1;
+    }
+    int failed = 0, cases = 0;
+    std::vector<float> ref, row(static_cast<size_t>(V));
+    std::vector<int32_t> g0, g1v, drafts(static_cast<size_t>(n) * 7), slots(act.begin(), act.end()), anc(static_cast<size_t>(n));
+    for (int s = 0; s < n; ++s) anc[static_cast<size_t>(s)] = anchor[static_cast<size_t>(act[static_cast<size_t>(s)])];
+    eng.draft_step(slots.data(), anc.data(), n, drafts.data());
+    auto make_rows = [&](const std::vector<int>& len) {
+        std::vector<mx::RoundRow> r;
+        for (int s = 0; s < n; ++s)
+            for (int j = 0; j < len[static_cast<size_t>(s)]; ++j)
+                r.push_back(mx::RoundRow{slots[static_cast<size_t>(s)], j == 0 ? anc[static_cast<size_t>(s)] : drafts[static_cast<size_t>(s) * 7 + static_cast<size_t>(j - 1)]});
+        return r;
+    };
+    auto reference = [&](const std::vector<mx::RoundRow>& r) {
+        eng.set_g1(false);
+        g0.assign(r.size(), -1);
+        const float* lg = eng.verify_round(r.data(), static_cast<int>(r.size()), g0.data(), true);
+        ref.assign(lg, lg + r.size() * static_cast<size_t>(V));
+        eng.set_g1(true);
+    };
+    // Rows of the last round on the device against the reference: number of rows that are not byte-equal.
+    auto device_diff = [&](int R) {
+        int bad = 0;
+        for (int r = 0; r < R; ++r) {
+            eng.debug_sample_row(0, r, row.data());
+            bad += std::memcmp(row.data(), ref.data() + static_cast<size_t>(r) * V, static_cast<size_t>(V) * 4) != 0 ? 1 : 0;
+        }
+        return bad;
+    };
+    auto report = [&](const char* name, int R, int runs, int bad_rows, int bad_tokens, uint64_t replays) {
+        const bool ok = bad_rows == 0 && bad_tokens == 0;
+        ++cases;
+        failed += ok ? 0 : 1;
+        std::printf("g1_bits: case=%s rows=%d runs=%d logit_rows_different=%d greedy_tokens_different=%d graph_replays=%llu equal=%d\n", name, R, runs, bad_rows,
+                    bad_tokens, static_cast<unsigned long long>(replays), ok ? 1 : 0);
+    };
+    auto direct_case = [&](const char* name, const std::vector<int>& len) {
+        const std::vector<mx::RoundRow> r = make_rows(len);
+        const int R = static_cast<int>(r.size());
+        reference(r);
+        g1v.assign(r.size(), -1);
+        const float* lg = eng.verify_round(r.data(), R, g1v.data(), true);
+        int bad = 0, badt = 0;
+        for (int i = 0; i < R; ++i) {
+            bad += std::memcmp(lg + static_cast<size_t>(i) * V, ref.data() + static_cast<size_t>(i) * V, static_cast<size_t>(V) * 4) != 0 ? 1 : 0;
+            badt += g1v[static_cast<size_t>(i)] != g0[static_cast<size_t>(i)] ? 1 : 0;
+        }
+        report(name, R, 1, bad, badt, 0);
+    };
+    auto graph_case = [&](const char* name, const std::vector<int>& len) {
+        const std::vector<mx::RoundRow> r = make_rows(len);
+        const int R = static_cast<int>(r.size());
+        reference(r);
+        const uint64_t rep0 = eng.replayed_rounds();
+        int bad = 0, badt = 0;
+        for (int k = 0; k < 4; ++k) {
+            g1v.assign(r.size(), -1);
+            eng.verify_round(r.data(), R, g1v.data(), false);
+            bad += device_diff(R);
+            for (int i = 0; i < R; ++i) badt += g1v[static_cast<size_t>(i)] != g0[static_cast<size_t>(i)] ? 1 : 0;
+        }
+        report(name, R, 4, bad, badt, eng.replayed_rounds() - rep0);
+    };
+    std::vector<int> full(static_cast<size_t>(n), 8), one(static_cast<size_t>(n), 1), mixed(static_cast<size_t>(n));
+    static const int kMixed[4] = {8, 5, 1, 3};
+    for (int s = 0; s < n; ++s) mixed[static_cast<size_t>(s)] = kMixed[s % 4];
+    direct_case("verify_full_direct", full);
+    graph_case("verify_full_graph", full);
+    direct_case("verify_short_direct", mixed);
+    direct_case("verify_one_direct", one);
+    {
+        int bad = 0, badt = 0;
+        const uint64_t rep0 = eng.replayed_rounds();
+        std::vector<int32_t> pg(static_cast<size_t>(n));
+        for (int k = 0; k < 6; ++k) {
+            for (int s = 0; s < n; ++s) anc[static_cast<size_t>(s)] = anchor[static_cast<size_t>(slots[static_cast<size_t>(s)])];
+            const std::vector<mx::RoundRow> r = make_rows(one);
+            reference(r);
+            eng.decode_round(r.data(), n, pg.data(), false);
+            bad += device_diff(n);
+            for (int s = 0; s < n; ++s) {
+                badt += pg[static_cast<size_t>(s)] != g0[static_cast<size_t>(s)] ? 1 : 0;
+                anchor[static_cast<size_t>(slots[static_cast<size_t>(s)])] = pg[static_cast<size_t>(s)];
+                sd.gen[static_cast<size_t>(slots[static_cast<size_t>(s)])] += 1;
+            }
+        }
+        report("plain_graph", n, 6, bad, badt, eng.replayed_rounds() - rep0);
+    }
+    std::printf("g1_bits_summary: cases=%d failed=%d\n", cases, failed);
+
+    // Timing: the full speculative round (draft step, verify round, accept, commit) with node G1 off / on / off.
+    static const char* const kPhase[3] = {"off1", "on", "off2"};
+    for (int ph = 0; ph < 3; ++ph) {
+        eng.set_g1(ph == 1);
+        auto one_round = [&]() { sd.round(act, anchor.data(), budget.data(), false, [&](int s, int32_t tok, int, const float*) { anchor[static_cast<size_t>(s)] = tok; }); };
+        for (int i = 0; i < 4; ++i) one_round();
+        sd.clear_stats();
+        const uint64_t rep0 = eng.replayed_rounds();
+        std::vector<double> ms;
+        for (int i = 0; i < a.g1_aba; ++i) {
+            const auto t1 = Clock::now();
+            one_round();
+            ms.push_back(ms_since(t1));
+        }
+        const double r = sd.rounds ? static_cast<double>(sd.rounds) : 1.0;
+        std::printf("g1_aba: phase=%s g1=%d streams=%d rows=%d ctx=%lld rounds=%d round_p50_ms=%.3f round_min_ms=%.3f verify_mean_ms=%.3f draft_mean_ms=%.3f "
+                    "commit_mean_ms=%.3f graph_replays=%llu\n",
+                    kPhase[ph], ph == 1 ? 1 : 0, n, sd.last_rows, static_cast<long long>(eng.position(0)), a.g1_aba, pct(ms, 0.5), pct(ms, 0.0), sd.verify_ms / r,
+                    sd.draft_ms / r, sd.commit_ms / r, static_cast<unsigned long long>(eng.replayed_rounds() - rep0));
+    }
+    eng.set_g1(was);
+    std::printf("g1_stats: %s\n", eng.g1_stats_json().c_str());
+    return failed;
+}
+
 int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
     mx::BatchEngine eng(batch_options(a, a.streams));
     mx::DraftRef dr(draft_options(a, eng));
@@ -806,6 +962,7 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
     else
         for (int32_t v : mx::parse_token_ids(a.bench_n)) ns.push_back(v);
     SpecDriver sd(eng, dr, false, a.draft_ref);
+    int g1_failed = 0;   // G1 hook: bit cases of --g1-aba that are not equal
     sd.sampling = !a.sp.greedy();
     sd.check_rounds = a.sample_check;
     sd.max_drafts = a.drafts;
@@ -818,7 +975,15 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
         if (n < 1 || n > N) usage("--bench-n value out of range");
         std::vector<int> act;
         for (int s = 0; s < n; ++s) act.push_back(s);
-        auto one_round = [&]() { sd.round(act, anchor.data(), budget.data(), false, [&](int s, int32_t tok, int, const float*) { anchor[static_cast<size_t>(s)] = tok; }); };
+        int g2_round = 0;   // node G2: --short-runs
+        auto one_round = [&]() {
+            if (a.short_runs > 0) {
+                std::fill(budget.begin(), budget.end(), 8);
+                for (int i = 0; i < a.short_runs; ++i) budget[static_cast<size_t>(act[static_cast<size_t>((g2_round + 5 * i) % n)])] = 1 + (3 * g2_round + i) % 7;
+                ++g2_round;
+            }
+            sd.round(act, anchor.data(), budget.data(), false, [&](int s, int32_t tok, int, const float*) { anchor[static_cast<size_t>(s)] = tok; });
+        };
         prof.enabled = false;
         for (int i = 0; i < a.warm; ++i) one_round();
         sd.clear_stats();
@@ -839,6 +1004,7 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
                     n, sd.last_rows, static_cast<long long>(ctx0), a.rounds, p50, p90, mn, wall / a.rounds, tpr, tps, a.expert_weights.c_str(), eng.take_mean_experts(),
                     static_cast<unsigned long long>(eng.replayed_rounds()));
         sd.print_stats("spec_bench_stats");
+        if (a.g1_aba > 0 && !a.draft_ref && sd.sampling == false) g1_failed += g1_cell(a, eng, sd, act, anchor, budget);   // G1 hook
         char buf[640];
         const double r = static_cast<double>(sd.rounds);
         std::snprintf(buf, sizeof(buf),
@@ -849,6 +1015,28 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
                       sd.commit_ms / r, sd.dcommit_ms / r, a.expert_weights.c_str());
         json += buf;
         first = false;
+        if (a.g2_ab) {   // node G2: off / on / off in one process, the same run lengths in each phase
+            static const char* const phase[3] = {"off1", "on", "off2"};
+            for (int k = 0; k < 3; ++k) {
+                eng.set_g2(k == 1, false);   // the draft graph is off by default (review R16 B1): the A/B is the padding alone
+                g2_round = 0;
+                for (int i = 0; i < 4; ++i) one_round();   // the graphs of the phase are recorded here
+                sd.clear_stats();
+                std::vector<double> vm;
+                double rows_sum = 0;
+                for (int i = 0; i < a.rounds; ++i) {
+                    const double v0 = sd.verify_ms;
+                    one_round();
+                    vm.push_back(sd.verify_ms - v0);
+                    rows_sum += sd.last_rows;
+                }
+                std::printf("g2_ab: phase=%s streams=%d short_runs=%d rounds=%d rows_mean=%.1f verify_mean_ms=%.3f verify_p50_ms=%.3f draft_mean_ms=%.3f "
+                            "commit_mean_ms=%.3f tokens_per_stream_round=%.3f\n",
+                            phase[k], n, a.short_runs, a.rounds, rows_sum / a.rounds, sd.verify_ms / a.rounds, pct(vm, 0.5), sd.draft_ms / a.rounds,
+                            sd.commit_ms / a.rounds, static_cast<double>(sd.emitted) / static_cast<double>(sd.stream_rounds));
+            }
+            eng.set_g2(true, false);
+        }
         if (a.prof_rounds > 0) {
             prof.clear();
             prof.enabled = true;
@@ -946,7 +1134,7 @@ int run_spec_bench(const Args& a, const std::vector<int32_t>& file) {
         f << json;
     }
     print_memory(eng);
-    return 0;
+    return g1_failed ? 3 : 0;   // G1 hook: exit code 3 when a bit case of --g1-aba is not equal
 }
 
 double pct(std::vector<double> v, double p) {
