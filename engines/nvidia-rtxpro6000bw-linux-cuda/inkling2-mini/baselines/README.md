@@ -76,6 +76,11 @@ the server log and is in `server.cmd` of each result directory.
 - Both: `MODEL_ID`, `MODEL_REVISION`, `HF_HOME`, `HF_HUB_OFFLINE` (default 1 at serve time: the servers use
   only the shared cache), `HEALTH_TIMEOUT` (default 2400 s), `STOP_TIMEOUT` (default 90 s), ports
   `VLLM_PORT` (8000) and `SGLANG_PORT` (30000). The servers listen on 127.0.0.1 only.
+- `MODEL_REVISION` default: commit `fcd43a4241eb71e9f56f5f4d4bb125438cc613d9` (download), `fcd43a42` (serve).
+  `serve_vllm.sh` gives vLLM the snapshot directory of that revision in the cache (`resolve_snapshot` in
+  `common.sh`) with `--served-model-name $MODEL_ID`, so vLLM does no hub lookup: the offline lookup of
+  huggingface_hub finds a short hash only through a `refs/<short hash>` file, and a download by the full hash
+  writes no `refs/` file (2026-12-11, three failed starts).
 
 Source of the flags: the task request (vLLM, collected 2026-12-09) and the SGLang cookbook recipe for RTX PRO
 6000 in sgl-project/sglang#51926 (`docs/src/snippets/configs/thinkingmachines/inkling-2-mini.jsx`, head
