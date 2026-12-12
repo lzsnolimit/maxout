@@ -69,6 +69,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/d6.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n7.cmake OPTIONAL)   # N7 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/n8.cmake OPTIONAL)   # N8 hook
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/x1.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/e2.cmake OPTIONAL)   # E2 hook
 
 foreach (t numeric safetensors kv_ring io config expert_plan kv_pool fast_plan)
     add_executable(test_${t} tests/cpp/test_${t}.cpp)

@@ -17,6 +17,7 @@
 
 #include "engine/expert_plan.hpp"
 #include "engine/fast_plan.hpp"
+#include "engine/e2_path.cuh"   // E2 hook
 #include "kernels/fast_gemm_cw.cuh"
 #include "kernels/fast_gemm_rows16.cuh"
 #include "kernels/fast_gemm_rowsl.cuh"
@@ -416,6 +417,7 @@ public:
     // call whose K is a multiple of its K step.
     int force_nvl = -1;
     const char* last_shape = "";   // name of the variant of the last version 2 or 16-row launch
+    E2Path e2;   // E2 hook: the NVFP4 expert GEMM of a prefill chunk with the byte-permute decode (MX_E2=0: off)
 
     FastPath() : sw(read_fast_switches([](const char* n) { return static_cast<const char*>(std::getenv(n)); })) {
         check_switches();
@@ -698,6 +700,14 @@ public:
                         throw std::runtime_error("FastPath: copy of the tile list failed");
                     const int cols = nvr_cols(kNvr[nr]);
                     const dim3 gridr(static_cast<unsigned>((N + cols - 1) / cols), static_cast<unsigned>(h_tiles2_.size()));
+                    // E2 hook: the same tiles and grid with the decode of kernels/fast_gemm_rowsp.cuh; false = k_nvr runs the call.
+                    if (abl == 0 && force_nvr == -1 &&
+                        e2.run(nr, inw, gridr, a, d_tiles2_, w, sc, scale, static_cast<int>(offs.size()) - 1, static_cast<int64_t>(N) * (K / 16), nvs)) {
+                        cnt.calls[k]++;
+                        cnt.launches2[k][nvr_rows(kNvr[nr]) <= 64 ? kS2Mid : kS2Big]++;
+                        last_shape = e2.last_name;
+                        return 1;
+                    }   // E2 hook end
                     if (launch_nvr(nr, gridr, mxf::Nv16Args{a, nullptr, nullptr, d_dec_nv4_, nvs}, d_tiles2_, abl)) {
                         cnt.calls[k]++;
                         cnt.nvr_calls++;
