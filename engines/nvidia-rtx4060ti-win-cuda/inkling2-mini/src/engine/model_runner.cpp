@@ -186,6 +186,7 @@ void ModelRunner::free_scratch() {
     if (pair2_stream_) cudaStreamDestroy(pair2_stream_);
     pair2_stream_ = nullptr;
     pair2_mask_ = 0;
+    prefill_self_pair_calls_ = false;
     pair2_union_ = Pair2Union{};
     h_meta_stage_ = nullptr;
     h_top1_id_stage_ = nullptr;
@@ -318,6 +319,7 @@ bool ModelRunner::bind_weights(std::string* err) {
 namespace {
 std::atomic<uint64_t> g_moe_pf_batch_pairs{0};
 std::atomic<uint64_t> g_pf_pair2_pairs{0};
+std::atomic<uint64_t> g_pf_self_pairs{0};
 std::atomic<uint64_t> g_embed_pre_hits{0};
 
 // Sizes of the pair prefill scratch (INK4060_MOE_PF_BATCH). One definition for alloc_scratch and for the VRAM
@@ -529,6 +531,12 @@ int ModelRunner::prefill_pair2_env() {
 }
 
 uint64_t ModelRunner::prefill_pair2_pairs() { return g_pf_pair2_pairs.load(); }
+
+bool ModelRunner::prefill_self_pair_env() {
+    return moe_prefill_batch_env() && (env_is("INK4060_PF_SELF", "1") || env_is("INK4060_PF_SELF", "2"));
+}
+
+uint64_t ModelRunner::prefill_self_pairs() { return g_pf_self_pairs.load(); }
 
 int ModelRunner::set_prefill_pair2(int mask) {
     pair2_mask_ = (pair2_stream_ && (mask == 1 || mask == 5)) ? mask : 0;
@@ -960,6 +968,7 @@ bool ModelRunner::init(const Ik4060ModelWeights& weights,
 
     if (!bind_weights(err)) return false;
     if (!alloc_scratch(err)) return false;
+    set_prefill_self_pair_calls(rcfg.prefill_self_pair < 0 ? prefill_self_pair_env() : rcfg.prefill_self_pair != 0);
 
     // Guard of the draft rules (engine/row_class.hpp): the process switches as they are now, and the start
     // configuration of this runner. Each condition is the launch rule of a kernel family of the decode path.
@@ -1987,15 +1996,24 @@ void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& 
     embed_hint_[1].clear();
     PrefillPairSlice* sl[2] = {&a, &b};
     ActiveLocalSlot* slots[2] = {nullptr, nullptr};
-    bool pair_ok = moe_prefill_batch_ready() && !d_moe_trace_ && a.seq && b.seq && a.seq != b.seq &&
+    // Self pair (INK4060_PF_SELF): slice B is the chunk of the same sequence right after slice A. In each visit the
+    // launches of A are enqueued before those of B, so B reads the KV, the local ring and the ShortConv state that
+    // A wrote in that visit: the same inputs as in two calls of prefill_with_taps, one after the other.
+    const bool self = a.seq && a.seq == b.seq && b.follows_a && b.tokens == a.tokens + a.num_tokens;
+    bool pair_ok = moe_prefill_batch_ready() && !d_moe_trace_ && a.seq && b.seq && (a.seq != b.seq || self) &&
                    prefill_pair_rows_ok(a.num_tokens, b.num_tokens, rcfg_.max_prefill_chunk);
     if (pair_ok) {
         slots[0] = a.seq->pin_active_slot(*kv_pool_);
-        slots[1] = b.seq->pin_active_slot(*kv_pool_);
+        slots[1] = self ? slots[0] : b.seq->pin_active_slot(*kv_pool_);
         // Both streams need their own resident slot at the same time (a virtual-slot swap for B can take A's).
-        pair_ok = slots[0] && slots[1] && slots[0] != slots[1] && a.seq->pin_active_slot(*kv_pool_) == slots[0];
+        pair_ok = slots[0] && slots[1] &&
+                  (self || (slots[0] != slots[1] && a.seq->pin_active_slot(*kv_pool_) == slots[0]));
     }
-    for (int s = 0; s < 2 && pair_ok; ++s) {
+    if (pair_ok && self) {
+        const int target_total = a.seq->num_tokens + a.num_tokens + b.num_tokens;
+        pair_ok = target_total <= rcfg_.max_seq_len && ensure_seq_blocks(*a.seq, target_total);
+    }
+    for (int s = 0; s < 2 && pair_ok && !self; ++s) {
         const int target_total = sl[s]->seq->num_tokens + sl[s]->num_tokens;
         pair_ok = target_total <= rcfg_.max_seq_len && ensure_seq_blocks(*sl[s]->seq, target_total);
     }
@@ -2014,13 +2032,14 @@ void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& 
     const int KTOP = cfg_.num_experts_per_tok;
     const int num_visits = cfg_.num_visits();
     const int rows[2] = {a.num_tokens, b.num_tokens};
-    const int pos0[2] = {a.seq->num_tokens, b.seq->num_tokens};
+    const int pos0[2] = {a.seq->num_tokens, self ? a.seq->num_tokens + a.num_tokens : b.seq->num_tokens};
     const bool taps[2] = {static_cast<bool>(a.tap_cb) && d_tap_buf_ != nullptr,
                           static_cast<bool>(b.tap_cb) && d_pair_taps_ != nullptr};
     const size_t row_off[2] = {0, static_cast<size_t>(rows[0])};
 
     // INK4060_PF_PAIR2: stream A on the engine's CUDA stream, stream B on the second one; else both on the first.
-    const bool two = pair2_stream_ != nullptr && pair2_mask_ != 0;
+    // A self pair stays on one CUDA stream: B's launches of a visit depend on A's.
+    const bool two = pair2_stream_ != nullptr && pair2_mask_ != 0 && !self;
     if (two) {
         cudaStream_t st[2] = {stream_, pair2_stream_};
         pair2_err_ = cudaSuccess;
@@ -2114,6 +2133,12 @@ void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& 
         for (int s = 0; s < 2; ++s) {
             sl[s]->ok = true;
             sl[s]->err.clear();
+            if (self && s == 1 && !sl[0]->ok) {
+                // Self pair: the taps of B follow those of A in the drafter context.
+                sl[1]->ok = false;
+                sl[1]->err = sl[0]->err;
+                continue;
+            }
             if (!taps[s]) continue;
             if (s == 1) swap_pair_stream_bufs();
             // Part after the visits: final AttnRes + norm + tap 48 of this stream.
@@ -2153,6 +2178,7 @@ void ModelRunner::prefill_pair_with_taps(PrefillPairSlice& a, PrefillPairSlice& 
     }
     g_moe_pf_batch_pairs.fetch_add(1);
     if (two) g_pf_pair2_pairs.fetch_add(1);
+    if (self) g_pf_self_pairs.fetch_add(1);
     if (batched) *batched = true;
 }
 
@@ -2221,11 +2247,44 @@ bool ModelRunner::prefill_with_taps(SequenceKvState& seq,
     const bool want_taps = static_cast<bool>(tap_cb) && (d_tap_buf_ != nullptr);
     const int max_chunk = std::max(1, rcfg_.max_prefill_chunk);
     const int C = cfg_.hidden_size;
+    const int base_tokens = seq.num_tokens;
+    const bool self_pairs = prefill_self_pair_calls_ && moe_prefill_batch_ready() && !d_moe_trace_ &&
+                            (!image_embeds || image_embeds->empty());
     int done = 0;
     while (done < num_tokens) {
         const int chunk = std::min(max_chunk, num_tokens - done);
         const bool is_last = (done + chunk == num_tokens);
-        const int pos0 = seq.num_tokens + done;
+        const int pos0 = base_tokens + done;
+
+        // INK4060_PF_SELF: this chunk and the next one of the call in lockstep, with the MoE launches of the two
+        // batched (prefill_pair_with_taps, self pair). Not for a chunk that gives the logits of the call.
+        if (self_pairs && !is_last) {
+            const int chunk_b = std::min(max_chunk, num_tokens - done - chunk);
+            const bool b_last = (done + chunk + chunk_b == num_tokens);
+            if (!(b_last && compute_logits) && prefill_pair_rows_ok(chunk, chunk_b, max_chunk)) {
+                PrefillPairSlice xa, xb;
+                xa.seq = &seq; xa.tokens = tokens + done; xa.num_tokens = chunk; xa.tap_cb = tap_cb;
+                xb.seq = &seq; xb.tokens = tokens + done + chunk; xb.num_tokens = chunk_b; xb.tap_cb = tap_cb;
+                xb.follows_a = true;
+                // Embed double buffer: the rows of the two chunks after this pair.
+                const int left = num_tokens - done - chunk - chunk_b;
+                if (left > 0) hint_next_prefill(tokens + done + chunk + chunk_b, std::min(max_chunk, left), 0);
+                if (left > max_chunk) {
+                    hint_next_prefill(tokens + done + chunk + chunk_b + max_chunk, std::min(max_chunk, left - max_chunk), 1);
+                }
+                seq.num_tokens = pos0;
+                slot->current_pos = pos0;
+                prefill_pair_with_taps(xa, xb, nullptr);
+                seq.num_tokens = base_tokens;
+                slot->current_pos = base_tokens;
+                if (!xa.ok || !xb.ok) {
+                    if (err) *err = !xa.ok ? xa.err : xb.err;
+                    return false;
+                }
+                done += chunk + chunk_b;
+                continue;
+            }
+        }
 
         lookup_embed_to_device(tokens + done, chunk, stream_, 0);
 

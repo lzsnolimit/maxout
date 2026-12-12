@@ -2092,6 +2092,140 @@ int main() {
                         "logits and next token equal to a runner without it\n",
                         toks[0].size(), static_cast<unsigned long long>(hits[1]));
         }
+
+        // GATE 3f (INK4060_PF_SELF): two chunks of ONE sequence in lockstep with batched MoE launches (self pair,
+        // PrefillPairSlice::follows_a) against the same chunks through prefill_with_taps, one after the other. Tap
+        // bytes of each chunk, last-token logits, next token and 3 decode steps must be identical: in each visit
+        // the second chunk reads the KV, the local ring and the ShortConv state that the first chunk wrote.
+        {
+            CHECK(!ModelRunner::prefill_self_pair_env());   // the environment of the test has no INK4060_PF_SELF
+            CHECK(!ref_runner.prefill_self_pair_calls() && !ref_runner.set_prefill_self_pair_calls(true));   // no pair scratch
+            CHECK(!pair_runner.prefill_self_pair_calls());
+            const std::vector<int> fch = {64, 64, 64, 50, 40, 30, 18};   // the last one is the final chunk (logits)
+            int fn = 0;
+            for (int c : fch) fn += c;
+            std::vector<int32_t> ft;
+            for (int i = 0; i < fn; ++i) ft.push_back(static_cast<int32_t>((i * 29 + (i / 5) * 17 + 7) % 500));
+            // Modes: 0 single calls (reference runner); 1 self pairs (pair runner); 2 self pairs on the runner with two
+            // CUDA streams in force (a self pair stays on one); 3 = 0 and 4 = 1 with chunks of 64 from ONE
+            // prefill_with_taps call (mode 4: the call makes the self pairs itself).
+            constexpr int kFM = 5;
+            std::vector<uint8_t> ftaps[kFM];
+            std::vector<float> flog[kFM];
+            std::vector<int32_t> fnext[kFM];
+            uint64_t fself[kFM] = {}, fpair2[kFM] = {};
+            CHECK(pair2_runner.set_prefill_pair2(1) == 1);
+            for (int mode = 0; mode < kFM; ++mode) {
+                ModelRunner& r = (mode == 0 || mode == 3) ? ref_runner : (mode == 2) ? pair2_runner : pair_runner;
+                const uint64_t self0 = ModelRunner::prefill_self_pairs();
+                const uint64_t pair2_0f = ModelRunner::prefill_pair2_pairs();
+                SequenceKvState sq{};
+                sq.seq_id = 500 + mode;
+                sq.local_slot_id = pool.acquire_local_slot();
+                CHECK(sq.local_slot_id >= 0);
+                auto tap = [&](const __nv_bfloat16* d, int, int cnt, std::string*) -> bool {
+                    const size_t nb = static_cast<size_t>(cnt) * 4 * cfg.hidden_size * sizeof(__nv_bfloat16);
+                    const size_t at = ftaps[mode].size();
+                    ftaps[mode].resize(at + nb);
+                    return cudaStreamSynchronize(r.stream()) == cudaSuccess &&
+                           cudaMemcpy(ftaps[mode].data() + at, d, nb, cudaMemcpyDeviceToHost) == cudaSuccess;
+                };
+                int32_t nt = -1;
+                std::vector<float> lg;
+                const int body = fn - fch.back();
+                if (mode == 0) {
+                    int done = 0;
+                    for (size_t c = 0; c + 1 < fch.size(); ++c) {
+                        CHECK(r.prefill_with_taps(sq, ft.data() + done, fch[c], false, tap, nullptr, nullptr, &err));
+                        done += fch[c];
+                    }
+                } else if (mode == 1 || mode == 2) {
+                    int done = 0;
+                    for (size_t c = 0; c + 2 < fch.size(); c += 2) {
+                        ModelRunner::PrefillPairSlice xa, xb;
+                        xa.seq = &sq; xa.tokens = ft.data() + done; xa.num_tokens = fch[c]; xa.tap_cb = tap;
+                        xb.seq = &sq; xb.tokens = ft.data() + done + fch[c]; xb.num_tokens = fch[c + 1]; xb.tap_cb = tap;
+                        xb.follows_a = true;
+                        bool batched = false;
+                        r.prefill_pair_with_taps(xa, xb, &batched);
+                        CHECK(batched && xa.ok && xb.ok && sq.num_tokens == done + fch[c] + fch[c + 1]);
+                        done += fch[c] + fch[c + 1];
+                    }
+                    CHECK(done == body);
+                } else {
+                    CHECK(r.set_prefill_self_pair_calls(mode == 4) == (mode == 4));
+                    CHECK(r.prefill_with_taps(sq, ft.data(), body, false, tap, nullptr, nullptr, &err));
+                    r.set_prefill_self_pair_calls(false);
+                }
+                CHECK(sq.num_tokens == body);
+                CHECK(r.prefill_with_taps(sq, ft.data() + body, fch.back(), true, tap, &nt, &lg, &err));
+                fnext[mode].push_back(nt);
+                flog[mode] = lg;
+                SamplingParams g{};
+                g.temperature = 0.0f;
+                int32_t cur = nt;
+                for (int d = 0; d < 3; ++d) {
+                    int32_t n2 = -1;
+                    std::vector<float> l2;
+                    CHECK(r.decode_step(sq, cur, g, &n2, &l2, &err));
+                    flog[mode].insert(flog[mode].end(), l2.begin(), l2.end());
+                    fnext[mode].push_back(n2);
+                    cur = n2;
+                }
+                sq.release_all(pool);
+                fself[mode] = ModelRunner::prefill_self_pairs() - self0;
+                fpair2[mode] = ModelRunner::prefill_pair2_pairs() - pair2_0f;
+            }
+            {   // follows_a with a chunk that is not right after slice A in the token array: two single calls
+                SequenceKvState sq{};
+                sq.seq_id = 510;
+                sq.local_slot_id = pool.acquire_local_slot();
+                CHECK(sq.local_slot_id >= 0);
+                ModelRunner::PrefillPairSlice xa, xb;
+                xa.seq = &sq; xa.tokens = ft.data(); xa.num_tokens = 20;
+                xb.seq = &sq; xb.tokens = ft.data() + 21; xb.num_tokens = 20; xb.follows_a = true;
+                bool batched = true;
+                const uint64_t self0 = ModelRunner::prefill_self_pairs();
+                pair_runner.prefill_pair_with_taps(xa, xb, &batched);
+                CHECK(!batched && xa.ok && xb.ok && sq.num_tokens == 40 && ModelRunner::prefill_self_pairs() == self0);
+                sq.release_all(pool);
+            }
+            {   // the tap callback of slice A fails: slice B is not done either and the sequence does not advance
+                SequenceKvState sq{};
+                sq.seq_id = 511;
+                sq.local_slot_id = pool.acquire_local_slot();
+                CHECK(sq.local_slot_id >= 0);
+                int calls = 0;
+                ModelRunner::PrefillPairSlice xa, xb;
+                xa.seq = &sq; xa.tokens = ft.data(); xa.num_tokens = 20;
+                xa.tap_cb = [&](const __nv_bfloat16*, int, int, std::string* e) -> bool {
+                    ++calls;
+                    if (e) *e = "tap failed";
+                    return false;
+                };
+                xb.seq = &sq; xb.tokens = ft.data() + 20; xb.num_tokens = 20; xb.follows_a = true;
+                xb.tap_cb = [&](const __nv_bfloat16*, int, int, std::string*) -> bool { ++calls; return true; };
+                pair_runner.prefill_pair_with_taps(xa, xb, nullptr);
+                CHECK(!xa.ok && !xb.ok && xb.err == "tap failed" && calls == 1 && sq.num_tokens == 0);
+                sq.release_all(pool);
+            }
+            for (int mode : {1, 2}) {
+                CHECK(ftaps[mode] == ftaps[0] && fnext[mode] == fnext[0] && flog[mode].size() == flog[0].size());
+                CHECK(std::memcmp(flog[mode].data(), flog[0].data(), flog[0].size() * sizeof(float)) == 0);
+            }
+            CHECK(ftaps[4] == ftaps[3] && fnext[4] == fnext[3] && flog[4].size() == flog[3].size() && !flog[3].empty());
+            CHECK(std::memcmp(flog[4].data(), flog[3].data(), flog[3].size() * sizeof(float)) == 0);
+            CHECK(ftaps[0].size() == static_cast<size_t>(fn) * 4 * cfg.hidden_size * sizeof(__nv_bfloat16));
+            // 312 tokens before the final chunk: modes 1 and 2 run 3 self pairs; one call of mode 4 runs chunks of
+            // 64, 64 | 64, 64 as two self pairs and the 56-row chunk alone.
+            CHECK(fself[0] == 0 && fself[1] == 3 && fself[2] == 3 && fself[3] == 0 && fself[4] == 2);
+            CHECK(fpair2[1] == 0 && fpair2[2] == 0 && fpair2[4] == 0);
+            std::printf("[GATE 3f] self pair (two chunks of one sequence, batched MoE): %zu tap bytes, %zu logit values and "
+                        "the next tokens identical to single calls; self pairs %llu + %llu (pair calls) and %llu (one prefill "
+                        "call); a failed tap callback of the first chunk fails both\n",
+                        ftaps[0].size(), flog[0].size(), static_cast<unsigned long long>(fself[1]),
+                        static_cast<unsigned long long>(fself[2]), static_cast<unsigned long long>(fself[4]));
+        }
     }
 
     // GATE 3d (perf/node-spece, INK4060_SPEC_DEPTH): 5..8 verify rows for each stream in fused rounds against the
