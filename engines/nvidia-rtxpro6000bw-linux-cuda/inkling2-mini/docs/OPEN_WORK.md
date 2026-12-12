@@ -83,11 +83,33 @@ What the batch found (it replaces estimates of sections 1a and 3):
      round kernels (rounds run the reference kernel now), tuning of the near / local kernel, a code review, the
      quality run (about 56 to 75 card minutes for a resolution of about 1.2e-2 nats), parity against the rival.
      Estimate: 1 to 2 worker sessions and about 2.5 card hours.
-  2. The rival's expert weight decode (its conversion instruction for pairs of 4-bit values, scales applied to
-     partial sums): about 14 to 17 ms per chunk [E]; changes the order of the operations. Not built.
+  2. CORRECTED 2026-12-12 after the read of the rival's kernel bodies: with BF16 activations the rival does NOT
+     apply scales to partial sums; its numeric form is this engine's weight definition `exact`. Its expert kernel
+     is faster by its tile (128 rows x 256 columns, one decode for 128 rows), by one conversion instruction per
+     two weight values (needs a build with CUDA 13.2; this engine builds with 13.0.88) and by a ring of
+     shared-memory stages for all operands. A tall-tile kernel that keeps the bits is predicted at 12 to 18 ms per
+     chunk; the conversion decode with `exact` at 8 to 14 ms. Neither is built.
   3. Native FP4 / FP8 activations: -12 % of a chunk [M, earlier node]; needs round kernels.
 - Even with 1 to 3 the mean chunk at 83K is about 165 to 175 ms [C]; the rival's rate needs about 125. The rest
   must come from the base (experts at 74 ms against a floor of 27 to 46).
+
+## 1c. Source read of the rival's kernel bodies (2026-12-12, no card)
+
+The rival is open source; its kernel bodies were read in full for the experts and the attention. Its lead in cold
+prefill has three sources of about equal size [C]: one-pass attention with 2 products per key on one dense kernel
+for far keys, near keys and local layers; the expert kernel form of 1b item 2; a prefill step of 8,192 rows (the
+GEMM rate rises with the rows) with the vendor GEMM for the projections. It has no structural lead in the K/V
+finish, the convolutions, the mixes and the controllers, and its fused conv + mix kernel does not run on this card.
+What stops a larger step here: the attention key scratch is sized by the chunk rows (16.9 GiB at 2,048 rows) and
+the fast prefill kernels do not read it; sized by the round rows it frees 15.8 GiB.
+Plan [C / E]: with all items at their full prediction the mean chunk at 83K goes from about 249 ms to about 141 to
+147 (rival 126 to 134); with new kernels at 60 % of their prediction to about 165 to 170. To pass the rival its
+default expert path (native FP4 activations) and a larger step are needed as well. No rival time is measured per
+node yet; the timing chain for that is fixed and dry-run. The ranked plan with states and card units is in the task
+record (`res-rival-analysis.md` of the task that built this engine) and its items are: definition 3 complete (far
+keys built, staged near / local kernel and round kernels open); tall-tile expert kernel; conversion decode with the
+`exact` weight definition and CUDA 13.2; device-side expert row plan; scratch by round rows and chunks of 4,096
+rows; packed BF16 conversion in the attention kernels; vendor GEMM for the projections.
 
 ## 2. Goal cells
 
