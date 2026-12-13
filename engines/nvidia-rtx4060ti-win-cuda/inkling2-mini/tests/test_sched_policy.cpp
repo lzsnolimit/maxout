@@ -94,6 +94,15 @@ int main() {
         CHECK(sched_policy_from_text("quantum=256 rounds=2", nullptr).decode_rounds == 2);   // unknown key: no effect
         CHECK(!sched_policy_from_text("quantum=256 tail=17", nullptr).any());
         CHECK(sched_policy_from_text("rounds=2 rounds=5", nullptr).decode_rounds == 5);      // the last one wins
+        // INK4060_PF_SELF: 0..2; not a part of any(); off under the master switch; in the text only when set
+        const SchedPolicy sf = sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1");
+        CHECK(sf.pf_self == 1 && !sf.any() && sched_policy_text(sf) == "rounds=1 pct=0 short=0 burst=1 self=1");
+        CHECK(sched_policy_parse(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "7").pf_self == 2);
+        CHECK(sched_policy_parse(nullptr, nullptr, nullptr, nullptr, "1", nullptr, nullptr, "2").pf_self == 0);
+        CHECK(sched_policy_from_text("self=2 burst=2", nullptr).pf_self == 2 && sched_policy_from_text("self=2", "1").pf_self == 0);
+        CHECK(sched_policy_from_text("rounds=2", nullptr).pf_self == 0);
+        CHECK(!sched_pf_self_now(SchedPolicy{}, 0) && sched_pf_self_now(sf, 0) && !sched_pf_self_now(sf, 1));
+        CHECK(sched_pf_self_now(sched_policy_from_text("self=2", nullptr), 3));
         CHECK(sched_policy_from_text("rounds= burst=3", nullptr).decode_rounds == 1);        // empty value: default
         CHECK(sched_policy_from_text("rounds= burst=3", nullptr).pf_burst == 3);
         const SchedPolicy all = sched_policy_parse("7", "30", "999", "5", nullptr);

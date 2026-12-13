@@ -61,6 +61,10 @@ struct RunnerConfig {
     // ModelRunner::prefill_pair2_extra_bytes of VRAM (second phase union for stream B). 5 (tests only) = two
     // streams without the alternate MLP controller buffers of stream A (the event rule is used in their place).
     int prefill_pair2 = -1;
+    // INK4060_PF_SELF (needs moe_prefill_batch): a prefill_with_taps call of more than one chunk runs its chunks
+    // two at a time as self pairs (ModelRunner::prefill_pair_with_taps with PrefillPairSlice::follows_a).
+    // 0 = off; 1 = on; -1 = the value of ModelRunner::prefill_self_pair_env(). No extra VRAM.
+    int prefill_self_pair = -1;
     // INK4060_PF_EMBED_PRE: second host-pinned embed stage for each prefill slot, so that the embed rows of the next
     // chunk are looked up while the GPU runs the present chunk. No VRAM; B * C * 2 bytes of pinned host memory for
     // each slot (one slot, two with moe_prefill_batch).
@@ -236,6 +240,11 @@ public:
         TapChunkCallback tap_cb;
         bool ok = false;
         std::string err;
+        // Slice B only (self pair, INK4060_PF_SELF): the chunk of the SAME sequence right after slice A
+        // (seq == a.seq, tokens == a.tokens + a.num_tokens). The two chunks then run in lockstep on one CUDA
+        // stream: in each visit B reads the KV, the local ring and the ShortConv state that A wrote in that
+        // visit, as in two prefill_with_taps calls one after the other, and the MoE launches are shared.
+        bool follows_a = false;
     };
     // True when INK4060_MOE_PF_BATCH is exactly "1", the master switch INK4060_REFERENCE_KERNELS is off and
     // INK4060_MOE_PF_TR is not set to a mask.
@@ -272,6 +281,18 @@ public:
     int set_prefill_pair2(int mask);
     // Number of chunk pairs that ran on two CUDA streams (process total).
     static uint64_t prefill_pair2_pairs();
+
+    // ---- INK4060_PF_SELF (off by default): two chunks of ONE sequence as a pair (PrefillPairSlice::follows_a) ----
+    // True when INK4060_PF_SELF is exactly "1" or "2" and INK4060_MOE_PF_BATCH is in force.
+    static bool prefill_self_pair_env();
+    // prefill_with_taps pairs the chunks of one call (tests, A/B in one process); returns the value in force.
+    bool prefill_self_pair_calls() const { return prefill_self_pair_calls_; }
+    bool set_prefill_self_pair_calls(bool on) {
+        prefill_self_pair_calls_ = on && moe_prefill_batch_ready();
+        return prefill_self_pair_calls_;
+    }
+    // Number of self pairs (process total; each also counts in moe_prefill_batch_pairs).
+    static uint64_t prefill_self_pairs();
 
     // ---- INK4060_PF_EMBED_PRE (on by default): embed double buffer ----
     // Tells the runner the tokens of the chunk that the NEXT prefill call will get for a slot (slot 0: the sequence
@@ -706,6 +727,7 @@ private:
     cudaStream_t pair2_stream_ = nullptr;
     cudaEvent_t pair2_ev_[2][kPair2Events] = {};
     int pair2_mask_ = 0;
+    bool prefill_self_pair_calls_ = false;   // INK4060_PF_SELF for the chunks of one prefill_with_taps call
     cudaError_t pair2_err_ = cudaSuccess;
     // Layout facts of stream A's phase union against the shared d_rel_tab_ (set in alloc_scratch): the launches of
     // enqueue_post_attn before the MLP controller role / from that role on write inside the table's bytes.

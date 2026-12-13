@@ -156,6 +156,7 @@ struct SchedProfileStats {
     uint64_t headroom_evict_blocks = 0;       //   ... blocks freed by these moves
     uint64_t prefill_pair_steps = 0;          // INK4060_MOE_PF_BATCH: chunk pairs with batched MoE launches
     uint64_t prefill_pair_fallbacks = 0;      // pairs chosen by the scheduler that the runner ran as two single calls
+    uint64_t prefill_self_pair_steps = 0;     // INK4060_PF_SELF: two chunks of one job with batched MoE launches
     uint64_t async_restores = 0;              // cache-hit admissions that started an SSD read on the I/O thread (all ends)
     uint64_t restore_sync_fallbacks = 0;      //   ... that then needed the synchronous acquire on the scheduler thread
     uint64_t restore_preempts = 0;            //   ... cancelled to free KV blocks for an active stream (client still there)
@@ -364,6 +365,7 @@ private:
         int pos0 = 0;                                 // first position of the chunk (trace only)
     };
     PrefillTarget prefill_target(const ActiveJob& job) const;
+    PrefillTarget prefill_target_at(const ActiveJob& job, int cursor) const;
     bool prefill_prepare(ActiveJob& job, PrefillStep& st, std::string& err);
     ModelRunner::TapChunkCallback prefill_tap_cb(ActiveJob& job, const PrefillStep& st);
     bool prefill_run(ActiveJob& job, PrefillStep& st, std::string& err);
@@ -371,6 +373,10 @@ private:
     // INK4060_MOE_PF_BATCH: read-only look at the next chunk of a job, and one chunk for each of two jobs.
     PrefillPeek peek_prefill(const ActiveJob& job, bool fused) const;
     void step_prefill_pair(ActiveJob& a, ActiveJob& b, bool& ok_a, std::string& err_a, bool& ok_b, std::string& err_b);
+    // INK4060_PF_SELF: the chunk after the next chunk of a job (`first` = peek_prefill of the job), when the two
+    // can run as a self pair; and the step that runs them.
+    bool peek_prefill_self(const ActiveJob& job, const PrefillPeek& first, PrefillPeek& second) const;
+    bool step_prefill_self_pair(ActiveJob& job, const PrefillPeek& second, std::string& err);
     bool step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
     bool can_dspark_decode_job(ActiveJob& job) const;
     bool step_decode_pair(ActiveJob& jobA, bool& finA, std::string& rsnA, std::string& errA,
