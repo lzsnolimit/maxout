@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -115,6 +116,61 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] PleNvmeReader::gather: " << err << "\n";
         return 1;
     }
+    // 1b. begin_gather / finish_gather: three gathers open at the same time (cold cache, warm cache, and a batch
+    //     with more misses than read slots) must give the rows of gather_unique_rows; cancel must free the ticket.
+    {
+        auto same_rows = [&](const std::vector<int64_t>& r, const std::vector<uint8_t>& h,
+                             const std::vector<uint16_t>& pk, const std::vector<int32_t>& iv) -> bool {
+            std::vector<uint16_t> rp; std::vector<uint8_t> ru; std::vector<int32_t> ri;
+            if (!ple.gather_unique_rows(r, h, rp, ru, ri, 32, &err)) return false;
+            if (iv.size() != r.size() || ri.size() != r.size()) return false;
+            for (size_t i = 0; i < r.size(); ++i) {
+                if (std::memcmp(pk.data() + static_cast<size_t>(iv[i]) * 65, rp.data() + static_cast<size_t>(ri[i]) * 65, 130) != 0) return false;
+            }
+            return true;
+        };
+        std::vector<std::vector<int64_t>> ar(3);
+        std::vector<std::vector<uint8_t>> ah(3);
+        std::vector<int32_t> h1 = {248044, 248044, 11, 22, 33, 44, 55};
+        std::vector<int32_t> h2 = {248044, 248044, 11, 22, 33};
+        std::vector<int32_t> h3(2 + 12, 248044);
+        for (int i = 0; i < 12; ++i) h3[static_cast<size_t>(2 + i)] = 1000 + 37 * i;
+        ple.compute_ngram_ids(h1.data(), static_cast<int>(h1.size()), 5, ar[0], ah[0]);
+        ple.compute_ngram_ids(h2.data(), static_cast<int>(h2.size()), 3, ar[1], ah[1]);   // rows also in gather 0
+        ple.compute_ngram_ids(h3.data(), static_cast<int>(h3.size()), 12, ar[2], ah[2]);  // 192 rows > 64 read slots
+        bool async_ok = true;
+        for (int pass = 0; pass < 2 && async_ok; ++pass) {   // pass 0: cache empty, pass 1: all rows in the cache
+            if (pass == 0) ple.clear_ram_cache();
+            int tk[3];
+            for (int g = 0; g < 3; ++g) tk[g] = ple.begin_gather(ar[g], ah[g], &err);
+            std::vector<uint16_t> pk[3]; std::vector<uint8_t> uh[3]; std::vector<int32_t> iv[3];
+            for (int g = 2; g >= 0; --g) {
+                if (tk[g] < 0 || !ple.finish_gather(tk[g], pk[g], uh[g], iv[g], &err)) async_ok = false;
+            }
+            for (int g = 0; g < 3 && async_ok; ++g) async_ok = same_rows(ar[g], ah[g], pk[g], iv[g]);
+        }
+        // cancel frees the ticket; a second finish of a closed ticket and a bad ticket are errors
+        ple.clear_ram_cache();
+        const int tc = ple.begin_gather(ar[2], ah[2], &err);
+        ple.cancel_gather(tc);
+        ple.cancel_gather(-1);
+        std::vector<uint16_t> dp; std::vector<uint8_t> du; std::vector<int32_t> di;
+        if (tc < 0 || ple.finish_gather(tc, dp, du, di, nullptr) || ple.finish_gather(99, dp, du, di, nullptr)) async_ok = false;
+        // all tickets in use: one more begin is an error; then all close again
+        int many[qwen4::PleNvmeReader::kNumAsyncGathers];
+        for (int g = 0; g < qwen4::PleNvmeReader::kNumAsyncGathers; ++g) many[g] = ple.begin_gather(ar[1], ah[1], &err);
+        if (ple.begin_gather(ar[1], ah[1], nullptr) != -1) async_ok = false;
+        for (int g = 0; g < qwen4::PleNvmeReader::kNumAsyncGathers; ++g) {
+            if (many[g] < 0) async_ok = false;
+            ple.cancel_gather(many[g]);
+        }
+        if (!async_ok) {
+            std::cerr << "[FAIL] PleNvmeReader begin/finish gather: " << err << "\n";
+            return 1;
+        }
+        std::cout << "[OK] PleNvmeReader begin/finish gather: 3 open gathers == gather_unique_rows (cold + warm), cancel, ticket limit\n";
+    }
+
     std::cout << "[OK] PleNvmeReader: total_rows=" << ple.total_rows()
               << " gathered_unique=" << uheads.size()
               << " io_ms=" << ple.stats().total_io_ms << "\n";

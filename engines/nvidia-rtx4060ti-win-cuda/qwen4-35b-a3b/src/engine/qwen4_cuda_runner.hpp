@@ -268,6 +268,15 @@ public:
     const NodeTimingMs& node_timing() const { return timing_; }
     void reset_node_timing() { timing_ = NodeTimingMs{}; }
     void set_profile_mtp(bool enable) { profile_mtp_ = enable; }
+    // Counters of the early PLE read: draft tokens whose rows were read while the draft ran (early) and behind
+    // layer 0 of the verify pass (late).
+    struct PleEarlyStats {
+        uint64_t rounds = 0;
+        uint64_t early_tokens = 0;
+        uint64_t late_tokens = 0;
+    };
+    const PleEarlyStats& ple_early_stats() const { return ple_early_stats_; }
+    bool ple_early_read() const { return ple_early_read_; }
     const MtpPhaseTimingMs& mtp_timing() const { return mtp_timing_; }
     void reset_mtp_timing() { mtp_timing_ = MtpPhaseTimingMs{}; }
 
@@ -282,6 +291,15 @@ private:
     void emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec_gdn);
     void emit_multi_w_mtp_draft_chain(int W, int K);
     void emit_multi_w_mtp_draft_chain_sampled(int W, int K);
+    void emit_draft_mirror_copy(const int32_t* d_tokens, int first, int count, int mirror_base);
+    void reset_draft_mirror(int first, int count);
+    bool draft_mirror_ready(int first, int count) const;
+    bool wait_draft_mirror(int first, int count);
+    bool multi_w_draft_tokens_and_ple(
+        const int* slot_ids, const int32_t* current_tokens, int W, int K, bool all_suffix_hit,
+        const bool* suf_hit, const std::vector<int32_t>* suf_drafts, bool use_graph_a,
+        int32_t* batch_tokens, std::vector<uint16_t>& comb_packed, std::vector<uint8_t>& comb_uheads,
+        std::vector<int32_t>& comb_inv, std::string* err);
     struct PleBatch {
         std::vector<uint16_t> packed;
         std::vector<uint8_t> uheads;
@@ -544,7 +562,14 @@ private:
     uint64_t mtp_fill_skipped_tokens_ = 0;
     bool profile_mtp_ = false;
     bool use_suffix_draft_ = true;
-    maxout::SuffixDraftIndex suffix_idx_;
+    static constexpr int kDraftMirrorInts = 64;
+    static constexpr int kDraftMirrorP2Base = 32;  // mirror index of d_mtp_p2_tokens_[0]
+    int32_t* h_draft_mirror_ = nullptr;   // pinned host copy of the draft tokens, written by the draft graphs
+    bool ple_early_read_ = true;
+    PleEarlyStats ple_early_stats_;
+    // The suffix index of a slot has one owner, the slot table. A second copy for the active slot made each
+    // multi-stream round copy four hash maps of the full context two times.
+    maxout::SuffixDraftIndex& active_suffix() { return slots_[active_slot_].suffix_idx; }
 
     // Compact phase-aliased prefill slab (C=1024 MoE with 512-sliced non-MoE phases; 24 MiB union!)
     static constexpr int kPrefillChunk = 1024;

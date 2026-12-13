@@ -149,6 +149,32 @@ bool run_parity_check(qwen4::Qwen4CudaRunner& runner, const std::string& bin_pat
 
 }  // namespace
 
+// --ple-cold: empty the PLE RAM cache before each timed run. The rows of the generated text are then read from
+// the SSD, as for text that the server has not seen before. Without the flag, the reference run that comes first
+// puts these rows into the cache, and the timed runs do no SSD reads.
+static bool g_ple_cold = false;
+
+static void ple_cold_start(qwen4::Qwen4CudaRunner& runner) {
+    if (g_ple_cold) runner.ple_reader_mut().clear_ram_cache();
+}
+
+// Prints the PLE reader counters since the last call (cache hits, SSD reads, host time in the reader).
+static void ple_report(const qwen4::Qwen4CudaRunner& runner, const char* tag, int rounds) {
+    static qwen4::PleNvmeReader::Stats last{};
+    static qwen4::Qwen4CudaRunner::PleEarlyStats last_e{};
+    const auto st = runner.ple_reader().stats();
+    const auto es = runner.ple_early_stats();
+    const double io_ms = st.total_io_ms - last.total_io_ms;
+    std::printf("    [PLE %s] hits=%llu ssd_reads=%llu reader_ms=%.2f (%.3f ms/round over %d rounds) | draft tokens read early=%llu late=%llu\n", tag,
+                static_cast<unsigned long long>(st.total_cache_hits - last.total_cache_hits),
+                static_cast<unsigned long long>(st.total_nvme_reads - last.total_nvme_reads),
+                io_ms, io_ms / std::max(rounds, 1), rounds,
+                static_cast<unsigned long long>(es.early_tokens - last_e.early_tokens),
+                static_cast<unsigned long long>(es.late_tokens - last_e.late_tokens));
+    last = st;
+    last_e = es;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string model_dir = "C:\\qwen4\\weights\\Qwen4-35B-A3B-exl3-2.65bpw";
@@ -180,6 +206,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite") run_suite = true;
         else if (a == "--bench-4way") { bench_4way = true; if (max_slots < 4) max_slots = 4; }
         else if (a == "--bench-long-ctx" && i + 1 < argc) bench_long_ctx = std::atoi(argv[++i]);
+        else if (a == "--ple-cold") g_ple_cold = true;
     }
     if (kv_tokens < 0) kv_tokens = 0;  // auto-size: 300,032 (1-slot) or 267,776 (4-slot)
 
@@ -461,6 +488,7 @@ int main(int argc, char** argv) {
             // Timed run
             std::vector<std::vector<int32_t>> out(static_cast<size_t>(W));
             int32_t cur[4] = {}, nxt[4] = {};
+            ple_cold_start(runner);
             for (int w = 0; w < W; ++w) {
                 runner.reset_slot(w);
                 runner.bind_slot(w);
@@ -520,12 +548,14 @@ int main(int argc, char** argv) {
             // Timed run until all W streams reach gen_tokens + 1
             std::vector<std::vector<int32_t>> out(static_cast<size_t>(W));
             int32_t cur[4] = {};
+            ple_cold_start(runner);
             for (int w = 0; w < W; ++w) {
                 runner.reset_slot(w);
                 runner.bind_slot(w);
                 runner.forward_tokens(pids[w].data(), static_cast<int>(pids[w].size()), cur[w], nullptr, false, &err, true);
                 out[w].push_back(cur[w]);
             }
+            ple_report(runner, "skip", 0);
             std::vector<int32_t> em[4];
             int acc[4] = {};
             int tot_emitted = 0, tot_acc = 0, tot_prop = 0, rounds = 0;
@@ -568,6 +598,8 @@ int main(int argc, char** argv) {
                         100.0 * tot_acc / std::max(tot_prop, 1),
                         static_cast<double>(tot_emitted) / std::max(rounds * W, 1),
                         all_eq, all_tot);
+            std::printf("    [ROUND] %.3f ms/round over %d rounds\n", 1000.0 * sec / std::max(rounds, 1), rounds);
+            ple_report(runner, "mtp-dyn", rounds);
         }
 
         // 4. CoW Prefix Checkpoint Export + Restore Exactness & Latency Test
@@ -1064,6 +1096,7 @@ int main(int argc, char** argv) {
                 return false;
             }
             runner.seed_slot_suffix(slot_id, long_p.data(), static_cast<int>(long_p.size()));
+            ple_cold_start(runner);
             return true;
         };
 
@@ -1151,9 +1184,10 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(aseq.size()) - 1;
                 int cmp = std::min(static_cast<int>(plain_seq.size()), static_cast<int>(aseq.size()));
                 int eq = 0; for (int i = 0; i < cmp; ++i) { if (plain_seq[i] == aseq[i]) ++eq; else break; }
-                std::printf("  [ADAPT-TREE ctx=%zu run%d] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d\n",
+                std::printf("  [ADAPT-TREE ctx=%zu run%d] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d | %.3f ms/round\n",
                             long_p.size(), run + 1, n_new, sa, n_new / std::max(sa, 1e-6),
-                            static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp);
+                            static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp, 1000.0 * sa / std::max(rounds, 1));
+                ple_report(runner, "adapt", rounds);
                 if (eq != cmp && graph_on) {
                     std::cerr << "[FAIL] long-ctx ADAPT-TREE parity mismatch!\n";
                     return 1;
@@ -1218,10 +1252,11 @@ int main(int argc, char** argv) {
                     double sw = std::chrono::duration<double>(tw1 - tw0).count();
                     int cmp = std::min(static_cast<int>(plain_seq.size()), static_cast<int>(seq0.size()));
                     int eq = 0; for (int i = 0; i < cmp; ++i) { if (plain_seq[i] == seq0[i]) ++eq; else break; }
-                    std::printf("  [MTP W=4    ctx=%zu] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s | exact_s0=%d/%d\n",
+                    std::printf("  [MTP W=4    ctx=%zu] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s | exact_s0=%d/%d | %.3f ms/round\n",
                                 long_p.size(), tot_em, sw, tot_em / std::max(sw, 1e-6),
                                 (tot_em / std::max(sw, 1e-6)) / 4.0,
-                                static_cast<double>(tot_em) / std::max(rounds * 4, 1), eq, cmp);
+                                static_cast<double>(tot_em) / std::max(rounds * 4, 1), eq, cmp, 1000.0 * sw / std::max(rounds, 1));
+                    ple_report(runner, "mtp-w4", rounds);
                     if (eq != cmp && graph_on) { std::cerr << "[FAIL] long-ctx MTP W=4 parity mismatch!\n"; return 1; }
                 }
             }
@@ -1248,10 +1283,11 @@ int main(int argc, char** argv) {
                 auto tw1 = std::chrono::steady_clock::now();
                 if (pass == 1) {
                     double sw = std::chrono::duration<double>(tw1 - tw0).count();
-                    std::printf("  [SAMPLED W4 ctx=%zu temp=0.7] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s\n",
+                    std::printf("  [SAMPLED W4 ctx=%zu temp=0.7] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s | %.3f ms/round\n",
                                 long_p.size(), tot_em, sw, tot_em / std::max(sw, 1e-6),
                                 (tot_em / std::max(sw, 1e-6)) / 4.0,
-                                static_cast<double>(tot_em) / std::max(rounds * 4, 1));
+                                static_cast<double>(tot_em) / std::max(rounds * 4, 1), 1000.0 * sw / std::max(rounds, 1));
+                    ple_report(runner, "sampled-w4", rounds);
                 }
             }
         }
@@ -1308,6 +1344,7 @@ int main(int argc, char** argv) {
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), wt, nullptr, false, &err);
                 for (int w = 0; w < 3; ++w) runner.forward_tokens(&wt, 1, wt, nullptr, false, &err);
             }
+            ple_cold_start(runner);
             runner.reset_sequence();
             int32_t nt = 0;
             runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err);
@@ -1339,6 +1376,8 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> we; int wa = 0;
                     runner.decode_mtp_round(wt, k_cfg, we, wa, &err);
                 }
+                ple_cold_start(runner);
+                ple_report(runner, "skip", 0);
                 runner.reset_sequence();
                 int32_t nt = 0;
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
@@ -1356,6 +1395,7 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(mgen.size()) - 1;
                 double tps = n_new / std::max(sec, 1e-6);
                 mtp_sum += tps;
+                ple_report(runner, suite[si].first.c_str(), rounds);
                 int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
                 int eq = 0;
                 for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }
@@ -1394,6 +1434,8 @@ int main(int argc, char** argv) {
             }
             for (size_t si = 0; si < suite.size(); ++si) {
                 auto pids = tok.encode(suite[si].second, true);
+                ple_cold_start(runner);
+                ple_report(runner, "skip", 0);
                 runner.reset_sequence();
                 int32_t nt = 0;
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
@@ -1411,6 +1453,7 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(mgen.size()) - 1;
                 double tps = n_new / std::max(sec, 1e-6);
                 adapt_sum += tps;
+                ple_report(runner, suite[si].first.c_str(), rounds);
                 int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
                 int eq = 0;
                 for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }
@@ -1445,6 +1488,8 @@ int main(int argc, char** argv) {
             }
             for (size_t si = 0; si < suite.size(); ++si) {
                 auto pids = tok.encode(suite[si].second, true);
+                ple_cold_start(runner);
+                ple_report(runner, "skip", 0);
                 runner.reset_sequence();
                 int32_t nt = 0;
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
@@ -1462,6 +1507,7 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(mgen.size()) - 1;
                 double tps = n_new / std::max(sec, 1e-6);
                 tree_sum += tps;
+                ple_report(runner, suite[si].first.c_str(), rounds);
                 int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
                 int eq = 0;
                 for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }

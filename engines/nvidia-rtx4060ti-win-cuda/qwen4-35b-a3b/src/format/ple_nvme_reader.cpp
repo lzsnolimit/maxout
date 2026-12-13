@@ -122,6 +122,37 @@ struct PleNvmeReader::WorkerPool {
     }
 };
 
+struct PleNvmeReader::AsyncGather {
+    struct Job {
+        uint64_t aligned_off = 0;
+        uint32_t read_len = 0;
+        uint32_t first_row = 0;
+        uint32_t row_count = 0;
+    };
+#ifdef _WIN32
+    struct SlotOp {
+        OVERLAPPED ov;
+        size_t job_idx;
+        uint8_t* buf;
+    };
+    SlotOp slots[PleNvmeReader::kSlotsPerWorker];
+    int free_slots[PleNvmeReader::kSlotsPerWorker];
+    int n_free = 0;
+#endif
+    bool open = false;
+    bool complete = false;   // all rows are in `packed` (cache hits only, or the reads are done)
+    std::vector<int64_t> unique_rows;
+    std::vector<uint8_t> unique_heads;
+    std::vector<int32_t> inverse;
+    std::vector<uint16_t> packed;
+    std::vector<std::pair<uint64_t, size_t>> issue_order;  // (file offset, unique index) of the misses
+    std::vector<Job> jobs;
+    size_t next_job = 0;
+    int in_flight = 0;
+    uint64_t cache_hits = 0;
+    std::chrono::steady_clock::time_point t0;
+};
+
 PleNvmeReader::PleNvmeReader() = default;
 
 PleNvmeReader::~PleNvmeReader() {
@@ -151,6 +182,29 @@ void PleNvmeReader::close() {
         free_aligned_4k(aligned_bufs_[w]);
         aligned_bufs_[w] = nullptr;
     }
+#ifdef _WIN32
+    if (async_) {
+        // Wait for reads that are still in flight before their buffers go away.
+        for (int a = 0; a < kNumAsyncGathers; ++a) {
+            if (async_[a].open && !async_[a].complete) (void)drain_async(async_[a], a, true, nullptr);
+        }
+    }
+    for (int a = 0; a < kNumAsyncGathers; ++a) {
+        if (async_iocp_handles_[a]) {
+            CloseHandle(static_cast<HANDLE>(async_iocp_handles_[a]));
+            async_iocp_handles_[a] = nullptr;
+        }
+        if (async_file_handles_[a] && async_file_handles_[a] != INVALID_HANDLE_VALUE) {
+            CloseHandle(static_cast<HANDLE>(async_file_handles_[a]));
+            async_file_handles_[a] = nullptr;
+        }
+    }
+#endif
+    for (int a = 0; a < kNumAsyncGathers; ++a) {
+        free_aligned_4k(async_bufs_[a]);
+        async_bufs_[a] = nullptr;
+    }
+    async_.reset();
     aligned_buf_bytes_ = 0;
     hot_cache_.clear();
     hot_cache_.shrink_to_fit();
@@ -351,6 +405,29 @@ bool PleNvmeReader::open(const std::string& ngram_safetensors_path, int64_t eos_
         win_iocp_handles_[w] = iocp;
     }
     pool_ = std::make_unique<WorkerPool>(kNumIoWorkers - 1);
+    for (int a = 0; a < kNumAsyncGathers; ++a) {
+        async_bufs_[a] = alloc_aligned_4k(aligned_buf_bytes_);
+        HANDLE hf = CreateFileW(
+            wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (!async_bufs_[a] || hf == INVALID_HANDLE_VALUE) {
+            if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+            if (err) *err = "failed to open an async PLE gather handle for " + ngram_safetensors_path;
+            close();
+            return false;
+        }
+        SetFileCompletionNotificationModes(hf, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
+        HANDLE iocp = CreateIoCompletionPort(hf, nullptr, 1, 1);
+        if (!iocp) {
+            CloseHandle(hf);
+            if (err) *err = "CreateIoCompletionPort failed (async PLE gather)";
+            close();
+            return false;
+        }
+        async_file_handles_[a] = hf;
+        async_iocp_handles_[a] = iocp;
+    }
+    async_ = std::make_unique<AsyncGather[]>(kNumAsyncGathers);
 #else
     posix_fd_ = ::open(ngram_safetensors_path.c_str(), O_RDONLY);
     if (posix_fd_ < 0) {
@@ -703,6 +780,252 @@ bool PleNvmeReader::gather_unique_rows(
     stats_.total_cache_hits += cache_hits;
     stats_.total_io_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return true;
+}
+
+// Issues reads of open jobs into free slots and takes completions. With wait_all, returns when no read is in
+// flight and no job is left.
+bool PleNvmeReader::drain_async(AsyncGather& g, int slot_idx, bool wait_all, std::string* err) {
+#ifdef _WIN32
+    HANDLE hf = static_cast<HANDLE>(async_file_handles_[slot_idx]);
+    HANDLE iocp = static_cast<HANDLE>(async_iocp_handles_[slot_idx]);
+    uint8_t* base_buf = static_cast<uint8_t*>(async_bufs_[slot_idx]);
+
+    auto complete_slot = [&](AsyncGather::SlotOp* op) {
+        const AsyncGather::Job& jb = g.jobs[op->job_idx];
+        for (uint32_t k = 0; k < jb.row_count; ++k) {
+            const auto& ord = g.issue_order[jb.first_row + k];
+            const size_t intra = static_cast<size_t>(ord.first - jb.aligned_off);
+            std::memcpy(g.packed.data() + ord.second * kPackedWordsPerRow, op->buf + intra, kPackedRowBytes);
+        }
+    };
+    auto issue_more = [&]() -> bool {
+        while (g.next_job < g.jobs.size() && g.n_free > 0) {
+            const int s = g.free_slots[g.n_free - 1];
+            const AsyncGather::Job& jb = g.jobs[g.next_job];
+            AsyncGather::SlotOp& op = g.slots[s];
+            std::memset(&op.ov, 0, sizeof(OVERLAPPED));
+            op.ov.Offset = static_cast<DWORD>(jb.aligned_off & 0xFFFFFFFFULL);
+            op.ov.OffsetHigh = static_cast<DWORD>(jb.aligned_off >> 32);
+            op.job_idx = g.next_job;
+            op.buf = base_buf + static_cast<size_t>(s) * (2ULL * kSectorBytes);
+            ++g.next_job;
+            if (ReadFile(hf, op.buf, static_cast<DWORD>(jb.read_len), nullptr, &op.ov)) {
+                complete_slot(&op);  // done at once: the slot stays free
+                continue;
+            }
+            const DWORD gle = GetLastError();
+            if (gle != ERROR_IO_PENDING) {
+                if (err) *err = "ReadFile(OVERLAPPED) failed with error " + std::to_string(gle);
+                return false;
+            }
+            --g.n_free;
+            ++g.in_flight;
+        }
+        return true;
+    };
+
+    if (!issue_more()) return false;
+    OVERLAPPED_ENTRY entries[64];
+    while (g.in_flight > 0) {
+        ULONG n_done = 0;
+        const BOOL gq = GetQueuedCompletionStatusEx(iocp, entries, 64, &n_done, wait_all ? INFINITE : 0, FALSE);
+        if (!gq || n_done == 0) {
+            if (!wait_all && GetLastError() == WAIT_TIMEOUT) break;
+            if (err) *err = "GetQueuedCompletionStatusEx failed (async PLE gather)";
+            return false;
+        }
+        for (ULONG i = 0; i < n_done; ++i) {
+            AsyncGather::SlotOp* op = reinterpret_cast<AsyncGather::SlotOp*>(entries[i].lpOverlapped);
+            if (!op) {
+                if (err) *err = "GetQueuedCompletionStatusEx returned null OVERLAPPED (async PLE gather)";
+                return false;
+            }
+            complete_slot(op);
+            --g.in_flight;
+            g.free_slots[g.n_free++] = static_cast<int>(op - g.slots);
+        }
+        if (!issue_more()) return false;
+    }
+    if (g.in_flight == 0 && g.next_job >= g.jobs.size()) g.complete = true;
+    return true;
+#else
+    (void)g; (void)slot_idx; (void)wait_all; (void)err;
+    return true;
+#endif
+}
+
+int PleNvmeReader::begin_gather(
+    const std::vector<int64_t>& row_ids,
+    const std::vector<uint8_t>& head_ids,
+    std::string* err
+) {
+    if (!opened_ || !async_) {
+        if (err) *err = "PleNvmeReader is not open";
+        return -1;
+    }
+    int a = -1;
+    for (int i = 0; i < kNumAsyncGathers; ++i) {
+        if (!async_[i].open) { a = i; break; }
+    }
+    if (a < 0) {
+        if (err) *err = "PleNvmeReader: no free async gather";
+        return -1;
+    }
+    AsyncGather& g = async_[a];
+    g.t0 = std::chrono::steady_clock::now();
+    g.open = true;
+    g.complete = false;
+    g.next_job = 0;
+    g.in_flight = 0;
+    g.cache_hits = 0;
+    g.unique_rows.clear();
+    g.unique_heads.clear();
+    g.issue_order.clear();
+    g.jobs.clear();
+
+    // Remove duplicates (the batches of a decode round have at most a few hundred rows).
+    const size_t n = row_ids.size();
+    g.inverse.resize(n);
+    size_t cap = 64;
+    while (cap < n * 2) cap <<= 1;
+    const size_t mask = cap - 1;
+    std::vector<int64_t> ht_keys(cap, -1);
+    std::vector<int32_t> ht_vals(cap, -1);
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t rid = row_ids[i];
+        size_t slot = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) & mask;
+        while (true) {
+            if (ht_keys[slot] == -1) {
+                const int32_t u = static_cast<int32_t>(g.unique_rows.size());
+                ht_keys[slot] = rid;
+                ht_vals[slot] = u;
+                g.unique_rows.push_back(rid);
+                g.unique_heads.push_back(head_ids[i]);
+                g.inverse[i] = u;
+                break;
+            }
+            if (ht_keys[slot] == rid) {
+                g.inverse[i] = ht_vals[slot];
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    const size_t U = g.unique_rows.size();
+    g.packed.resize(U * kPackedWordsPerRow);
+    for (size_t u = 0; u < U; ++u) {
+        const int64_t rid64 = g.unique_rows[u];
+        if (!hot_cache_.empty() && rid64 >= 0 && rid64 <= INT32_MAX) {
+            const size_t cslot = (static_cast<uint64_t>(rid64) * 11400714819323198485ULL) & hot_cache_mask_;
+            const HotPleEntry& ce = hot_cache_[cslot];
+            if (ce.row_id == static_cast<int32_t>(rid64)) {
+                std::memcpy(g.packed.data() + u * kPackedWordsPerRow, ce.words, kPackedRowBytes);
+                ++g.cache_hits;
+                continue;
+            }
+        }
+        g.issue_order.emplace_back(row_file_offset(rid64), u);
+    }
+    if (g.issue_order.empty()) {
+        g.complete = true;
+        return a;
+    }
+
+#ifdef _WIN32
+    // Ascending file offset; rows of one 4 KiB sector (or of two that follow) share one read.
+    std::sort(g.issue_order.begin(), g.issue_order.end(),
+              [](const auto& x, const auto& y) { return x.first < y.first; });
+    const size_t n_miss = g.issue_order.size();
+    for (size_t i = 0; i < n_miss; ) {
+        const uint64_t foff0 = g.issue_order[i].first;
+        const uint64_t aoff = foff0 & ~(static_cast<uint64_t>(kSectorBytes) - 1ULL);
+        uint32_t rlen = ((foff0 - aoff) + kPackedRowBytes > kSectorBytes) ? static_cast<uint32_t>(2 * kSectorBytes)
+                                                                           : static_cast<uint32_t>(kSectorBytes);
+        size_t j = i + 1;
+        while (j < n_miss) {
+            const uint64_t foff_j = g.issue_order[j].first;
+            if (foff_j < aoff || foff_j >= aoff + rlen) break;
+            if (foff_j + kPackedRowBytes <= aoff + rlen) {
+                ++j;
+            } else if (rlen == kSectorBytes && foff_j + kPackedRowBytes <= aoff + 2 * kSectorBytes) {
+                rlen = static_cast<uint32_t>(2 * kSectorBytes);
+                ++j;
+            } else {
+                break;
+            }
+        }
+        g.jobs.push_back(AsyncGather::Job{aoff, rlen, static_cast<uint32_t>(i), static_cast<uint32_t>(j - i)});
+        i = j;
+    }
+    g.n_free = kSlotsPerWorker;
+    for (int s = 0; s < kSlotsPerWorker; ++s) g.free_slots[s] = kSlotsPerWorker - 1 - s;
+    if (!drain_async(g, a, false, err)) {
+        (void)drain_async(g, a, true, nullptr);
+        g.open = false;
+        return -1;
+    }
+#else
+    for (const auto& ord : g.issue_order) {
+        if (::pread(posix_fd_, g.packed.data() + ord.second * kPackedWordsPerRow, kPackedRowBytes,
+                    static_cast<off_t>(ord.first)) != kPackedRowBytes) {
+            if (err) *err = "pread() failed for ngram row";
+            g.open = false;
+            return -1;
+        }
+    }
+    g.complete = true;
+#endif
+    return a;
+}
+
+bool PleNvmeReader::finish_gather(
+    int ticket,
+    std::vector<uint16_t>& out_packed_rows,
+    std::vector<uint8_t>& out_unique_heads,
+    std::vector<int32_t>& out_inverse,
+    std::string* err
+) {
+    if (ticket < 0 || ticket >= kNumAsyncGathers || !async_ || !async_[ticket].open) {
+        if (err) *err = "PleNvmeReader: finish_gather of a ticket that is not open";
+        return false;
+    }
+    AsyncGather& g = async_[ticket];
+    if (!g.complete) {
+        if (!drain_async(g, ticket, true, err)) {
+            (void)drain_async(g, ticket, true, nullptr);
+            g.open = false;
+            return false;
+        }
+    }
+    if (!hot_cache_.empty()) {
+        for (const auto& ord : g.issue_order) {
+            const int64_t rid64 = g.unique_rows[ord.second];
+            if (rid64 >= 0 && rid64 <= INT32_MAX) {
+                const size_t cslot = (static_cast<uint64_t>(rid64) * 11400714819323198485ULL) & hot_cache_mask_;
+                HotPleEntry& ce = hot_cache_[cslot];
+                ce.row_id = static_cast<int32_t>(rid64);
+                std::memcpy(ce.words, g.packed.data() + ord.second * kPackedWordsPerRow, kPackedRowBytes);
+            }
+        }
+    }
+    stats_.total_batches += 1;
+    stats_.total_unique_rows += g.unique_rows.size();
+    stats_.total_nvme_reads += g.issue_order.size();
+    stats_.total_cache_hits += g.cache_hits;
+    stats_.total_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g.t0).count();
+    out_packed_rows.swap(g.packed);
+    out_unique_heads.swap(g.unique_heads);
+    out_inverse.swap(g.inverse);
+    g.open = false;
+    return true;
+}
+
+void PleNvmeReader::cancel_gather(int ticket) {
+    if (ticket < 0 || ticket >= kNumAsyncGathers || !async_ || !async_[ticket].open) return;
+    AsyncGather& g = async_[ticket];
+    if (!g.complete) (void)drain_async(g, ticket, true, nullptr);
+    g.open = false;
 }
 
 }  // namespace qwen4
