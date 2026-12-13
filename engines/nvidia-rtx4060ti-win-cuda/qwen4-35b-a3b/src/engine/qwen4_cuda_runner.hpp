@@ -5,6 +5,7 @@
 #include "engine/cuda_graph.hpp"
 #include "format/exl3_loader.hpp"
 #include "format/ple_nvme_reader.hpp"
+#include "kernels/qwen4_ops.cuh"
 #include "maxout/sampling.hpp"
 #include "maxout/spec_draft.hpp"
 
@@ -12,6 +13,7 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -283,6 +285,11 @@ public:
     };
     const PleEarlyStats& ple_early_stats() const { return ple_early_stats_; }
     bool ple_early_read() const { return ple_early_read_; }
+    int graph_fork() const { return graph_fork_.load(std::memory_order_relaxed); }
+    // Test and diagnosis: change the mask at run time (all captured graphs are dropped). False: the mask is not in force.
+    bool set_graph_fork(int mask);
+    uint64_t fork_regions() const { return fork_regions_.load(std::memory_order_relaxed); }
+    uint64_t fork_faults() const { return fork_faults_.load(std::memory_order_relaxed); }
     const MtpPhaseTimingMs& mtp_timing() const { return mtp_timing_; }
     void reset_mtp_timing() { mtp_timing_ = MtpPhaseTimingMs{}; }
 
@@ -354,6 +361,22 @@ private:
     );
     void fill_mtp_kv_token(const int32_t* d_tok_ptr, int mtp_pos, const float* prev_streams_f32);
     void fill_mtp_kv_batch(const int32_t* d_tok_ptr, int mtp_pos_start, const float* prev_streams_f32, int n_tok);
+    // Parallel graph branches (QWEN4_GRAPH_FORK, reference = 0: one chain). Launches that read the same input and
+    // write different outputs go to auxiliary streams between fork_begin and fork_join; inside a stream capture
+    // they become branches of the graph. Kernels and their arithmetic are those of the chain.
+    // Bits of QWEN4_GRAPH_FORK: 1 = GDN/QSA input projections, 2 = shared expert beside the routed experts,
+    // 4 = HC inject reduce beside down/up, 16 = (no branch) the residual apply of a layer goes into the first norm
+    // kernel of the next layer, as the multi-stream path does. Bit 8 is not used.
+    // A branch is opened only inside a stream capture; an eager pass of an emitter stays one chain.
+    bool fork_on(int M, int bit) const { return (graph_fork_ & bit) != 0 && M >= 1 && M <= kMaxSpecT && fork_capturing(); }
+    const HcInjectFork* hc_fork(int M) const { return fork_on(M, 4) ? &hc_inj_fork_ : nullptr; }
+    bool fork_begin(int n_aux);          // false: no branch is open, launch on the main stream
+    bool fork_check(cudaError_t ce);
+    bool fork_capturing() const;
+    void fork_join(int n_aux);
+    void emit_gdn_in_proj(const Qwen4LayerWeights& lw, half* qkv_dst, half* a_dst, half* b_dst, int M);
+    void emit_qsa_in_proj(const Qwen4LayerWeights& lw, int M, bool with_index);
+    void emit_moe(const Qwen4LayerWeights& lw, int M);
     void emit_embed_and_layer0_m1();
     void emit_layers1_to_end_m1(bool use_devpos);
     bool forward_decode_m1_graph(
@@ -424,6 +447,21 @@ private:
     int captured_tree_t_ = 0;
     int captured_single_slot_ = -1;
     bool use_cuda_graph_ = true;
+    static constexpr int kForkAux = 3;
+    static constexpr int kGraphForkDefault = 23;   // all parts on (1 + 2 + 4 + 16)
+    bool ensure_fork_resources();
+    void invalidate_all_graphs();
+
+    std::atomic<int> graph_fork_{0};      // bit mask, 0 = reference (one chain); /api/status reads it
+    bool fork_ready_ = false;
+    std::atomic<uint64_t> fork_faults_{0};
+    HcInjectFork hc_inj_fork_;
+    cudaStream_t fork_stream_[kForkAux] = {};
+    cudaEvent_t fork_ev_ = nullptr;
+    cudaEvent_t join_ev_[kForkAux] = {};
+    half* d_fork_xh_[kForkAux] = {};      // [kMaxSpecT, 4096] FP16 each, in the decode-dead tail of d_pf_union_
+    half* d_fork_yh_[kForkAux] = {};      // 1 MiB each
+    std::atomic<uint64_t> fork_regions_{0};   // fork regions captured (counts emits, not graph launches); /api/status
 
     int max_slots_ = 1;
     int active_slot_ = 0;

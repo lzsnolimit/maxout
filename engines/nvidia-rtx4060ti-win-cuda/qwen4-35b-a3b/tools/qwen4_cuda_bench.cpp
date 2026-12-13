@@ -1,5 +1,6 @@
 #include "engine/qwen4_cuda_runner.hpp"
 #include "exl3_gemv_gemm.cuh"
+#include "kernels/qwen4_ops.cuh"
 #include "tokenizer/qwen4_tokenizer.hpp"
 
 #include <cuda_fp16.h>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -187,6 +189,8 @@ int main(int argc, char** argv) {
     bool debug_layers = false;
     bool run_suite = false;
     bool bench_4way = false;
+    bool fork_sweep = false;
+    bool node_floor = false;
     int bench_long_ctx = 0;
     int prefill_tokens = 0;
     bool test_prefill_paths = false;
@@ -205,6 +209,8 @@ int main(int argc, char** argv) {
         else if (a == "--debug-layers") debug_layers = true;
         else if (a == "--suite") run_suite = true;
         else if (a == "--bench-4way") { bench_4way = true; if (max_slots < 4) max_slots = 4; }
+        else if (a == "--fork-sweep") fork_sweep = true;
+        else if (a == "--node-floor") node_floor = true;
         else if (a == "--bench-long-ctx" && i + 1 < argc) bench_long_ctx = std::atoi(argv[++i]);
         else if (a == "--ple-cold") g_ple_cold = true;
     }
@@ -236,6 +242,196 @@ int main(int argc, char** argv) {
                 vram_used_mib,
                 vram_total / (1024.0 * 1024.0),
                 get_process_rss_mib());
+    std::printf("[FORK] graph_fork=%d\n", runner.graph_fork());
+
+    if (node_floor) {
+        // Per-node floor table (M = 1 and M = 5): each node runs on the weights of many layers in one graph, so its
+        // weights come from DRAM ("cold"). The same graph with an L2 prefetch of the weights in front of each node,
+        // minus the graph of the prefetches alone, gives the node time with the weights in the L2 cache ("hot" =
+        // the compute and launch floor of the node). DRAM floor = bytes / the measured read peak.
+        const auto& layers = runner.weights().layers();
+        cudaStream_t st = nullptr;
+        cublasHandle_t cb = nullptr;
+        cudaStreamCreate(&st);
+        cublasCreate(&cb);
+        const int MM = 5;
+        half *dx = nullptr, *dx4 = nullptr, *dy = nullptr, *dxh = nullptr, *dyh = nullptr, *dwr = nullptr, *dmid = nullptr;
+        half *dhn = nullptr, *dhl = nullptr, *dhu = nullptr, *dhi = nullptr, *dgs = nullptr;
+        float *dstr = nullptr, *dpost = nullptr, *dlog = nullptr, *dw8 = nullptr;
+        int32_t *dids = nullptr, *dub = nullptr;
+        uint32_t* dsink = nullptr;
+        cudaMalloc(&dx, MM * 2048 * sizeof(half)); cudaMalloc(&dx4, MM * 4096 * sizeof(half));
+        cudaMalloc(&dy, MM * 8192 * sizeof(half)); cudaMalloc(&dxh, 16 * 8 * 2048 * 2 * sizeof(half));
+        cudaMalloc(&dyh, 8ULL << 20); cudaMalloc(&dwr, 4096ULL * 128 * sizeof(half));
+        cudaMalloc(&dmid, MM * 8 * 2048 * sizeof(half));
+        cudaMalloc(&dhn, MM * 8192 * sizeof(half)); cudaMalloc(&dhl, MM * 256 * sizeof(half));
+        cudaMalloc(&dhu, 16 * 8192 * sizeof(half)); cudaMalloc(&dhi, MM * 16 * sizeof(float));
+        cudaMalloc(&dgs, MM * sizeof(half));
+        cudaMalloc(&dstr, MM * 8192 * sizeof(float)); cudaMalloc(&dpost, MM * 4 * sizeof(float));
+        cudaMalloc(&dlog, 4 * MM * 256 * sizeof(float)); cudaMalloc(&dw8, MM * 8 * sizeof(float));
+        cudaMalloc(&dids, MM * 8 * sizeof(int32_t)); cudaMalloc(&dub, 5 * MM * 8 * sizeof(int32_t));
+        cudaMalloc(&dsink, sizeof(uint32_t));
+        {
+            std::vector<half> hx(MM * 4096);
+            std::vector<float> hs(MM * 8192), hw(MM * 8, 0.125f);
+            std::vector<int32_t> hid(MM * 8);
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half_rn(0.2f * std::sin(static_cast<float>(i) * 0.013f));
+            for (size_t i = 0; i < hs.size(); ++i) hs[i] = 0.25f * std::sin(static_cast<float>(i) * 0.031f);
+            for (int m = 0; m < MM; ++m) for (int j = 0; j < 8; ++j) hid[m * 8 + j] = (m * 37 + j * 29 + 3) % 256;
+            cudaMemcpy(dx, hx.data(), MM * 2048 * sizeof(half), cudaMemcpyHostToDevice);
+            cudaMemcpy(dx4, hx.data(), MM * 4096 * sizeof(half), cudaMemcpyHostToDevice);
+            cudaMemcpy(dstr, hs.data(), hs.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw8, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dids, hid.data(), hid.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        }
+        auto exl3_reg = [](const qwen4::Exl3Matrix& w) {
+            return qwen4::L2Region{w.trellis, static_cast<size_t>(w.in_features >> 4) * static_cast<size_t>(w.out_features >> 4) *
+                                                  static_cast<size_t>(w.tile_words_u16()) * sizeof(uint16_t)};
+        };
+        auto dense_reg = [](const qwen4::DenseF16Weight& w) {
+            return qwen4::L2Region{w.ptr, static_cast<size_t>(w.rows) * static_cast<size_t>(w.cols) * sizeof(uint16_t)};
+        };
+        struct Node {
+            const char* name;
+            std::function<bool(const qwen4::Qwen4LayerWeights&)> has;
+            std::function<std::vector<qwen4::L2Region>(const qwen4::Qwen4LayerWeights&, int)> regions;
+            std::function<void(const qwen4::Qwen4LayerWeights&, int)> launch;
+        };
+        const float eps = runner.config().rms_norm_eps;
+        auto expert_regions = [&](const qwen4::Qwen4LayerWeights& lw, int M) {
+            std::vector<qwen4::L2Region> r;
+            const size_t tb = (2048 / 16) * (512 / 16) * static_cast<size_t>(lw.moe.expert_k_x2) * 8 * sizeof(uint16_t);
+            std::vector<int> seen;
+            for (int m = 0; m < M; ++m) for (int j = 0; j < 8; ++j) {
+                const int e = (m * 37 + j * 29 + 3) % 256;
+                if (std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
+                seen.push_back(e);
+                const auto& ee = lw.moe.experts_host[static_cast<size_t>(e)];
+                r.push_back({ee.gate_trellis, tb}); r.push_back({ee.up_trellis, tb}); r.push_back({ee.down_trellis, tb});
+            }
+            return r;
+        };
+        const std::vector<Node> nodes = {
+            {"gdn in_proj_qkv 2048->8192 K6", [](const qwen4::Qwen4LayerWeights& lw) { return lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.gdn.in_proj_qkv)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.gdn.in_proj_qkv, dx, dy, dxh, dyh, dwr, M, st); }},
+            {"gdn in_proj_z 2048->4096 K6", [](const qwen4::Qwen4LayerWeights& lw) { return lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.gdn.in_proj_z)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.gdn.in_proj_z, dx, dy, dxh, dyh, dwr, M, st); }},
+            {"gdn out_proj 4096->2048 K6", [](const qwen4::Qwen4LayerWeights& lw) { return lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.gdn.out_proj)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.gdn.out_proj, dx4, dy, dxh, dyh, dwr, M, st); }},
+            {"qsa k_proj 2048->512 K6", [](const qwen4::Qwen4LayerWeights& lw) { return !lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.qsa.k_proj)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.qsa.k_proj, dx, dy, dxh, dyh, dwr, M, st); }},
+            {"hc mixer (norm,inj,down,silu,up)", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{dense_reg(lw.attn_hc.input_mix_down), dense_reg(lw.attn_hc.input_mix_up)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_hc_mix_f16(cb, lw.attn_hc, dstr, dy, dpost, dhn, dhl, dhu, dhi, M, eps, st); }},
+            {"moe router + top8", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{dense_reg(lw.moe.router_gate)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_moe_router_m_fast(dx, reinterpret_cast<const half*>(lw.moe.router_gate.ptr), dlog, dub, dw8 + 0, M, true, st); }},
+            {"moe shared expert K6", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.moe.shared_gate), exl3_reg(lw.moe.shared_up), exl3_reg(lw.moe.shared_down)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_moe_shared_m_fast(lw.moe, dx, dy, dxh, dyh, dgs, M, st); }},
+            {"moe routed experts K2.5", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             expert_regions,
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_moe_top8_exl3_gemv(lw.moe, dx, dids, dw8, dy, dmid, dxh, dyh, M, st, dub + MM * 8); }},
+        };
+        // The router node writes its ids to dub[0..] and its weights to dw8: restore dw8 behind it is not needed, the
+        // routed node reads dids (fixed) and dw8 (any finite values).
+        auto time_graph = [&](const std::function<void()>& body, int reps) -> double {
+            cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+            cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+            body();
+            if (cudaStreamEndCapture(st, &g) != cudaSuccess || !g) return -1.0;
+            if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) != cudaSuccess) return -1.0;
+            for (int i = 0; i < 3; ++i) cudaGraphLaunch(ge, st);
+            cudaStreamSynchronize(st);
+            double best = 1e30;
+            for (int r = 0; r < 5; ++r) {
+                auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < reps; ++i) cudaGraphLaunch(ge, st);
+                cudaStreamSynchronize(st);
+                best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps);
+            }
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
+            return best;
+        };
+        auto prefetch = [&](const std::vector<qwen4::L2Region>& r) {
+            for (size_t i = 0; i < r.size(); i += 4) {
+                qwen4::launch_l2_prefetch(r.data() + i, static_cast<int>(std::min<size_t>(4, r.size() - i)), dsink, st);
+            }
+        };
+        std::printf("\n=== NODE FLOOR TABLE (us for each node launch; cold = weights from DRAM, hot = weights in L2) ===\n");
+        std::printf("%-34s %2s %3s %9s %8s %8s %8s %9s %9s\n", "node", "M", "L", "bytes", "cold", "hot", "prefetch", "dram@304", "cold/hot");
+        for (int M : {1, MM}) {
+            for (const Node& nd : nodes) {
+                std::vector<const qwen4::Qwen4LayerWeights*> ls;
+                for (const auto& lw : layers) if (nd.has(lw)) ls.push_back(&lw);
+                if (ls.empty()) continue;
+                size_t bytes = 0;
+                for (const auto& r : nd.regions(*ls[0], M)) bytes += r.bytes;
+                const double t_cold = time_graph([&] { for (auto* lw : ls) nd.launch(*lw, M); }, 10);
+                const double t_pf = time_graph([&] { for (auto* lw : ls) prefetch(nd.regions(*lw, M)); }, 10);
+                const double t_both = time_graph([&] { for (auto* lw : ls) { prefetch(nd.regions(*lw, M)); nd.launch(*lw, M); } }, 10);
+                const double L = static_cast<double>(ls.size());
+                const double cold = t_cold / L, pf = t_pf / L, hot = (t_both - t_pf) / L;
+                std::printf("%-34s %2d %3d %9zu %8.2f %8.2f %8.2f %9.2f %9.2f\n", nd.name, M, static_cast<int>(ls.size()), bytes,
+                            cold, hot, pf, bytes / 304e9 * 1e6, cold / std::max(hot, 1e-3));
+            }
+        }
+        std::fflush(stdout);
+        return 0;
+    }
+
+    if (fork_sweep) {
+        // One process, one prompt: plain 1-stream decode time and output hash for each setting of the graph branches.
+        qwen4::Qwen4Tokenizer tk;
+        if (!tk.load(model_dir, &err)) { std::cerr << "[FAIL] tokenizer: " << err << "\n"; return 1; }
+        const std::string prompt = "<|im_start|>user\nWrite a concise thread-safe C++20 SPSC ring buffer using acquire/release "
+                                   "atomics and power-of-two masking.<|im_end|>\n<|im_start|>assistant\n";
+        auto pids = tk.encode(prompt, true);
+        struct Cfg { const char* name; int mask; };
+        const Cfg cfgs[] = {
+            {"reference chain", 0}, {"all parts (default)", 23},
+            {"1: input projections", 1}, {"2: shared expert", 2}, {"4: HC inject reduce", 4},
+            {"16: fused residual apply", 16},
+            {"reference chain (again)", 0}, {"all parts (again)", 23},
+            {"1: input projections (again)", 1}, {"2: shared expert (again)", 2}, {"4: HC inject reduce (again)", 4},
+            {"16: fused residual apply (again)", 16},
+            {"reference chain (3)", 0}, {"all parts (3)", 23},
+        };
+        std::printf("\n=== FORK SWEEP (plain 1W, %d tokens, prompt %zu tokens) ===\n", gen_tokens, pids.size());
+        for (const Cfg& c : cfgs) {
+            if (!runner.set_graph_fork(c.mask)) { std::cerr << "[FAIL] fork mask " << c.mask << " is not in force\n"; return 1; }
+            const uint64_t cap_n0 = ink4060::DecodeCudaGraph::total_captures();
+            const double cap_ms0 = ink4060::DecodeCudaGraph::total_capture_ms();
+            runner.reset_sequence();
+            int32_t nt = 0;
+            runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err);
+            for (int w = 0; w < 3; ++w) runner.forward_tokens(&nt, 1, nt, nullptr, false, &err);
+            runner.reset_sequence();
+            runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err);
+            std::vector<int32_t> out = {nt};
+            double best = 1e30;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < gen_tokens; ++i) {
+                int32_t cur = out.back();
+                auto s0 = std::chrono::steady_clock::now();
+                if (!runner.forward_tokens(&cur, 1, nt, nullptr, false, &err)) { std::cerr << "[FAIL] " << err << "\n"; return 1; }
+                best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+                out.push_back(nt);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / gen_tokens;
+            std::printf("  [SWEEP %-32s mask=%2d] %.3f ms/tok (best step %.3f) tokens=%016llx | %d captures, %.2f ms\n",
+                        c.name, runner.graph_fork(), ms, best,
+                        static_cast<unsigned long long>(qwen4::Qwen4CudaRunner::hash_tokens_fnv1a(out.data(), out.size())),
+                        static_cast<int>(ink4060::DecodeCudaGraph::total_captures() - cap_n0),
+                        ink4060::DecodeCudaGraph::total_capture_ms() - cap_ms0);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
 
     if (debug_layers) {
         int32_t dbg_ids[4] = {248045, 8948, 198, 2610};
@@ -1122,6 +1318,8 @@ int main(int argc, char** argv) {
         std::printf("  [PLAIN 1W   ctx=%zu] %d tok in %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
                     long_p.size(), gen_tokens, s_plain, gen_tokens / std::max(s_plain, 1e-6),
                     1000.0 * s_plain / std::max(gen_tokens, 1));
+        std::printf("  [PLAIN-HASH ctx=%zu] tokens=%016llx\n", long_p.size(),
+                    static_cast<unsigned long long>(qwen4::Qwen4CudaRunner::hash_tokens_fnv1a(plain_seq.data(), plain_seq.size())));
 
         // 2. Linear 1207 MTP K=4
         {
@@ -1361,6 +1559,22 @@ int main(int argc, char** argv) {
             plain_sum += tps;
             std::printf("  [PLAIN %-10s] %d tok in %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
                         suite[si].first.c_str(), gen_tokens, sec, tps, 1000.0 / tps);
+            // Bit check between builds and switches (outside the timed loop): FNV-1a of the plain tokens, and of the
+            // full FP16 logits of 8 more plain steps.
+            {
+                uint64_t lh = 1469598103934665603ULL;
+                std::vector<uint16_t> lg;
+                int32_t cur = plain_outs[si].back(), nx = 0;
+                for (int i = 0; i < 8; ++i) {
+                    runner.forward_tokens(&cur, 1, nx, &lg, false, &err);
+                    for (uint16_t v : lg) { lh ^= v; lh *= 1099511628211ULL; }
+                    cur = nx;
+                }
+                std::printf("  [PLAIN-HASH %-10s] tokens=%016llx logits8=%016llx\n", suite[si].first.c_str(),
+                            static_cast<unsigned long long>(qwen4::Qwen4CudaRunner::hash_tokens_fnv1a(
+                                plain_outs[si].data(), plain_outs[si].size())),
+                            static_cast<unsigned long long>(lh));
+            }
         }
         std::printf("  [PLAIN AVG       ] %.2f tok/s\n", plain_sum / suite.size());
 

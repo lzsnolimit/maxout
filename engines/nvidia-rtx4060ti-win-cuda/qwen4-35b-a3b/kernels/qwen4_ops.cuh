@@ -38,6 +38,24 @@ void launch_hc_norm_f32_to_f16(
 //   w = sigmoid(t @ up^T)           -> [M, 4, 2048]
 //   mixed = mean_h(w[h] * normed[h]) -> [M, 2048] FP16
 //   post = 2 * sigmoid((normed @ inject^T) / 4) -> [M, 4] FP32 (optional)
+// Optional parallel branch for the inject reduce kernel of an HC mixer (M <= 16 path). The caller owns the
+// stream and the events; inside a stream capture the reduce kernel becomes a branch beside down -> SiLU -> up.
+struct HcInjectFork {
+    cudaStream_t aux = nullptr;
+    cudaEvent_t fork_ev = nullptr;
+    cudaEvent_t join_ev = nullptr;
+};
+
+// L2 prefetch: reads each 16-byte word of up to 4 device regions (no output). Measurement tool: with the weights
+// of a node in the L2 cache, the node time is its compute and launch floor (bench --node-floor). As a graph branch
+// in front of the decode kernels it made decode slower (task Y5), so the runner does not use it.
+// `sink` is a device int that no other kernel uses.
+struct L2Region {
+    const void* ptr = nullptr;
+    size_t bytes = 0;
+};
+void launch_l2_prefetch(const L2Region* regions, int n_regions, uint32_t* sink, cudaStream_t stream);
+
 void launch_hc_mix_f16(
     cublasHandle_t cublas,
     const HyperConnectionWeights& hc,
@@ -50,7 +68,8 @@ void launch_hc_mix_f16(
     half* scratch_inj,         // [M, 4]
     int M,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const HcInjectFork* inj_fork = nullptr
 );
 
 // Fused residual apply + next-site GemmaRMSNorm (eliminates 80 launches & 1/2 streams_f32 traffic!).
@@ -68,7 +87,8 @@ void launch_hc_apply_and_mix_f16(
     half* scratch_inj,
     int M,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const HcInjectFork* inj_fork = nullptr
 );
 
 // Apply sublayer branch output back into 4 FP32 streams:
@@ -504,7 +524,8 @@ void launch_moe_shared_m_fast(
     half* scratch_yh,            // >= M * 2048 halfs
     half* scratch_gate_scalar,   // [M] half
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int phase = 0                // 0: all 5 kernels; 1: the 4 kernels that do not touch moe_out_io; 2: the add into moe_out_io
 );
 
 inline void launch_moe_shared_m1_fast(
