@@ -153,16 +153,24 @@ Measured end-to-end over HTTP SSE against live `qwen4_server` (`--kv-tokens 5000
 
 #### Same-Machine, Same-Weights Direct Comparison (`Qwen4-35B-A3B-oQ4e-mtp`)
 
-Measured on this exact Apple M4 Pro 48 GiB machine against the installed native **oMLX (Apple MLX)** runtime using the identical `Qwen4-35B-A3B-oQ4e-mtp` weights (`scripts/eval_speed_and_quality.py`, mmap PLE):
+Measured on this Apple M4 Pro 48 GiB machine on 2026-12-12 against **`oMLX` 0.8.6rc1** (Apple MLX) with the same `Qwen4-35B-A3B-oQ4e-mtp` weights. Method: HTTP on loopback, greedy decoding, each engine alone on the GPU, speculative decoding on in the two engines (`--mtp-draft 3` for the engine, MTP for `oMLX`), `256` output tokens for each stream in the short cells and `128` in the long cells. Each range is 3 runs; a new server process starts for each run. The engine is the production build with `--kv-tokens 500000 --kv-quant q8 --chunk 512 --prefill-interleave-chunk 256 --decode-steps-per-chunk 4 --ssd-cache-dir off`. The script is the `bench_vs_omlx.py` script of the `inkling2-mini` engine.
 
-| Metric | `oMLX` (Apple MLX, Same Machine) | **`qwen4-metal` (`3ba4070`, Same Machine)** | Speedup vs `oMLX` |
+| Cell | `oMLX` 0.8.6rc1 (Same Machine) | **`qwen4-metal` (Same Machine)** | Engine vs `oMLX` |
 | :--- | :---: | :---: | :---: |
-| **`pp512` Prefill** | `627.15 tok/s` | **`801.65 tok/s`** | **`+27.8%`** |
-| **Long-Context Sparse Prefill** | `407.4 tok/s` (`2,527 tok`) | **`949.7 -> 905.3 tok/s`** (`2K -> 64K`) | **`2.2x - 2.3x`** |
-| **1-Way Plain Decode (No Spec)** | `48.03 tok/s` (`20.82 ms/tok`) | **`59.23 tok/s`** (`57.29` @ `64K`) | **`+23.3%`** |
-| **1-Way Default Speculative (`--mtp 3`, `1207` MTP)** | No Suffix/Hybrid (community MTP `~55-75`) | **`76.7`** (prose) / **`95.4`** (code) / **`156-157`** (edit) / **`222.4`** (`66K`) | **`1.6x - 4.6x`** |
-| **Multi-Way Serving (`W=4 / W=6`)** | Single-stream focused | **`194.5 - 241.1 tok/s`** (HTTP SSE `138.7 - 148.2`) | Architectural |
-| **Quality Parity (47-tok Multi-Domain PPL)** | `7.7996` | **`7.6005`** (`Top-1 95.7%`, Needle `PASS`) | Zero loss |
+| 1-way decode | `67.6 - 68.6 tok/s` | **`84.8 - 89.9 tok/s`** | **`1.24x - 1.33x`** |
+| 1-way TTFT | `221 - 230 ms` | **`160 - 163 ms`** | `1.36x - 1.44x` faster |
+| 2-way aggregate | `93.3 - 97.3 tok/s` | `95.3 - 98.9 tok/s` | Ranges overlap: no proven difference |
+| 4-way aggregate | `126.7 - 131.9 tok/s` | `129.8 - 134.6 tok/s` | Ranges overlap: no proven difference |
+| 4 cold prompts at the same time (30K tokens in total), prefill rate | **`769 - 807 tok/s`** | `719 - 723 tok/s` | `0.89x - 0.94x` (slower) |
+| Same cell, wall time for all replies | **`41.1 - 43.2 s`** | `44.1 - 44.3 s` | `0.93x - 0.98x` (slower) |
+| Same cell, mean TTFT | `34.1 - 35.7 s` | **`25.8 - 25.9 s`** | `1.31x - 1.39x` faster |
+| Same 4 prompts warm (30.7K tokens cached), mean TTFT | `1,560 - 1,613 ms` | **`575 - 868 ms`** | `1.80x - 2.81x` faster |
+| One cold prompt, 7.6K tokens (see the note) | `845 tok/s` (1 run) | `849 - 868 tok/s` (`--chunk 512`) / `913 - 930 tok/s` (`--chunk 1024`) | No proven difference at `--chunk 512` |
+| One cold prompt, 30K tokens (see the note) | `819 tok/s` (1 run) | `855 tok/s` (`--chunk 512`, 1 run) | One run each: no proven difference |
+
+Notes: the prefill rate of the 4-prompt cell is the sum of the prompt tokens divided by the largest TTFT. In that cell `oMLX` gives a higher rate and a shorter wall time, and the engine gives the first token of the average prompt earlier. The two rows for one cold prompt are from a later development build of the engine (not this commit), and `oMLX` has one run in each row.
+
+The `oMLX` numbers that were in this section before (`627.15 tok/s` at `pp512`, `407.4 tok/s` at `2.5K`, `48.03 tok/s` plain decode) are removed: they came from a stale `oMLX` process and are not valid. The quality comparison (`oMLX` PPL `7.7996` against `7.6005`) was not measured again.
 
 #### Community Reference Ranges on Apple M4 Pro 48 GiB (4-bit `Qwen4 / Qwen3.5 35B-A3B`)
 
@@ -171,7 +179,7 @@ Public community benchmarks on Apple M4 Pro (48 GiB, 273 GB/s) across common run
 | Engine | Backend / Format | `pp512` / Long Prefill | 1-Way Plain Decode (`tg128`) | 1-Way with MTP / Spec | Long Context & Serving |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`qwen4-metal` (This Repo)** | Native C++20 + Metal 3.1 / 4.0 MPP (`oQ4e-mtp 1207`) | **`802`** (`pp512`), **`950->905`** (`2K->64K`), **`797`** (`300K`) | **`56.9 - 59.2 tok/s`** (`57.3` @ `64K`) | **`76.7 - 157.3 tok/s`** (`222` @ `66K`) | `500K` Q8 paged pool, `154 ms` warm `10.7K` TTFT, `W=4/6` batched spec |
-| **`oMLX`** (Same-machine + community) | Apple MLX (`oQ4e-mtp`) | `627` (`pp512`), `407` (`2.5K` local); community peak `~790` | `48.0 tok/s` (local) | `~55 - 75 tok/s` (native MTP) | SSD mmap Engram; no multi-way Suffix-K batching |
+| **`oMLX`** (Same-machine 0.8.6rc1 + community) | Apple MLX (`oQ4e-mtp`) | `845` (one cold `7.6K` prompt), `819` (`30K`), local HTTP; community peak `~790` | Not measured | `67.6 - 68.6 tok/s` (local, native MTP); community `~55 - 75` | `126.7 - 131.9 tok/s` 4-way HTTP (local); SSD mmap Engram |
 | **`mlx-lm`** (Community) | Apple MLX 4-bit | `~300 - 450 tok/s` (`pp512`) | `~45 - 60 tok/s` | Experimental MTP | Single-stream focused |
 | **`llama.cpp` Metal** (Community) | GGUF `Q4_K_M` / `UD-IQ4_XS` | `~370 - 440 tok/s` (`pp512`); tuned batch `~600 - 800` | `~42 - 58 tok/s` | `~55 - 77 tok/s` (`+15%-39%` MTP) | No built-in Suffix + Top-2 Tree + multi-way Suffix-K |
 | **`Ollama` / `LM Studio`** (Community) | Wrapped MLX / `llama.cpp` | `~250 - 380 tok/s` | `~40 - 58 tok/s` | `~63 - 77 tok/s` (Ollama MLX warm) | Higher wrapper overhead on concurrency / long ctx |
@@ -183,13 +191,15 @@ Public community benchmarks on Apple M4 Pro (48 GiB, 273 GB/s) across common run
 | **QSA BF16 Attention (`qsa_attn`)** | `8.00 TFLOPS` (Apple9 FP16/BF16) | `7.52 TFLOPS` | **`94.0%`** |
 | **300K QSA Indexer (`Metal 4.0 MPP`)** | `7.57 TFLOPS` (`mpp::matmul2d`) | `7.25 TFLOPS` | **`95.8%`** |
 | **Dense Q8 Projection (`gdn_in_proj`)** | `7.19 TFLOPS` (Apple MPS FP16) | `6.85 TFLOPS` | **`95.3%`** |
-| **Plain 1-Way Decode (`~5.5 GB/step`)** | `265.4 GB/s` (97.2% of 273 GB/s) | `~59.2 tok/s` (~`250+ GB/s` eff.) | Near DRAM limit |
+| **Plain 1-Way Decode (`3.04 GB` read for each token)** | `265.4 GB/s` -> floor `11.46 ms` (`87.3 tok/s`) | `16.88 ms` (`59.23 tok/s`, `180 GB/s` effective) | **`67.9%`** |
+
+> **Plain decode is not at the DRAM limit.** One decode step reads `3.04 GB` (`2.92 GB` of weights and the GDN state), not `5.5 GB`. The floor is `3.04 GB / 265.4 GB/s = 11.46 ms`. The measured step is `16.88 ms`: about `5.4 ms` of each step is not memory bandwidth.
 
 ---
 
 ## 3. Apple M4 Pro (Apple9) Hardware Characteristics & Why Prefill Leads
 
-Generic inference engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`) typically reach `300 - 630 tok/s` on `pp512` on M4 Pro and drop sharply on long sparse contexts (`407 tok/s` at `2.5K` on local `oMLX`). `qwen4-metal` sustains **`950 -> 905 tok/s` (`2K -> 64K`)** and **`797 tok/s` (`300K`)** by designing directly around five empirically measured Apple9 hardware characteristics (full probe report and confirmed dead ends: [`docs/M4_PRO_HARDWARE_GUIDE.md`](docs/M4_PRO_HARDWARE_GUIDE.md)):
+Community reports for generic engines (`mlx-lm`, `llama.cpp`, `Ollama`) give `250 - 450 tok/s` on `pp512` on M4 Pro. `oMLX` 0.8.6rc1 is faster than that: on this machine it holds `819 - 845 tok/s` for one cold prompt of `7.6K - 30K` tokens (section 2.4). `qwen4-metal` sustains **`950 -> 905 tok/s` (`2K -> 64K`)** and **`797 tok/s` (`300K`)** by designing directly around five empirically measured Apple9 hardware characteristics (full probe report and confirmed dead ends: [`docs/M4_PRO_HARDWARE_GUIDE.md`](docs/M4_PRO_HARDWARE_GUIDE.md)):
 
 1. **True Apple9 Compute & Memory Ceilings (`8.00 TFLOPS` / `265.4 GB/s`)**:
    - FP16, BF16, and FP32 execute at **1x rate** on M4 Pro (`bfloat*bfloat->float` hits **`8.00 TFLOPS`** with zero penalty vs FP16; `half` accumulation drops to `1.74 TF`).

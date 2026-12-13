@@ -6,7 +6,7 @@
   "os": "macos",
   "backend": "metal",
   "status": "verified",
-  "active_weight_gb": 5.5,
+  "active_weight_gb": 3.04,
   "build_dir": "build/apple-m4pro-macos-metal/qwen4-35b-a3b",
   "cli_bin": "build/apple-m4pro-macos-metal/qwen4-35b-a3b/qwen4_cli",
   "server_bin": "build/apple-m4pro-macos-metal/qwen4-35b-a3b/qwen4_server",
