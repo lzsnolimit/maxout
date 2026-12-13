@@ -89,6 +89,56 @@ Comparison with the Hugging Face reference (gate A) [M, 24 sequences, 76,032 pos
 
 Fast kernels (bit-identical to `k_attn_v2`, device compare mode): `k_fast_attn3r` (`kernels/fast_nodes_attn3r.cuh`, default) and `k_fast_attn3` (`kernels/fast_nodes_attn3.cuh`, `MX_FAST_ATTN3_REG=0`). Design and numbers: `docs/idea-log-P2.md` part 3. A chunk below 32 rows (a decode round) runs on `k_attn_v2`.
 
+### 4.2 Attention numerics, definition 3 (`--attn-def 3`, `EngineOptions::attn_def = 3`; NOT a default)
+
+Why: version 2 needs four products per key (three sweeps for the maximum, the sum and the probabilities, then the value product). The rival engine on this card (vLLM, one Triton kernel, `ops/attention_sm90.py:82-257`, read 2026-12-10) needs two: it keeps a running maximum and scales the sum and the value accumulator when the maximum goes up. Definition 3 is that attention, written as a definition that the tensor cores compute exactly and that does not depend on the chunk, on the row of the chunk or on the batch. Reference kernels: `k_attn_v3` (chunk) and `k_attn_v3_round` (rows of a decode round or a verify round), `kernels/attn_v3.cuh`. State: built and tested on the host only (2026-12-11, node A3, `docs/idea-log-A3.md`); no card run, no quality review; the defaults did not change.
+
+For the query at position `pos` (keys `lo .. pos`, `lo` as in version 1):
+
+1. `dot_j` = sum over the 128 dimensions of q x k_j: the FP32 accumulator starts at 0 and passes through one `m16n8k16` instruction (BF16 operands) per group of 16 dimensions, in ascending dimension (step 1 of version 2).
+2. `s_j = dot_j * scaling + rel[pos - j]`: one FP32 multiply, then one FP32 add; no add at distances >= extent. The logit is NOT rounded. `rel` is the stored BF16 value.
+3. A block is the 16 ABSOLUTE key positions `16 c .. 16 c + 15`. The state of the query is `m = -infinity`, `l = +0`, `acc_d = +0` (128 values). For each block from the block of `lo` to the block of `pos`, in ascending block:
+   1. `mb` = the maximum of `s_j` over the keys of the block that are in the key range.
+   2. If `mb > m`: `alpha = expf(m - mb)`; `l = l * alpha`; `acc_d = acc_d * alpha` for each d; `m = mb`. (In the first block `alpha` is 0 and the state is 0.)
+   3. `e_j = expf(s_j - m)` for a key in the key range; +0 for another place of the block.
+   4. `l = l + sum16(e)`, with the fixed order of `mxk::attn3_sum16`: `u_i = (e[2i] + e[2i+1]) + (e[8+2i] + e[9+2i])` for i = 0..3, then `(u_0 + u_1) + (u_2 + u_3)`.
+   5. `p_j = bf16(e_j)`. This is the only rounding before the value product. `p` is not normalised. `l` uses the FP32 values `e`.
+   6. `acc_d` = one `m16n8k16` instruction: the sum over the 16 places of `p_j x v_j[d]`, with `acc_d` as the accumulator input [H2 of section 4.1: a place with p = +0 can have any finite value operand].
+4. `o_d = acc_d / l`; `lse = m + logf(l)`.
+5. `out_d = bf16(o_d * sigmoid(gate_d) * sigmoid(lse - sink))`: two FP32 multiplies in this order, ONE rounding. The sink is a factor on the normalised output, as in version 1 and in the rival (in version 2 it is a logit of the sum).
+
+Chunk split: the block grid is on absolute positions and each step is per (query, key) or per (query, block), so no value depends on the chunk size, on the row of the chunk or on the batch. A row of a decode round, a row of a verify round and a chunk row at the same position with the same inputs give the same bits [M on the host emulation: chunks of 13 rows and of 5, 7 and 1 rows; rounds against the scalar model. NOT measured on the card].
+
+What is copied from the rival [F, `ops/attention_sm90.py` unless a row gives another file; `res-c4` of the task]:
+
+| Point | Rival | Definition 3 |
+|---|---|---|
+| q.k product | BF16 operands, FP32 result (line 192) | the same |
+| Rounding of the logit | none (lines 170, 192, 200) | none |
+| Relative term | stored one time as BF16, added in FP32 (198-200; `ops/norm.py:180-184`) | the same |
+| Softmax | one pass: running maximum per key block; the sum and the accumulator are multiplied by the ratio of the old and the new maximum (202-206, 215) | the same |
+| Probability before the value product | not normalised, rounded to BF16 (215); the sum uses the FP32 value (206) | the same |
+| Value product | BF16 x BF16, FP32 accumulator over the blocks (215) | the same |
+| Normalisation | FP32 division after the last block (218-223) | the same |
+| Sink, gate, output | factor `sigmoid(lse - sink)`; FP32 products; one rounding (247-253; `ops/attention.py:303-305`) | the same |
+
+What this definition fixes itself, and why (each is a difference from the rival in the ORDER of FP32 sums or in an elementary function, not in a format or a rounding point):
+
+| Point | Rival | Definition 3 | Reason |
+|---|---|---|---|
+| Order of the dot product over the 128 dimensions | the lowering of `tl.dot` (not in the source copy) [H] | one chain of 8 instructions, ascending dimension | must be a stated order; it is the order of the reference GEMM |
+| Block of the running maximum | 64 or 128 keys, from the row count of its tile (`BLOCK_M`), counted from the first key of the call (260-262, 376) | 16 absolute key positions | the rival's block depends on the tile shape and so on the batch; 16 is the key count of one value instruction |
+| Sum of a block | `tl.sum` (order not in the copy) [H] | `mxk::attn3_sum16` | a stated order that one warp makes with two lane exchanges |
+| Value product of a block | `acc * alpha + tl.dot(p, v)`: the product of 64 or 128 keys from 0, then one add | one instruction per 16 keys with `acc * alpha` as its accumulator input | the same reason as the block; no extra add |
+| Scale by `alpha` | each block (alpha is 1 when the maximum stays) | only when the maximum went up | the same bits for finite values (a multiply by 1 is exact); fewer operations |
+| Units | base 2: `s * log2(e)`, `tl.exp2`, `tl.log2` (approximate instructions [H]) | natural units, `expf` and `logf` of the CUDA math library | the functions of the other kernels of this path (section 5 item 6); an approximate instruction has no host model |
+| Sigmoid | `ex2.approx` and `rcp.approx` in the prefill gate (`ops/attention.py:256-273`); `1 / (1 + exp2)` in the decode kernel (line 35) | `1 / (1 + expf(-x))` in each path | one form for chunk and round |
+| Decode with key splits | several splits, merged with approximate weights; the split count comes from the batch size (`ops/attention.py:381-430, 447-503`) | not copied: one pass over all keys in each path | the split count would make a value depend on the batch |
+
+So definition 3 is not bit-equal to the rival (the rival is not bit-equal to itself across batch shapes: its block size and its split count change). Its formats and rounding points are those of the rival's kernel; the differences are sum orders and the exact elementary functions. Reading of the node [not a review verdict]: this is the class of rule 1 of `CONTRACT.md` ("differs only in sum order or operation fusion", reference set member R3). The two guards of that rule (distance to the rival not above the rival's own run-to-run distance; a paired test at the goal contexts) were NOT run.
+
+Kernels: the reference kernels need no key scratch (one CTA per (row, head); the 16 dots of a block, the block step in one thread, the value instruction). Fast kernels for a prefill chunk, bit-identical to `k_attn_v3` on the host emulation [M] (`kernels/fast_attn_v3.cuh`, switch `MX_A3`, default 1): `k_fast_attn_v3f` (the far keys of a global layer in one pass) and `k_fast_attn_v3t` (the other keys, or all keys of a local layer). A decode round and a verify round run `k_attn_v3_round` (the reference kernel): there is no fast round kernel yet, so definition 3 is NOT READY as a default. The draft model keeps its own attention.
+
 ## 5. Known deviations from the reference engines
 
 The reference path follows the structure above with the least number of roundings. The reference engines differ from it and from each other in these points (all are rounding or order differences, not structure):

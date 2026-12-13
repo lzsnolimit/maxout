@@ -41,7 +41,7 @@ struct Args {
     std::fprintf(stderr, "mx_ref: %s\n", msg);
     std::fprintf(stderr,
                  "usage: mx_ref --model DIR [--max-ctx N] [--chunk N] [--scalar-gemm] [--expert-weights hf|bf16|exact]\n"
-                 "              [--mem-limit-gib X] [--attn-def 1|2]\n"
+                 "              [--mem-limit-gib X] [--attn-def 1|2|3]\n"
                  "  --checksum [--checksum-out FILE] | --gemm-selftest |\n"
                  "  --dump-logits IDS --out FILE.npz [--topk 64] [--limit N] [--dump-hidden] |\n"
                  "  --generate IDS --n N [--out-ids FILE] | --profile IDS [--rounds N] [--profile-json FILE]\n");
@@ -328,7 +328,7 @@ int main(int argc, char** argv) {
         else if (a.expert_weights == "bf16") opt.expert_weights = mx::ExpertWeightDef::kBf16;
         else if (a.expert_weights == "exact") opt.expert_weights = mx::ExpertWeightDef::kExact;
         else usage("--expert-weights must be hf, bf16 or exact");
-        if (a.attn_def != 1 && a.attn_def != 2) usage("--attn-def must be 1 or 2");
+        if (a.attn_def < 1 || a.attn_def > 3) usage("--attn-def must be 1, 2 or 3");   // A3v3 hook: 3
         opt.attn_def = a.attn_def;
         opt.mem_limit_gib = a.mem_limit;
         const auto t0 = Clock::now();
