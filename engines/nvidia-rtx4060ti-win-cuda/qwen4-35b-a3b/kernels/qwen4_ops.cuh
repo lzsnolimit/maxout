@@ -447,11 +447,15 @@ void launch_moe_top8_prefill_mma(
     const int32_t* top8_ids,     // [T, 8]
     const float* top8_weights,   // [T, 8]
     half* out_f16,               // [T, 2048]
-    void* scratch_meta,          // >= 64 KiB
-    void* scratch_act,           // >= 22 MiB
+    void* scratch_meta,          // >= 192 KiB (T <= 1024) or >= 272 KiB (T <= 2048)
+    void* scratch_act,           // >= 24 MiB (T <= 1024) or >= 32 MiB (T <= 2048)
     int T,
     cudaStream_t stream
 );
+
+// Column groups (of 128 output columns) for each block of the prefill gate/up kernel: 1, 2 or 4 (default 4). The
+// output bits are the same for all values. Any other value gives back the choice to QWEN4_MOE_GU_NG / the default.
+void set_moe_gate_up_groups(int ng);
 
 // Fused Top-8 MoE experts forward for small M (1..8), with optional GPU unique-expert deduplication (M=2..5):
 //   out[m, :] = sum_{k=0..7} w[m, k] * down_e(silu(gate_e(x[m])) * up_e(x[m]))

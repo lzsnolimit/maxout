@@ -4,6 +4,7 @@
 
 #include <cuda_bf16.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace qwen4 {
 
@@ -9371,33 +9372,42 @@ void launch_gdn_recurrence_chunk64_wy(
                     B_Qn, B_Qd, B_Kn, B_Ke, B_Ks, B_Vs, d_G, d_beta, d_G_end
                 );
             }
-            cublasGemmStridedBatchedEx(
-                cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128, &one,
-                B_Kn, CUDA_R_16F, 128, st_64_128,
-                B_Kn, CUDA_R_16F, 128, st_64_128,
-                &zero, B_Mf32, CUDA_R_32F, 64, st_64_64, 64, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            cublasGemmStridedBatchedEx(
-                cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128, &one,
-                B_Kn, CUDA_R_16F, 128, st_64_128,
-                B_Qn, CUDA_R_16F, 128, st_64_128,
-                &zero, B_QKf32, CUDA_R_32F, 64, st_64_64, 64, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            gdn_wy_invert_64_to_f16_batched_kernel<<<dim3(32, 4), 64, 0, stream>>>(
-                B_Mf32, B_QKf32, B_Mf16, B_QKf16, d_G, d_beta
-            );
-            cublasGemmStridedBatchedEx(
-                cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 64, &one,
-                B_Ks, CUDA_R_16F, 128, st_64_128,
-                B_Mf16, CUDA_R_16F, 64, st_64_64,
-                &zero, B_W, CUDA_R_16F, 128, st_64_128, 128, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            cublasGemmStridedBatchedEx(
-                cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 64, &one,
-                B_Vs, CUDA_R_16F, 128, st_64_128,
-                B_Mf16, CUDA_R_16F, 64, st_64_64,
-                &zero, B_U, CUDA_R_16F, 128, st_64_128, 128, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
+            {
+                KProfScope kp_g("gdn.wy_cublas_gram x2(sub)", stream);
+                cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128, &one,
+                    B_Kn, CUDA_R_16F, 128, st_64_128,
+                    B_Kn, CUDA_R_16F, 128, st_64_128,
+                    &zero, B_Mf32, CUDA_R_32F, 64, st_64_64, 64, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                );
+                cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128, &one,
+                    B_Kn, CUDA_R_16F, 128, st_64_128,
+                    B_Qn, CUDA_R_16F, 128, st_64_128,
+                    &zero, B_QKf32, CUDA_R_32F, 64, st_64_64, 64, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                );
+            }
+            {
+                KProfScope kp_i("gdn.wy_invert(sub)", stream);
+                gdn_wy_invert_64_to_f16_batched_kernel<<<dim3(32, 4), 64, 0, stream>>>(
+                    B_Mf32, B_QKf32, B_Mf16, B_QKf16, d_G, d_beta
+                );
+            }
+            {
+                KProfScope kp_w("gdn.wy_cublas_wu x2(sub)", stream);
+                cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 64, &one,
+                    B_Ks, CUDA_R_16F, 128, st_64_128,
+                    B_Mf16, CUDA_R_16F, 64, st_64_64,
+                    &zero, B_W, CUDA_R_16F, 128, st_64_128, 128, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                );
+                cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, 64, 64, &one,
+                    B_Vs, CUDA_R_16F, 128, st_64_128,
+                    B_Mf16, CUDA_R_16F, 64, st_64_64,
+                    &zero, B_U, CUDA_R_16F, 128, st_64_128, 128, kComp32, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                );
+            }
             {
                 KProfScope kp_sl("gdn.wy_state_loop(sub)", stream);
                 gdn_wy_state_loop_chunks_kernel<<<dim3(4, 32), 128, 0, stream>>>(
@@ -9711,6 +9721,198 @@ __global__ void __launch_bounds__(256, 3) moe_grouped_gate_up_fused_pre_mma_kern
     }
 }
 
+// Y6: gate/up kernel with NG groups of 128 output columns for each block (NG = 2 or 4; the kernel above has 1).
+// The Pre-WHT128 of the rows of a tile is the same for all output columns of one projection. The kernel above computes
+// it in each of its 4 blocks (128 columns each); here one block computes it one time for NG * 128 columns.
+// The MMA sequence of each output value is the same (same K order, same operands): the output is bit-identical.
+template <int K_X2, int NG>
+__global__ void __launch_bounds__(256, (NG == 4) ? 2 : 3) moe_grouped_gate_up_fused_pre_mma_ng_kernel(
+    const half* __restrict__ x_in,         // [T, 2048]
+    const int32_t* __restrict__ d_num_tiles,
+    const MoeWorkTile* __restrict__ d_tiles,
+    const int32_t* __restrict__ sorted_tok,
+    const MoeExpertDeviceEntry* __restrict__ experts,
+    half* __restrict__ yh_g,               // [mk, 512]
+    half* __restrict__ yh_u,               // [mk, 512]
+    int max_tiles
+) {
+    const int num_tiles = *d_num_tiles;
+    const int idx = blockIdx.y;
+    const int kind = (idx >= max_tiles) ? 1 : 0;
+    const int tile_idx = (kind == 0) ? idx : (idx - max_tiles);
+    if (tile_idx >= num_tiles) return;
+
+    const MoeWorkTile tile = d_tiles[tile_idx];
+    const int ntb = blockIdx.x * 8 * NG;   // first N-tile of the block: NG groups of 8 N-tiles (128 cols)
+    const int warp_id = threadIdx.x >> 5;  // 0..7
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int ld_r = lane & 15;
+    const int ld_c = (lane >> 4) << 3;
+
+    const MoeExpertDeviceEntry& ent = experts[tile.eid];
+    const uint16_t* trellis = (kind == 0) ? ent.gate_trellis : ent.up_trellis;
+    const half* suh = reinterpret_cast<const half*>((kind == 0) ? ent.gate_suh : ent.up_suh);
+    half* y_base = ((kind == 0) ? yh_g : yh_u) + static_cast<size_t>(tile.row_start) * 512;
+
+    constexpr int TILE_U16 = K_X2 * 8;
+    constexpr int TILE_U4 = K_X2;
+    constexpr int HALF_BURST_U4 = 4 * TILE_U4;
+    constexpr int FULL_BURST_U4 = 8 * TILE_U4;
+    constexpr int N_TILES = 32;
+    constexpr int A_STRIDE = 136;
+    constexpr int N_FLAT = 32 * NG;        // (K stage, column group) steps
+
+    __shared__ uint4 s_tiles_u4[2][4][FULL_BURST_U4];
+    __shared__ half s_a[64][A_STRIDE];
+    __shared__ int32_t s_tok[64];
+    if (threadIdx.x < 64) {
+        s_tok[threadIdx.x] = (threadIdx.x < tile.row_cnt) ? sorted_tok[tile.row_start + threadIdx.x] : 0;
+    }
+    __syncthreads();
+
+    uint32_t c0[NG][4][2], c1[NG][4][2];
+    #pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            c0[g][mi][0] = c0[g][mi][1] = 0u;
+            c1[g][mi][0] = c1[g][mi][1] = 0u;
+        }
+    }
+
+    const int dk_ld = warp_id >> 1;   // 0..3
+    const int side  = warp_id & 1;    // 0..1
+    const int pad_rows = (tile.row_cnt + 15) & ~15;
+
+    auto issue_tiles = [&](int buf_idx, int flat_idx) {
+        const int stage_idx = flat_idx / NG;
+        const int g = flat_idx % NG;
+        const int kt0 = stage_idx << 2;
+        const size_t t_base = static_cast<size_t>(kt0 + dk_ld) * N_TILES + ntb + (g << 3) + (side << 2);
+        const uint4* g_u4 = reinterpret_cast<const uint4*>(trellis + t_base * TILE_U16);
+        if constexpr (HALF_BURST_U4 <= 32) {
+            if (lane < HALF_BURST_U4) {
+                cp_async_cg_16_ops(&s_tiles_u4[buf_idx][dk_ld][side * HALF_BURST_U4 + lane], g_u4 + lane);
+            }
+        } else {
+            cp_async_cg_16_ops(&s_tiles_u4[buf_idx][dk_ld][side * HALF_BURST_U4 + lane], g_u4 + lane);
+            if (lane + 32 < HALF_BURST_U4) {
+                cp_async_cg_16_ops(&s_tiles_u4[buf_idx][dk_ld][side * HALF_BURST_U4 + lane + 32], g_u4 + lane + 32);
+            }
+        }
+        cp_async_commit_ops();
+    };
+
+    issue_tiles(0, 0);
+
+    for (int kb_i = 0; kb_i < 16; ++kb_i) {
+        const int kb128 = kb_i << 7;
+        const int col = kb128 + (lane << 2);
+        const half2* u_h2 = reinterpret_cast<const half2*>(suh + col);
+        const float su0 = __half2float(__low2half(u_h2[0])), su1 = __half2float(__high2half(u_h2[0]));
+        const float su2 = __half2float(__low2half(u_h2[1])), su3 = __half2float(__high2half(u_h2[1]));
+
+        #pragma unroll
+        for (int ri = 0; ri < 8; ++ri) {
+            const int r = warp_id + (ri << 3);
+            if (r >= pad_rows) break;
+            half2* dst = reinterpret_cast<half2*>(&s_a[r][lane << 2]);
+            if (r < tile.row_cnt) {
+                const half2* s_h2 = reinterpret_cast<const half2*>(x_in + static_cast<size_t>(s_tok[r]) * 2048 + col);
+                float v0 = __half2float(__low2half(s_h2[0])) * su0;
+                float v1 = __half2float(__high2half(s_h2[0])) * su1;
+                float v2 = __half2float(__low2half(s_h2[1])) * su2;
+                float v3 = __half2float(__high2half(s_h2[1])) * su3;
+                wht128_warp_f4_ops(v0, v1, v2, v3);
+                dst[0] = __halves2half2(__float2half_rn(v0), __float2half_rn(v1));
+                dst[1] = __halves2half2(__float2half_rn(v2), __float2half_rn(v3));
+            } else {
+                dst[0] = __halves2half2(__float2half_rn(0.f), __float2half_rn(0.f));
+                dst[1] = __halves2half2(__float2half_rn(0.f), __float2half_rn(0.f));
+            }
+        }
+
+        #pragma unroll
+        for (int half_k = 0; half_k < 2; ++half_k) {
+            const int cur_stage = (kb_i << 1) + half_k;
+            const int a_half = half_k << 6;
+            #pragma unroll
+            for (int g = 0; g < NG; ++g) {
+                const int flat = cur_stage * NG + g;
+                const int cur_buf = flat & 1;
+                if (flat + 1 < N_FLAT) {
+                    issue_tiles(cur_buf ^ 1, flat + 1);
+                    cp_async_wait_ops<1>();
+                } else {
+                    cp_async_wait_ops<0>();
+                }
+                __syncthreads();
+
+                #pragma unroll
+                for (int dk = 0; dk < 4; ++dk) {
+                    uint32_t* my_tile = reinterpret_cast<uint32_t*>(&s_tiles_u4[cur_buf][dk][warp_id * TILE_U4]);
+                    half2 w[4];
+                    if constexpr (K_X2 == 5)       exl3::dq8_k25_mul1(my_tile, lane, w);
+                    else if constexpr (K_X2 == 4)  exl3::dq8_int_mul1<2>(my_tile, lane, w);
+                    else if constexpr (K_X2 == 8)  exl3::dq8_int_mul1<4>(my_tile, lane, w);
+                    else                           exl3::dq8_int_mul1<6>(my_tile, lane, w);
+
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&w[0]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&w[1]);
+                    const uint32_t b2 = *reinterpret_cast<const uint32_t*>(&w[2]);
+                    const uint32_t b3 = *reinterpret_cast<const uint32_t*>(&w[3]);
+                    const int k_off = a_half + (dk << 4);
+
+                    #pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) {
+                        if ((mi << 4) >= tile.row_cnt) break;
+                        uint32_t a0, a1, a2, a3;
+                        ldmatrix_m8n8_x4_shared_ops(a0, a1, a2, a3, &s_a[(mi << 4) + ld_r][k_off + ld_c]);
+                        mma_m16n8k16_f16_ops(c0[g][mi][0], c0[g][mi][1], a0, a1, a2, a3, b0, b1);
+                        mma_m16n8k16_f16_ops(c1[g][mi][0], c1[g][mi][1], a0, a1, a2, a3, b2, b3);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        const int col0 = (ntb + (g << 3) + warp_id) * 16 + tid * 2;
+        const int col1 = col0 + 8;
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            if ((mi << 4) >= tile.row_cnt) break;
+            const int r0 = (mi << 4) + gid;
+            const int r1 = r0 + 8;
+            if (r0 < tile.row_cnt) {
+                *reinterpret_cast<uint32_t*>(y_base + static_cast<size_t>(r0) * 512 + col0) = c0[g][mi][0];
+                *reinterpret_cast<uint32_t*>(y_base + static_cast<size_t>(r0) * 512 + col1) = c1[g][mi][0];
+            }
+            if (r1 < tile.row_cnt) {
+                *reinterpret_cast<uint32_t*>(y_base + static_cast<size_t>(r1) * 512 + col0) = c0[g][mi][1];
+                *reinterpret_cast<uint32_t*>(y_base + static_cast<size_t>(r1) * 512 + col1) = c1[g][mi][1];
+            }
+        }
+    }
+}
+
+// Column groups for each gate/up block: 4 (default), 2, or 1 (kernel of Wave P4, the reference: QWEN4_MOE_GU_NG=1).
+static int g_moe_gu_ng_override = -1;
+void set_moe_gate_up_groups(int ng) { g_moe_gu_ng_override = ng; }
+static int moe_gate_up_groups() {
+    static const int env_ng = []() {
+        const char* e = std::getenv("QWEN4_MOE_GU_NG");
+        const int v = e ? std::atoi(e) : 4;
+        return (v == 1 || v == 2) ? v : 4;
+    }();
+    const int v = g_moe_gu_ng_override;
+    return (v == 1 || v == 2 || v == 4) ? v : env_ng;
+}
+
 // Wave P4/P5: BM=64 x BN=128 Fused Down TC MMA + Optional Zero-Atomic Deterministic Path (T <= 256!)
 template <int K_X2, bool DET_NO_ATOMIC>
 __global__ void __launch_bounds__(256, 3) moe_grouped_down_fused_post_mma_kernel(
@@ -9970,6 +10172,52 @@ __global__ void moe_bucketed_post_silu_pre_down_kernel(
     dst[1] = __halves2half2(__float2half_rn(m2), __float2half_rn(m3));
 }
 
+// Wide (T > 1024) layout: the result goes into yh_u in place (each warp reads its own 128-column block of one row
+// before it writes that block), so the 3 x 16 MiB activation layout shrinks to 2 x 16 MiB.
+__global__ void moe_bucketed_post_silu_pre_down_inplace_kernel(
+    const half* __restrict__ yh_g,
+    half* yh_u_io,
+    const int32_t* __restrict__ sorted_eid,
+    const MoeExpertDeviceEntry* __restrict__ experts,
+    int mk
+) {
+    const int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_global >= mk * 4) return;
+    const int r = warp_global >> 2;
+    const int b = warp_global & 3;
+    const int lane = threadIdx.x & 31;
+    const int col = (b << 7) + (lane << 2);
+
+    const MoeExpertDeviceEntry& ent = experts[sorted_eid[r]];
+    const half2* yg = reinterpret_cast<const half2*>(yh_g + static_cast<size_t>(r) * 512 + col);
+    float g0 = __half2float(__low2half(yg[0])), g1 = __half2float(__high2half(yg[0]));
+    float g2 = __half2float(__low2half(yg[1])), g3 = __half2float(__high2half(yg[1]));
+    wht128_warp_f4_ops(g0, g1, g2, g3);
+    const half2* sg = reinterpret_cast<const half2*>(reinterpret_cast<const half*>(ent.gate_svh) + col);
+    g0 *= __half2float(__low2half(sg[0])); g1 *= __half2float(__high2half(sg[0]));
+    g2 *= __half2float(__low2half(sg[1])); g3 *= __half2float(__high2half(sg[1]));
+
+    half2* yu = reinterpret_cast<half2*>(yh_u_io + static_cast<size_t>(r) * 512 + col);
+    const half2 yu0 = yu[0];
+    const half2 yu1 = yu[1];
+    float u0 = __half2float(__low2half(yu0)), u1 = __half2float(__high2half(yu0));
+    float u2 = __half2float(__low2half(yu1)), u3 = __half2float(__high2half(yu1));
+    wht128_warp_f4_ops(u0, u1, u2, u3);
+    const half2* su = reinterpret_cast<const half2*>(reinterpret_cast<const half*>(ent.up_svh) + col);
+    u0 *= __half2float(__low2half(su[0])); u1 *= __half2float(__high2half(su[0]));
+    u2 *= __half2float(__low2half(su[1])); u3 *= __half2float(__high2half(su[1]));
+
+    const half2* ds = reinterpret_cast<const half2*>(reinterpret_cast<const half*>(ent.down_suh) + col);
+    float m0 = silu_f32(g0) * u0 * __half2float(__low2half(ds[0]));
+    float m1 = silu_f32(g1) * u1 * __half2float(__high2half(ds[0]));
+    float m2 = silu_f32(g2) * u2 * __half2float(__low2half(ds[1]));
+    float m3 = silu_f32(g3) * u3 * __half2float(__high2half(ds[1]));
+    wht128_warp_f4_ops(m0, m1, m2, m3);
+
+    yu[0] = __halves2half2(__float2half_rn(m0), __float2half_rn(m1));
+    yu[1] = __halves2half2(__float2half_rn(m2), __float2half_rn(m3));
+}
+
 __global__ void f32_to_f16_vec4_kernel(
     const float* __restrict__ src_f32,
     half* __restrict__ dst_f16,
@@ -9998,22 +10246,26 @@ void launch_moe_top8_prefill_mma(
     const int max_tiles = (mk <= 256) ? mk : (255 + (mk - 255 + 63) / 64);
 
     // Metadata layout inside scratch_meta (192 KiB, supports T up to 1024 -> mk <= 8192):
+    // Wide layout (1024 < T <= 2048, mk <= 16384): 264 KiB of metadata, the sorted arrays have 64 KiB each.
+    const bool wide = (T > 1024);
+    const size_t sorted_bytes = wide ? 65536ULL : 32768ULL;
     uint8_t* mb = static_cast<uint8_t*>(scratch_meta);
     int32_t* d_num_tiles  = reinterpret_cast<int32_t*>(mb + 0);
     MoeWorkTile* d_tiles  = reinterpret_cast<MoeWorkTile*>(mb + 256);
     int32_t* d_sorted_tok = reinterpret_cast<int32_t*>(mb + 8192);
-    float* d_sorted_w     = reinterpret_cast<float*>(mb + 40960);
-    int32_t* d_sorted_eid = reinterpret_cast<int32_t*>(mb + 73728);
-    int32_t* d_sorted_k   = reinterpret_cast<int32_t*>(mb + 106496);
+    float* d_sorted_w     = reinterpret_cast<float*>(mb + 8192 + sorted_bytes);
+    int32_t* d_sorted_eid = reinterpret_cast<int32_t*>(mb + 8192 + 2 * sorted_bytes);
+    int32_t* d_sorted_k   = reinterpret_cast<int32_t*>(mb + 8192 + 3 * sorted_bytes);
 
     // Compact 24 MiB layout inside scratch_act (supports T up to 1024!):
     //   [0  .. 8M)  yh_g [mk, 512] half (then aliased by out_f32 [T, 2048] float OR det_out_f16 [T*8, 2048] for T<=256!)
     //   [8M .. 16M) yh_u [mk, 512] half
     //   [16M.. 24M) xh_d [mk, 512] half
+    // Wide 32 MiB layout: [0 .. 16M) yh_g (then out_f32), [16M .. 32M) yh_u, and xh_d is yh_u (in-place mid kernel).
     uint8_t* ab = static_cast<uint8_t*>(scratch_act);
     half* yh_g     = reinterpret_cast<half*>(ab + (0ULL << 20));
-    half* yh_u     = reinterpret_cast<half*>(ab + (8ULL << 20));
-    half* xh_d     = reinterpret_cast<half*>(ab + (16ULL << 20));
+    half* yh_u     = reinterpret_cast<half*>(ab + ((wide ? 16ULL : 8ULL) << 20));
+    half* xh_d     = wide ? yh_u : reinterpret_cast<half*>(ab + (16ULL << 20));
     float* out_f32 = reinterpret_cast<float*>(ab + (0ULL << 20));
 
     // 1. GPU-side bucket sort into <= 64-row tiles per expert (0 host syncs!)
@@ -10028,6 +10280,8 @@ void launch_moe_top8_prefill_mma(
     if (!moe_carveout_set) {
         cudaFuncSetAttribute(moe_grouped_gate_up_fused_pre_mma_kernel<5>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         cudaFuncSetAttribute(moe_grouped_gate_up_fused_pre_mma_kernel<4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(moe_grouped_gate_up_fused_pre_mma_ng_kernel<5, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(moe_grouped_gate_up_fused_pre_mma_ng_kernel<5, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         cudaFuncSetAttribute(moe_grouped_down_fused_post_mma_kernel<5, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         cudaFuncSetAttribute(moe_grouped_down_fused_post_mma_kernel<4, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         cudaFuncSetAttribute(moe_grouped_down_fused_post_mma_kernel<5, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -10036,7 +10290,14 @@ void launch_moe_top8_prefill_mma(
     }
     dim3 gu_grid(4, 2 * max_tiles);
     KPROF_BEGIN(kp_gu, "moe.gate_up_mma", stream);
-    if (moe.expert_k_x2 == 5) {
+    const int gu_ng = (moe.expert_k_x2 == 5) ? moe_gate_up_groups() : 1;
+    if (gu_ng == 4) {
+        moe_grouped_gate_up_fused_pre_mma_ng_kernel<5, 4><<<dim3(1, 2 * max_tiles), 256, 0, stream>>>(
+            x_in, d_num_tiles, d_tiles, d_sorted_tok, moe.experts_dev, yh_g, yh_u, max_tiles);
+    } else if (gu_ng == 2) {
+        moe_grouped_gate_up_fused_pre_mma_ng_kernel<5, 2><<<dim3(2, 2 * max_tiles), 256, 0, stream>>>(
+            x_in, d_num_tiles, d_tiles, d_sorted_tok, moe.experts_dev, yh_g, yh_u, max_tiles);
+    } else if (moe.expert_k_x2 == 5) {
         moe_grouped_gate_up_fused_pre_mma_kernel<5><<<gu_grid, 256, 0, stream>>>(
             x_in, d_num_tiles, d_tiles, d_sorted_tok, moe.experts_dev, yh_g, yh_u, max_tiles);
     } else if (moe.expert_k_x2 == 4) {
@@ -10054,9 +10315,15 @@ void launch_moe_top8_prefill_mma(
     // 3. Post-WHT128 Gate/Up + SiLU*Up + Pre-WHT128 Down -> xh_d
     const int mid_grid = (mk * 4 + 7) / 8;
     KPROF_BEGIN(kp_mid, "moe.mid_silu_wht", stream);
-    moe_bucketed_post_silu_pre_down_kernel<<<mid_grid, 256, 0, stream>>>(
-        yh_g, yh_u, d_sorted_eid, moe.experts_dev, xh_d, mk
-    );
+    if (wide) {
+        moe_bucketed_post_silu_pre_down_inplace_kernel<<<mid_grid, 256, 0, stream>>>(
+            yh_g, yh_u, d_sorted_eid, moe.experts_dev, mk
+        );
+    } else {
+        moe_bucketed_post_silu_pre_down_kernel<<<mid_grid, 256, 0, stream>>>(
+            yh_g, yh_u, d_sorted_eid, moe.experts_dev, xh_d, mk
+        );
+    }
     KPROF_END(kp_mid);
 
     // 4. BM=64 x BN=128 Fused Down TC MMA + Epilogue Post-WHT128

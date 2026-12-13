@@ -96,6 +96,10 @@ public:
     Qwen4CudaRunner& operator=(const Qwen4CudaRunner&) = delete;
 
     // kv_capacity_tokens <= 0 auto-sizes KV pool to stay <= 15.50 GiB VRAM (300K for 1-slot, ~268K for 4-slot).
+    // Call before init(). QWEN4_PREFILL_WIDE=1 in the environment has the same effect.
+    void set_prefill_wide(bool v) { prefill_wide_ = v; }
+    bool prefill_wide() const { return prefill_wide_; }
+    int prefill_chunk_cap() const { return pf_cap_; }
     bool init(
         const std::string& model_dir,
         int kv_capacity_tokens = 300032,
@@ -289,6 +293,8 @@ private:
         double io_ms = 0.0;
         std::string err;
         bool ok = false;
+        // Wide prefill chunk (> 1024 tokens): the rows of tokens [1024 * (i + 1), ...) are in more[i].
+        std::vector<PleBatch> more;
     };
 
     std::future<PleBatch> launch_ple_gather_async(const int32_t* chunk_toks, int chunk_len, int32_t h0, int32_t h1);
@@ -548,6 +554,11 @@ private:
 
     // Compact phase-aliased prefill slab (C=1024 MoE with 512-sliced non-MoE phases; 24 MiB union!)
     static constexpr int kPrefillChunk = 1024;
+    static constexpr int kPrefillChunkWide = 2048;
+    // Wide prefill (default off): one prefill chunk can have 2,048 tokens. All nodes keep their slice sizes, only the
+    // routed MoE node runs on all rows of the chunk (2x rows for each expert weight decode). Costs 44.3 MiB of VRAM.
+    bool prefill_wide_ = false;
+    int pf_cap_ = kPrefillChunk;
     void* prefill_slab_ = nullptr;
     size_t prefill_slab_bytes_ = 0;
     int32_t* d_pf_token_ids_ = nullptr;    // [1024]

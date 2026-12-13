@@ -286,9 +286,16 @@ bool Qwen4CudaRunner::init(
 
     // 3. Allocate full-VRAM k4v4 Paged KV pool (<= 15.50 GiB WDDM zero-spill budget!)
     //    kv_capacity_tokens <= 0 auto-sizes: 300,032 for 1-slot, 267,776 for 4-slot (~15.49 GiB VRAM).
+    if (const char* e = std::getenv("QWEN4_PREFILL_WIDE")) {
+        if (e[0] == '1') prefill_wide_ = true;
+    }
+    pf_cap_ = prefill_wide_ ? kPrefillChunkWide : kPrefillChunk;
     int eff_kv_tokens = kv_capacity_tokens;
     if (eff_kv_tokens <= 0) {
         eff_kv_tokens = 300032 - (max_slots_ - 1) * 10752;
+        // The wide prefill slab needs 44.3 MiB more: give back 7,680 KV tokens so that VRAM does not grow (measured
+        // at 4 slots: 15,492.4 -> 15,488.4 MiB). An explicit kv_capacity_tokens is not changed: VRAM grows by 44.3 MiB.
+        if (prefill_wide_) eff_kv_tokens -= 7680;
     }
     if (!kv_pool_.init(cfg_, eff_kv_tokens, load_mtp && weights_.mtp().loaded, err, 4096)) {
         shutdown();
@@ -553,17 +560,19 @@ bool Qwen4CudaRunner::alloc_state_and_scratch(std::string* err) {
         pf_off += bytes;
         return cur;
     };
-    const size_t PC = static_cast<size_t>(kPrefillChunk);
+    // Wide prefill: streams, mixed, branch, post and top-8 hold 2,048 rows; the router logits stay 1,024 rows (sliced);
+    // the MoE metadata grows to 272 KiB and the union to 32 MiB (wide MoE layout, 2 x 16 MiB).
+    const size_t PC = static_cast<size_t>(pf_cap_);
     size_t p_tok   = pf_alloc(PC * sizeof(int32_t));
     size_t p_str   = pf_alloc(PC * 8192ULL * sizeof(float));
     size_t p_mix   = pf_alloc(PC * 2048ULL * sizeof(half));
     size_t p_br    = pf_alloc(PC * 2048ULL * sizeof(half));
     size_t p_pst   = pf_alloc(PC * 4ULL * sizeof(float));
-    size_t p_rl    = pf_alloc(PC * 256ULL * sizeof(float));
+    size_t p_rl    = pf_alloc(static_cast<size_t>(kPrefillChunk) * 256ULL * sizeof(float));
     size_t p_ti    = pf_alloc(PC * 8ULL * sizeof(int32_t));
     size_t p_tw    = pf_alloc(PC * 8ULL * sizeof(float));
-    size_t p_mmeta = pf_alloc(192ULL << 10);
-    size_t p_union = pf_alloc(28ULL << 20);
+    size_t p_mmeta = pf_alloc((prefill_wide_ ? 272ULL : 192ULL) << 10);
+    size_t p_union = pf_alloc((prefill_wide_ ? 32ULL : 28ULL) << 20);
     prefill_slab_bytes_ = align_up(pf_off, 4096);
     if (cudaMalloc(&prefill_slab_, prefill_slab_bytes_) != cudaSuccess) {
         if (err) {
@@ -1084,10 +1093,10 @@ bool Qwen4CudaRunner::forward_tokens(
 
     // Fast path 2: Chunk-256 Tensor-Core Prefill with async overlapped Direct-NVMe PLE prefetch!
     if (T > 8 && !exl3_force_reference() && prefill_slab_ != nullptr) {
-        int chunk_cap = kPrefillChunk;
+        int chunk_cap = pf_cap_;
         if (const char* env_c = std::getenv("QWEN4_PREFILL_CHUNK")) {
             int v = std::atoi(env_c);
-            if (v >= 16 && v <= kPrefillChunk) chunk_cap = v;
+            if (v >= 16 && v <= pf_cap_) chunk_cap = v;
         }
 
         auto launch_ple_async = [&](const int32_t* chunk_toks, int chunk_len, int32_t h0, int32_t h1) {
@@ -1241,8 +1250,23 @@ std::future<Qwen4CudaRunner::PleBatch> Qwen4CudaRunner::launch_ple_gather_async(
         auto t0 = std::chrono::steady_clock::now();
         std::vector<int64_t> rids;
         std::vector<uint8_t> hids;
-        ple_reader_.compute_ngram_ids(hist.data(), chunk_len + 2, chunk_len, rids, hids);
-        b.ok = ple_reader_.gather_unique_rows(rids, hids, b.packed, b.uheads, b.inv, 128, &b.err);
+        // One gather for each 1,024 tokens (the GPU PLE scratch holds the rows of 1,024 tokens).
+        const int n_parts = (chunk_len + kPrefillChunk - 1) / kPrefillChunk;
+        b.more.resize(static_cast<size_t>(std::max(0, n_parts - 1)));
+        bool all_ok = true;
+        for (int pi = 0; pi < n_parts && all_ok; ++pi) {
+            const int off = pi * kPrefillChunk;
+            const int n = std::min(kPrefillChunk, chunk_len - off);
+            PleBatch& d = (pi == 0) ? b : b.more[static_cast<size_t>(pi - 1)];
+            ple_reader_.compute_ngram_ids(hist.data() + off, n + 2, n, rids, hids);
+            std::string perr;
+            d.ok = ple_reader_.gather_unique_rows(rids, hids, d.packed, d.uheads, d.inv, 128, &perr);
+            if (!d.ok) {
+                all_ok = false;
+                b.err = perr;
+            }
+        }
+        b.ok = all_ok;
         auto t1 = std::chrono::steady_clock::now();
         b.io_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return b;
@@ -1263,7 +1287,7 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
     std::string* err,
     bool fill_mtp_kv
 ) {
-    if (T <= 0 || T > kPrefillChunk) {
+    if (T <= 0 || T > pf_cap_) {
         if (err) *err = "forward_prefill_chunk: invalid T";
         return false;
     }
@@ -1332,8 +1356,11 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
     cudaMemcpyAsync(d_pf_token_ids_, tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     {
         ScopedGpuTimer tm(profile_nodes, stream_, &timing_.embed);
-        launch_exl3_embed_lookup_f16(weights_.embed_tokens(), d_pf_token_ids_, pf_emb, T, stream_);
-        launch_hc_expand_f32(pf_emb, d_pf_streams_, T, cfg_.hidden_size, stream_);
+        for (int s0 = 0; s0 < T; s0 += kPrefillChunk) {
+            const int st = std::min(kPrefillChunk, T - s0);
+            launch_exl3_embed_lookup_f16(weights_.embed_tokens(), d_pf_token_ids_ + s0, pf_emb, st, stream_);
+            launch_hc_expand_f32(pf_emb, d_pf_streams_ + static_cast<size_t>(s0) * 8192ULL, st, cfg_.hidden_size, stream_);
+        }
     }
 
     PleBatch fallback_ple;
@@ -1359,183 +1386,214 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
             if (on_ple_done) on_ple_done();
 
             ScopedGpuTimer tm(profile_nodes, stream_, &timing_.ple_gpu);
-            cudaMemcpyAsync(pf_ple_pk, local_ple.packed.data(), local_ple.packed.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
-            cudaMemcpyAsync(pf_ple_uh, local_ple.uheads.data(), local_ple.uheads.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_);
-            cudaMemcpyAsync(pf_ple_inv, local_ple.inv.data(), local_ple.inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-            if (ple_h2d_ev) cudaEventRecord(ple_h2d_ev, stream_);
-            launch_ng8_ple_dequant_f16(pf_ple_pk, pf_ple_uh, ple_head_bias_,
-                                       pf_ple_ur, static_cast<int>(local_ple.uheads.size()), stream_);
-            launch_ple_scatter_f16(pf_ple_ur, pf_ple_inv, pf_ple_emb, T, stream_);
-            for (int p0 = 0; p0 < T; p0 += 256) {
-                const int pt = std::min(256, T - p0);
-                launch_dense_linear_f16(cublas_, pf_ple_emb + static_cast<size_t>(p0) * 2048ULL,
-                                        reinterpret_cast<const half*>(lw.ple.key_proj.ptr),
-                                        pf_ple_keys, pt, 2048, 8192, stream_);
-                launch_dense_linear_f16(cublas_, pf_ple_emb + static_cast<size_t>(p0) * 2048ULL,
-                                        reinterpret_cast<const half*>(lw.ple.value_proj.ptr),
-                                        pf_ple_vals, pt, 2048, 2048, stream_);
-                launch_ple_gate_norm_f16(pf_ple_keys, pf_ple_vals, d_pf_streams_ + static_cast<size_t>(p0) * 8192ULL,
-                                         lw.ple.norm_key.ptr, lw.ple.norm_query.ptr, lw.ple.norm_conv.ptr,
-                                         pf_ple_gval, pf_ple_nconv, pt, cfg_.rms_norm_eps, stream_);
-                launch_ple_dilated_conv_add_f32(d_pf_streams_ + static_cast<size_t>(p0) * 8192ULL,
-                                                ple_conv_state_, pf_ple_gval, pf_ple_nconv,
-                                                lw.ple.conv1d.ptr, pt, stream_);
+            // One part for each 1,024 tokens (a wide chunk has 2 parts); the PLE scratch is used again for each part.
+            const int n_parts = (T + kPrefillChunk - 1) / kPrefillChunk;
+            if (static_cast<int>(local_ple.more.size()) != n_parts - 1) {
+                if (err) *err = "forward_prefill_chunk: PLE batch does not match the chunk";
+                return false;
+            }
+            for (int pi = 0; pi < n_parts; ++pi) {
+                const PleBatch& part = (pi == 0) ? local_ple : local_ple.more[static_cast<size_t>(pi - 1)];
+                const int ps0 = pi * kPrefillChunk;
+                const int pT = std::min(kPrefillChunk, T - ps0);
+                float* part_streams = d_pf_streams_ + static_cast<size_t>(ps0) * 8192ULL;
+                cudaMemcpyAsync(pf_ple_pk, part.packed.data(), part.packed.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(pf_ple_uh, part.uheads.data(), part.uheads.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(pf_ple_inv, part.inv.data(), part.inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+                if (ple_h2d_ev && pi == n_parts - 1) cudaEventRecord(ple_h2d_ev, stream_);
+                launch_ng8_ple_dequant_f16(pf_ple_pk, pf_ple_uh, ple_head_bias_,
+                                           pf_ple_ur, static_cast<int>(part.uheads.size()), stream_);
+                launch_ple_scatter_f16(pf_ple_ur, pf_ple_inv, pf_ple_emb, pT, stream_);
+                for (int p0 = 0; p0 < pT; p0 += 256) {
+                    const int pt = std::min(256, pT - p0);
+                    launch_dense_linear_f16(cublas_, pf_ple_emb + static_cast<size_t>(p0) * 2048ULL,
+                                            reinterpret_cast<const half*>(lw.ple.key_proj.ptr),
+                                            pf_ple_keys, pt, 2048, 8192, stream_);
+                    launch_dense_linear_f16(cublas_, pf_ple_emb + static_cast<size_t>(p0) * 2048ULL,
+                                            reinterpret_cast<const half*>(lw.ple.value_proj.ptr),
+                                            pf_ple_vals, pt, 2048, 2048, stream_);
+                    launch_ple_gate_norm_f16(pf_ple_keys, pf_ple_vals, part_streams + static_cast<size_t>(p0) * 8192ULL,
+                                             lw.ple.norm_key.ptr, lw.ple.norm_query.ptr, lw.ple.norm_conv.ptr,
+                                             pf_ple_gval, pf_ple_nconv, pt, cfg_.rms_norm_eps, stream_);
+                    launch_ple_dilated_conv_add_f32(part_streams + static_cast<size_t>(p0) * 8192ULL,
+                                                    ple_conv_state_, pf_ple_gval, pf_ple_nconv,
+                                                    lw.ple.conv1d.ptr, pt, stream_);
+                }
             }
         }
 
-        // Attention Hyper-Connection Mix (fused with previous layer's MLP residual apply; full T=1024 in 1 pass!)
-        {
-            ScopedGpuTimer tm(profile_nodes, stream_, &timing_.hc);
-            for (int s0 = 0; s0 < T; s0 += hc_slice) {
-                const int st = std::min(hc_slice, T - s0);
-                if (pending_mlp_apply) {
-                    launch_hc_apply_and_mix_f16(
-                        cublas_, lw.attn_hc,
-                        d_pf_streams_ + static_cast<size_t>(s0) * 8192ULL,
-                        d_pf_branch_ + static_cast<size_t>(s0) * 2048ULL,
-                        d_pf_post_ + static_cast<size_t>(s0) * 4ULL,
-                        d_pf_mixed_ + static_cast<size_t>(s0) * 2048ULL,
-                        d_pf_post_ + static_cast<size_t>(s0) * 4ULL,
-                        pf_hc_normed, pf_hc_low, pf_hc_up, pf_hc_inj, st, cfg_.rms_norm_eps, stream_);
-                } else {
-                    launch_hc_mix_f16(
-                        cublas_, lw.attn_hc,
-                        d_pf_streams_ + static_cast<size_t>(s0) * 8192ULL,
-                        d_pf_mixed_ + static_cast<size_t>(s0) * 2048ULL,
-                        d_pf_post_ + static_cast<size_t>(s0) * 4ULL,
-                        pf_hc_normed, pf_hc_low, pf_hc_up, pf_hc_inj, st, cfg_.rms_norm_eps, stream_);
-                }
-            }
-            pending_mlp_apply = false;
-        }
-
-        if (lw.is_linear) {
-            // Wave P4: 512-sliced GDN (2x fewer EXL3 weight reads) + NC=4 Batched-128 WY-GDN + deferred in_proj_z!
-            for (int s0 = 0; s0 < T; s0 += 512) {
-                const int st = std::min(512, T - s0);
-                const half* mix_s = d_pf_mixed_ + static_cast<size_t>(s0) * 2048ULL;
-                half* br_s = d_pf_branch_ + static_cast<size_t>(s0) * 2048ULL;
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_proj);
-                    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, mix_s, pf_qkv,
-                                           pf_gdn_xh_in, pf_gdn_yh_in, d_exl3_w_recon_, st, stream_);
-                    launch_dense_linear_f16(cublas_, mix_s, reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                                            pf_gdn_a, st, 2048, 32, stream_);
-                    launch_dense_linear_f16(cublas_, mix_s, reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
-                                            pf_gdn_b, st, 2048, 32, stream_);
-                }
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_rec);
-                    launch_gdn_conv1d_silu_f16(pf_qkv, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)],
-                                               pf_qkv, st, 8192, stream_);
-                    launch_gdn_recurrence_chunk64_wy(cublas_, pf_qkv, pf_gdn_a, pf_gdn_b,
-                                                     lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
-                                                     gdn_ssm_[static_cast<size_t>(lw.gdn_idx)], pf_gdn_q,
-                                                     pf_gdn_wy_sc, st, stream_, pf_gdn_wy_meta);
-                }
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_proj);
-                    // pf_qkv [0..8M) is now dead -> write pf_gdn_z into [0..4M)!
-                    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, mix_s, pf_gdn_z,
-                                           pf_gdn_xh_in, pf_gdn_yh_in, d_exl3_w_recon_, st, stream_);
-                }
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_rec);
-                    launch_gdn_gated_rmsnorm_f16(pf_gdn_q, pf_gdn_z, lw.gdn.norm.ptr, st, cfg_.rms_norm_eps, stream_);
-                }
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_proj);
-                    launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, pf_gdn_q, br_s,
-                                           pf_gdn_xh_out, pf_gdn_yh_out, d_exl3_w_recon_, st, stream_);
-                }
-            }
-        } else {
-            for (int s0 = 0; s0 < T; s0 += 512) {
-                const int st = std::min(512, T - s0);
-                const int slice_pos = seq_pos_ + s0;
-                const half* mix_s = d_pf_mixed_ + static_cast<size_t>(s0) * 2048ULL;
-                half* br_s = d_pf_branch_ + static_cast<size_t>(s0) * 2048ULL;
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.qsa_proj);
-                    launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, mix_s, pf_qkv,
-                                           pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
-                    launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, mix_s, pf_k,
-                                           pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
-                    launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, mix_s, pf_v,
-                                           pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
-                    launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, mix_s, pf_idx_qk,
-                                           pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
-                }
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.qsa_attn);
-                    launch_qsa_prep_and_write_k4v4(
-                        pf_qkv, pf_k, pf_v, pf_idx_qk,
-                        lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
-                        pf_q, pf_q_gate, pf_idx_q,
-                        kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
-                        kv_pool_.pk_layer_ptr(lw.qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(lw.qsa_idx)],
-                        d_block_table_, st, slice_pos, cfg_.rope_theta, cfg_.rms_norm_eps, stream_
-                    );
-                    const int kv_len_max = slice_pos + st;
-                    const int32_t* sel_ptr = nullptr;
-                    if (kv_len_max > cfg_.indexer_budget) {
-                        ScopedGpuTimer tm_idx(profile_nodes, stream_, &timing_.qsa_idx);
-                        const int max_blocks = (kv_len_max + 3) >> 2;
-                        int t_batch = std::max(1, std::min(st, static_cast<int>(pf_idx_sc_elems / static_cast<size_t>(std::max(max_blocks, 1)))));
-                        if (!idx_scratch_old) {
-                            // Whole 64-row tiles, or one half tile of 32 rows (the kernel skips the idle half).
-                            if (t_batch >= 64) t_batch &= ~63;
-                            else if (t_batch >= 32) t_batch = 32;
-                        }
-                        for (int t0 = 0; t0 < st; t0 += t_batch) {
-                            const int tb = std::min(t_batch, st - t0);
-                            launch_qsa_indexer_topk(
-                                pf_idx_q + static_cast<size_t>(t0) * 512ULL,
-                                kv_pool_.pk_layer_ptr(lw.qsa_idx),
-                                d_block_table_,
-                                pf_idx_sc,
-                                pf_sel_blk + static_cast<size_t>(t0) * static_cast<size_t>(cfg_.indexer_block_topk()),
-                                tb, slice_pos + t0, cfg_.indexer_block_topk(), stream_
-                            );
-                        }
-                        sel_ptr = pf_sel_blk;
+        // A wide chunk (> 1,024 tokens) goes through the mixers of this layer in units of 1,024 tokens, in the same
+        // order of launches as two 1,024-token chunks; only the routed MoE node below runs on all rows of the chunk.
+        const bool do_prev_apply = pending_mlp_apply;
+        for (int u0 = 0; u0 < T; u0 += kPrefillChunk) {
+            const int uT = std::min(kPrefillChunk, T - u0);
+            const int u_pos = seq_pos_ + u0;
+            float* u_streams = d_pf_streams_ + static_cast<size_t>(u0) * 8192ULL;
+            half* u_mixed = d_pf_mixed_ + static_cast<size_t>(u0) * 2048ULL;
+            half* u_branch = d_pf_branch_ + static_cast<size_t>(u0) * 2048ULL;
+            float* u_post = d_pf_post_ + static_cast<size_t>(u0) * 4ULL;
+            int32_t* u_top8_ids = d_pf_top8_ids_ + static_cast<size_t>(u0) * 8ULL;
+            float* u_top8_w = d_pf_top8_w_ + static_cast<size_t>(u0) * 8ULL;
+            // Attention Hyper-Connection Mix (fused with previous layer's MLP residual apply; full T=1024 in 1 pass!)
+            {
+                ScopedGpuTimer tm(profile_nodes, stream_, &timing_.hc);
+                for (int s0 = 0; s0 < uT; s0 += hc_slice) {
+                    const int st = std::min(hc_slice, uT - s0);
+                    if (do_prev_apply) {
+                        launch_hc_apply_and_mix_f16(
+                            cublas_, lw.attn_hc,
+                            u_streams + static_cast<size_t>(s0) * 8192ULL,
+                            u_branch + static_cast<size_t>(s0) * 2048ULL,
+                            u_post + static_cast<size_t>(s0) * 4ULL,
+                            u_mixed + static_cast<size_t>(s0) * 2048ULL,
+                            u_post + static_cast<size_t>(s0) * 4ULL,
+                            pf_hc_normed, pf_hc_low, pf_hc_up, pf_hc_inj, st, cfg_.rms_norm_eps, stream_);
+                    } else {
+                        launch_hc_mix_f16(
+                            cublas_, lw.attn_hc,
+                            u_streams + static_cast<size_t>(s0) * 8192ULL,
+                            u_mixed + static_cast<size_t>(s0) * 2048ULL,
+                            u_post + static_cast<size_t>(s0) * 4ULL,
+                            pf_hc_normed, pf_hc_low, pf_hc_up, pf_hc_inj, st, cfg_.rms_norm_eps, stream_);
                     }
-                    launch_qsa_attn_k4v4_paged(
-                        pf_q, pf_q_gate, kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
-                        d_block_table_, sel_ptr, pf_qsa_z, st, slice_pos, cfg_.indexer_block_topk(), stream_
-                    );
-                }
-                {
-                    ScopedGpuTimer tm(profile_nodes, stream_, &timing_.qsa_proj);
-                    launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, pf_qsa_z, br_s,
-                                           pf_qsa_xh_o, pf_qsa_yh_o, d_exl3_w_recon_, st, stream_);
                 }
             }
-        }
 
-        // Apply Attention Residual + MLP Hyper-Connection Mix (fused, full T=1024 in 1 pass!)
-        {
-            ScopedGpuTimer tm(profile_nodes, stream_, &timing_.hc);
-            for (int s0 = 0; s0 < T; s0 += hc_slice) {
-                const int st = std::min(hc_slice, T - s0);
-                launch_hc_apply_and_mix_f16(
-                    cublas_, lw.mlp_hc,
-                    d_pf_streams_ + static_cast<size_t>(s0) * 8192ULL,
-                    d_pf_branch_ + static_cast<size_t>(s0) * 2048ULL,
-                    d_pf_post_ + static_cast<size_t>(s0) * 4ULL,
-                    d_pf_mixed_ + static_cast<size_t>(s0) * 2048ULL,
-                    d_pf_post_ + static_cast<size_t>(s0) * 4ULL,
-                    pf_hc_normed, pf_hc_low, pf_hc_up, pf_hc_inj, st, cfg_.rms_norm_eps, stream_);
+            if (lw.is_linear) {
+                // Wave P4: 512-sliced GDN (2x fewer EXL3 weight reads) + NC=4 Batched-128 WY-GDN + deferred in_proj_z!
+                for (int s0 = 0; s0 < uT; s0 += 512) {
+                    const int st = std::min(512, uT - s0);
+                    const half* mix_s = u_mixed + static_cast<size_t>(s0) * 2048ULL;
+                    half* br_s = u_branch + static_cast<size_t>(s0) * 2048ULL;
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_proj);
+                        launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, mix_s, pf_qkv,
+                                               pf_gdn_xh_in, pf_gdn_yh_in, d_exl3_w_recon_, st, stream_);
+                        launch_dense_linear_f16(cublas_, mix_s, reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
+                                                pf_gdn_a, st, 2048, 32, stream_);
+                        launch_dense_linear_f16(cublas_, mix_s, reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
+                                                pf_gdn_b, st, 2048, 32, stream_);
+                    }
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_rec);
+                        launch_gdn_conv1d_silu_f16(pf_qkv, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)],
+                                                   pf_qkv, st, 8192, stream_);
+                        launch_gdn_recurrence_chunk64_wy(cublas_, pf_qkv, pf_gdn_a, pf_gdn_b,
+                                                         lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
+                                                         gdn_ssm_[static_cast<size_t>(lw.gdn_idx)], pf_gdn_q,
+                                                         pf_gdn_wy_sc, st, stream_, pf_gdn_wy_meta);
+                    }
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_proj);
+                        // pf_qkv [0..8M) is now dead -> write pf_gdn_z into [0..4M)!
+                        launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, mix_s, pf_gdn_z,
+                                               pf_gdn_xh_in, pf_gdn_yh_in, d_exl3_w_recon_, st, stream_);
+                    }
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_rec);
+                        launch_gdn_gated_rmsnorm_f16(pf_gdn_q, pf_gdn_z, lw.gdn.norm.ptr, st, cfg_.rms_norm_eps, stream_);
+                    }
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.gdn_proj);
+                        launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, pf_gdn_q, br_s,
+                                               pf_gdn_xh_out, pf_gdn_yh_out, d_exl3_w_recon_, st, stream_);
+                    }
+                }
+            } else {
+                for (int s0 = 0; s0 < uT; s0 += 512) {
+                    const int st = std::min(512, uT - s0);
+                    const int slice_pos = u_pos + s0;
+                    const half* mix_s = u_mixed + static_cast<size_t>(s0) * 2048ULL;
+                    half* br_s = u_branch + static_cast<size_t>(s0) * 2048ULL;
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.qsa_proj);
+                        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, mix_s, pf_qkv,
+                                               pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
+                        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, mix_s, pf_k,
+                                               pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
+                        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, mix_s, pf_v,
+                                               pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
+                        launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, mix_s, pf_idx_qk,
+                                               pf_qsa_xh_in, pf_qsa_yh_in, d_exl3_w_recon_, st, stream_);
+                    }
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.qsa_attn);
+                        launch_qsa_prep_and_write_k4v4(
+                            pf_qkv, pf_k, pf_v, pf_idx_qk,
+                            lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
+                            pf_q, pf_q_gate, pf_idx_q,
+                            kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
+                            kv_pool_.pk_layer_ptr(lw.qsa_idx), qsa_raw_k_tail_[static_cast<size_t>(lw.qsa_idx)],
+                            d_block_table_, st, slice_pos, cfg_.rope_theta, cfg_.rms_norm_eps, stream_
+                        );
+                        const int kv_len_max = slice_pos + st;
+                        const int32_t* sel_ptr = nullptr;
+                        if (kv_len_max > cfg_.indexer_budget) {
+                            ScopedGpuTimer tm_idx(profile_nodes, stream_, &timing_.qsa_idx);
+                            const int max_blocks = (kv_len_max + 3) >> 2;
+                            int t_batch = std::max(1, std::min(st, static_cast<int>(pf_idx_sc_elems / static_cast<size_t>(std::max(max_blocks, 1)))));
+                            if (!idx_scratch_old) {
+                                // Whole 64-row tiles, or one half tile of 32 rows (the kernel skips the idle half).
+                                if (t_batch >= 64) t_batch &= ~63;
+                                else if (t_batch >= 32) t_batch = 32;
+                            }
+                            for (int t0 = 0; t0 < st; t0 += t_batch) {
+                                const int tb = std::min(t_batch, st - t0);
+                                launch_qsa_indexer_topk(
+                                    pf_idx_q + static_cast<size_t>(t0) * 512ULL,
+                                    kv_pool_.pk_layer_ptr(lw.qsa_idx),
+                                    d_block_table_,
+                                    pf_idx_sc,
+                                    pf_sel_blk + static_cast<size_t>(t0) * static_cast<size_t>(cfg_.indexer_block_topk()),
+                                    tb, slice_pos + t0, cfg_.indexer_block_topk(), stream_
+                                );
+                            }
+                            sel_ptr = pf_sel_blk;
+                        }
+                        launch_qsa_attn_k4v4_paged(
+                            pf_q, pf_q_gate, kv_pool_.k_layer_ptr(lw.qsa_idx), kv_pool_.v_layer_ptr(lw.qsa_idx),
+                            d_block_table_, sel_ptr, pf_qsa_z, st, slice_pos, cfg_.indexer_block_topk(), stream_
+                        );
+                    }
+                    {
+                        ScopedGpuTimer tm(profile_nodes, stream_, &timing_.qsa_proj);
+                        launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, pf_qsa_z, br_s,
+                                               pf_qsa_xh_o, pf_qsa_yh_o, d_exl3_w_recon_, st, stream_);
+                    }
+                }
             }
-        }
 
-        // MoE Router (exact FP32 logits across FULL T <= 1024!)
-        {
-            ScopedGpuTimer tm(profile_nodes, stream_, &timing_.moe_router);
-            launch_dense_linear_f16_to_f32(cublas_, d_pf_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                           d_pf_router_logits_, T, 2048, 256, stream_);
-            launch_moe_router_top8_f32(d_pf_router_logits_, d_pf_top8_ids_, d_pf_top8_w_, T, cfg_.norm_topk_prob, stream_);
+            // Apply Attention Residual + MLP Hyper-Connection Mix (fused, full T=1024 in 1 pass!)
+            {
+                ScopedGpuTimer tm(profile_nodes, stream_, &timing_.hc);
+                for (int s0 = 0; s0 < uT; s0 += hc_slice) {
+                    const int st = std::min(hc_slice, uT - s0);
+                    launch_hc_apply_and_mix_f16(
+                        cublas_, lw.mlp_hc,
+                        u_streams + static_cast<size_t>(s0) * 8192ULL,
+                        u_branch + static_cast<size_t>(s0) * 2048ULL,
+                        u_post + static_cast<size_t>(s0) * 4ULL,
+                        u_mixed + static_cast<size_t>(s0) * 2048ULL,
+                        u_post + static_cast<size_t>(s0) * 4ULL,
+                        pf_hc_normed, pf_hc_low, pf_hc_up, pf_hc_inj, st, cfg_.rms_norm_eps, stream_);
+                }
+            }
+
+            // MoE Router (exact FP32 logits across FULL T <= 1024!)
+            {
+                ScopedGpuTimer tm(profile_nodes, stream_, &timing_.moe_router);
+                for (int s0 = 0; s0 < uT; s0 += kPrefillChunk) {
+                    const int st = std::min(kPrefillChunk, uT - s0);
+                    launch_dense_linear_f16_to_f32(cublas_, u_mixed + static_cast<size_t>(s0) * 2048ULL,
+                                                   reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
+                                                   d_pf_router_logits_, st, 2048, 256, stream_);
+                    launch_moe_router_top8_f32(d_pf_router_logits_, u_top8_ids + static_cast<size_t>(s0) * 8ULL,
+                                               u_top8_w + static_cast<size_t>(s0) * 8ULL, st, cfg_.norm_topk_prob, stream_);
+                }
+            }
+
         }
+        pending_mlp_apply = false;
 
         // MoE Routed Top-8 Experts (FULL T <= 1024, BM=64 x BN=128 Fused TC MMA, 24 MiB workspace!)
         {
@@ -1547,16 +1605,20 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
         // Shared Expert (EXL3 K=6.0 Tensor Core MMA, FULL T <= 1024 in 1 pass!) + Sigmoid Gate Combine
         {
             ScopedGpuTimer tm(profile_nodes, stream_, &timing_.moe_shared);
-            launch_dense_linear_f16(cublas_, d_pf_mixed_, reinterpret_cast<const half*>(lw.moe.shared_expert_gate.ptr),
-                                    pf_sh_gate, T, 2048, 1, stream_);
-            launch_exl3_linear_f16(cublas_, lw.moe.shared_gate, d_pf_mixed_, pf_sh_g,
-                                   pf_sh_xh, pf_sh_yh, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.moe.shared_up, d_pf_mixed_, pf_sh_u,
-                                   pf_sh_xh, pf_sh_yh, d_exl3_w_recon_, T, stream_);
-            launch_silu_mul_f16(pf_sh_g, pf_sh_u, pf_sh_g, T * 512, stream_);
-            launch_exl3_linear_f16(cublas_, lw.moe.shared_down, pf_sh_g, pf_sh_out,
-                                   pf_sh_xh, pf_sh_yh, d_exl3_w_recon_, T, stream_);
-            launch_moe_add_shared_f16(d_pf_branch_, pf_sh_out, pf_sh_gate, T, stream_);
+            for (int s0 = 0; s0 < T; s0 += kPrefillChunk) {
+                const int st = std::min(kPrefillChunk, T - s0);
+                const half* mix_s = d_pf_mixed_ + static_cast<size_t>(s0) * 2048ULL;
+                launch_dense_linear_f16(cublas_, mix_s, reinterpret_cast<const half*>(lw.moe.shared_expert_gate.ptr),
+                                        pf_sh_gate, st, 2048, 1, stream_);
+                launch_exl3_linear_f16(cublas_, lw.moe.shared_gate, mix_s, pf_sh_g,
+                                       pf_sh_xh, pf_sh_yh, d_exl3_w_recon_, st, stream_);
+                launch_exl3_linear_f16(cublas_, lw.moe.shared_up, mix_s, pf_sh_u,
+                                       pf_sh_xh, pf_sh_yh, d_exl3_w_recon_, st, stream_);
+                launch_silu_mul_f16(pf_sh_g, pf_sh_u, pf_sh_g, st * 512, stream_);
+                launch_exl3_linear_f16(cublas_, lw.moe.shared_down, pf_sh_g, pf_sh_out,
+                                       pf_sh_xh, pf_sh_yh, d_exl3_w_recon_, st, stream_);
+                launch_moe_add_shared_f16(d_pf_branch_ + static_cast<size_t>(s0) * 2048ULL, pf_sh_out, pf_sh_gate, st, stream_);
+            }
         }
 
         // Defer MLP Residual Apply to fuse with next layer's Attention HC Mix whenever next layer has no PLE!
