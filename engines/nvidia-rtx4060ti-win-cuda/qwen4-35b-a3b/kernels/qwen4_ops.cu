@@ -2575,12 +2575,15 @@ void launch_qsa_indexer_topk(
     int T,
     int pos_offset,
     int block_topk,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int score_kernel
 ) {
     const int max_blocks = (pos_offset + T + 3) >> 2;
     if (max_blocks <= 0) return;
-    KPROF_BEGIN(kp_sc, (T >= 16 && !exl3_force_reference()) ? "qsa.idx_score_tc" : "qsa.idx_score_scalar", stream);
-    if (T >= 16 && !exl3_force_reference()) {
+    const bool use_tc = !exl3_force_reference() &&
+                        (score_kernel == kIndexerScoreTc || (score_kernel == kIndexerScoreAuto && T >= 16));
+    KPROF_BEGIN(kp_sc, use_tc ? "qsa.idx_score_tc" : "qsa.idx_score_scalar", stream);
+    if (use_tc) {
         static bool idx_tc_carveout = false;
         if (!idx_tc_carveout) {
             cudaFuncSetAttribute(

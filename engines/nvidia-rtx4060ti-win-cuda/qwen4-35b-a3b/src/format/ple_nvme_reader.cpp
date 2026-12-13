@@ -859,6 +859,7 @@ int PleNvmeReader::begin_gather(
     const std::vector<uint8_t>& head_ids,
     std::string* err
 ) {
+    std::lock_guard<std::mutex> gather_lock(gather_mu_);
     if (!opened_ || !async_) {
         if (err) *err = "PleNvmeReader is not open";
         return -1;
@@ -986,6 +987,7 @@ bool PleNvmeReader::finish_gather(
     std::vector<int32_t>& out_inverse,
     std::string* err
 ) {
+    std::lock_guard<std::mutex> gather_lock(gather_mu_);
     if (ticket < 0 || ticket >= kNumAsyncGathers || !async_ || !async_[ticket].open) {
         if (err) *err = "PleNvmeReader: finish_gather of a ticket that is not open";
         return false;

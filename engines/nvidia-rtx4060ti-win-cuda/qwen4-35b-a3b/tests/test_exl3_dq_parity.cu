@@ -919,6 +919,111 @@ int main(int argc, char** argv) {
         cudaFree(d_sc_tc); cudaFree(d_sc_ref); cudaFree(d_sel_tc); cudaFree(d_sel_ref);
     }
 
+    // 10b. Indexer score kernels: the bits of a row do not depend on the batch split of its kernel. The prefill path
+    //      uses this: it makes larger Tensor Core batches than the first engine version and names the kernel of each
+    //      row (kIndexerScoreTc / kIndexerScoreScalar), so a row keeps the kernel and the bits of the old split.
+    {
+        const int T = 128;
+        const int pos_offset = 4096;
+        const int full_blocks = (pos_offset + T + 3) >> 2;
+        const int num_pages = (full_blocks + 3) >> 2;
+        const int block_topk = 512;
+        std::vector<half> h_q(static_cast<size_t>(T) * 4 * 128);
+        std::vector<uint16_t> h_pk(static_cast<size_t>(num_pages) * 4 * 128);
+        std::vector<int32_t> h_bt(static_cast<size_t>(num_pages));
+        for (int p = 0; p < num_pages; ++p) h_bt[p] = (p * 37 + 11) % num_pages;
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = __float2half_rn(0.25f * std::sin(static_cast<float>(i) * 0.011f + 0.7f));
+        }
+        for (size_t i = 0; i < h_pk.size(); ++i) {
+            float v = 0.25f * std::cos(static_cast<float>(i) * 0.019f - 0.4f);
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            h_pk[i] = static_cast<uint16_t>(u >> 16);
+        }
+        half* d_q = nullptr;
+        uint16_t* d_pk = nullptr;
+        int32_t* d_bt = nullptr;
+        float* d_sc = nullptr;
+        int32_t* d_sel = nullptr;
+        cudaMalloc(&d_q, h_q.size() * sizeof(half));
+        cudaMalloc(&d_pk, h_pk.size() * sizeof(uint16_t));
+        cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t));
+        cudaMalloc(&d_sc, static_cast<size_t>(T) * full_blocks * sizeof(float));
+        cudaMalloc(&d_sel, static_cast<size_t>(T) * block_topk * sizeof(int32_t));
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pk, h_pk.data(), h_pk.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        // Runs the rows [0, T) in the batches of `split` with the kernel `kern` of each batch. Returns for each row
+        // the scores of its valid blocks and its selected blocks.
+        bool cuda_ok = true;
+        auto run_split = [&](const std::vector<int>& split, const std::vector<int>& kern,
+                             std::vector<std::vector<float>>& sc_rows, std::vector<int32_t>& sel_rows) {
+            sc_rows.assign(static_cast<size_t>(T), {});
+            sel_rows.assign(static_cast<size_t>(T) * block_topk, -2);
+            int t0 = 0;
+            for (size_t bi = 0; bi < split.size(); ++bi) {
+                const int tb = split[bi];
+                const int mb = (pos_offset + t0 + tb + 3) >> 2;
+                qwen4::launch_qsa_indexer_topk(d_q + static_cast<size_t>(t0) * 512, d_pk, d_bt, d_sc, d_sel, tb,
+                                               pos_offset + t0, block_topk, stream, kern[bi]);
+                cuda_ok &= (cudaStreamSynchronize(stream) == cudaSuccess);
+                std::vector<float> h_sc(static_cast<size_t>(tb) * mb);
+                cudaMemcpy(h_sc.data(), d_sc, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(sel_rows.data() + static_cast<size_t>(t0) * block_topk, d_sel,
+                           static_cast<size_t>(tb) * block_topk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                for (int r = 0; r < tb; ++r) {
+                    const int valid = (pos_offset + t0 + r + 1) >> 2;
+                    sc_rows[static_cast<size_t>(t0 + r)].assign(h_sc.begin() + static_cast<size_t>(r) * mb,
+                                                                h_sc.begin() + static_cast<size_t>(r) * mb + valid);
+                }
+                t0 += tb;
+            }
+        };
+        auto same_bits = [&](const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b,
+                             int row0, int row1) {
+            int diff = 0;
+            for (int r = row0; r < row1; ++r) {
+                const auto& x = a[static_cast<size_t>(r)];
+                const auto& y = b[static_cast<size_t>(r)];
+                if (x.size() != y.size() || std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) != 0) ++diff;
+            }
+            return diff;
+        };
+        const int TC = qwen4::kIndexerScoreTc, SC = qwen4::kIndexerScoreScalar, AUTO = qwen4::kIndexerScoreAuto;
+        std::vector<std::vector<float>> tc_one, sc_one, got;
+        std::vector<int32_t> sel_tc_one, sel_sc_one, sel_got;
+        qwen4::exl3_set_force_reference(false);
+        run_split({T}, {AUTO}, tc_one, sel_tc_one);      // one Tensor Core launch (T >= 16)
+        run_split({T}, {SC}, sc_one, sel_sc_one);        // one scalar launch
+        int bad = 0;
+        // Tensor Core kernel: whole tiles, part tiles, a batch below 16 rows.
+        for (const std::vector<int>& split : {std::vector<int>{64, 64}, {50, 50, 28}, {32, 32, 32, 32}, {100, 6, 22}}) {
+            run_split(split, std::vector<int>(split.size(), TC), got, sel_got);
+            bad += same_bits(got, tc_one, 0, T) + ((sel_got == sel_tc_one) ? 0 : 1);
+        }
+        // Scalar kernel: batches of 1, 15 and more than 16 rows.
+        run_split({1, 15, 40, 72}, {SC, SC, SC, SC}, got, sel_got);
+        bad += same_bits(got, sc_one, 0, T) + ((sel_got == sel_sc_one) ? 0 : 1);
+        // The automatic choice: 16 rows and more = Tensor Core, below = scalar.
+        run_split({16, 100, 12}, {AUTO, AUTO, AUTO}, got, sel_got);
+        bad += same_bits(got, tc_one, 0, 116) + same_bits(got, sc_one, 116, T);
+        // A mixed split as the prefill path makes it: Tensor Core rows first, then the scalar rows of the old tail.
+        run_split({64, 54, 10}, {TC, TC, SC}, got, sel_got);
+        bad += same_bits(got, tc_one, 0, 118) + same_bits(got, sc_one, 118, T);
+        // The reference switch gives the scalar kernel also when the caller names the Tensor Core kernel.
+        qwen4::exl3_set_force_reference(true);
+        run_split({T}, {TC}, got, sel_got);
+        qwen4::exl3_set_force_reference(false);
+        bad += same_bits(got, sc_one, 0, T);
+        const int tc_vs_scalar_rows = same_bits(tc_one, sc_one, 0, T);
+        std::printf("[IDX-SPLIT BITS] T=%d splits_bad=%d rows_where_tc_and_scalar_differ=%d cuda_ok=%d\n",
+                    T, bad, tc_vs_scalar_rows, cuda_ok ? 1 : 0);
+        ok &= (cuda_ok && bad == 0);
+        cudaFree(d_q); cudaFree(d_pk); cudaFree(d_bt); cudaFree(d_sc); cudaFree(d_sel);
+    }
+
     // 11. Wave S5 Parity: 128-Thread BN=32 Sparse QSA FlashAttention-2 v2 vs scalar reference
     {
         const int T = 64;

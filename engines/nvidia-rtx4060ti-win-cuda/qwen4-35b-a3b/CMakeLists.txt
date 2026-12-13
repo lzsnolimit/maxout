@@ -65,5 +65,8 @@ endif()
 
 # CPU-only unit test of the serving policy of the HTTP server (no GPU, no model files).
 add_executable(test_serving_policy tests/test_serving_policy.cpp)
+# CPU-only unit test of the launch split rules of the prefill path (src/engine/prefill_split.hpp).
+add_executable(test_prefill_split tests/test_prefill_split.cpp)
 enable_testing()
 add_test(NAME serving_policy COMMAND test_serving_policy)
+add_test(NAME prefill_split COMMAND test_prefill_split)

@@ -2107,16 +2107,15 @@ void finish_slot(ServerContext& ctx, ActiveSlot& sl, bool ok, const std::string&
 
     // Park the slot: keep the model state for the next turn of this conversation. The state is used again only
     // if its token history is an exact prefix of a later prompt. A request that failed in the engine is not kept.
+    // A request that ended in its prefill is not kept: its MTP KV ring was filled for the checkpoint targets of
+    // that request only (MTP tail fill), so a later request could find ring positions that were never written.
     bool parked = false;
-    if (ctx.park_slots && (ok || req->cancelled.load()) &&
-        (sl.phase == SlotPhase::kPrefilling || sl.phase == SlotPhase::kDecoding)) {
-        const size_t n_prompt = (sl.phase == SlotPhase::kDecoding)
-                                    ? req->prompt_ids.size()
-                                    : static_cast<size_t>(std::max(0, sl.prefill_cursor));
-        const size_t n_hist = n_prompt + ((sl.phase == SlotPhase::kDecoding) ? sl.gen_fed.size() : 0);
+    if (ctx.park_slots && (ok || req->cancelled.load()) && sl.phase == SlotPhase::kDecoding) {
+        const size_t n_prompt = req->prompt_ids.size();
+        const size_t n_hist = n_prompt + sl.gen_fed.size();
         if (n_hist >= 16 && static_cast<size_t>(ctx.runner.slot_seq_pos(sl.slot_id)) == n_hist) {
             sl.hist.assign(req->prompt_ids.begin(), req->prompt_ids.begin() + static_cast<ptrdiff_t>(n_prompt));
-            if (sl.phase == SlotPhase::kDecoding) sl.hist.insert(sl.hist.end(), sl.gen_fed.begin(), sl.gen_fed.end());
+            sl.hist.insert(sl.hist.end(), sl.gen_fed.begin(), sl.gen_fed.end());
             sl.hist_prompt_len = static_cast<int>(n_prompt);
             sl.park_tick = ctx.prefix_cache ? ctx.prefix_cache->bump_tick() : 0;
             sl.parked = true;
@@ -2312,7 +2311,9 @@ void scheduler_loop(ServerContext* ctx) {
                 const double a0_ms = now_ms();
                 sl.busy = true;
                 ++active_cnt;
-                const bool hit_parked = (park_hit[r] != 0);
+                // The KV page request of an earlier request of this tick can evict the parked slot that was chosen
+                // for this one: then the slot holds no state and the request takes the checkpoint path.
+                const bool hit_parked = (park_hit[r] != 0) && sl.parked;
                 if (sl.parked && !hit_parked) evict_parked(sl);
                 sl.parked = false;
 

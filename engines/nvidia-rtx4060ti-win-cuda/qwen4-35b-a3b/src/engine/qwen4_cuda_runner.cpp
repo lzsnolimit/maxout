@@ -1,4 +1,5 @@
 #include "engine/qwen4_cuda_runner.hpp"
+#include "engine/prefill_split.hpp"
 #include "kernels/exl3_gemv_gemm.cuh"
 #include "kernels/qwen4_ops.cuh"
 
@@ -829,8 +830,11 @@ bool Qwen4CudaRunner::draft_mirror_ready(int first, int count) const {
 bool Qwen4CudaRunner::wait_draft_mirror(int first, int count) {
     for (uint32_t spin = 0;; ++spin) {
         if (draft_mirror_ready(first, count)) return true;
-        if ((spin & 255u) == 255u && cudaStreamQuery(stream_) == cudaSuccess) {
-            return draft_mirror_ready(first, count);
+        if ((spin & 255u) == 255u) {
+            // Stream idle: the tokens are there or they do not come. A stream error (device lost, launch failure)
+            // also ends the wait; the caller then takes the normal copy after the stream sync, which reports it.
+            const cudaError_t q = cudaStreamQuery(stream_);
+            if (q != cudaErrorNotReady) return q == cudaSuccess && draft_mirror_ready(first, count);
         }
         cpu_relax();
     }
@@ -1399,7 +1403,14 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
     half*    pf_idx_q     = reinterpret_cast<half*>(U + (18ULL << 20));                    // 512K
     // Indexer scores: [18.5M .. 28M) is free in the QSA phase (9.5 MiB). The old 4 MiB view at [0 .. 4M) made the
     // query batch smaller than one 64-row Tensor Core tile above 64K context tokens (QWEN4_IDX_SCRATCH_OLD=1).
+    // Default: the 9.5 MiB view with the score kernel of each row as the 4 MiB split chose it (same bits as the old
+    // path; above 262,144 context tokens that is the scalar kernel for all rows). QWEN4_IDX_KERNEL_BY_BATCH=1 lets
+    // the new batch size choose the kernel (Tensor Core also above 262,144 tokens; score bits of those rows differ).
     static const bool idx_scratch_old = (std::getenv("QWEN4_IDX_SCRATCH_OLD") != nullptr);
+    static const bool idx_kernel_by_batch = []() {
+        const char* e = std::getenv("QWEN4_IDX_KERNEL_BY_BATCH");
+        return e != nullptr && e[0] == '1';
+    }();
     float*   pf_idx_sc    = idx_scratch_old ? reinterpret_cast<float*>(U + (0ULL << 20))
                                             : reinterpret_cast<float*>(U + (18ULL << 20) + (512ULL << 10));
     const size_t pf_idx_sc_elems = idx_scratch_old ? (1ULL << 20) : ((19ULL << 19) / sizeof(float));  // 4 MiB or 9.5 MiB
@@ -1567,22 +1578,42 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
                     if (kv_len_max > cfg_.indexer_budget) {
                         ScopedGpuTimer tm_idx(profile_nodes, stream_, &timing_.qsa_idx);
                         const int max_blocks = (kv_len_max + 3) >> 2;
-                        int t_batch = std::max(1, std::min(st, static_cast<int>(pf_idx_sc_elems / static_cast<size_t>(std::max(max_blocks, 1)))));
-                        if (!idx_scratch_old) {
-                            // Whole 64-row tiles, or one half tile of 32 rows (the kernel skips the idle half).
-                            if (t_batch >= 64) t_batch &= ~63;
-                            else if (t_batch >= 32) t_batch = 32;
-                        }
-                        for (int t0 = 0; t0 < st; t0 += t_batch) {
-                            const int tb = std::min(t_batch, st - t0);
+                        const auto idx_launch = [&](int t0, int tb, int score_kernel) {
                             launch_qsa_indexer_topk(
                                 pf_idx_q + static_cast<size_t>(t0) * 512ULL,
                                 kv_pool_.pk_layer_ptr(lw.qsa_idx),
                                 d_block_table_,
                                 pf_idx_sc,
                                 pf_sel_blk + static_cast<size_t>(t0) * static_cast<size_t>(cfg_.indexer_block_topk()),
-                                tb, slice_pos + t0, cfg_.indexer_block_topk(), stream_
+                                tb, slice_pos + t0, cfg_.indexer_block_topk(), stream_, score_kernel
                             );
+                        };
+                        if (idx_scratch_old) {
+                            const int t_batch = qwen4::prefill::indexer_batch_v1(st, max_blocks);
+                            for (int t0 = 0; t0 < st; t0 += t_batch) {
+                                idx_launch(t0, std::min(t_batch, st - t0), kIndexerScoreAuto);
+                            }
+                        } else if (idx_kernel_by_batch) {
+                            const int t_batch = qwen4::prefill::indexer_batch_wide(st, max_blocks, pf_idx_sc_elems);
+                            for (int t0 = 0; t0 < st; t0 += t_batch) {
+                                idx_launch(t0, std::min(t_batch, st - t0), kIndexerScoreAuto);
+                            }
+                        } else {
+                            // Larger batches, but each row keeps the score kernel that the 4 MiB split gave it.
+                            const int tc_rows = qwen4::prefill::indexer_tc_rows_v1(st, max_blocks);
+                            if (tc_rows > 0) {
+                                const int t_batch = qwen4::prefill::indexer_batch_wide(tc_rows, max_blocks, pf_idx_sc_elems);
+                                for (int t0 = 0; t0 < tc_rows; t0 += t_batch) {
+                                    idx_launch(t0, std::min(t_batch, tc_rows - t0), kIndexerScoreTc);
+                                }
+                            }
+                            if (tc_rows < st) {
+                                const int t_batch = std::max(1, std::min(st - tc_rows, static_cast<int>(
+                                    pf_idx_sc_elems / static_cast<size_t>(std::max(max_blocks, 1)))));
+                                for (int t0 = tc_rows; t0 < st; t0 += t_batch) {
+                                    idx_launch(t0, std::min(t_batch, st - t0), kIndexerScoreScalar);
+                                }
+                            }
                         }
                         sel_ptr = pf_sel_blk;
                     }
@@ -1671,9 +1702,11 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
             }
             ++mtp_seq_pos_;
         }
+        // The batches start on the 16-pair grid of the full fill, so each launch has the row count (and thus the
+        // kernel path) of the same launch of the full fill. At most 15 pairs before the window are written too.
         int i = 0;
         if (skip > 1) {
-            i = skip - 1;
+            i = qwen4::prefill::mtp_tail_fill_first_pair(skip, kMaxSpecT);
             mtp_seq_pos_ += i;
             mtp_fill_skipped_tokens_ += static_cast<uint64_t>(i);
         }

@@ -78,8 +78,8 @@ public:
     // starts the SSD reads of the misses and returns at once; finish_gather() waits for the reads and gives the same
     // outputs as gather_unique_rows. The caller can thus start the read of a draft token while the GPU still makes the
     // next draft tokens, and the reads of several open gathers run on the SSD at the same time. All calls come from
-    // one thread. Returns a ticket >= 0, or -1 on an error. When no ticket is free, begin_gather() does the complete
-    // read before it returns (same result).
+    // one thread. Returns a ticket >= 0, or -1 on an error or when no ticket is free (the callers keep fewer
+    // than kNumAsyncGathers gathers open).
     static constexpr int kNumAsyncGathers = 16;
     int begin_gather(
         const std::vector<int64_t>& row_ids,
@@ -105,8 +105,8 @@ public:
         uint64_t total_cache_hits = 0;
         double total_io_ms = 0.0;
     };
-    Stats stats() const { return stats_; }
-    void reset_stats() { stats_ = Stats{}; }
+    Stats stats() const { std::lock_guard<std::mutex> lk(gather_mu_); return stats_; }
+    void reset_stats() { std::lock_guard<std::mutex> lk(gather_mu_); stats_ = Stats{}; }
     size_t ram_cache_bytes() const { return hot_cache_.size() * sizeof(HotPleEntry); }
     void clear_ram_cache();
 
@@ -163,9 +163,10 @@ private:
     std::unique_ptr<WorkerPool> pool_;
 
     Stats stats_;
-    // One gather at a time: the worker pool, the bounce buffers, the hot cache and the statistics are shared.
-    // A prefill lookahead gather on another thread and a decode gather then run one after the other.
-    std::mutex gather_mu_;
+    // The hot cache and the statistics are shared by all gathers. gather_unique_rows holds this mutex for the whole
+    // call; begin_gather and finish_gather hold it while they run (not between the two calls). A prefill lookahead
+    // gather on another thread and a decode gather then never touch the cache at the same time.
+    mutable std::mutex gather_mu_;
 };
 
 }  // namespace qwen4

@@ -209,6 +209,10 @@ void launch_qsa_kv_only_write_k4v4(
 );
 
 // Score BF16 pooled indexer keys for query token t and select top-K blocks (block_topk <= 512).
+// score_kernel: kIndexerScoreAuto = Tensor Core kernel for T >= 16, scalar kernel below; the two other values name
+// the kernel (the reference switch still gives the scalar kernel). A row has the same score bits in each batch of
+// one kernel; the two kernels differ in the last bits.
+enum IndexerScoreKernel : int { kIndexerScoreAuto = 0, kIndexerScoreTc = 1, kIndexerScoreScalar = 2 };
 void launch_qsa_indexer_topk(
     const half* idx_q,           // [T, 4, 128]
     const uint16_t* pk_pool_layer, // [num_pages, 4, 128] BF16
@@ -218,7 +222,8 @@ void launch_qsa_indexer_topk(
     int T,
     int pos_offset,
     int block_topk,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int score_kernel = kIndexerScoreAuto
 );
 
 // Top-K block selection only (no scoring): row t of `scores` has `max_blocks` values, of which the first
