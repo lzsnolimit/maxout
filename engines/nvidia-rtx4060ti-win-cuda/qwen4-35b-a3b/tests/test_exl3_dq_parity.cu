@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -283,6 +284,190 @@ int main(int argc, char** argv) {
     ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 5, true);
     ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 40, true);
     ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 207, true);
+
+    // 5a. Parallel graph branches (QWEN4_GRAPH_FORK): the HC inject reduce on an auxiliary stream, and the shared
+    //     expert in 2 phases with its first phase on an auxiliary stream, give the same bits as the one-chain path.
+    //     Each case runs the chain eagerly and the branch form through a captured graph.
+    {
+        cudaStream_t aux = nullptr;
+        cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+        cudaStreamCreate(&aux);
+        cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming);
+        const qwen4::HcInjectFork inj_fork{aux, ev_fork, ev_join};
+        // Runs `body` in a stream capture, launches the graph one time and reports the nodes that have 2 or more
+        // inputs (a join in front of a later node) and the nodes that have 2 or more dependents (a fork).
+        auto run_captured = [&](const std::function<void()>& body, int* multi_in, int* multi_out = nullptr) -> bool {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+            body();
+            if (cudaStreamEndCapture(stream, &g) != cudaSuccess || !g) return false;
+            size_t n = 0;
+            cudaGraphGetNodes(g, nullptr, &n);
+            std::vector<cudaGraphNode_t> nodes(n);
+            cudaGraphGetNodes(g, nodes.data(), &n);
+            int mi = 0, mo = 0;
+            for (size_t i = 0; i < n; ++i) {
+                size_t din = 0, dout = 0;
+                cudaGraphNodeGetDependencies(nodes[i], nullptr, nullptr, &din);
+                cudaGraphNodeGetDependentNodes(nodes[i], nullptr, nullptr, &dout);
+                if (din > 1) ++mi;
+                if (dout > 1) ++mo;
+            }
+            (void)cudaGetLastError();
+            if (multi_in) *multi_in = mi;
+            if (multi_out) *multi_out = mo;
+            bool good = (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) == cudaSuccess) &&
+                        (cudaGraphLaunch(ge, stream) == cudaSuccess) &&
+                        (cudaStreamSynchronize(stream) == cudaSuccess);
+            if (ge) cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+            return good;
+        };
+
+        auto test_hc_fork = [&](const qwen4::HyperConnectionWeights& hc, int M, bool with_apply) -> bool {
+            std::vector<float> h_str(static_cast<size_t>(M) * 8192), h_pp(static_cast<size_t>(M) * 4);
+            std::vector<half> h_br(static_cast<size_t>(M) * 2048);
+            for (size_t i = 0; i < h_str.size(); ++i) h_str[i] = 0.25f * std::sin(static_cast<float>(i) * 0.031f);
+            for (size_t i = 0; i < h_br.size(); ++i) h_br[i] = __float2half_rn(0.15f * std::cos(static_cast<float>(i) * 0.073f));
+            for (size_t i = 0; i < h_pp.size(); ++i) h_pp[i] = 0.8f + 0.1f * static_cast<float>(i % 4);
+            float *d_str[2] = {}, *d_post[2] = {};
+            half *d_mix[2] = {}, *d_br = nullptr, *d_hn = nullptr, *d_hl = nullptr, *d_hu = nullptr, *d_hi = nullptr;
+            cudaMalloc(&d_br, h_br.size() * sizeof(half));
+            cudaMalloc(&d_hn, static_cast<size_t>(M) * 8192 * sizeof(half));
+            cudaMalloc(&d_hl, static_cast<size_t>(M) * 256 * sizeof(half));
+            cudaMalloc(&d_hu, std::max<size_t>(M, 16) * 8192 * sizeof(half));
+            cudaMalloc(&d_hi, static_cast<size_t>(M) * 16 * sizeof(float));
+            cudaMemcpy(d_br, h_br.data(), h_br.size() * sizeof(half), cudaMemcpyHostToDevice);
+            for (int v = 0; v < 2; ++v) {
+                cudaMalloc(&d_str[v], h_str.size() * sizeof(float));
+                cudaMalloc(&d_post[v], h_pp.size() * sizeof(float));
+                cudaMalloc(&d_mix[v], static_cast<size_t>(M) * 2048 * sizeof(half));
+                cudaMemcpy(d_str[v], h_str.data(), h_str.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_post[v], h_pp.data(), h_pp.size() * sizeof(float), cudaMemcpyHostToDevice);
+            }
+            auto launch = [&](int v, const qwen4::HcInjectFork* f) {
+                if (with_apply) {
+                    qwen4::launch_hc_apply_and_mix_f16(cublas, hc, d_str[v], d_br, d_post[v], d_mix[v], d_post[v],
+                                                       d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream, f);
+                } else {
+                    qwen4::launch_hc_mix_f16(cublas, hc, d_str[v], d_mix[v], d_post[v],
+                                             d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream, f);
+                }
+            };
+            launch(0, nullptr);
+            cudaStreamSynchronize(stream);
+            int multi_in = 0, multi_out = 0;
+            bool good = run_captured([&] { launch(1, &inj_fork); }, &multi_in, &multi_out);
+            std::vector<float> hs[2], hp[2];
+            std::vector<half> hm[2];
+            for (int v = 0; v < 2; ++v) {
+                hs[v].resize(h_str.size()); hp[v].resize(h_pp.size()); hm[v].resize(static_cast<size_t>(M) * 2048);
+                cudaMemcpy(hs[v].data(), d_str[v], hs[v].size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hp[v].data(), d_post[v], hp[v].size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hm[v].data(), d_mix[v], hm[v].size() * sizeof(half), cudaMemcpyDeviceToHost);
+                cudaFree(d_str[v]); cudaFree(d_post[v]); cudaFree(d_mix[v]);
+            }
+            cudaFree(d_br); cudaFree(d_hn); cudaFree(d_hl); cudaFree(d_hu); cudaFree(d_hi);
+            const bool same = std::memcmp(hs[0].data(), hs[1].data(), hs[0].size() * sizeof(float)) == 0 &&
+                              std::memcmp(hp[0].data(), hp[1].data(), hp[0].size() * sizeof(float)) == 0 &&
+                              std::memcmp(hm[0].data(), hm[1].data(), hm[0].size() * sizeof(half)) == 0;
+            // The branch exists only on the M <= 16 path: the norm kernel then has 2 dependents (reduce, down).
+            // No kernel follows the join here, so no node has 2 inputs.
+            const bool shape = (M <= 16) ? (multi_out == 1) : (multi_out == 0);
+            std::cout << "[HC FORK M=" << M << (with_apply ? " apply_mix" : " mix") << "] bit_equal=" << same
+                      << " fork_nodes=" << multi_out << "\n";
+            return good && same && shape;
+        };
+        for (int M : {1, 5, 16, 40}) {
+            ok &= test_hc_fork(weights.layers()[0].attn_hc, M, false);
+            ok &= test_hc_fork(weights.layers()[0].mlp_hc, M, true);
+        }
+
+        auto test_shared_phases = [&](const qwen4::MoeWeights& moe, int M) -> bool {
+            std::vector<half> hx(static_cast<size_t>(M) * 2048), ho(static_cast<size_t>(M) * 2048);
+            for (size_t i = 0; i < hx.size(); ++i) {
+                hx[i] = __float2half_rn(0.20f * std::sin(static_cast<float>(i) * 0.013f + 0.2f));
+                ho[i] = __float2half_rn(0.10f * std::cos(static_cast<float>(i) * 0.029f));
+            }
+            half *dx = nullptr, *d_out[2] = {}, *d_xh[2] = {}, *d_yh[2] = {}, *d_gs[2] = {};
+            cudaMalloc(&dx, hx.size() * sizeof(half));
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice);
+            for (int v = 0; v < 2; ++v) {
+                cudaMalloc(&d_out[v], ho.size() * sizeof(half));
+                cudaMalloc(&d_xh[v], static_cast<size_t>(M) * 4096 * sizeof(half));
+                cudaMalloc(&d_yh[v], 1ULL << 20);
+                cudaMalloc(&d_gs[v], static_cast<size_t>(M) * sizeof(half));
+                cudaMemcpy(d_out[v], ho.data(), ho.size() * sizeof(half), cudaMemcpyHostToDevice);
+            }
+            qwen4::launch_moe_shared_m_fast(moe, dx, d_out[0], d_xh[0], d_yh[0], d_gs[0], M, stream);
+            cudaStreamSynchronize(stream);
+            int multi_in = 0;
+            bool good = run_captured([&] {
+                cudaEventRecord(ev_fork, stream);
+                cudaStreamWaitEvent(aux, ev_fork, 0);
+                qwen4::launch_moe_shared_m_fast(moe, dx, d_out[1], d_xh[1], d_yh[1], d_gs[1], M, aux, 1);
+                cudaEventRecord(ev_join, aux);
+                cudaStreamWaitEvent(stream, ev_join, 0);
+                qwen4::launch_moe_shared_m_fast(moe, dx, d_out[1], d_xh[1], d_yh[1], d_gs[1], M, stream, 2);
+            }, &multi_in);
+            std::vector<half> h0(ho.size()), h1(ho.size());
+            cudaMemcpy(h0.data(), d_out[0], h0.size() * sizeof(half), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), d_out[1], h1.size() * sizeof(half), cudaMemcpyDeviceToHost);
+            cudaFree(dx);
+            for (int v = 0; v < 2; ++v) { cudaFree(d_out[v]); cudaFree(d_xh[v]); cudaFree(d_yh[v]); cudaFree(d_gs[v]); }
+            const bool same = std::memcmp(h0.data(), h1.data(), h0.size() * sizeof(half)) == 0;
+            const bool changed = std::memcmp(h0.data(), ho.data(), h0.size() * sizeof(half)) != 0;
+            std::cout << "[SHARED PHASES M=" << M << "] bit_equal=" << same << " output_changed=" << changed << "\n";
+            return good && same && changed;
+        };
+        for (int M : {1, 5, 16}) ok &= test_shared_phases(weights.layers()[0].moe, M);
+
+        // L2 prefetch kernel: it reads only. Regions with odd alignment, a null region and a region below 32 bytes
+        // are legal input; the data and the sink keep their values, alone and as a branch of a captured graph.
+        {
+            const size_t n = (3ULL << 20) + 40;
+            std::vector<uint8_t> h(n), h2(n);
+            for (size_t i = 0; i < n; ++i) h[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xffu);
+            uint8_t* d = nullptr;
+            uint32_t* d_sink = nullptr;
+            cudaMalloc(&d, n);
+            cudaMalloc(&d_sink, sizeof(uint32_t));
+            cudaMemcpy(d, h.data(), n, cudaMemcpyHostToDevice);
+            const uint32_t sink0 = 0x12345678u;
+            cudaMemcpy(d_sink, &sink0, sizeof(uint32_t), cudaMemcpyHostToDevice);
+            const qwen4::L2Region regs[5] = {
+                {d + 3, (1ULL << 20) + 5}, {nullptr, 4096}, {d + (1ULL << 20) + 64, 20},
+                {d + (2ULL << 20), 1ULL << 20}, {d + (3ULL << 20), 40}};
+            qwen4::launch_l2_prefetch(regs, 5, d_sink, stream);
+            qwen4::launch_l2_prefetch(regs + 1, 2, d_sink, stream);   // no usable region: no launch
+            cudaStreamSynchronize(stream);
+            int multi_in = 0;
+            bool good = run_captured([&] {
+                cudaEventRecord(ev_fork, stream);
+                cudaStreamWaitEvent(aux, ev_fork, 0);
+                qwen4::launch_l2_prefetch(regs, 5, d_sink, aux);
+                qwen4::launch_l2_prefetch(regs + 3, 1, d_sink, stream);
+                cudaEventRecord(ev_join, aux);
+                cudaStreamWaitEvent(stream, ev_join, 0);
+                qwen4::launch_l2_prefetch(regs + 4, 1, d_sink, stream);
+            }, &multi_in);
+            uint32_t sink1 = 0;
+            cudaMemcpy(h2.data(), d, n, cudaMemcpyDeviceToHost);
+            cudaMemcpy(&sink1, d_sink, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+            const bool same = std::memcmp(h.data(), h2.data(), n) == 0 && sink1 == sink0;
+            good = good && (cudaGetLastError() == cudaSuccess);
+            std::cout << "[L2 PREFETCH] data_unchanged=" << same << " join_nodes=" << multi_in << " ok=" << good << "\n";
+            ok &= (good && same && multi_in == 1);
+            cudaFree(d);
+            cudaFree(d_sink);
+        }
+
+        cudaEventDestroy(ev_fork);
+        cudaEventDestroy(ev_join);
+        cudaStreamDestroy(aux);
+    }
 
     // 5b. Verify Dense QSA Prefill TC Kernel (T=207) vs Exact T=1 Decode Reference!
     {

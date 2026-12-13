@@ -2134,6 +2134,51 @@ static inline void launch_dense_linear_f16_16f(
     );
 }
 
+__global__ void l2_prefetch_kernel(
+    const uint4* __restrict__ p0, uint32_t n0,
+    const uint4* __restrict__ p1, uint32_t n1,
+    const uint4* __restrict__ p2, uint32_t n2,
+    const uint4* __restrict__ p3, uint32_t n3,
+    uint32_t* __restrict__ sink
+) {
+    const uint32_t total = n0 + n1 + n2 + n3;
+    const uint32_t per_block = (total + gridDim.x - 1) / gridDim.x;
+    const uint32_t b0 = blockIdx.x * per_block;
+    const uint32_t b1 = (b0 + per_block < total) ? (b0 + per_block) : total;
+    uint32_t acc = 0;
+    for (uint32_t i = b0 + threadIdx.x; i < b1; i += blockDim.x) {
+        const uint4* q;
+        if (i < n0) q = p0 + i;
+        else if (i < n0 + n1) q = p1 + (i - n0);
+        else if (i < n0 + n1 + n2) q = p2 + (i - n0 - n1);
+        else q = p3 + (i - n0 - n1 - n2);
+        acc += __ldg(q).x;
+    }
+    // Keeps the loads alive; the condition is false for almost all data, and the value has no reader.
+    if (acc == 0x9e3779b9u && threadIdx.x == 0) sink[0] = acc;
+}
+
+void launch_l2_prefetch(const L2Region* regions, int n_regions, uint32_t* sink, cudaStream_t stream) {
+    const uint4* p[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint32_t n[4] = {0, 0, 0, 0};
+    size_t total = 0;
+    int k = 0;
+    for (int i = 0; i < n_regions && k < 4; ++i) {
+        if (regions[i].ptr == nullptr || regions[i].bytes < 32) continue;
+        // Whole 16-byte words inside the region.
+        const uintptr_t a = (reinterpret_cast<uintptr_t>(regions[i].ptr) + 15u) & ~static_cast<uintptr_t>(15u);
+        const uintptr_t e = (reinterpret_cast<uintptr_t>(regions[i].ptr) + regions[i].bytes) & ~static_cast<uintptr_t>(15u);
+        if (e <= a) continue;
+        p[k] = reinterpret_cast<const uint4*>(a);
+        n[k] = static_cast<uint32_t>((e - a) >> 4);
+        total += n[k];
+        ++k;
+    }
+    if (total == 0) return;
+    const int blocks = static_cast<int>(std::min<size_t>(128, std::max<size_t>(1, total / 2048)));   // 32 KiB or more for each block
+    l2_prefetch_kernel<<<blocks, 128, 0, stream>>>(p[0], n[0], p[1], n[1], p[2], n[2], p[3], n[3], sink);
+}
+
 void launch_hc_mix_f16(
     cublasHandle_t cublas,
     const HyperConnectionWeights& hc,
@@ -2146,10 +2191,12 @@ void launch_hc_mix_f16(
     half* scratch_inj,
     int M,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const HcInjectFork* inj_fork
 ) {
     const bool has_inj = (post_out_f32 != nullptr && hc.block_inject.ptr != nullptr);
     const bool fuse_inj = has_inj && !exl3_force_reference();
+    bool par_inj = fuse_inj && inj_fork != nullptr && inj_fork->aux != nullptr && M <= 16;
     hc_norm_f32_to_f16_kernel<<<M * 4, 256, 0, stream>>>(
         streams_f32, hc.hc_norm.ptr, scratch_normed,
         fuse_inj ? reinterpret_cast<const half*>(hc.block_inject.ptr) : nullptr,
@@ -2157,9 +2204,15 @@ void launch_hc_mix_f16(
         M, 4, 2048, eps
     );
     if (fuse_inj) {
-        hc_inject_reduce4_kernel<<<(M * 4 + 255) / 256, 256, 0, stream>>>(
+        if (par_inj) {
+            // On an error the reduce kernel stays on the main stream.
+            par_inj = (cudaEventRecord(inj_fork->fork_ev, stream) == cudaSuccess) &&
+                      (cudaStreamWaitEvent(inj_fork->aux, inj_fork->fork_ev, 0) == cudaSuccess);
+        }
+        hc_inject_reduce4_kernel<<<(M * 4 + 255) / 256, 256, 0, par_inj ? inj_fork->aux : stream>>>(
             reinterpret_cast<const float*>(scratch_inj), post_out_f32, M
         );
+        if (par_inj) cudaEventRecord(inj_fork->join_ev, inj_fork->aux);
     }
     if (M <= 16 && !exl3_force_reference()) {
         // Wave D4: Unified BM=16 Tensor-Core HC Down + Up-Collapse for M=1..16 (saturates 288 GB/s, bit-identical!)
@@ -2171,6 +2224,7 @@ void launch_hc_mix_f16(
         hc_up_collapse_mma_m16_kernel<<<128, 32, 0, stream>>>(
             scratch_normed, scratch_lowrank, reinterpret_cast<const half*>(hc.input_mix_up.ptr), mixed_out_f16, M
         );
+        if (par_inj) cudaStreamWaitEvent(stream, inj_fork->join_ev, 0);
         return;
     }
 
@@ -4360,10 +4414,12 @@ void launch_hc_apply_and_mix_f16(
     half* scratch_inj,
     int M,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const HcInjectFork* inj_fork
 ) {
     const bool has_inj = (post_out_f32 != nullptr && hc.block_inject.ptr != nullptr);
     const bool fuse_inj = has_inj && !exl3_force_reference();
+    bool par_inj = fuse_inj && inj_fork != nullptr && inj_fork->aux != nullptr && M <= 16;
     hc_apply_and_norm_f32_to_f16_kernel<<<M * 4, 256, 0, stream>>>(
         streams_f32_io, prev_branch_f16, prev_post_f32, hc.hc_norm.ptr, scratch_normed,
         fuse_inj ? reinterpret_cast<const half*>(hc.block_inject.ptr) : nullptr,
@@ -4371,9 +4427,15 @@ void launch_hc_apply_and_mix_f16(
         M, 4, 2048, eps
     );
     if (fuse_inj) {
-        hc_inject_reduce4_kernel<<<(M * 4 + 255) / 256, 256, 0, stream>>>(
+        if (par_inj) {
+            // On an error the reduce kernel stays on the main stream.
+            par_inj = (cudaEventRecord(inj_fork->fork_ev, stream) == cudaSuccess) &&
+                      (cudaStreamWaitEvent(inj_fork->aux, inj_fork->fork_ev, 0) == cudaSuccess);
+        }
+        hc_inject_reduce4_kernel<<<(M * 4 + 255) / 256, 256, 0, par_inj ? inj_fork->aux : stream>>>(
             reinterpret_cast<const float*>(scratch_inj), post_out_f32, M
         );
+        if (par_inj) cudaEventRecord(inj_fork->join_ev, inj_fork->aux);
     }
     if (M <= 16 && !exl3_force_reference()) {
         float* splits_f32 = reinterpret_cast<float*>(scratch_up);
@@ -4384,6 +4446,7 @@ void launch_hc_apply_and_mix_f16(
         hc_up_collapse_mma_m16_kernel<<<128, 32, 0, stream>>>(
             scratch_normed, scratch_lowrank, reinterpret_cast<const half*>(hc.input_mix_up.ptr), mixed_out_f16, M
         );
+        if (par_inj) cudaStreamWaitEvent(stream, inj_fork->join_ev, 0);
         return;
     }
     if (!exl3_force_reference()) {
@@ -6538,8 +6601,16 @@ void launch_moe_shared_m_fast(
     half* scratch_yh,
     half* scratch_gate_scalar,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int phase
 ) {
+    float* yh_f32 = reinterpret_cast<float*>(scratch_yh);
+    if (phase == 2) {
+        moe_shared_post_add_f32_m_kernel<<<dim3(2, M), 256, 0, stream>>>(
+            yh_f32, reinterpret_cast<const half*>(moe.shared_down.svh), scratch_gate_scalar, moe_out_io, M
+        );
+        return;
+    }
     moe_shared_pre_and_gate_m_kernel<<<dim3(5, M), 256, 0, stream>>>(
         x_in,
         reinterpret_cast<const half*>(moe.shared_gate.suh),
@@ -6549,7 +6620,6 @@ void launch_moe_shared_m_fast(
         scratch_gate_scalar,
         M
     );
-    float* yh_f32 = reinterpret_cast<float*>(scratch_yh);
     // Wave D4: Unified BM=16 Tensor-Core MMA Shared Expert (128 blocks, zero memset, zero atomic, bit-identical M=1..16!)
     moe_shared_gate_up_mma_m16_k6_kernel<<<dim3(8, 2, 8), 128, 0, stream>>>(
         scratch_xh, moe.shared_gate.trellis, moe.shared_up.trellis, yh_f32, M
@@ -6565,6 +6635,7 @@ void launch_moe_shared_m_fast(
     moe_shared_down_mma_m16_k6_kernel<<<dim3(32, 4), 128, 0, stream>>>(
         scratch_xh, moe.shared_down.trellis, yh_f32, M
     );
+    if (phase == 1) return;
     moe_shared_post_add_f32_m_kernel<<<dim3(2, M), 256, 0, stream>>>(
         yh_f32,
         reinterpret_cast<const half*>(moe.shared_down.svh),

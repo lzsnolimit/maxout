@@ -2502,7 +2502,10 @@ std::string build_status_json(ServerContext& ctx) {
         << "\"last_decode_ways\":" << ctx.stats.last_decode_ways << ","
         << "\"total_prompt_tokens\":" << ctx.stats.total_prompt_tokens << ","
         << "\"total_reused_tokens\":" << ctx.stats.total_reused_tokens << ","
-        << "\"total_generated_tokens\":" << ctx.stats.total_generated_tokens
+        << "\"total_generated_tokens\":" << ctx.stats.total_generated_tokens << ","
+        << "\"graph_fork\":" << ctx.runner.graph_fork() << ","
+        << "\"fork_regions\":" << ctx.runner.fork_regions() << ","
+        << "\"fork_faults\":" << ctx.runner.fork_faults()
         << "},"
         << "\"memory\":{"
         << "\"vram_used_mib\":" << vram_used_mib << ","

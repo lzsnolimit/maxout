@@ -184,6 +184,48 @@ Qwen4CudaRunner::~Qwen4CudaRunner() {
     shutdown();
 }
 
+bool Qwen4CudaRunner::ensure_fork_resources() {
+    if (fork_ready_) return true;
+    bool ok = (cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) == cudaSuccess);
+    for (int i = 0; i < kForkAux && ok; ++i) {
+        ok = (cudaStreamCreate(&fork_stream_[i]) == cudaSuccess) &&
+             (cudaEventCreateWithFlags(&join_ev_[i], cudaEventDisableTiming) == cudaSuccess);
+    }
+    if (!ok) {
+        (void)cudaGetLastError();
+        return false;   // handles made up to here are released in shutdown()
+    }
+    fork_ready_ = true;
+    hc_inj_fork_.aux = fork_stream_[2];
+    hc_inj_fork_.fork_ev = fork_ev_;
+    hc_inj_fork_.join_ev = join_ev_[2];
+    return true;
+}
+
+void Qwen4CudaRunner::invalidate_all_graphs() {
+    invalidate_single_stream_graphs();
+    for (int w = 0; w < kMaxSlots; ++w) {
+        multi_plain_a_[w].reset();
+        multi_plain_b_[w].reset();
+        multi_mtp_draft_[w].reset();
+        multi_mtp_draft_sampled_[w].reset();
+        multi_verify_a_[w].reset();
+        multi_verify_b_[w].reset();
+        captured_multi_k_[w] = 0;
+        captured_multi_sampled_k_[w] = 0;
+    }
+}
+
+bool Qwen4CudaRunner::set_graph_fork(int mask) {
+    if (stream_) cudaStreamSynchronize(stream_);
+    invalidate_all_graphs();
+    const int want = mask & kGraphForkDefault;
+    int eff = want;
+    if (eff && !ensure_fork_resources()) eff = 0;
+    graph_fork_ = eff;
+    return eff == want;
+}
+
 void Qwen4CudaRunner::invalidate_single_stream_graphs() {
     decode_graph_a_.reset();
     decode_graph_b_.reset();
@@ -226,6 +268,14 @@ void Qwen4CudaRunner::shutdown() {
         cudaStreamDestroy(stream_);
         stream_ = nullptr;
     }
+    for (int i = 0; i < kForkAux; ++i) {
+        if (fork_stream_[i]) { cudaStreamDestroy(fork_stream_[i]); fork_stream_[i] = nullptr; }
+        if (join_ev_[i]) { cudaEventDestroy(join_ev_[i]); join_ev_[i] = nullptr; }
+    }
+    if (fork_ev_) { cudaEventDestroy(fork_ev_); fork_ev_ = nullptr; }
+    fork_ready_ = false;
+    graph_fork_ = 0;
+    hc_inj_fork_ = HcInjectFork{};
     if (cublas_) {
         cublasDestroy(cublas_);
         cublas_ = nullptr;
@@ -319,6 +369,11 @@ bool Qwen4CudaRunner::init(
     use_cuda_graph_ = !(g_env && g_env[0] == '0');
     const char* s_env = std::getenv("QWEN4_SUFFIX_DRAFT");
     use_suffix_draft_ = !(s_env && s_env[0] == '0');
+    // Parallel graph branches (bit mask, see fork_on). They do not change the output bits, so the default is on.
+    // QWEN4_GRAPH_FORK=0 is the reference path: one chain of nodes.
+    const char* gf_env = std::getenv("QWEN4_GRAPH_FORK");
+    graph_fork_ = gf_env ? (std::atoi(gf_env) & kGraphForkDefault) : kGraphForkDefault;
+    if (graph_fork_ && !ensure_fork_resources()) graph_fork_ = 0;
     // Early PLE read of the draft tokens (QWEN4_PLE_EARLY=0 is the reference path: all draft rows behind layer 0).
     const char* pe_env = std::getenv("QWEN4_PLE_EARLY");
     ple_early_read_ = !(pe_env && pe_env[0] == '0');
@@ -639,6 +694,16 @@ bool Qwen4CudaRunner::alloc_state_and_scratch(std::string* err) {
     d_logits_ = reinterpret_cast<half*>(d_pf_union_ + (12ULL << 20));       // [12..20M) after L39
     idx_score_stride_ = std::max(1, (kv_pool_.capacity_tokens() + 3) >> 2);
     d_exl3_w_recon_ = reinterpret_cast<half*>(x + o_wr);
+    // Scratch of the auxiliary fork branches: [24..28M) of d_pf_union_ (no new VRAM). In decode this union holds
+    // d_exl3_yh_ [0..8M), the index scores from 8M, and behind the last layer d_logits_ [12..20M) and
+    // d_target_probs_ [0..12M). The index-score kernels and the kernels behind the last layer never run while a
+    // branch is open (each branch is joined inside its emit helper), so the lifetimes do not overlap; prefill uses
+    // the whole union and never runs beside a branch.
+    for (int i = 0; i < kForkAux; ++i) {
+        uint8_t* b = d_pf_union_ + (24ULL << 20) + static_cast<size_t>(i) * ((1ULL << 20) + (128ULL << 10));
+        d_fork_xh_[i] = reinterpret_cast<half*>(b);                    // 128 KiB = kMaxSpecT x 4096 FP16
+        d_fork_yh_[i] = reinterpret_cast<half*>(b + (128ULL << 10));   // 1 MiB (split-K sums need 512 KiB at most)
+    }
 
     d_qkv_ = reinterpret_cast<half*>(x + o_qkv);
     d_qkv_conv_ = reinterpret_cast<half*>(x + o_qkc);
@@ -1627,22 +1692,98 @@ bool Qwen4CudaRunner::forward_prefill_chunk(
     return true;
 }
 
+// A CUDA error in a fork or join call turns the branches off for the process (the chain path stays correct).
+// The capture that is open at that time can fail one time; the next capture is a chain.
+bool Qwen4CudaRunner::fork_check(cudaError_t ce) {
+    if (ce == cudaSuccess) return true;
+    (void)cudaGetLastError();
+    graph_fork_ = 0;
+    fork_faults_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool Qwen4CudaRunner::fork_capturing() const {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream_, &st) == cudaSuccess && st == cudaStreamCaptureStatusActive;
+}
+
+bool Qwen4CudaRunner::fork_begin(int n_aux) {
+    bool ok = fork_check(cudaEventRecord(fork_ev_, stream_));
+    for (int i = 0; i < n_aux && ok; ++i) ok = fork_check(cudaStreamWaitEvent(fork_stream_[i], fork_ev_, 0));
+    if (!ok) {
+        fork_join(n_aux);   // close what is open; the caller launches on the main stream
+        return false;
+    }
+    fork_regions_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void Qwen4CudaRunner::fork_join(int n_aux) {
+    for (int i = 0; i < n_aux; ++i) {
+        if (fork_check(cudaEventRecord(join_ev_[i], fork_stream_[i]))) {
+            fork_check(cudaStreamWaitEvent(stream_, join_ev_[i], 0));
+        }
+    }
+}
+
+// GDN input projections of one layer: in_proj_qkv, in_proj_z and in_proj_a/b read d_mixed_ and write 3 outputs.
+void Qwen4CudaRunner::emit_gdn_in_proj(const Qwen4LayerWeights& lw, half* qkv_dst, half* a_dst, half* b_dst, int M) {
+    const bool par = fork_on(M, 1) && !exl3_force_reference() && fork_begin(2);
+    cudaStream_t s_z = par ? fork_stream_[0] : stream_;
+    cudaStream_t s_ab = par ? fork_stream_[1] : stream_;
+    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, qkv_dst, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
+    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_,
+                           par ? d_fork_xh_[0] : d_exl3_xh_, par ? d_fork_yh_[0] : d_exl3_yh_, d_exl3_w_recon_, M, s_z);
+    launch_gdn_proj_ab_m_fast(d_mixed_,
+                              reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
+                              reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
+                              a_dst, b_dst, M, s_ab);
+    if (par) fork_join(2);
+}
+
+// QSA input projections of one layer: q, k, v (and the index projection) read d_mixed_ and write 3 or 4 outputs.
+void Qwen4CudaRunner::emit_qsa_in_proj(const Qwen4LayerWeights& lw, int M, bool with_index) {
+    const int n_aux = with_index ? 3 : 2;
+    const bool par = fork_on(M, 1) && !exl3_force_reference() && fork_begin(n_aux);
+    auto st = [&](int i) { return par ? fork_stream_[i] : stream_; };
+    auto xh = [&](int i) { return par ? d_fork_xh_[i] : d_exl3_xh_; };
+    auto yh = [&](int i) { return par ? d_fork_yh_[i] : d_exl3_yh_; };
+    launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
+    launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, xh(0), yh(0), d_exl3_w_recon_, M, st(0));
+    launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, xh(1), yh(1), d_exl3_w_recon_, M, st(1));
+    if (with_index) {
+        launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, xh(2), yh(2), d_exl3_w_recon_, M, st(2));
+    }
+    if (par) fork_join(n_aux);
+}
+
+// MoE of one layer: router + routed experts (write d_branch_) and the shared expert (adds into d_branch_ at the end).
+void Qwen4CudaRunner::emit_moe(const Qwen4LayerWeights& lw, int M) {
+    const bool par = fork_on(M, 2) && !exl3_force_reference() && fork_begin(1);
+    if (par) {
+        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_fork_xh_[0], d_fork_yh_[0], d_shared_gate_, M, fork_stream_[0], 1);
+    }
+    launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
+                             d_router_logits_, d_top8_ids_, d_top8_w_, M, cfg_.norm_topk_prob, stream_);
+    launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
+                              d_moe_mid_, d_exl3_xh_, d_exl3_yh_, M, stream_, d_moe_u_buf_);
+    if (par) {
+        fork_join(1);
+        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_fork_xh_[0], d_fork_yh_[0], d_shared_gate_, M, stream_, 2);
+    } else {
+        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, M, stream_);
+    }
+}
+
 void Qwen4CudaRunner::emit_embed_and_layer0_m1() {
     launch_exl3_embed_lookup_f16(weights_.embed_tokens(), d_token_ids_, d_emb_, 1, stream_);
     launch_hc_expand_f32(d_emb_, d_streams_, 1, cfg_.hidden_size, stream_);
 
     const auto& lw = weights_.layers()[0];
     launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
+                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
     // Layer 0 is linear_attention (GDN)
-    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, d_qkv_,
-                           d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_,
-                           d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-    launch_gdn_proj_ab_m1_fast(d_mixed_,
-                               reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                               reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
-                               d_gdn_a_, d_gdn_b_, stream_);
+    emit_gdn_in_proj(lw, d_qkv_, d_gdn_a_, d_gdn_b_, 1);
     launch_gdn_conv1d_silu_f16(d_qkv_, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)],
                                d_qkv_conv_, 1, 8192, stream_);
     launch_gdn_recurrence_verify_k_f32(d_qkv_conv_, d_gdn_a_, d_gdn_b_, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
@@ -1651,16 +1792,13 @@ void Qwen4CudaRunner::emit_embed_and_layer0_m1() {
     launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_,
                            d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
     launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-    launch_moe_router_m1_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                              d_router_logits_, d_top8_ids_, d_top8_w_, cfg_.norm_topk_prob, stream_);
-    launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                              d_moe_mid_, d_exl3_xh_, d_exl3_yh_, 1, stream_);
-    launch_moe_shared_m1_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, stream_);
+                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+    emit_moe(lw, 1);
     launch_hc_apply_f32(d_streams_, d_branch_, d_post_, 1, cfg_.hc_count, cfg_.hidden_size, stream_);
 }
 
 void Qwen4CudaRunner::emit_layers1_to_end_m1(bool use_devpos) {
+    bool pending_mlp_apply = false;   // residual apply of layer l fused into the first norm of layer l + 1
     for (int l = 1; l < cfg_.num_hidden_layers; ++l) {
         const auto& lw = weights_.layers()[static_cast<size_t>(l)];
         if (lw.ple.present) {
@@ -1678,18 +1816,17 @@ void Qwen4CudaRunner::emit_layers1_to_end_m1(bool use_devpos) {
                                             lw.ple.conv1d.ptr, 1, stream_);
         }
 
-        launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
+        if (pending_mlp_apply) {
+            launch_hc_apply_and_mix_f16(cublas_, lw.attn_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
+                                        d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        } else {
+            launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
+                              d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        }
+        pending_mlp_apply = false;
 
         if (lw.is_linear) {
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, d_qkv_,
-                                   d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_,
-                                   d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-            launch_gdn_proj_ab_m1_fast(d_mixed_,
-                                       reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                                       reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
-                                       d_gdn_a_, d_gdn_b_, stream_);
+            emit_gdn_in_proj(lw, d_qkv_, d_gdn_a_, d_gdn_b_, 1);
             launch_gdn_conv1d_silu_f16(d_qkv_, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)],
                                        d_qkv_conv_, 1, 8192, stream_);
             launch_gdn_recurrence_verify_k_f32(d_qkv_conv_, d_gdn_a_, d_gdn_b_, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
@@ -1698,14 +1835,7 @@ void Qwen4CudaRunner::emit_layers1_to_end_m1(bool use_devpos) {
             launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_,
                                    d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
         } else {
-            launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_,
-                                   d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_,
-                                   d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_,
-                                   d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_,
-                                   d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
+            emit_qsa_in_proj(lw, 1, true);
             if (use_devpos) {
                 launch_qsa_prep_and_write_k4v4_devpos(
                     d_qkv_, d_k_, d_v_, d_idx_qk_,
@@ -1730,13 +1860,14 @@ void Qwen4CudaRunner::emit_layers1_to_end_m1(bool use_devpos) {
         }
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m1_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                  d_router_logits_, d_top8_ids_, d_top8_w_, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, 1, stream_);
-        launch_moe_shared_m1_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, stream_);
-        launch_hc_apply_f32(d_streams_, d_branch_, d_post_, 1, cfg_.hc_count, cfg_.hidden_size, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        emit_moe(lw, 1);
+        if ((graph_fork_ & 16) != 0 && l + 1 < cfg_.num_hidden_layers &&
+            !weights_.layers()[static_cast<size_t>(l + 1)].ple.present) {
+            pending_mlp_apply = true;   // as emit_multi_w_layers1_to_end
+        } else {
+            launch_hc_apply_f32(d_streams_, d_branch_, d_post_, 1, cfg_.hc_count, cfg_.hidden_size, stream_);
+        }
     }
 
     launch_hc_mix_f16(cublas_, weights_.final_mixer(), d_streams_, d_mixed_, nullptr,
@@ -2243,10 +2374,8 @@ void Qwen4CudaRunner::emit_mtp_draft_chain(int K) {
         launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, next_streams, 1, stream_);
 
         launch_hc_mix_f16(cublas_, lw.attn_hc, next_streams, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        emit_qsa_in_proj(lw, 1, false);
         launch_qsa_prep_and_write_k4v4_devpos_ring(
             d_qkv_, d_k_, d_v_, nullptr,
             lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
@@ -2260,12 +2389,8 @@ void Qwen4CudaRunner::emit_mtp_draft_chain(int K) {
         launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, next_streams, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m1_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                  d_router_logits_, d_top8_ids_, d_top8_w_, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, 1, stream_);
-        launch_moe_shared_m1_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        emit_moe(lw, 1);
         launch_hc_apply_f32(next_streams, d_branch_, d_post_, 1, cfg_.hc_count, cfg_.hidden_size, stream_);
 
         launch_hc_mix_f16(cublas_, mtp.final_mixer, next_streams, d_mixed_, nullptr,
@@ -2282,19 +2407,14 @@ void Qwen4CudaRunner::emit_verify_embed_and_layer0(int T) {
 
     const auto& lw = weights_.layers()[0];
     launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
+                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
     const size_t g_off_qkv = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 8192ULL;
     const size_t g_off_ab  = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 32ULL;
     half* qkv_dst = d_spec_gdn_qkv_ + g_off_qkv;
     half* conv_dst = d_spec_gdn_conv_ + g_off_qkv;
     half* a_dst = d_spec_gdn_a_ + g_off_ab;
     half* b_dst = d_spec_gdn_b_ + g_off_ab;
-    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, qkv_dst, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-    launch_gdn_proj_ab_m_fast(d_mixed_,
-                              reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                              reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
-                              a_dst, b_dst, T, stream_);
+    emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, T);
     launch_gdn_conv1d_silu_verify_k_f16(qkv_dst, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)], conv_dst, T, 8192, stream_);
     launch_gdn_recurrence_verify_k_f32(conv_dst, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
                                        gdn_ssm_[static_cast<size_t>(lw.gdn_idx)], d_q_, T, stream_);
@@ -2302,16 +2422,13 @@ void Qwen4CudaRunner::emit_verify_embed_and_layer0(int T) {
     launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
 
     launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
-    launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                             d_router_logits_, d_top8_ids_, d_top8_w_, T, cfg_.norm_topk_prob, stream_);
-    launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                              d_moe_mid_, d_exl3_xh_, d_exl3_yh_, T, stream_, d_moe_u_buf_);
-    launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, T, stream_);
+                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+    emit_moe(lw, T);
     launch_hc_apply_f32(d_streams_, d_branch_, d_post_, T, cfg_.hc_count, cfg_.hidden_size, stream_);
 }
 
 void Qwen4CudaRunner::emit_verify_layers1_to_end(int T) {
+    bool pending_mlp_apply = false;   // residual apply of layer l fused into the first norm of layer l + 1
     for (int l = 1; l < cfg_.num_hidden_layers; ++l) {
         const auto& lw = weights_.layers()[static_cast<size_t>(l)];
         if (lw.ple.present) {
@@ -2328,8 +2445,14 @@ void Qwen4CudaRunner::emit_verify_layers1_to_end(int T) {
             launch_ple_dilated_conv_verify_k_f32(d_streams_, ple_conv_state_, d_spec_ple_gval_, d_spec_ple_nconv_, lw.ple.conv1d.ptr, T, stream_);
         }
 
-        launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
+        if (pending_mlp_apply) {
+            launch_hc_apply_and_mix_f16(cublas_, lw.attn_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
+                                        d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+        } else {
+            launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
+                              d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+        }
+        pending_mlp_apply = false;
         if (lw.is_linear) {
             const size_t g_off_qkv = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 8192ULL;
             const size_t g_off_ab  = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 32ULL;
@@ -2337,22 +2460,14 @@ void Qwen4CudaRunner::emit_verify_layers1_to_end(int T) {
             half* conv_dst = d_spec_gdn_conv_ + g_off_qkv;
             half* a_dst = d_spec_gdn_a_ + g_off_ab;
             half* b_dst = d_spec_gdn_b_ + g_off_ab;
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, qkv_dst, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_gdn_proj_ab_m_fast(d_mixed_,
-                                      reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                                      reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
-                                      a_dst, b_dst, T, stream_);
+            emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, T);
             launch_gdn_conv1d_silu_verify_k_f16(qkv_dst, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)], conv_dst, T, 8192, stream_);
             launch_gdn_recurrence_verify_k_f32(conv_dst, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
                                                gdn_ssm_[static_cast<size_t>(lw.gdn_idx)], d_q_, T, stream_);
             launch_gdn_gated_rmsnorm_f16(d_q_, d_z_, lw.gdn.norm.ptr, T, cfg_.rms_norm_eps, stream_);
             launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
         } else {
-            launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
+            emit_qsa_in_proj(lw, T, true);
             half* spec_idx_k = d_spec_qsa_idx_k_ + static_cast<size_t>(lw.qsa_idx) * kMaxSpecT * 128ULL;
             launch_qsa_prep_and_write_k4v4_batch_devpos(
                 d_qkv_, d_k_, d_v_, d_idx_qk_,
@@ -2372,13 +2487,14 @@ void Qwen4CudaRunner::emit_verify_layers1_to_end(int T) {
         }
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                 d_router_logits_, d_top8_ids_, d_top8_w_, T, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, T, stream_, d_moe_u_buf_);
-        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, T, stream_);
-        launch_hc_apply_f32(d_streams_, d_branch_, d_post_, T, cfg_.hc_count, cfg_.hidden_size, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+        emit_moe(lw, T);
+        if ((graph_fork_ & 16) != 0 && l + 1 < cfg_.num_hidden_layers &&
+            !weights_.layers()[static_cast<size_t>(l + 1)].ple.present) {
+            pending_mlp_apply = true;   // as emit_multi_w_layers1_to_end
+        } else {
+            launch_hc_apply_f32(d_streams_, d_branch_, d_post_, T, cfg_.hc_count, cfg_.hidden_size, stream_);
+        }
     }
 
     launch_hc_mix_f16(cublas_, weights_.final_mixer(), d_streams_, d_mixed_, nullptr,
@@ -2806,10 +2922,8 @@ void Qwen4CudaRunner::emit_mtp_tree_phase1(int L1) {
         launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, out_streams, 1, stream_);
 
         launch_hc_mix_f16(cublas_, lw.attn_hc, out_streams, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        emit_qsa_in_proj(lw, 1, false);
         launch_qsa_prep_and_write_k4v4_devpos_ring(
             d_qkv_, d_k_, d_v_, nullptr,
             lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
@@ -2823,12 +2937,8 @@ void Qwen4CudaRunner::emit_mtp_tree_phase1(int L1) {
         launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, out_streams, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m1_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                  d_router_logits_, d_top8_ids_, d_top8_w_, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, 1, stream_);
-        launch_moe_shared_m1_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        emit_moe(lw, 1);
         launch_hc_apply_f32(out_streams, d_branch_, d_post_, 1, cfg_.hc_count, cfg_.hidden_size, stream_);
 
         launch_hc_mix_f16(cublas_, mtp.final_mixer, out_streams, d_mixed_, nullptr,
@@ -2866,10 +2976,8 @@ void Qwen4CudaRunner::emit_mtp_tree_phase2(int n_steps) {
         launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, next_streams, 1, stream_);
 
         launch_hc_mix_f16(cublas_, lw.attn_hc, next_streams, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        emit_qsa_in_proj(lw, 1, false);
         launch_qsa_prep_and_write_k4v4_devpos_ring(
             d_qkv_, d_k_, d_v_, nullptr,
             lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr, lw.qsa.index_k_norm.ptr,
@@ -2883,12 +2991,8 @@ void Qwen4CudaRunner::emit_mtp_tree_phase2(int n_steps) {
         launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, 1, stream_);
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, next_streams, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m1_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                  d_router_logits_, d_top8_ids_, d_top8_w_, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, 1, stream_);
-        launch_moe_shared_m1_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, 1, cfg_.rms_norm_eps, stream_, hc_fork(1));
+        emit_moe(lw, 1);
         launch_hc_apply_f32(next_streams, d_branch_, d_post_, 1, cfg_.hc_count, cfg_.hidden_size, stream_);
 
         launch_hc_mix_f16(cublas_, mtp.final_mixer, next_streams, d_mixed_, nullptr,
@@ -2920,10 +3024,8 @@ void Qwen4CudaRunner::emit_mtp_tree_phase2_beam(int num_beams, int n_steps) {
         launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, next_streams, num_beams, stream_);
 
         launch_hc_mix_f16(cublas_, lw.attn_hc, next_streams, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, num_beams, cfg_.rms_norm_eps, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, num_beams, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, num_beams, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, num_beams, stream_);
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, num_beams, cfg_.rms_norm_eps, stream_, hc_fork(num_beams));
+        emit_qsa_in_proj(lw, num_beams, false);
         launch_qsa_prep_and_write_k4v4_mtp_beam(
             d_qkv_, d_k_, d_v_, nullptr,
             lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr, lw.qsa.index_q_norm.ptr,
@@ -2936,12 +3038,8 @@ void Qwen4CudaRunner::emit_mtp_tree_phase2_beam(int num_beams, int n_steps) {
         launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, num_beams, stream_);
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, next_streams, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, num_beams, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                 d_router_logits_, d_top8_ids_, d_top8_w_, num_beams, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, num_beams, stream_, d_moe_u_buf_);
-        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, num_beams, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, num_beams, cfg_.rms_norm_eps, stream_, hc_fork(num_beams));
+        emit_moe(lw, num_beams);
         launch_hc_apply_f32(next_streams, d_branch_, d_post_, num_beams, cfg_.hc_count, cfg_.hidden_size, stream_);
 
         launch_hc_mix_f16(cublas_, mtp.final_mixer, next_streams, d_mixed_, nullptr,
@@ -2959,19 +3057,14 @@ void Qwen4CudaRunner::emit_verify_tree_embed_and_layer0(int T) {
 
     const auto& lw = weights_.layers()[0];
     launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
+                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
     const size_t g_off_qkv = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 8192ULL;
     const size_t g_off_ab  = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 32ULL;
     half* qkv_dst = d_spec_gdn_qkv_ + g_off_qkv;
     half* conv_dst = d_spec_gdn_conv_ + g_off_qkv;
     half* a_dst = d_spec_gdn_a_ + g_off_ab;
     half* b_dst = d_spec_gdn_b_ + g_off_ab;
-    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, qkv_dst, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-    launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-    launch_gdn_proj_ab_m_fast(d_mixed_,
-                              reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                              reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
-                              a_dst, b_dst, T, stream_);
+    emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, T);
     launch_gdn_conv1d_silu_verify_tree_f16(qkv_dst, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)], conv_dst, d_meta, T, 8192, stream_);
     launch_gdn_recurrence_verify_tree_f32(conv_dst, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
                                           gdn_ssm_[static_cast<size_t>(lw.gdn_idx)], d_q_, d_meta, T, stream_);
@@ -2979,17 +3072,14 @@ void Qwen4CudaRunner::emit_verify_tree_embed_and_layer0(int T) {
     launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
 
     launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
-    launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                             d_router_logits_, d_top8_ids_, d_top8_w_, T, cfg_.norm_topk_prob, stream_);
-    launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                              d_moe_mid_, d_exl3_xh_, d_exl3_yh_, T, stream_, d_moe_u_buf_);
-    launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, T, stream_);
+                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+    emit_moe(lw, T);
     launch_hc_apply_f32(d_streams_, d_branch_, d_post_, T, cfg_.hc_count, cfg_.hidden_size, stream_);
 }
 
 void Qwen4CudaRunner::emit_verify_tree_layers1_to_end(int T) {
     const auto* d_meta = reinterpret_cast<const SpecTreeMeta*>(d_spec_tree_meta_);
+    bool pending_mlp_apply = false;   // residual apply of layer l fused into the first norm of layer l + 1
     for (int l = 1; l < cfg_.num_hidden_layers; ++l) {
         const auto& lw = weights_.layers()[static_cast<size_t>(l)];
         if (lw.ple.present) {
@@ -3006,8 +3096,14 @@ void Qwen4CudaRunner::emit_verify_tree_layers1_to_end(int T) {
             launch_ple_dilated_conv_verify_tree_f32(d_streams_, ple_conv_state_, d_spec_ple_gval_, d_spec_ple_nconv_, lw.ple.conv1d.ptr, d_meta, T, stream_);
         }
 
-        launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
+        if (pending_mlp_apply) {
+            launch_hc_apply_and_mix_f16(cublas_, lw.attn_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
+                                        d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+        } else {
+            launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
+                              d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+        }
+        pending_mlp_apply = false;
         if (lw.is_linear) {
             const size_t g_off_qkv = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 8192ULL;
             const size_t g_off_ab  = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 32ULL;
@@ -3015,22 +3111,14 @@ void Qwen4CudaRunner::emit_verify_tree_layers1_to_end(int T) {
             half* conv_dst = d_spec_gdn_conv_ + g_off_qkv;
             half* a_dst = d_spec_gdn_a_ + g_off_ab;
             half* b_dst = d_spec_gdn_b_ + g_off_ab;
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, qkv_dst, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_gdn_proj_ab_m_fast(d_mixed_,
-                                      reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                                      reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr),
-                                      a_dst, b_dst, T, stream_);
+            emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, T);
             launch_gdn_conv1d_silu_verify_tree_f16(qkv_dst, lw.gdn.conv1d.ptr, gdn_conv_[static_cast<size_t>(lw.gdn_idx)], conv_dst, d_meta, T, 8192, stream_);
             launch_gdn_recurrence_verify_tree_f32(conv_dst, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
                                                   gdn_ssm_[static_cast<size_t>(lw.gdn_idx)], d_q_, d_meta, T, stream_);
             launch_gdn_gated_rmsnorm_f16(d_q_, d_z_, lw.gdn.norm.ptr, T, cfg_.rms_norm_eps, stream_);
             launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
         } else {
-            launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, T, stream_);
+            emit_qsa_in_proj(lw, T, true);
             half* spec_idx_k = d_spec_qsa_idx_k_ + static_cast<size_t>(lw.qsa_idx) * kMaxSpecT * 128ULL;
             launch_qsa_prep_and_write_k4v4_batch_tree(
                 d_qkv_, d_k_, d_v_, d_idx_qk_,
@@ -3052,13 +3140,14 @@ void Qwen4CudaRunner::emit_verify_tree_layers1_to_end(int T) {
         }
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                 d_router_logits_, d_top8_ids_, d_top8_w_, T, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, T, stream_, d_moe_u_buf_);
-        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, T, stream_);
-        launch_hc_apply_f32(d_streams_, d_branch_, d_post_, T, cfg_.hc_count, cfg_.hidden_size, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, T, cfg_.rms_norm_eps, stream_, hc_fork(T));
+        emit_moe(lw, T);
+        if ((graph_fork_ & 16) != 0 && l + 1 < cfg_.num_hidden_layers &&
+            !weights_.layers()[static_cast<size_t>(l + 1)].ple.present) {
+            pending_mlp_apply = true;   // as emit_multi_w_layers1_to_end
+        } else {
+            launch_hc_apply_f32(d_streams_, d_branch_, d_post_, T, cfg_.hc_count, cfg_.hidden_size, stream_);
+        }
     }
 
     launch_hc_mix_f16(cublas_, weights_.final_mixer(), d_streams_, d_mixed_, nullptr,
@@ -4479,7 +4568,7 @@ void Qwen4CudaRunner::emit_multi_w_embed_and_layer0(int W, int T_w) {
 
     const auto& lw = weights_.layers()[0];
     launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_);
+                      d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_, hc_fork(M));
     if (lw.is_linear) {
         const size_t g_off_qkv = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 8192ULL;
         const size_t g_off_ab  = static_cast<size_t>(lw.gdn_idx) * kMaxSpecT * 32ULL;
@@ -4488,10 +4577,7 @@ void Qwen4CudaRunner::emit_multi_w_embed_and_layer0(int W, int T_w) {
         half* a_dst    = (T_w > 1) ? (d_spec_gdn_a_ + g_off_ab) : d_gdn_a_;
         half* b_dst    = (T_w > 1) ? (d_spec_gdn_b_ + g_off_ab) : d_gdn_b_;
 
-        launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, qkv_dst, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
-        launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
-        launch_gdn_proj_ab_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                                  reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr), a_dst, b_dst, M, stream_);
+        emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, M);
         launch_gdn_conv_and_ssm_multi_w_f32(
             qkv_dst, lw.gdn.conv1d.ptr, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
             gdn_conv_pool_, gdn_ssm_pool_, conv_dst, d_q_, lw.gdn_idx, d_meta, W, stream_);
@@ -4499,12 +4585,8 @@ void Qwen4CudaRunner::emit_multi_w_embed_and_layer0(int W, int T_w) {
         launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
     }
     launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_);
-    launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                             d_router_logits_, d_top8_ids_, d_top8_w_, M, cfg_.norm_topk_prob, stream_);
-    launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                              d_moe_mid_, d_exl3_xh_, d_exl3_yh_, M, stream_, d_moe_u_buf_);
-    launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, M, stream_);
+                                d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_, hc_fork(M));
+    emit_moe(lw, M);
     launch_hc_apply_f32(d_streams_, d_branch_, d_post_, M, cfg_.hc_count, cfg_.hidden_size, stream_);
 }
 
@@ -4531,10 +4613,10 @@ void Qwen4CudaRunner::emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec
 
         if (pending_mlp_apply) {
             launch_hc_apply_and_mix_f16(cublas_, lw.attn_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                        d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_);
+                                        d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_, hc_fork(M));
         } else {
             launch_hc_mix_f16(cublas_, lw.attn_hc, d_streams_, d_mixed_, d_post_,
-                              d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_);
+                              d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_, hc_fork(M));
         }
         pending_mlp_apply = false;
 
@@ -4546,20 +4628,14 @@ void Qwen4CudaRunner::emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec
             half* a_dst    = save_spec_gdn ? (d_spec_gdn_a_ + g_off_ab) : d_gdn_a_;
             half* b_dst    = save_spec_gdn ? (d_spec_gdn_b_ + g_off_ab) : d_gdn_b_;
 
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_qkv, d_mixed_, qkv_dst, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
-            launch_exl3_linear_f16(cublas_, lw.gdn.in_proj_z, d_mixed_, d_z_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
-            launch_gdn_proj_ab_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.gdn.in_proj_a.ptr),
-                                      reinterpret_cast<const half*>(lw.gdn.in_proj_b.ptr), a_dst, b_dst, M, stream_);
+            emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, M);
             launch_gdn_conv_and_ssm_multi_w_f32(
                 qkv_dst, lw.gdn.conv1d.ptr, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
                 gdn_conv_pool_, gdn_ssm_pool_, conv_dst, d_q_, lw.gdn_idx, d_meta, W, stream_);
             launch_gdn_gated_rmsnorm_f16(d_q_, d_z_, lw.gdn.norm.ptr, M, cfg_.rms_norm_eps, stream_);
             launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
         } else {
-            launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
-            launch_exl3_linear_f16(cublas_, lw.qsa.index_qk_proj, d_mixed_, d_idx_qk_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
+            emit_qsa_in_proj(lw, M, true);
             half* spec_idx_k = save_spec_gdn
                 ? (d_spec_qsa_idx_k_ + static_cast<size_t>(lw.qsa_idx) * kMaxSpecT * 128ULL)
                 : nullptr;
@@ -4582,12 +4658,8 @@ void Qwen4CudaRunner::emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec
         }
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                 d_router_logits_, d_top8_ids_, d_top8_w_, M, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, M, stream_, d_moe_u_buf_);
-        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, M, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, M, cfg_.rms_norm_eps, stream_, hc_fork(M));
+        emit_moe(lw, M);
         if (l + 1 < cfg_.num_hidden_layers && !weights_.layers()[static_cast<size_t>(l + 1)].ple.present) {
             pending_mlp_apply = true;
         } else {
@@ -4618,10 +4690,8 @@ void Qwen4CudaRunner::emit_multi_w_mtp_draft_chain(int W, int K) {
         launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, d_mtp_streams_, W, stream_);
 
         launch_hc_mix_f16(cublas_, lw.attn_hc, d_mtp_streams_, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_, hc_fork(W));
+        emit_qsa_in_proj(lw, W, false);
         launch_qsa_prep_and_write_k4v4_mtp_multi_w(
             d_qkv_, d_k_, d_v_, lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr,
             d_q_, d_q_gate_, kv_pool_.k_layer_ptr(mtp_qsa_idx), kv_pool_.v_layer_ptr(mtp_qsa_idx),
@@ -4632,12 +4702,8 @@ void Qwen4CudaRunner::emit_multi_w_mtp_draft_chain(int W, int K) {
         launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_mtp_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                 d_router_logits_, d_top8_ids_, d_top8_w_, W, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, W, stream_, d_moe_u_buf_);
-        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, W, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_, hc_fork(W));
+        emit_moe(lw, W);
         launch_hc_apply_f32(d_mtp_streams_, d_branch_, d_post_, W, cfg_.hc_count, cfg_.hidden_size, stream_);
 
         launch_hc_mix_f16(cublas_, mtp.final_mixer, d_mtp_streams_, d_mixed_, nullptr,
@@ -5236,10 +5302,8 @@ void Qwen4CudaRunner::emit_multi_w_mtp_draft_chain_sampled(int W, int K) {
         launch_mtp_combine_streams_f32(d_mtp_proj_h_, d_mtp_proj_e_, d_mtp_streams_, W, stream_);
 
         launch_hc_mix_f16(cublas_, lw.attn_hc, d_mtp_streams_, d_mixed_, d_post_,
-                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.q_proj, d_mixed_, d_qkv_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.k_proj, d_mixed_, d_k_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
-        launch_exl3_linear_f16(cublas_, lw.qsa.v_proj, d_mixed_, d_v_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
+                          d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_, hc_fork(W));
+        emit_qsa_in_proj(lw, W, false);
         launch_qsa_prep_and_write_k4v4_mtp_multi_w(
             d_qkv_, d_k_, d_v_, lw.qsa.q_norm.ptr, lw.qsa.k_norm.ptr,
             d_q_, d_q_gate_, kv_pool_.k_layer_ptr(mtp_qsa_idx), kv_pool_.v_layer_ptr(mtp_qsa_idx),
@@ -5250,12 +5314,8 @@ void Qwen4CudaRunner::emit_multi_w_mtp_draft_chain_sampled(int W, int K) {
         launch_exl3_linear_f16(cublas_, lw.qsa.o_proj, d_z_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, W, stream_);
 
         launch_hc_apply_and_mix_f16(cublas_, lw.mlp_hc, d_mtp_streams_, d_branch_, d_post_, d_mixed_, d_post_,
-                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_);
-        launch_moe_router_m_fast(d_mixed_, reinterpret_cast<const half*>(lw.moe.router_gate.ptr),
-                                 d_router_logits_, d_top8_ids_, d_top8_w_, W, cfg_.norm_topk_prob, stream_);
-        launch_moe_top8_exl3_gemv(lw.moe, d_mixed_, d_top8_ids_, d_top8_w_, d_branch_,
-                                  d_moe_mid_, d_exl3_xh_, d_exl3_yh_, W, stream_, d_moe_u_buf_);
-        launch_moe_shared_m_fast(lw.moe, d_mixed_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_shared_gate_, W, stream_);
+                                    d_hc_normed_, d_hc_low_, d_hc_up_, d_hc_inj_, W, cfg_.rms_norm_eps, stream_, hc_fork(W));
+        emit_moe(lw, W);
         launch_hc_apply_f32(d_mtp_streams_, d_branch_, d_post_, W, cfg_.hc_count, cfg_.hidden_size, stream_);
 
         launch_hc_mix_f16(cublas_, mtp.final_mixer, d_mtp_streams_, d_mixed_, nullptr,
