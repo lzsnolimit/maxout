@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -655,6 +656,155 @@ int main(int argc, char** argv) {
         cudaFree(dx); cudaFree(dy_pf); cudaFree(dy_grp); cudaFree(dy_m1);
         cudaFree(dids); cudaFree(dw); cudaFree(d_meta); cudaFree(d_act);
         cudaFree(d_mid); cudaFree(d_xh); cudaFree(d_yh); cudaFree(d_ubuf);
+    }
+
+    // 6b. Y6: prefill gate/up kernel with 2 or 4 column groups for each block against the 1-group kernel, for a
+    //     1,024-token chunk, a wide 2,048-token chunk (wide scratch layout, in-place mid kernel) and a 300-token chunk.
+    //     Bit compare of the down input of each (token, top-8 slot) row (a function of the gate and the up output of
+    //     that row) and, in the normal layout, of the up output. The bucket sort gives the rows of one expert in an
+    //     order that is not fixed, so the rows are compared by (token, slot), not by sorted position.
+    {
+        const auto& moe0 = weights.layers()[0].moe;
+        bool gu_ok = true;
+        if (moe0.expert_k_x2 != 5) {
+            // The multi-group kernel exists only for K = 2.5 experts; with another bitrate this section would
+            // compare the old kernel with itself.
+            std::cout << "[MOE GU-NG] expert_k_x2=" << moe0.expert_k_x2 << " (not 5): multi-group kernel not in use -> FAIL\n";
+            gu_ok = false;
+        }
+        for (int T : {1024, 2048, 300}) {
+            const bool wide = (T > 1024);
+            const int mk = T * 8;
+            std::vector<half> hx(static_cast<size_t>(T) * 2048);
+            std::vector<int32_t> hids(static_cast<size_t>(T) * 8);
+            std::vector<float> hw(static_cast<size_t>(T) * 8);
+            uint32_t rng = 12345u + static_cast<uint32_t>(T);
+            for (int t = 0; t < T; ++t) {
+                for (int d = 0; d < 2048; ++d) hx[static_cast<size_t>(t) * 2048 + d] = __float2half_rn(0.12f * std::sin(static_cast<float>(d + t * 29) * 0.05f));
+                rng = rng * 1664525u + 1013904223u;
+                // Skewed routing (as real prompts have): half of the tokens use a group of 32 experts, so some
+                // experts get more than 64 rows (2 tiles) and others only a few rows.
+                const int base = (t & 1) ? static_cast<int>((rng >> 24) & 31) : static_cast<int>(rng >> 24);
+                for (int k = 0; k < 8; ++k) { hids[static_cast<size_t>(t) * 8 + k] = (base + k * 31) & 255; hw[static_cast<size_t>(t) * 8 + k] = 0.05f + 0.02f * k; }
+            }
+            half *dx = nullptr, *dy = nullptr;
+            int32_t* dids = nullptr;
+            float* dw = nullptr;
+            void *d_meta = nullptr, *d_act = nullptr;
+            cudaMalloc(&dx, hx.size() * sizeof(half));
+            cudaMalloc(&dy, hx.size() * sizeof(half));
+            cudaMalloc(&dids, hids.size() * sizeof(int32_t));
+            cudaMalloc(&dw, hw.size() * sizeof(float));
+            cudaMalloc(&d_meta, 272ULL << 10);
+            cudaMalloc(&d_act, 32ULL << 20);
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice);
+            cudaMemcpy(dids, hids.data(), hids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice);
+            // Stable after the launch: normal layout yh_u at 8 MiB and xh_d at 16 MiB; wide layout xh_d at 16 MiB.
+            // Metadata: sorted_tok at 8 KiB, sorted_k at 8 KiB + 3 * (32 or 64 KiB).
+            const size_t row_bytes = 512 * sizeof(half);
+            const size_t sorted_bytes = wide ? 65536ULL : 32768ULL;
+            const int n_reg = wide ? 1 : 2;
+            std::vector<uint8_t> raw(static_cast<size_t>(mk) * row_bytes);
+            std::vector<int32_t> s_tok(static_cast<size_t>(mk)), s_k(static_cast<size_t>(mk));
+            std::vector<uint8_t> ref(static_cast<size_t>(n_reg) * mk * row_bytes), got(ref.size());
+            std::vector<half> out_ref(hx.size()), out_got(hx.size());
+            auto capture = [&](std::vector<uint8_t>& dst) {
+                bool keys_ok = true;
+                cudaMemcpy(s_tok.data(), static_cast<uint8_t*>(d_meta) + 8192, static_cast<size_t>(mk) * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(s_k.data(), static_cast<uint8_t*>(d_meta) + 8192 + 3 * sorted_bytes, static_cast<size_t>(mk) * 4, cudaMemcpyDeviceToHost);
+                std::vector<uint8_t> seen(static_cast<size_t>(mk), 0);
+                for (int reg = 0; reg < n_reg; ++reg) {
+                    const size_t off = wide ? (16ULL << 20) : ((reg == 0) ? (8ULL << 20) : (16ULL << 20));
+                    cudaMemcpy(raw.data(), static_cast<uint8_t*>(d_act) + off, raw.size(), cudaMemcpyDeviceToHost);
+                    for (int r = 0; r < mk; ++r) {
+                        const int key = s_tok[static_cast<size_t>(r)] * 8 + s_k[static_cast<size_t>(r)];
+                        if (key < 0 || key >= mk) { keys_ok = false; continue; }
+                        if (reg == 0) { if (seen[static_cast<size_t>(key)]) keys_ok = false; seen[static_cast<size_t>(key)] = 1; }
+                        std::memcpy(dst.data() + (static_cast<size_t>(reg) * mk + key) * row_bytes, raw.data() + static_cast<size_t>(r) * row_bytes, row_bytes);
+                    }
+                }
+                return keys_ok;
+            };
+            auto time_cfg = [&]() {
+                double best = 1e30;
+                for (int rep = 0; rep < 5; ++rep) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < 4; ++it) qwen4::launch_moe_top8_prefill_mma(moe0, dx, dids, dw, dy, d_meta, d_act, T, stream);
+                    cudaStreamSynchronize(stream);
+                    best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4.0);
+                }
+                return best;
+            };
+            // Gate/up column groups. The first entry is the reference; the second repeats it.
+            const int cfgs[] = {1, 1, 2, 4};
+            for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+                const int gu = cfgs[ci];
+                qwen4::set_moe_gate_up_groups(gu);
+                cudaMemset(d_act, 0, 32ULL << 20);
+                qwen4::launch_moe_top8_prefill_mma(moe0, dx, dids, dw, dy, d_meta, d_act, T, stream);
+                cudaStreamSynchronize(stream);
+                const bool keys_ok = capture((ci == 0) ? ref : got);
+                cudaMemcpy((ci == 0) ? out_ref.data() : out_got.data(), dy, hx.size() * sizeof(half), cudaMemcpyDeviceToHost);
+                bool rows_same = keys_ok;
+                size_t n_diff = 0;
+                float max_abs = 0.f;
+                if (ci != 0) {
+                    rows_same = keys_ok && (std::memcmp(ref.data(), got.data(), ref.size()) == 0);
+                    for (size_t i = 0; i < out_ref.size(); ++i) {
+                        const float d = std::fabs(__half2float(out_ref[i]) - __half2float(out_got[i]));
+                        if (d != 0.f) { ++n_diff; max_abs = std::max(max_abs, d); }
+                    }
+                }
+                // The rows must be bit-identical. The final output has the atomicAdd of the down kernel (T > 256):
+                // the order of the 8 additions of one element is not fixed, so the bound is a small difference.
+                if (!rows_same) gu_ok = false;
+                if (max_abs > 2e-3f) gu_ok = false;
+                const double ms = time_cfg();
+                std::cout << "[MOE GU-NG] T=" << T << " gu=" << gu << " rows_bits_same=" << (rows_same ? 1 : 0)
+                          << " out_diff_elems=" << n_diff << "/" << out_ref.size() << " out_max_abs=" << max_abs
+                          << " time=" << ms << " ms (" << (ms * 1000.0 / T) << " us/token)\n";
+            }
+            if (wide) {
+                // Independent reference for the wide layout and the in-place mid kernel: the down input of one
+                // (token, slot) row does not depend on the other rows, so the rows of the 2,048-token launch must be
+                // bit-identical to the rows of two 1,024-token launches (normal layout, 1-group kernel).
+                qwen4::set_moe_gate_up_groups(1);
+                std::vector<uint8_t> ref2(ref.size(), 0xff);
+                std::vector<half> out2(hx.size());
+                bool keys2_ok = true;
+                for (int hf = 0; hf < 2; ++hf) {
+                    const int T1 = 1024, mk1 = T1 * 8;
+                    cudaMemset(d_act, 0, 32ULL << 20);
+                    qwen4::launch_moe_top8_prefill_mma(moe0, dx + static_cast<size_t>(hf) * T1 * 2048, dids + static_cast<size_t>(hf) * T1 * 8,
+                                                       dw + static_cast<size_t>(hf) * T1 * 8, dy, d_meta, d_act, T1, stream);
+                    cudaStreamSynchronize(stream);
+                    cudaMemcpy(s_tok.data(), static_cast<uint8_t*>(d_meta) + 8192, static_cast<size_t>(mk1) * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(s_k.data(), static_cast<uint8_t*>(d_meta) + 8192 + 3 * 32768ULL, static_cast<size_t>(mk1) * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(raw.data(), static_cast<uint8_t*>(d_act) + (16ULL << 20), static_cast<size_t>(mk1) * row_bytes, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(out2.data() + static_cast<size_t>(hf) * T1 * 2048, dy, static_cast<size_t>(T1) * 2048 * sizeof(half), cudaMemcpyDeviceToHost);
+                    for (int r = 0; r < mk1; ++r) {
+                        const int key = (s_tok[static_cast<size_t>(r)] + hf * T1) * 8 + s_k[static_cast<size_t>(r)];
+                        if (key < 0 || key >= mk) { keys2_ok = false; continue; }
+                        std::memcpy(ref2.data() + static_cast<size_t>(key) * row_bytes, raw.data() + static_cast<size_t>(r) * row_bytes, row_bytes);
+                    }
+                }
+                const bool wide_rows_same = keys2_ok && (std::memcmp(ref.data(), ref2.data(), ref.size()) == 0);
+                size_t n_diff2 = 0;
+                float max_abs2 = 0.f;
+                for (size_t i = 0; i < out_ref.size(); ++i) {
+                    const float d = std::fabs(__half2float(out_ref[i]) - __half2float(out2[i]));
+                    if (d != 0.f) { ++n_diff2; max_abs2 = std::max(max_abs2, d); }
+                }
+                if (!wide_rows_same || max_abs2 > 2e-3f) gu_ok = false;
+                std::cout << "[MOE GU-NG] T=2048 wide layout vs 2 x 1024 (normal layout): rows_bits_same=" << (wide_rows_same ? 1 : 0)
+                          << " out_diff_elems=" << n_diff2 << "/" << out_ref.size() << " out_max_abs=" << max_abs2 << "\n";
+            }
+            qwen4::set_moe_gate_up_groups(-1);
+            cudaFree(dx); cudaFree(dy); cudaFree(dids); cudaFree(dw); cudaFree(d_meta); cudaFree(d_act);
+        }
+        std::cout << "[MOE GU-NG] multi-group gate/up kernel vs 1-group (T=1024, 2048, 300): " << (gu_ok ? "PASS" : "FAIL") << "\n";
+        ok &= gu_ok;
     }
 
     // 7. Wave S4: Deterministic Zero-atomicAdd Top-512 QSA Indexer Parity & Repeatability (with ties!)

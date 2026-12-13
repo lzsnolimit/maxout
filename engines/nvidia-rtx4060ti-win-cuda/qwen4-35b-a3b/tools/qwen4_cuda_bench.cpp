@@ -457,7 +457,7 @@ int main(int argc, char** argv) {
         const int N = ring + 1500;
         std::vector<int32_t> ids(static_cast<size_t>(N));
         for (int i = 0; i < N; ++i) ids[static_cast<size_t>(i)] = 2610 + ((i * 131 + (i / 97) * 17) % 3000);
-        struct PathResult { int32_t next = -1; std::vector<int32_t> seq; std::vector<int> acc; bool ok = false; };
+        struct PathResult { int32_t next = -1; std::vector<int32_t> seq; std::vector<int> acc; std::vector<uint16_t> logits; bool ok = false; };
         auto decode_some = [&](PathResult& r) {
             r.seq.push_back(r.next);
             for (int round = 0; round < 24; ++round) {
@@ -474,18 +474,22 @@ int main(int argc, char** argv) {
             runner.reset_sequence();
             runner.set_mtp_fill_from(mode == 1 ? (N - ring - 16) : 0);
             if (mode <= 1) {
-                r.ok = runner.forward_tokens(ids.data(), N, r.next, nullptr, false, &err, true);
+                r.ok = runner.forward_tokens(ids.data(), N, r.next, &r.logits, false, &err, true);
             } else {
                 // mode 2: calls of 1024 tokens with the correct lookahead. mode 3: the second call is shorter
                 // than the lookahead (512), so the lookahead result does not match and is not used.
+                // mode 4 (wide prefill only): calls of 2048 tokens with the correct lookahead, as the server
+                // does with --prefill-wide. Modes 2 and 3 use 1024-token chunks also on a wide runner, so
+                // "same" for them compares 1024-token chunks with the wide reference run.
+                const int call_len = (mode == 4) ? runner.prefill_chunk_cap() : 1024;
                 int off = 0;
                 int call = 0;
                 r.ok = true;
                 while (off < N && r.ok) {
-                    int len = std::min(1024, N - off);
+                    int len = std::min(call_len, N - off);
                     if (mode == 3 && call == 1) len = std::min(512, N - off);
-                    const int next_len = std::min(1024, N - off - len);
-                    r.ok = runner.forward_tokens(ids.data() + off, len, r.next, nullptr, false, &err, true, next_len);
+                    const int next_len = std::min(call_len, N - off - len);
+                    r.ok = runner.forward_tokens(ids.data() + off, len, r.next, (off + len == N) ? &r.logits : nullptr, false, &err, true, next_len);
                     off += len;
                     ++call;
                 }
@@ -515,7 +519,44 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(h1 - h0), n_calls - 1, static_cast<unsigned long long>(m1 - m0), la_ok ? "OK" : "FAIL");
         std::printf("[PREFILL-PATHS] ple_lookahead_mismatch: same=%d hits=%llu misses=%llu -> %s\n", same(mis) ? 1 : 0,
                     static_cast<unsigned long long>(h2 - h1), static_cast<unsigned long long>(m2 - m1), mis_ok ? "OK" : "FAIL");
-        const bool all_ok = tail_ok && la_ok && mis_ok;
+        // Run-to-run variation of one path: the reference path a second time. The routed MoE adds its 8 expert
+        // terms with atomicAdd in an order that is not fixed, so two runs of the same path can differ.
+        auto logit_diff = [&](const PathResult& x, const PathResult& y) {
+            if (x.logits.size() != y.logits.size() || x.logits.empty()) return -1.f;
+            float d = 0.f;
+            for (size_t i = 0; i < x.logits.size(); ++i) {
+                d = std::max(d, std::fabs(fp16_bits_to_f32(x.logits[i]) - fp16_bits_to_f32(y.logits[i])));
+            }
+            return d;
+        };
+        const PathResult ref2 = run_path(0);
+        const float noise = logit_diff(ref, ref2);
+        std::printf("[PREFILL-PATHS] run_to_run (reference path twice): same=%d logits_max_abs=%.4f\n", same(ref2) ? 1 : 0, noise);
+        std::printf("[PREFILL-PATHS] logits_max_abs vs reference: mtp_tail_fill=%.4f ple_lookahead=%.4f mismatch=%.4f\n",
+                    logit_diff(ref, tail), logit_diff(ref, la), logit_diff(ref, mis));
+        bool wide_ok = true;
+        if (runner.prefill_wide()) {
+            // On this runner the reference (one call) uses 2,048-token chunks and modes 2 and 3 use 1,024-token
+            // chunks, so the lines above compare wide chunks with 1,024-token chunks. Mode 4 is the server form of
+            // the wide path (calls of 2,048 tokens with lookahead). Pass: same next token, lookahead hits as
+            // expected, and logits inside 2.0 of the reference (the decoded sequence is printed, not required:
+            // see the run-to-run line).
+            const PathResult wide = run_path(4);
+            const uint64_t h3 = runner.ple_lookahead_hits(), m3 = runner.ple_lookahead_misses();
+            const int w_calls = (N + runner.prefill_chunk_cap() - 1) / runner.prefill_chunk_cap();
+            const float d_wide = logit_diff(ref, wide);
+            const float d_narrow = logit_diff(ref, la);
+            wide_ok = wide.ok && wide.next == ref.next && (h3 - h2) == static_cast<uint64_t>(w_calls - 1) && (m3 - m2) == 0 &&
+                      d_wide >= 0.f && d_wide < 2.0f && d_narrow >= 0.f && d_narrow < 2.0f;
+            std::printf("[PREFILL-PATHS] wide_chunks(%d): next_same=%d decoded_same=%d hits=%llu (expect %d) misses=%llu "
+                        "logits_max_abs: wide_calls_vs_ref=%.4f chunks_1024_vs_ref=%.4f (< 2.0) -> %s\n",
+                        runner.prefill_chunk_cap(), wide.next == ref.next ? 1 : 0, same(wide) ? 1 : 0,
+                        static_cast<unsigned long long>(h3 - h2), w_calls - 1,
+                        static_cast<unsigned long long>(m3 - m2), d_wide, d_narrow, wide_ok ? "OK" : "FAIL");
+        } else {
+            std::printf("[PREFILL-PATHS] wide_chunks: not tested (runner without wide prefill; set QWEN4_PREFILL_WIDE=1)\n");
+        }
+        const bool all_ok = tail_ok && la_ok && mis_ok && wide_ok;
         std::printf("%s\n", all_ok ? "[PASS] prefill paths" : "[FAIL] prefill paths");
         return all_ok ? 0 : 1;
     }

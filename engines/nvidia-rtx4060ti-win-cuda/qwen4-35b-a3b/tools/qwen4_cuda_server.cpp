@@ -1671,6 +1671,8 @@ struct ServerContext {
     std::string model_id = "qwen4-35b-a3b";
     int max_slots = 4;
     int prefill_chunk = 1024;
+    // --prefill-wide: 0 = off (default), 1 = 2,048-token prefill chunks while no slot decodes, 2 = always.
+    int prefill_wide = 0;
     size_t prefix_ram_bytes = 1536ULL << 20;
     std::string ssd_cache_dir;
     uint64_t ssd_cache_budget_bytes = 200ULL << 30;
@@ -2442,7 +2444,15 @@ void scheduler_loop(ServerContext* ctx) {
                 }
             }
             sl.prefill_started = true;
-            int end_pos = std::min(total_p, sl.prefill_cursor + ctx->prefill_chunk);
+            bool any_decoding = false;
+            for (const auto& o : slots) {
+                if (o.busy && o.phase == SlotPhase::kDecoding) any_decoding = true;
+            }
+            // Wide prefill: a 2,048-token chunk doubles the time between two decode rounds, so mode 1 uses it only
+            // while no slot decodes.
+            const int pf_chunk = (ctx->prefill_wide == 2 || (ctx->prefill_wide == 1 && !any_decoding))
+                                     ? ctx->runner.prefill_chunk_cap() : ctx->prefill_chunk;
+            int end_pos = std::min(total_p, sl.prefill_cursor + pf_chunk);
             bool do_ckpt = false;
             while (sl.ckpt_idx < sl.ckpt_targets.size() && sl.ckpt_targets[sl.ckpt_idx] <= sl.prefill_cursor) {
                 ++sl.ckpt_idx;
@@ -2485,12 +2495,8 @@ void scheduler_loop(ServerContext* ctx) {
                     const char* e = std::getenv("QWEN4_PLE_LOOKAHEAD");
                     return e != nullptr && e[0] == '0';
                 }();
-                bool any_decoding = false;
-                for (const auto& o : slots) {
-                    if (o.busy && o.phase == SlotPhase::kDecoding) any_decoding = true;
-                }
                 if (!la_off && !any_decoding) {
-                    int next_end = std::min(total_p, end_pos + ctx->prefill_chunk);
+                    int next_end = std::min(total_p, end_pos + pf_chunk);
                     for (size_t k = sl.ckpt_idx; k < sl.ckpt_targets.size(); ++k) {
                         if (sl.ckpt_targets[k] > end_pos) {
                             next_end = std::min(next_end, sl.ckpt_targets[k]);
@@ -3412,6 +3418,7 @@ int main(int argc, char** argv) {
     int max_slots = 4;
     int kv_tokens = 0;  // 0 => auto-size (267,776 trunk + 4,096 MTP for 4-slot <= 15.50 GiB)
     int prefix_ram_mib = 1536;
+    int prefill_wide = 0;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 200.0;
     size_t ssd_cache_mib_override = 0;
@@ -3440,6 +3447,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-slots" && i + 1 < argc) max_slots = std::atoi(argv[++i]);
         else if (a == "--kv-tokens" && i + 1 < argc) kv_tokens = std::atoi(argv[++i]);
         else if (a == "--prefix-ram-mib" && i + 1 < argc) prefix_ram_mib = std::atoi(argv[++i]);
+        else if (a == "--prefill-wide" && i + 1 < argc) prefill_wide = std::clamp(std::atoi(argv[++i]), 0, 2);
         else if ((a == "--ssd-cache-dir" || a == "--prefix-ssd-dir") && i + 1 < argc) ssd_cache_dir = argv[++i];
         else if ((a == "--ssd-cache-gb" || a == "--prefix-ssd-gib") && i + 1 < argc) {
             ssd_cache_gb = std::clamp(std::strtod(argv[++i], nullptr), 0.0, 1048576.0);
@@ -3491,10 +3499,14 @@ int main(int argc, char** argv) {
     }
 
     std::string err;
+    ctx.prefill_wide = prefill_wide;
+    ctx.runner.set_prefill_wide(prefill_wide != 0);
     if (!ctx.runner.init(model_dir, kv_tokens, load_mtp, 16, &err, ctx.max_slots)) {
         std::cerr << "[FAIL] runner.init: " << err << "\n";
         return 1;
     }
+    // QWEN4_PREFILL_WIDE=1 without the flag: the runner has the wide slab, so use it (mode 1).
+    if (ctx.prefill_wide == 0 && ctx.runner.prefill_wide()) ctx.prefill_wide = 1;
     if (!ctx.tok.load(model_dir, &err)) {
         std::cerr << "[FAIL] tokenizer.load: " << err << "\n";
         return 1;
