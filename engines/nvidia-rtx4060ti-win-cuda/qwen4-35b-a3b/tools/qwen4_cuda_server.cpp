@@ -1483,6 +1483,9 @@ struct ServerStats {
     uint64_t total_reused_tokens = 0;
     uint64_t total_generated_tokens = 0;
     double last_prefill_tps = 0.0;
+    uint64_t mtp_fill_skipped_tokens = 0;
+    uint64_t ple_lookahead_hits = 0;
+    uint64_t ple_lookahead_misses = 0;
     double last_decode_agg_tps = 0.0;
     double last_decode_stream_tps = 0.0;
     int last_decode_ways = 1;
@@ -2114,6 +2117,49 @@ void scheduler_loop(ServerContext* ctx) {
             prefix_cache.ensure_free_kv_pages(ctx->runner, (chunk_len + 31) / 16 + 64);
             ctx->runner.bind_slot(sl.slot_id);
 
+            // MTP tail fill: the MTP KV ring keeps only the last ring of prompt pairs, so a prompt token gets its
+            // MTP KV write only when it is inside the last ring before the decode start or before a checkpoint
+            // that is still to come. QWEN4_MTP_FILL_ALL=1 gives the old behaviour (every prompt token).
+            {
+                static const bool mtp_fill_all = (std::getenv("QWEN4_MTP_FILL_ALL") != nullptr);
+                int fill_from = 0;
+                if (!mtp_fill_all) {
+                    const int keep = ctx->runner.mtp_ring_tokens() + 16;
+                    fill_from = total_p - keep;
+                    for (size_t k = sl.ckpt_idx; k < sl.ckpt_targets.size(); ++k) {
+                        if (sl.ckpt_targets[k] > sl.prefill_cursor) {
+                            fill_from = std::min(fill_from, sl.ckpt_targets[k] - keep);
+                        }
+                    }
+                }
+                ctx->runner.set_mtp_fill_from(fill_from);
+            }
+
+            // PLE lookahead: the next chunk of this slot starts at end_pos. Its PLE rows are read from the SSD while
+            // this chunk computes. Only when no slot decodes, so that a decode round never waits for this read.
+            // QWEN4_PLE_LOOKAHEAD=0 gives the old behaviour (each chunk waits for its own read).
+            int lookahead = 0;
+            if (!is_final_chunk) {
+                static const bool la_off = []() {
+                    const char* e = std::getenv("QWEN4_PLE_LOOKAHEAD");
+                    return e != nullptr && e[0] == '0';
+                }();
+                bool any_decoding = false;
+                for (const auto& o : slots) {
+                    if (o.busy && o.phase == SlotPhase::kDecoding) any_decoding = true;
+                }
+                if (!la_off && !any_decoding) {
+                    int next_end = std::min(total_p, end_pos + ctx->prefill_chunk);
+                    for (size_t k = sl.ckpt_idx; k < sl.ckpt_targets.size(); ++k) {
+                        if (sl.ckpt_targets[k] > end_pos) {
+                            next_end = std::min(next_end, sl.ckpt_targets[k]);
+                            break;
+                        }
+                    }
+                    lookahead = next_end - end_pos;
+                }
+            }
+
             int32_t next_tok = 0;
             std::vector<uint16_t> logits_f16;
             std::vector<uint16_t>* logits_ptr = (is_final_chunk && req.sp.needs_host_sampling()) ? &logits_f16 : nullptr;
@@ -2126,7 +2172,8 @@ void scheduler_loop(ServerContext* ctx) {
                 logits_ptr,
                 false,
                 &perr,
-                ctx->runner.weights().mtp().loaded
+                ctx->runner.weights().mtp().loaded,
+                lookahead
             );
             auto tp1 = std::chrono::steady_clock::now();
             if (!ok) {
@@ -2134,9 +2181,12 @@ void scheduler_loop(ServerContext* ctx) {
                 continue;
             }
             const double psec = std::chrono::duration<double>(tp1 - tp0).count();
-            if (chunk_len >= 32 && psec > 1e-6) {
+            {
                 std::lock_guard<std::mutex> lk(ctx->stats.mu);
-                ctx->stats.last_prefill_tps = chunk_len / psec;
+                if (chunk_len >= 32 && psec > 1e-6) ctx->stats.last_prefill_tps = chunk_len / psec;
+                ctx->stats.mtp_fill_skipped_tokens = ctx->runner.mtp_fill_skipped_tokens();
+                ctx->stats.ple_lookahead_hits = ctx->runner.ple_lookahead_hits();
+                ctx->stats.ple_lookahead_misses = ctx->runner.ple_lookahead_misses();
             }
             sl.prefill_cursor = end_pos;
             did_prefill = true;
@@ -2497,6 +2547,9 @@ std::string build_status_json(ServerContext& ctx) {
         << "},"
         << "\"perf\":{"
         << "\"last_prefill_tps\":" << ctx.stats.last_prefill_tps << ","
+        << "\"mtp_fill_skipped_tokens\":" << ctx.stats.mtp_fill_skipped_tokens << ","
+        << "\"ple_lookahead_hits\":" << ctx.stats.ple_lookahead_hits << ","
+        << "\"ple_lookahead_misses\":" << ctx.stats.ple_lookahead_misses << ","
         << "\"last_decode_agg_tps\":" << ctx.stats.last_decode_agg_tps << ","
         << "\"last_decode_stream_tps\":" << ctx.stats.last_decode_stream_tps << ","
         << "\"last_decode_ways\":" << ctx.stats.last_decode_ways << ","

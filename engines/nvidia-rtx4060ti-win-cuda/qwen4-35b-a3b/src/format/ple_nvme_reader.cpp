@@ -429,6 +429,7 @@ bool PleNvmeReader::gather_unique_rows(
     int max_queue_depth,
     std::string* err
 ) {
+    std::lock_guard<std::mutex> gather_lock(gather_mu_);
     if (!opened_) {
         if (err) *err = "PleNvmeReader is not open";
         return false;

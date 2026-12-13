@@ -8,6 +8,7 @@
 #include "maxout/sampling.hpp"
 #include "maxout/spec_draft.hpp"
 
+#include <algorithm>
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -39,6 +40,7 @@ struct NodeTimingMs {
     double gdn_rec = 0.0;
     double qsa_proj = 0.0;
     double qsa_attn = 0.0;
+    double qsa_idx = 0.0;  // part of qsa_attn (indexer score + top-k select)
     double moe_router = 0.0;
     double moe_routed = 0.0;
     double moe_shared = 0.0;
@@ -208,8 +210,24 @@ public:
         std::vector<uint16_t>* out_last_logits_f16 = nullptr,
         bool profile_nodes = false,
         std::string* err = nullptr,
-        bool fill_mtp_kv = false
+        bool fill_mtp_kv = false,
+        int lookahead_tokens = 0
     );
+    // `lookahead_tokens` > 0: `tokens[T .. T + lookahead_tokens)` are the tokens of the next prefill call of this
+    // slot. The PLE rows of these tokens are read from the SSD in the background while this call computes, so the
+    // next call does not wait for the SSD. The next call uses the result only if its tokens, position and PLE
+    // history are the same; if not, it reads its rows as before.
+    uint64_t ple_lookahead_hits() const { return ple_lookahead_hits_; }
+    uint64_t ple_lookahead_misses() const { return ple_lookahead_misses_; }
+
+    // MTP tail fill for prefill. The MTP KV ring of a slot keeps only the last `mtp_ring_tokens()` prompt pairs.
+    // A prefill call with fill_mtp_kv = true skips the MTP KV write of each prompt token whose absolute sequence
+    // position is below `abs_seq_pos`; the MTP position still advances, so the ring content at the end is the same
+    // when the caller keeps the last ring of tokens before each point where decode or a checkpoint can start.
+    // 0 (default) fills every token.
+    void set_mtp_fill_from(int abs_seq_pos) { mtp_fill_from_abs_ = std::max(0, abs_seq_pos); }
+    int mtp_ring_tokens() const { return mtp_ring_stride_; }
+    uint64_t mtp_fill_skipped_tokens() const { return mtp_fill_skipped_tokens_; }
 
     // Native 1207 MTP K-draft linear speculative decoding round (produces 1..K+1 exact greedy tokens).
     // Returns number of emitted tokens in `out_emitted` and updates `accepted_drafts` / `proposed_drafts`.
@@ -272,6 +290,19 @@ private:
         std::string err;
         bool ok = false;
     };
+
+    std::future<PleBatch> launch_ple_gather_async(const int32_t* chunk_toks, int chunk_len, int32_t h0, int32_t h1);
+    struct PleLookahead {
+        bool valid = false;
+        int slot = -1;
+        int seq_pos = 0;
+        int32_t h0 = 0, h1 = 0;
+        std::vector<int32_t> toks;
+        std::future<PleBatch> fut;
+    };
+    PleLookahead ple_lookahead_;
+    uint64_t ple_lookahead_hits_ = 0;
+    uint64_t ple_lookahead_misses_ = 0;
 
     bool forward_prefill_chunk(
         const int32_t* tokens,
@@ -509,6 +540,8 @@ private:
     int32_t* d_sample_out_nacc_ = nullptr;    // [4] aliased in d_pf_streams_ [660 KiB..)
     bool has_mtp_prev_streams_ = false;
     int mtp_seq_pos_ = 0;
+    int mtp_fill_from_abs_ = 0;
+    uint64_t mtp_fill_skipped_tokens_ = 0;
     bool profile_mtp_ = false;
     bool use_suffix_draft_ = true;
     maxout::SuffixDraftIndex suffix_idx_;

@@ -2,7 +2,9 @@
 #include "kernels/exl3_codebook.cuh"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace qwen4 {
 
@@ -1995,6 +1997,50 @@ void exl3_set_force_reference(bool force) {
     g_exl3_force_ref = force ? 1 : 0;
 }
 
+namespace {
+struct KProfRow { char name[48]; double ms; long n; };
+KProfRow g_kprof_rows[96];
+int g_kprof_n = 0;
+int g_kprof_on = -1;
+}
+
+bool kprof_enabled() {
+    if (g_kprof_on < 0) {
+        const char* v = std::getenv("QWEN4_KPROF");
+        g_kprof_on = (v && v[0] == '1') ? 1 : 0;
+    }
+    return g_kprof_on != 0;
+}
+
+void kprof_add(const char* name, double ms) {
+    for (int i = 0; i < g_kprof_n; ++i) {
+        if (std::strncmp(g_kprof_rows[i].name, name, sizeof(g_kprof_rows[i].name) - 1) == 0) {
+            g_kprof_rows[i].ms += ms;
+            g_kprof_rows[i].n += 1;
+            return;
+        }
+    }
+    if (g_kprof_n < 96) {
+        KProfRow& r = g_kprof_rows[g_kprof_n++];
+        std::snprintf(r.name, sizeof(r.name), "%s", name);
+        r.ms = ms;
+        r.n = 1;
+    }
+}
+
+void kprof_reset() { g_kprof_n = 0; }
+
+void kprof_dump() {
+    if (!kprof_enabled()) return;
+    double tot = 0.0;
+    for (int i = 0; i < g_kprof_n; ++i) tot += g_kprof_rows[i].ms;
+    std::printf("=== KPROF (stream-synchronized sub-nodes, total %.2f ms) ===\n", tot);
+    for (int i = 0; i < g_kprof_n; ++i) {
+        std::printf("  %-40s %10.2f ms  n=%-7ld %5.1f%%\n", g_kprof_rows[i].name, g_kprof_rows[i].ms,
+                    g_kprof_rows[i].n, 100.0 * g_kprof_rows[i].ms / (tot > 0 ? tot : 1.0));
+    }
+}
+
 void launch_wht128_pre_f16(
     const half* x,
     const half* suh,
@@ -2054,7 +2100,17 @@ void launch_exl3_linear_f16(
     int rows,
     cudaStream_t stream
 ) {
-    launch_wht128_pre_f16(x, reinterpret_cast<const half*>(w.suh), scratch_xh, rows, w.in_features, stream);
+    char kp_pre[48] = "", kp_mm[48] = "";
+    if (kprof_enabled()) {
+        std::snprintf(kp_pre, sizeof(kp_pre), "exl3.wht_pre K%d", w.in_features);
+        std::snprintf(kp_mm, sizeof(kp_mm), "exl3.gemm %dx%d k%d r%s", w.in_features, w.out_features, w.k_x2,
+                      rows <= 16 ? "<=16" : (rows < 64 ? "<64" : (rows < 128 ? "<128" : ">=128")));
+    }
+    {
+        KProfScope kp(kp_pre, stream);
+        launch_wht128_pre_f16(x, reinterpret_cast<const half*>(w.suh), scratch_xh, rows, w.in_features, stream);
+    }
+    KProfScope kp(kp_mm, stream);
 
     const bool use_ref = exl3_force_reference();
     if (!use_ref && rows >= 1 && rows <= 16) {
