@@ -334,6 +334,12 @@ bool Qwen4CudaRunner::init(
             ple_early_read_ = false;
         }
     }
+    // Reference switches of the slot table (host bookkeeping only; kernel inputs are the same on both paths).
+    const char* ls_env = std::getenv("QWEN4_SLOT_SYNC_LEGACY");
+    legacy_slot_sync_ = (ls_env && ls_env[0] == '1');
+    const char* lg_env = std::getenv("QWEN4_GRAPH_SLOT_LAZY");
+    lazy_graph_slot_ = !(lg_env && lg_env[0] == '0');
+    serving_counters_ = ServingCounters{};
 
     // 4. Allocate multi-slot recurrent states + reusable activation scratch slab
     if (!alloc_state_and_scratch(err)) {
@@ -775,6 +781,10 @@ void Qwen4CudaRunner::sync_active_slot_to_table() {
     st.ple_token_hist[0] = ple_token_hist_[0];
     st.ple_token_hist[1] = ple_token_hist_[1];
     st.host_pages = host_pages_;
+    if (legacy_slot_sync_) {
+        st.suffix_idx = suffix_idx_legacy_;
+        serving_counters_.suffix_sync_copies += 1;
+    }
 }
 
 void Qwen4CudaRunner::sync_table_to_active_slot() {
@@ -786,6 +796,10 @@ void Qwen4CudaRunner::sync_table_to_active_slot() {
     ple_token_hist_[0] = st.ple_token_hist[0];
     ple_token_hist_[1] = st.ple_token_hist[1];
     host_pages_ = st.host_pages;
+    if (legacy_slot_sync_) {
+        suffix_idx_legacy_ = st.suffix_idx;
+        serving_counters_.suffix_sync_copies += 1;
+    }
 }
 
 // The draft graphs copy the tokens of each draft step to pinned host memory (h_draft_mirror_). The host reads the
@@ -847,10 +861,7 @@ bool Qwen4CudaRunner::bind_slot(int slot_id) {
     d_mtp_prev_streams_ = d_mtp_prev_streams_pool_ + s * 8192ULL;
     d_mtp_bt_ = d_mtp_bt_base_ + s * static_cast<size_t>(mtp_ring_stride_ / 16);
 
-    if (captured_single_slot_ != -1 && captured_single_slot_ != active_slot_) {
-        invalidate_single_stream_graphs();
-    }
-    captured_single_slot_ = active_slot_;
+    if (!lazy_graph_slot_) claim_single_stream_graphs();
 
     // Keep single-stream GDN commit table pointed at active_slot_!
     if (state_slab_ && d_gdn_commit_entries_) {
@@ -879,6 +890,14 @@ bool Qwen4CudaRunner::bind_slot(int slot_id) {
     return true;
 }
 
+void Qwen4CudaRunner::claim_single_stream_graphs() {
+    if (captured_single_slot_ != -1 && captured_single_slot_ != active_slot_) {
+        invalidate_single_stream_graphs();
+        serving_counters_.single_graph_invalidations += 1;
+    }
+    captured_single_slot_ = active_slot_;
+}
+
 void Qwen4CudaRunner::reset_slot(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots_) return;
     const int prev_slot = active_slot_;
@@ -904,7 +923,13 @@ int Qwen4CudaRunner::slot_mtp_seq_pos(int slot_id) const {
 
 void Qwen4CudaRunner::seed_slot_suffix(int slot_id, const int32_t* tokens, int count) {
     if (slot_id < 0 || slot_id >= max_slots_ || !tokens || count <= 0) return;
-    slots_[slot_id].suffix_idx.append_tokens(tokens, count);
+    if (legacy_slot_sync_ && slot_id == active_slot_) {
+        suffix_idx_legacy_.append_tokens(tokens, count);
+        slots_[slot_id].suffix_idx = suffix_idx_legacy_;
+        serving_counters_.suffix_sync_copies += 1;
+    } else {
+        slots_[slot_id].suffix_idx.append_tokens(tokens, count);
+    }
 }
 
 void Qwen4CudaRunner::reset_sequence() {
@@ -1822,6 +1847,7 @@ bool Qwen4CudaRunner::forward_decode_m1_graph(
     std::vector<uint16_t>* out_last_logits_f16,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     if (!ensure_pages_for(seq_pos_ + 1, err)) return false;
 
     int32_t hist[3] = {ple_token_hist_[0], ple_token_hist_[1], token_id};
@@ -2464,6 +2490,7 @@ bool Qwen4CudaRunner::forward_verify_batch(
     std::vector<int32_t>& out_verified_tokens,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     if (T < 1 || T > kMaxSpecT) {
         if (err) *err = "forward_verify_batch: invalid T";
         return false;
@@ -2648,6 +2675,7 @@ bool Qwen4CudaRunner::decode_mtp_round(
     int& accepted_drafts,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     out_emitted.clear();
     accepted_drafts = 0;
     if (!weights_.mtp().loaded || !has_mtp_prev_streams_ || k_draft <= 0) {
@@ -3145,6 +3173,7 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
     std::string* err,
     int tree_t
 ) {
+    claim_single_stream_graphs();
     const int T = (tree_t == 9) ? 9 : 13;
     const int K = T - 1;
     const int L1 = (T == 9) ? 5 : 4;
@@ -3581,6 +3610,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
     int& accepted_drafts,
     std::string* err
 ) {
+    claim_single_stream_graphs();
     constexpr int kMaxT = 9;
     constexpr int L1 = 3;
     if (!weights_.mtp().loaded || !has_mtp_prev_streams_ || !use_cuda_graph_ ||

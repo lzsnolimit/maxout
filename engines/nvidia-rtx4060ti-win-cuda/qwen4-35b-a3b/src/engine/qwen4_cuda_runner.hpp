@@ -110,6 +110,12 @@ public:
     void reset_slot(int slot_id);
     bool bind_slot(int slot_id);
     int active_slot() const { return active_slot_; }
+    // Host-side counters of the slot table (read by the server status).
+    struct ServingCounters {
+        uint64_t suffix_sync_copies = 0;          // deep copies of a suffix index (legacy slot sync only)
+        uint64_t single_graph_invalidations = 0;  // single-stream graph sets dropped because the slot changed
+    };
+    const ServingCounters& serving_counters() const { return serving_counters_; }
     int max_slots() const { return max_slots_; }
     int slot_seq_pos(int slot_id) const;
     int slot_mtp_seq_pos(int slot_id) const;
@@ -567,9 +573,19 @@ private:
     int32_t* h_draft_mirror_ = nullptr;   // pinned host copy of the draft tokens, written by the draft graphs
     bool ple_early_read_ = true;
     PleEarlyStats ple_early_stats_;
-    // The suffix index of a slot has one owner, the slot table. A second copy for the active slot made each
-    // multi-stream round copy four hash maps of the full context two times.
-    maxout::SuffixDraftIndex& active_suffix() { return slots_[active_slot_].suffix_idx; }
+    // Suffix index of the active slot. Default: the entry of the slot table, so a slot switch or a multi-slot
+    // round copies nothing. QWEN4_SLOT_SYNC_LEGACY=1 keeps the separate copy (reference path).
+    maxout::SuffixDraftIndex suffix_idx_legacy_;
+    bool legacy_slot_sync_ = false;
+    maxout::SuffixDraftIndex& active_suffix() {
+        return legacy_slot_sync_ ? suffix_idx_legacy_ : slots_[active_slot_].suffix_idx;
+    }
+    // Single-stream graphs hold the buffers of one slot. Default: a graph is dropped only when a single-stream
+    // round runs on another slot (a prefill chunk of another slot keeps it). QWEN4_GRAPH_SLOT_LAZY=0 drops the
+    // graphs at each slot switch (reference path).
+    bool lazy_graph_slot_ = true;
+    void claim_single_stream_graphs();
+    ServingCounters serving_counters_;
 
     // Compact phase-aliased prefill slab (C=1024 MoE with 512-sliced non-MoE phases; 24 MiB union!)
     static constexpr int kPrefillChunk = 1024;
