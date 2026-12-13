@@ -111,6 +111,59 @@ keys built, staged near / local kernel and round kernels open); tall-tile expert
 `exact` weight definition and CUDA 13.2; device-side expert row plan; scratch by round rows and chunks of 4,096
 rows; packed BF16 conversion in the attention kernels; vendor GEMM for the projections.
 
+## 1d. State at the close of 2026-12-13 (this branch: host checks only for everything after node E2)
+
+The card budget ended (8.84 units left, no G4 was given for more than a day). Nothing after node E2 ran on the
+card. This branch holds batch 4 and attention definition 3 together.
+
+State of each item:
+
+| Item | Where | Checked |
+|---|---|---|
+| Nodes Q1, N8 (prefill), E2 (expert decode), server defaults, baseline start fix | main | card gates and cells (sections 1a, 1b) |
+| G1: expert routing of a round on the device, one launch graph per round (`MX_G1`, default on) | this branch | host: emulation and unit tests, compile; independent static review. NOT on the card |
+| G2 (a): padding of short runs so that the round uses the graph of the full round (`MX_G2_SHORT`, default on; `MX_G2_SHORT_MINROWS` 64) | this branch | host, review. NOT on the card |
+| G2 (b): draft step as a recorded graph (`MX_G2_DRAFT`, default OFF: no fallback when a recording fails) | this branch | host only |
+| S1: key scratch by the round rows; prefill chunks of 4,096 rows (`MX_S1_SCRATCH`, `MX_S1_CHUNK`, `MX_S1_BUSY`, all on); guard regions as a test aid (`MX_S1_GUARD=1`) | this branch | host, review. NOT on the card. The reviewer advised `MX_S1_BUSY=0` until a card check; it is ON here because the one planned session was to check it. Set it to 0 before any use without that check |
+| H1b: expert kernel form k_nvq per call (`MX_E2_Q`, default on, forms 1 / 1) | this branch | host, review. NOT on the card; the only device evidence for 128-row tiles of older kernel forms was against them |
+| Attention definition 3 (`--attn-def 3`, default stays 2) | this branch | kernel bits and far-key time on the card [M]; no round kernels, no quality run |
+| Tall-tile expert kernel with a ring of stages; decode with the conversion instruction (CUDA 13.2, weight definition `exact`); packed BF16 conversion; vendor GEMM for the projections; native FP4 activations in rounds | not built | - |
+
+Because the defaults of G1, G2 (a), S1 and H1b are ON without a card check, this branch must not be served before
+the restart steps below pass. To get the last card-checked behaviour: `MX_G1=0 MX_G2_SHORT=0 MX_S1_SCRATCH=0
+MX_E2_Q=0`.
+
+Corrected cause table (why this engine is slower than the generic engine in the lost cells):
+
+| Cell | Measured gap [M] | Causes, by size | Kind |
+|---|---|---|---|
+| Cold prefill at 83K (cold TTFT 81.3 s against 42 to 43 s; both engines prefill the 16 prompts one after the other, so this is a rate ratio of about 2) | mean chunk of 2,048 rows about 240 ms against about 126 to 134 [C for the rival: no per-node time of it is measured] | 1. attention: 4 products per key in three sweeps against 2 in one pass, on far, near and local keys (about 60 to 95 ms [C / E]); 2. experts: the rival's benchmarked path is its native FP4 kernel (not its BF16 library path); this engine's kernel is at about 43 % of the BF16 tensor-core peak, with the weight decode as costly as the products (about 25 to 60 ms); 3. step of 8,192 rows against 2,048 and the vendor GEMM for the projections (about 12 to 20 and 7 to 13 ms); 4. host routing of the experts per layer visit and the draft context commit per chunk (not measured; the test was in the cancelled batch) | 1: a numeric definition (definition 3). 2: native activations change the output; the tall tile and the conversion decode do not. 3, 4: bit-equal |
+| Decode at 16 x 19K with the draft model (warm 888.4 against 1,406.0 tokens/s) | full step 54.8 ms with all runs at 8 rows; server mean 47.9 ms (draft 4.58, verify 42.99, commit 0.36; 100 rows per round) against 33.4 ms; accepted tokens per stream round about equal (3.21 against 2.93 to 3.10) | experts 23.8 ms (byte floor 14.7; the rival uses its native kernel with small tiles); attention 14.4 ms (129 % of one read of the keys; one pass would read them once); projections 9.1 ms as a sum of direct launches, less inside the graph (not measured there); host routing between the 48 layer visits and the missing graphs for short runs and for the draft step (bounds: 5.0 ms for all graphs, 1.07 ms host time between nodes) | experts and attention: as above; graphs and routing: bit-equal (G1, G2) |
+
+Withdrawn statements: "the rival's round is about 37.5 ms" (a fit; measured 33.4); "this engine accepts more tokens
+per round" (measured: about equal); "the rival applies scales to partial sums" (only with 4-bit and 8-bit
+activations); the cold decode value 1,034.6 tokens/s of agent16k x 16 comes from a window of about 3 s with estimated
+token counts and is above what the round time supports (about 850; the warm value 888.4 agrees).
+
+What the cancelled measurement batch was to decide: the rival's time per node (which of 1 to 3 carries its prefill
+lead, and its real rows per step); the cost of the draft commit in the prefill; the projections of a round in one
+launch (`MX_SPEC_MGEMM=2`) against the default; the bits of the packed BF16 conversion and of the two weight
+conversion instructions; and for G1, G2 (a), S1, H1b: device bits and the measured gain.
+
+Restart steps when a card and units exist (about 39 card minutes = 8 units for all of it):
+1. Build this branch on the VM (the build is also the first compile check of the guard code).
+2. Rival timing chain: one server start, node table for a 19K and an 83K prompt (about 3 minutes).
+3. Short measurements: prefill bench with and without the draft commit; `MX_SPEC_MGEMM=2` against the default; the
+   instruction bit checks (about 3 minutes).
+4. The card script of each node, 90 seconds each, with `MX_S1_GUARD=1`: H1b, G1, G2, S1. A node whose bit step or
+   gain rule fails gets its default turned off before step 5.
+5. Gates of the tree (unit tests, card test, decode gates, speculative gate, attention version 2 gate, stage 3 byte
+   compares, prefix extension and defaults against the reference server), with `MX_S1_GUARD=1`; any guard line with
+   changed bytes is a failure.
+6. Cells, one run each: agent16k x 16 and agent64k x 16.
+The scripts of steps 2 to 6 are not in the repository (they are in the working files of the task that built this
+engine: the chain of the rival timing, the measurement kit, the four card scripts, the gate runner).
+
 ## 2. Goal cells
 
 The column "Own, final default" holds the values of 2026-12-10 (tree 14a5994); the values of the round of
@@ -152,9 +205,9 @@ Where the time goes now [M]:
   33, controllers 15, rest 12. Added cost of the attention per 1,000 key positions: 6.28 ms with version 1, 2.0 ms
   with version 2 (far keys on tensor cores, node N7). Mean chunk over an 83K prompt: about 441 ms (version 1),
   about 260 ms (version 2) [C]. The rival prefills at about 16K to 19.8K tokens/s; this engine at about 7.9K [C].
-- Decode, one verify round of 128 rows at 16 x 19K: about 62 ms = expert GEMMs 22 (weight-byte floor 14.7 [C]),
-  other dense nodes 19, attention 14, draft step 5.5. Rival round: about 37.5 ms [C from its rate]. With the
-  attention at zero the round is still about 46 ms, so the gap is outside the attention.
+- Decode, one verify round of 128 rows at 16 x 19K: CORRECTED in section 1d (measured 54.8 ms for a full step
+  with all runs at 8 rows; the rival's measured full step is 33.4 ms; the earlier "about 62 ms" and "about 37.5 ms"
+  were a profiler sum and a fit).
 
 Rival source locations are paths in the vLLM tree (`models/inkling2/nvidia/` and `ops/`), read 2026-12-10.
 
