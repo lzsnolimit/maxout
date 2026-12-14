@@ -15,6 +15,18 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
+# Line coverage of the tests: host code without optimization and with debug information.
+# Device code is not changed. Not for a release build.
+option(INK4060_COVERAGE "Build host code for line coverage of the tests" OFF)
+set(INK4060_MSVC_OPT /O2)
+set(INK4060_NVCC_OPT -O3)
+if (INK4060_COVERAGE AND MSVC)
+    set(INK4060_MSVC_OPT /Od /Ob0)
+    set(INK4060_NVCC_OPT -Xcompiler=/Od,/Ob0,/Z7)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Od$<SEMICOLON>/Ob0$<SEMICOLON>/Z7>)
+    add_link_options(/DEBUG /INCREMENTAL:NO /OPT:NOREF /OPT:NOICF)
+endif()
+
 set(INK4060_CUDART_LIB CUDA::cudart)
 if (INK4060_STATIC_RUNTIME)
     set(INK4060_CUDART_LIB CUDA::cudart_static)
@@ -41,7 +53,7 @@ if (WIN32)
     target_link_libraries(ink4060_core PUBLIC windowscodecs ole32 ws2_32)
 endif()
 target_compile_options(ink4060_core PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/O2 /W4 /wd4819>
+    $<$<CXX_COMPILER_ID:MSVC>:${INK4060_MSVC_OPT} /W4 /wd4819>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -Wall -Wextra>
 )
 
@@ -72,8 +84,8 @@ if (WIN32)
     target_link_libraries(ink4060_cuda PUBLIC ws2_32 shell32 dxgi)
 endif()
 target_compile_options(ink4060_cuda PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/O2 /W4 /wd4819>
+    $<$<COMPILE_LANGUAGE:CUDA>:${INK4060_NVCC_OPT} -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:${INK4060_MSVC_OPT} /W4 /wd4819>
 )
 if (INK4060_STATIC_RUNTIME AND MSVC)
     target_compile_options(ink4060_cuda PRIVATE
@@ -85,8 +97,8 @@ endif()
 add_executable(ink4060_probe kernels/probe_sm89.cu)
 set_target_properties(ink4060_probe PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 target_compile_options(ink4060_probe PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/O2 /wd4819>
+    $<$<COMPILE_LANGUAGE:CUDA>:${INK4060_NVCC_OPT} -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:${INK4060_MSVC_OPT} /wd4819>
 )
 target_link_libraries(ink4060_probe PRIVATE ${INK4060_CUDART_LIB})
 

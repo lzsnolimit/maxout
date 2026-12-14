@@ -9,6 +9,18 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 find_package(CUDAToolkit REQUIRED)
 
+# Line coverage of the tests: host code without optimization and with debug information.
+# Device code is not changed. Not for a release build.
+option(QWEN4_COVERAGE "Build host code for line coverage of the tests" OFF)
+set(QWEN4_MSVC_OPT /O2)
+set(QWEN4_NVCC_OPT -O3)
+if (QWEN4_COVERAGE AND MSVC)
+    set(QWEN4_MSVC_OPT /Od /Ob0)
+    set(QWEN4_NVCC_OPT -Xcompiler=/Od,/Ob0,/Z7)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Od$<SEMICOLON>/Ob0$<SEMICOLON>/Z7>)
+    add_link_options(/DEBUG /INCREMENTAL:NO /OPT:NOREF /OPT:NOICF)
+endif()
+
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../common" "${CMAKE_BINARY_DIR}/maxout_common")
 
 add_library(qwen4_cuda_core STATIC
@@ -22,7 +34,7 @@ target_include_directories(qwen4_cuda_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_options(qwen4_cuda_core PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/O2 /W4 /wd4819>
+    $<$<CXX_COMPILER_ID:MSVC>:${QWEN4_MSVC_OPT} /W4 /wd4819>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -Wall -Wextra>
 )
 
@@ -47,8 +59,8 @@ if (WIN32)
     target_link_libraries(qwen4_cuda_runtime PUBLIC psapi)
 endif()
 target_compile_options(qwen4_cuda_runtime PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/O2 /W4 /wd4819>
+    $<$<COMPILE_LANGUAGE:CUDA>:${QWEN4_NVCC_OPT} -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:${QWEN4_MSVC_OPT} /W4 /wd4819>
 )
 
 add_executable(test_exl3_dq_parity tests/test_exl3_dq_parity.cu)
