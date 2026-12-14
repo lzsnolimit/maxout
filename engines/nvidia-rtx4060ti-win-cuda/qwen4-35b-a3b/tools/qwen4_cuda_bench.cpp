@@ -250,6 +250,8 @@ int main(int argc, char** argv) {
         // minus the graph of the prefetches alone, gives the node time with the weights in the L2 cache ("hot" =
         // the compute and launch floor of the node). DRAM floor = bytes / the measured read peak.
         const auto& layers = runner.weights().layers();
+        // Expert ids of the routed node: below the expert count of the model (256 for the production model).
+        const int n_exp = layers.empty() ? 256 : std::max(1, static_cast<int>(layers[0].moe.experts_host.size()));
         cudaStream_t st = nullptr;
         cublasHandle_t cb = nullptr;
         cudaStreamCreate(&st);
@@ -277,7 +279,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> hid(MM * 8);
             for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half_rn(0.2f * std::sin(static_cast<float>(i) * 0.013f));
             for (size_t i = 0; i < hs.size(); ++i) hs[i] = 0.25f * std::sin(static_cast<float>(i) * 0.031f);
-            for (int m = 0; m < MM; ++m) for (int j = 0; j < 8; ++j) hid[m * 8 + j] = (m * 37 + j * 29 + 3) % 256;
+            for (int m = 0; m < MM; ++m) for (int j = 0; j < 8; ++j) hid[m * 8 + j] = (m * 37 + j * 29 + 3) % n_exp;
             cudaMemcpy(dx, hx.data(), MM * 2048 * sizeof(half), cudaMemcpyHostToDevice);
             cudaMemcpy(dx4, hx.data(), MM * 4096 * sizeof(half), cudaMemcpyHostToDevice);
             cudaMemcpy(dstr, hs.data(), hs.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -303,7 +305,7 @@ int main(int argc, char** argv) {
             const size_t tb = (2048 / 16) * (512 / 16) * static_cast<size_t>(lw.moe.expert_k_x2) * 8 * sizeof(uint16_t);
             std::vector<int> seen;
             for (int m = 0; m < M; ++m) for (int j = 0; j < 8; ++j) {
-                const int e = (m * 37 + j * 29 + 3) % 256;
+                const int e = (m * 37 + j * 29 + 3) % n_exp;
                 if (std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
                 seen.push_back(e);
                 const auto& ee = lw.moe.experts_host[static_cast<size_t>(e)];

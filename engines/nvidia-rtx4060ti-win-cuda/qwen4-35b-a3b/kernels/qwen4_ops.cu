@@ -10446,9 +10446,9 @@ void launch_moe_top8_prefill_mma(
 // Wave S1: 4-Way Multi-Slot Concurrent Fused Decode & Lossless MTP Verify Kernels
 // =============================================================================
 static constexpr size_t kGdnSsmLayerElems = 32ULL * 128ULL * 128ULL;
-static constexpr size_t kGdnSsmSlotElems  = 30ULL * kGdnSsmLayerElems;
 static constexpr size_t kGdnConvLayerElems = 8192ULL * 3ULL;
-static constexpr size_t kGdnConvSlotElems  = 30ULL * kGdnConvLayerElems;
+// The state of slot s starts at s * (GDN layers of the model) layers (30 for the production model): the kernels
+// get this layer count as an argument, as the runner lays out the pools with it.
 static constexpr size_t kPleConvSlotElems  = 9ULL * 8192ULL;
 
 __global__ void ple_dilated_conv_multi_w_f32_kernel(
@@ -10519,7 +10519,8 @@ __global__ void gdn_conv1d_silu_multi_w_kernel(
     half* __restrict__ gdn_conv_pool_io,
     half* __restrict__ out_qkv,
     int gdn_layer_idx,
-    const MultiSlotBatchMeta* __restrict__ meta
+    const MultiSlotBatchMeta* __restrict__ meta,
+    int num_gdn_layers
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int w = blockIdx.y;
@@ -10527,7 +10528,7 @@ __global__ void gdn_conv1d_silu_multi_w_kernel(
     const int slot = meta->slot_id[w];
     const int T_w = meta->t_per_stream;
     half* state_io = gdn_conv_pool_io
-        + static_cast<size_t>(slot) * kGdnConvSlotElems
+        + static_cast<size_t>(slot) * static_cast<size_t>(num_gdn_layers) * kGdnConvLayerElems
         + static_cast<size_t>(gdn_layer_idx) * kGdnConvLayerElems;
     const float w0 = bf16_bits_to_f32(conv_w_bf16[c * 4 + 0]);
     const float w1 = bf16_bits_to_f32(conv_w_bf16[c * 4 + 1]);
@@ -10560,7 +10561,8 @@ __global__ void gdn_recurrence_multi_w_f32_kernel(
     float* __restrict__ gdn_ssm_pool_io,
     half* __restrict__ y_out,
     int gdn_layer_idx,
-    const MultiSlotBatchMeta* __restrict__ meta
+    const MultiSlotBatchMeta* __restrict__ meta,
+    int num_gdn_layers
 ) {
     const int dv_blk = blockIdx.x;   // 0..3
     const int w = blockIdx.y >> 5;   // 0..W-1
@@ -10578,7 +10580,7 @@ __global__ void gdn_recurrence_multi_w_f32_kernel(
     const float q_scale = rsqrtf(128.0f);
 
     float* ssm_state = gdn_ssm_pool_io
-        + static_cast<size_t>(slot) * kGdnSsmSlotElems
+        + static_cast<size_t>(slot) * static_cast<size_t>(num_gdn_layers) * kGdnSsmLayerElems
         + static_cast<size_t>(gdn_layer_idx) * kGdnSsmLayerElems;
     float4* s4 = reinterpret_cast<float4*>(ssm_state + static_cast<size_t>(hv) * (128 * 128) + dv * 128);
     float st[16];
@@ -10682,7 +10684,7 @@ __global__ void gdn_conv_commit_all30_multi_w_kernel(
     const int slot = meta->slot_id[w];
     const int T_w = meta->t_per_stream;
     half* state_io = gdn_conv_pool_io
-        + static_cast<size_t>(slot) * kGdnConvSlotElems
+        + static_cast<size_t>(slot) * static_cast<size_t>(num_gdn_layers) * kGdnConvLayerElems
         + static_cast<size_t>(g) * kGdnConvLayerElems;
     const half* layer_qkv = spec_qkv_all + static_cast<size_t>(g) * static_cast<size_t>(spec_row_stride) * 8192ULL;
     half s0 = state_io[c * 3 + 0];
@@ -10726,7 +10728,7 @@ __global__ void gdn_ssm_commit_all30_multi_w_kernel(
     const float a_exp = expf(bf16_bits_to_f32(lw[g].A_log_bf16[hv]));
     const float dt_b = bf16_bits_to_f32(lw[g].dt_bias_bf16[hv]);
     float* ssm_state = gdn_ssm_pool_io
-        + static_cast<size_t>(slot) * kGdnSsmSlotElems
+        + static_cast<size_t>(slot) * static_cast<size_t>(num_gdn_layers) * kGdnSsmLayerElems
         + static_cast<size_t>(g) * kGdnSsmLayerElems;
     float4* s4 = reinterpret_cast<float4*>(ssm_state + static_cast<size_t>(hv) * (128 * 128) + dv * 128);
     float st[16];
@@ -11392,12 +11394,13 @@ void launch_gdn_conv_and_ssm_multi_w_f32(
     const half* in_qkv, const uint16_t* conv_w_bf16, const half* in_a, const half* in_b,
     const uint16_t* A_log_bf16, const uint16_t* dt_bias_bf16,
     half* gdn_conv_pool_io, float* gdn_ssm_pool_io, half* conv_qkv_out, half* y_out,
-    int gdn_layer_idx, const MultiSlotBatchMeta* d_meta, int W, cudaStream_t stream
+    int gdn_layer_idx, const MultiSlotBatchMeta* d_meta, int W, cudaStream_t stream, int num_gdn_layers
 ) {
     gdn_conv1d_silu_multi_w_kernel<<<dim3(8192 / 256, W), 256, 0, stream>>>(
-        in_qkv, conv_w_bf16, gdn_conv_pool_io, conv_qkv_out, gdn_layer_idx, d_meta);
+        in_qkv, conv_w_bf16, gdn_conv_pool_io, conv_qkv_out, gdn_layer_idx, d_meta, num_gdn_layers);
     gdn_recurrence_multi_w_f32_kernel<<<dim3(4, 32 * W), 256, 0, stream>>>(
-        conv_qkv_out, in_a, in_b, A_log_bf16, dt_bias_bf16, gdn_ssm_pool_io, y_out, gdn_layer_idx, d_meta);
+        conv_qkv_out, in_a, in_b, A_log_bf16, dt_bias_bf16, gdn_ssm_pool_io, y_out, gdn_layer_idx, d_meta,
+        num_gdn_layers);
 }
 
 void launch_gdn_commit_all30_multi_w_f32(

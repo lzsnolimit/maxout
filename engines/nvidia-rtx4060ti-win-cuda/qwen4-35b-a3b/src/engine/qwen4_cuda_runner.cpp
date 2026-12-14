@@ -3753,7 +3753,7 @@ bool Qwen4CudaRunner::decode_mtp_tree_round(
         if (fork_won) {
             launch_qsa_kv_compact_tree(
                 reinterpret_cast<const QsaCompactLayerEntry*>(d_qsa_compact_entries_),
-                d_block_table_, d_win_nodes_, 10, seq_pos_, n_acc, stream_);
+                d_block_table_, d_win_nodes_, cfg_.num_full_layers(), seq_pos_, n_acc, stream_);
         }
         launch_qsa_pool_index_keys_commit_all10_tree(
             reinterpret_cast<const QsaIdxCommitLayerEntry*>(d_qsa_idx_commit_entries_),
@@ -4196,7 +4196,7 @@ bool Qwen4CudaRunner::decode_mtp_adapt_tree_round(
         if (fork_won) {
             launch_qsa_kv_compact_tree(
                 reinterpret_cast<const QsaCompactLayerEntry*>(d_qsa_compact_entries_),
-                d_block_table_, d_win_nodes_, 10, seq_pos_, n_acc, stream_);
+                d_block_table_, d_win_nodes_, cfg_.num_full_layers(), seq_pos_, n_acc, stream_);
         }
         launch_qsa_pool_index_keys_commit_all10_tree(
             reinterpret_cast<const QsaIdxCommitLayerEntry*>(d_qsa_idx_commit_entries_),
@@ -4775,7 +4775,8 @@ void Qwen4CudaRunner::emit_multi_w_embed_and_layer0(int W, int T_w) {
         emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, M);
         launch_gdn_conv_and_ssm_multi_w_f32(
             qkv_dst, lw.gdn.conv1d.ptr, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
-            gdn_conv_pool_, gdn_ssm_pool_, conv_dst, d_q_, lw.gdn_idx, d_meta, W, stream_);
+            gdn_conv_pool_, gdn_ssm_pool_, conv_dst, d_q_, lw.gdn_idx, d_meta, W, stream_,
+            cfg_.num_linear_layers());
         launch_gdn_gated_rmsnorm_f16(d_q_, d_z_, lw.gdn.norm.ptr, M, cfg_.rms_norm_eps, stream_);
         launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
     }
@@ -4826,7 +4827,8 @@ void Qwen4CudaRunner::emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec
             emit_gdn_in_proj(lw, qkv_dst, a_dst, b_dst, M);
             launch_gdn_conv_and_ssm_multi_w_f32(
                 qkv_dst, lw.gdn.conv1d.ptr, a_dst, b_dst, lw.gdn.A_log.ptr, lw.gdn.dt_bias.ptr,
-                gdn_conv_pool_, gdn_ssm_pool_, conv_dst, d_q_, lw.gdn_idx, d_meta, W, stream_);
+                gdn_conv_pool_, gdn_ssm_pool_, conv_dst, d_q_, lw.gdn_idx, d_meta, W, stream_,
+            cfg_.num_linear_layers());
             launch_gdn_gated_rmsnorm_f16(d_q_, d_z_, lw.gdn.norm.ptr, M, cfg_.rms_norm_eps, stream_);
             launch_exl3_linear_f16(cublas_, lw.gdn.out_proj, d_q_, d_branch_, d_exl3_xh_, d_exl3_yh_, d_exl3_w_recon_, M, stream_);
         } else {

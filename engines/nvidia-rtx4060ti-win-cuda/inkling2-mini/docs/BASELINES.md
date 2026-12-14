@@ -514,7 +514,7 @@ All 7 stages **100% PASS**:
 
 ## Step 10 — 300K Context (`k4v4-g3` + DSpark KV Window + Q6 Drafter) & Fused 4-Way Verify (`perf/integ` 2ca53d6)
 
-Measured on RTX 4060 Ti 16 GB (`sm_89`, Windows, CUDA 13.2, MSVC 14.44), 2026-12-01/02. Build `D:\ink4060\build-integ`
+Measured on RTX 4060 Ti 16 GB (`sm_89`, Windows, CUDA 13.2, MSVC 14.44), 2026-12-01/02. Build `<install dir>\build-integ`
 (clean, `CMAKE_CUDA_ARCHITECTURES=89;120a`) from `perf/integ` 2ca53d6 = merge of `perf/s3-verify` (m16 tensor-core
 verify kernels, batched drafter layers, fused per-stream ShortConv / rel table / local attention, m16 MoE table
 decode, up to 9adfcb0), `perf/s4-server` (fused rounds during prefill, scheduler profile, shape-keyed multi graphs)
@@ -601,12 +601,12 @@ Logit margins at the divergence points were not measured (the server API has no 
 - Test suites (build-integ): test_kernels_sm89 ALL PASS (incl. small-M bit identity and 4-way fusion bit identity),
   test_cuda_cache, test_tokenizer, test_server_http, test_protocols PASS; test_e2e_mini GATE 4a and test_core_cache
   `legacy.max_active_requests` fail with the same values as the base commit (pre-existing); the S5 unit test
-  `test_k4v4_g3_layout_and_windowed_dspark_ckpt` runs after that check, so its macpro CPU run (S5) is the accepted evidence.
+  `test_k4v4_g3_layout_and_windowed_dspark_ckpt` runs after that check, so its CPU run on a second host (S5) is the accepted evidence.
 - The live old build stalled 3 of 20 streams in one 4-way run during this work (client timeout, server counted them
   as completed); the new build had 0 failed or stalled requests in all runs.
 
 ### 10.6 Live server after the deploy (2026-12-02 04:31Z, port 18080)
-Deployed with `deploy.ps1` (one-shot SYSTEM task, backup `D:\ink4060\backup-deploy-20261202T042958Z\`): the
+Deployed with `deploy.ps1` (one-shot SYSTEM task, backup `<install dir>\backup-deploy-20261202T042958Z\`): the
 build-integ exes above, `run-18080.cmd` with `INK4060_MULTI_FUSE=0` and the final flags. Read-back: status ok,
 max_context_tokens **327,616**, kv_quant k4v4-g3, prefill_chunk 512; log `[ENV] INK4060_MULTI_FUSE=0`,
 `DSpark KV=48.1 MiB`, `Drafter=260.2` MiB. Post-deploy check (`postcheck.sh`, RC8 criteria): OK.
@@ -630,7 +630,7 @@ of all 24 language-model layers only; no expert, router, embedding or unembed we
 1. Merge in the bf16 source: W' = bf16_rne(W + 2*B@A) (scale alpha/r = 2) for 96 tensors, 24 layers x
    `attn.wq_du` / `wk_dv` / `wv_dv` / `wo_ud`. The sum is in float64 and rounds once to bf16 (round to nearest even).
    Two independent implementations (numpy, C#) gave bit-identical output. The new source directory
-   `D:\ink4060\weights\pi-merged-src` is `unbound-src` with only these 96 byte ranges replaced.
+   `<install dir>\weights\pi-merged-src` is `unbound-src` with only these 96 byte ranges replaced.
 2. Re-quantize with the same converter that made the dq6 file (`build-s5-context\ink4060_quantize.exe`, SHA-256
    `A0A60FE4...6A55`, `--profile 12g-tight --drafter-q6`). The 96 tensors stay Q6_G32.
 3. Result `ink4060-12g-tight-dq6-pi.ik4060`: 14,682,033,040 B (same size as dq6), SHA-256 `601C1198...670B`.
@@ -638,7 +638,7 @@ of all 24 language-model layers only; no expert, router, embedding or unembed we
    differ. The other 1074 payloads, the header, the config and the tokenizer are byte-identical. A numpy emulation of
    `quantize_rows_q6_g32` on the merged bf16 gives the same Q6 bytes (8 of 8 sampled tensors).
 4. Reference: `ink4060-sq15-lossless-pi.ik4060` (same source, `--profile sq15-lossless`) and its 10K-token logits
-   dump `D:\ink4060\swarm-eval\t2\ref_sq15lpi_mixed10k.bin` (KV k8v4, no DSpark; avg NLL 0.71551, PPL 2.0452).
+   dump `<install dir>\swarm-eval\t2\ref_sq15lpi_mixed10k.bin` (KV k8v4, no DSpark; avg NLL 0.71551, PPL 2.0452).
 
 Note: the base is the local `unbound-src` copy of `nokeepai/Inkling-2-Mini-Unbound` (revision not recorded). The
 adapter was trained on `thinkingmachines/Inkling-2-Mini`. In 6 sampled attention tensors the two bases differ by more
@@ -676,7 +676,7 @@ Limits: T1 served result (Step 10.1: KLD 0.0336, Top-1 95.80%) + 0.0084 KLD / - 
   OpenAI `tool_calls` (finish_reason `tool_calls`) and Anthropic `tool_use` (stop_reason `tool_use`).
 
 ### 11.2 Live server after the deploy (2026-12-02 11:05-11:16Z, port 18080)
-Deployed with the T2 `deploy.ps1` (one-shot SYSTEM task, backup `D:\ink4060\backup-deploy-t2-20261202T110527Z\`).
+Deployed with the T2 `deploy.ps1` (one-shot SYSTEM task, backup `<install dir>\backup-deploy-t2-20261202T110527Z\`).
 Only `--model` changed in `run-18080.cmd`. The exes, the flags (`--kv-quant k4v4-g3 --chunk 512 --dspark-kv-window
 8192`) and `INK4060_MULTI_FUSE=0` stay as Step 10. Result: `DEPLOY RESULT: SUCCESS`, post-deploy check OK.
 Read-back: status ok, kv_quant k4v4-g3, prefill_chunk 512, process command line `--model ...dq6-pi.ik4060`,
