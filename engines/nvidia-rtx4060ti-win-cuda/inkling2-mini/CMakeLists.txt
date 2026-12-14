@@ -245,3 +245,9 @@ add_test(NAME speck_rows COMMAND ink4060_test_speck)
 add_test(NAME e2e_mini COMMAND ink4060_test_e2e_mini)
 add_test(NAME drafter_mini COMMAND ink4060_test_drafter_mini)
 add_test(NAME gpu_warmup COMMAND ink4060_test_gpu_warmup)
+
+# M8-W5: self pair prefill (INK4060_PF_SELF) in the scheduler loop on the miniature model, and the failure paths of
+# the self pair in the runner; GPU, small VRAM
+add_executable(ink4060_test_pf_self_sched tests/test_pf_self_sched.cu)
+target_link_libraries(ink4060_test_pf_self_sched PRIVATE ink4060_cuda)
+add_test(NAME pf_self_sched COMMAND ink4060_test_pf_self_sched)
