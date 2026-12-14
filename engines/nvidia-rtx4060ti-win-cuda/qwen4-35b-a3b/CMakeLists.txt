@@ -144,3 +144,12 @@ add_test(NAME tiny_runner_auto_kv COMMAND test_tiny_switches auto_kv)
 set_tests_properties(tiny_switches tiny_runner_errors tiny_switches_idx tiny_runner_auto_kv
     PROPERTIES LABELS "gpu" TIMEOUT 600 RUN_SERIAL TRUE)
 # ---- end of the tiny-model GPU tests, part 2 ----
+
+# ---- Server scheduler tests on the tiny model: more scenarios of tests/test_tiny_server.cpp ----
+# policy: one request script on three servers (new serving policy, old serving policy, slot park).
+# decode: sampling, thinking budget, client disconnect, server without MTP, SSD prefix cache, eviction.
+# One server process at a time (about 0.65 GiB of VRAM); the temp directory needs about 0.5 GiB.
+add_test(NAME tiny_server_policy COMMAND test_tiny_server $<TARGET_FILE:qwen4_cuda_server> policy)
+add_test(NAME tiny_server_decode COMMAND test_tiny_server $<TARGET_FILE:qwen4_cuda_server> decode)
+set_tests_properties(tiny_server_policy tiny_server_decode PROPERTIES LABELS "gpu" TIMEOUT 900 RUN_SERIAL TRUE)
+# ---- end of the server scheduler tests ----

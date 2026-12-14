@@ -1684,6 +1684,7 @@ struct ServerContext {
     // Serving policy switches (each has a reference value that gives the old behaviour).
     bool park_slots = false;      // keep the model state of an ended request for the next turn (off: reset the slot)
     bool prefill_srpt = true;     // prefill the slot with the fewest remaining tokens first (off: lowest slot id)
+    double prefill_age_ms = 5000.0;  // shortest-first: a slot that got no chunk for this time goes first
     int ckpt_policy = 1;          // 1: root + 16K milestones + tail, tail replaces the older tail; 0: old rule
     bool late_probe = true;       // look in the prefix cache again before the first prefill chunk of a request
     HybridPrefixCache* prefix_cache = nullptr;  // owned by the scheduler thread
@@ -2406,7 +2407,7 @@ void scheduler_loop(ServerContext* ctx) {
                 cands.push_back({sl.slot_id, static_cast<int>(sl.req->prompt_ids.size()) - sl.prefill_cursor,
                                  sl.start_ms, sl.last_prefill_ms});
             }
-            const auto pick = qwen4::serving::pick_prefill_slot(cands, ctx->prefill_srpt, now_ms());
+            const auto pick = qwen4::serving::pick_prefill_slot(cands, ctx->prefill_srpt, now_ms(), ctx->prefill_age_ms);
             pf_pick = pick.slot_id;
             if (pick.reordered) sc.srpt_picks += 1;
             if (pick.aged) sc.aged_picks += 1;
@@ -3491,6 +3492,8 @@ int main(int argc, char** argv) {
     ctx.default_max_thinking_tokens = default_max_thinking_tokens;
     ctx.park_slots = (park_slots != 0);
     ctx.prefill_srpt = (prefill_srpt != 0);
+    // Age limit of shortest-first prefill in ms (default 5,000). The environment value is for tests.
+    ctx.prefill_age_ms = static_cast<double>(env_int("QWEN4_SRV_PREFILL_AGE_MS", 5000));
     ctx.ckpt_policy = (ckpt_policy != 0) ? 1 : 0;
     ctx.late_probe = (late_probe != 0);
     if (!trace_path.empty()) {
