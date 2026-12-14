@@ -750,6 +750,7 @@ static std::string sched_profile_json(const SchedProfileStats& p) {
       << ",\"headroom_evict_blocks\":" << p.headroom_evict_blocks
       << ",\"prefill_pair_steps\":" << p.prefill_pair_steps
       << ",\"prefill_pair_fallbacks\":" << p.prefill_pair_fallbacks
+      << ",\"prefill_self_pair_steps\":" << p.prefill_self_pair_steps
       << ",\"async_restores\":" << p.async_restores
       << ",\"restore_sync_fallbacks\":" << p.restore_sync_fallbacks
       << ",\"restore_preempts\":" << p.restore_preempts
@@ -852,12 +853,13 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
         const char* ref = std::getenv("INK4060_REFERENCE_KERNELS");
         policy_ = sched_policy_parse(std::getenv("INK4060_SCHED_DECODE_ROUNDS"), std::getenv("INK4060_SCHED_DECODE_PCT"),
                                      std::getenv("INK4060_SCHED_SHORT_FIRST"), std::getenv("INK4060_SCHED_PF_BURST"), ref,
-                                     std::getenv("INK4060_SCHED_PF_WIDTH"), std::getenv("INK4060_SCHED_QUEUE_ROUNDS"));
+                                     std::getenv("INK4060_SCHED_PF_WIDTH"), std::getenv("INK4060_SCHED_QUEUE_ROUNDS"),
+                                     moe_pf_batch_ ? std::getenv("INK4060_PF_SELF") : nullptr);
         if (const char* e = std::getenv("INK4060_SCHED_CTL"); e && *e && !sched_reference_forced(ref)) {
             sched_ctl_path_ = e;
         }
         sched_.policy = policy_;
-        if (policy_.any() || !sched_ctl_path_.empty()) {
+        if (policy_.any() || policy_.pf_self > 0 || !sched_ctl_path_.empty()) {
             std::printf("[SCHED] interleave policy: %s%s%s\n", sched_policy_text(policy_).c_str(),
                         sched_ctl_path_.empty() ? "" : " | INK4060_SCHED_CTL=", sched_ctl_path_.c_str());
         }
@@ -1386,21 +1388,26 @@ bool ContinuousScheduler::emit_delta_with_stop_and_utf8(ActiveJob& job,
 
 // The end of the next chunk of a normal (not resumed) prefill. Read-only: prefill_prepare sets sys_ckpt_saved.
 ContinuousScheduler::PrefillTarget ContinuousScheduler::prefill_target(const ActiveJob& job) const {
+    return prefill_target_at(job, job.prefill_cursor);
+}
+
+// The same for a chunk that starts at `cursor` (INK4060_PF_SELF: the chunk after the next one).
+ContinuousScheduler::PrefillTarget ContinuousScheduler::prefill_target_at(const ActiveJob& job, int cursor) const {
     PrefillTarget t{};
     const int total_p = static_cast<int>(job.req->prompt_ids.size());
-    int target_end = std::min(total_p, job.prefill_cursor + scfg_.prefill_chunk_tokens);
+    int target_end = std::min(total_p, cursor + scfg_.prefill_chunk_tokens);
     bool do_ckpt = false;
     const int prompt_aligned = ((total_p - 1) / kKvBlockTokens) * kKvBlockTokens;
     if (!job.sys_ckpt_saved && job.req->system_prefix_aligned >= kKvBlockTokens &&
         job.req->system_prefix_aligned < total_p &&
-        job.prefill_cursor < job.req->system_prefix_aligned &&
+        cursor < job.req->system_prefix_aligned &&
         target_end >= job.req->system_prefix_aligned) {
         target_end = job.req->system_prefix_aligned;
         do_ckpt = true;
         t.sys_ckpt = true;
     } else if (prompt_aligned >= kKvBlockTokens &&
                prompt_aligned < total_p &&
-               job.prefill_cursor < prompt_aligned &&
+               cursor < prompt_aligned &&
                target_end >= prompt_aligned) {
         target_end = prompt_aligned;
         do_ckpt = true;
@@ -1732,6 +1739,82 @@ void ContinuousScheduler::step_prefill_pair(ActiveJob& a, ActiveJob& b, bool& ok
     const double pair_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sa.t0).count();
     trace_event(a.req->id, "pfP", sa.chunk, sa.pos0, pair_ms);
     trace_event(b.req->id, "pfP", sb.chunk, sb.pos0, pair_ms);
+}
+
+// INK4060_PF_SELF. The second chunk of a self pair: it starts where the next chunk of the job ends. The first chunk
+// must have no checkpoint at its end (prefill_commit takes the checkpoint from the sequence, which is then at the
+// end of the second chunk); the second chunk can have one. Neither chunk is the final chunk (logits).
+bool ContinuousScheduler::peek_prefill_self(const ActiveJob& job, const PrefillPeek& first, PrefillPeek& second) const {
+    second = PrefillPeek{};
+    if (!prefill_chunk_pairable(first, scfg_.prefill_chunk_tokens)) return false;
+    const int cur2 = job.prefill_cursor + first.rows;
+    int end2 = 0;
+    if (job.resuming_prefill) {
+        const int target_total = (job.all_tokens.size() > 1) ? static_cast<int>(job.all_tokens.size() - 1) : 0;
+        if (cur2 >= target_total) return false;
+        end2 = std::min(target_total, cur2 + scfg_.prefill_chunk_tokens);
+    } else {
+        const int total_p = static_cast<int>(job.req->prompt_ids.size());
+        if (cur2 >= total_p || prefill_target(job).do_ckpt) return false;
+        end2 = prefill_target_at(job, cur2).target_end;
+        second.is_final = (end2 == total_p);
+    }
+    second.prefilling = true;
+    second.plain = true;
+    second.rows = end2 - cur2;
+    if (job.use_dspark && drafter_) {
+        second.dspark_blocks = static_cast<size_t>((second.rows + kDsparkBlockTokens - 1) / kDsparkBlockTokens) + 1ULL;
+    }
+    return prefill_chunk_pairable(second, scfg_.prefill_chunk_tokens);
+}
+
+// Two chunks of one job that peek_prefill_self chose. The runner runs them in lockstep and batches their MoE
+// launches; all other work of each chunk is as in step_prefill, the first chunk before the second.
+bool ContinuousScheduler::step_prefill_self_pair(ActiveJob& job, const PrefillPeek& second, std::string& err) {
+    PrefillStep s1;
+    if (!prefill_prepare(job, s1, err)) return false;
+    if (!s1.run) return true;
+    const bool self = !s1.is_final && !s1.do_ckpt && !s1.img && job.seq.num_tokens == s1.pos0 &&
+                      ModelRunner::prefill_pair_rows_ok(s1.chunk, second.rows, scfg_.prefill_chunk_tokens);
+    if (!self) {
+        // Not expected after peek_prefill_self: the job runs its one chunk as in step_prefill.
+        return prefill_run(job, s1, err) && prefill_commit(job, s1, err);
+    }
+    PrefillStep s2;
+    s2.t0 = s1.t0;
+    s2.run = true;
+    s2.resume = s1.resume;
+    s2.pos0 = s1.target_end;
+    s2.tokens = s1.tokens + s1.chunk;
+    s2.chunk = second.rows;
+    s2.target_end = s1.target_end + second.rows;
+    if (!s1.resume) {
+        const PrefillTarget t2 = prefill_target_at(job, s1.target_end);
+        s2.do_ckpt = t2.do_ckpt;
+        if (t2.sys_ckpt) job.sys_ckpt_saved = true;
+    }
+    ModelRunner::PrefillPairSlice xa, xb;
+    xa.seq = &job.seq; xa.tokens = s1.tokens; xa.num_tokens = s1.chunk; xa.tap_cb = prefill_tap_cb(job, s1);
+    xb.seq = &job.seq; xb.tokens = s2.tokens; xb.num_tokens = s2.chunk; xb.tap_cb = prefill_tap_cb(job, s2);
+    xb.follows_a = true;
+    bool batched = false;
+    {
+        ScopedMs run_timer(host_times_.run_ms);
+        ++host_times_.prefill_calls;
+        runner_.prefill_pair_with_taps(xa, xb, &batched);
+    }
+    {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        if (batched) ++sched_.prefill_self_pair_steps;
+        else ++sched_.prefill_pair_fallbacks;
+    }
+    bool ok = xa.ok && xb.ok;
+    if (!ok) err = !xa.ok ? xa.err : xb.err;
+    if (ok) ok = prefill_commit(job, s1, err) && prefill_commit(job, s2, err);
+    const double pair_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s1.t0).count();
+    trace_event(job.req->id, "pfS", s1.chunk, s1.pos0, pair_ms);
+    trace_event(job.req->id, "pfS", s2.chunk, s2.pos0, pair_ms);
+    return ok;
 }
 
 bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err) {
@@ -2607,6 +2690,35 @@ void ContinuousScheduler::worker_loop() {
                         i = prefill_pair_next_index(ib, removed);
                         continue;
                     }
+                } else if (sched_pf_self_now(policy_, decoders_now)) {
+                    // INK4060_PF_SELF: no partner job for this job in the pass: its next two chunks as a self pair.
+                    ActiveJob* const js = active[i].get();
+                    PrefillPeek second;
+                    if (peek_prefill_self(*js, peeks[i], second) &&
+                        peeks[i].dspark_blocks + second.dspark_blocks <= (drafter_ ? drafter_->free_global_blocks() : 0)) {
+                        // KV blocks for the two chunks together, by the rule of a pair of two jobs.
+                        const int end2 = js->seq.num_tokens + peeks[i].rows + second.rows;
+                        const size_t tot = static_cast<size_t>((end2 + kKvBlockTokens - 1) / kKvBlockTokens);
+                        const size_t need = (tot > js->seq.global_blocks.size()) ? (tot - js->seq.global_blocks.size()) : 0;
+                        if (pool_.stats().free_blocks() < need) {
+                            const size_t got = pcache_.evict_vram_to_ram(need - pool_.stats().free_blocks(), nullptr);
+                            std::lock_guard<std::mutex> mlk(metrics_mu_);
+                            ++sched_.headroom_evict_calls;
+                            sched_.headroom_evict_blocks += got;
+                        }
+                        if (pool_.stats().free_blocks() >= need) {
+                            std::string err_s;
+                            const Clk::time_point st0 = Clk::now();
+                            const bool ok_s = step_prefill_self_pair(*js, second, err_s);
+                            it_prefill_steps += 2;
+                            if (pf_pass > 0) it_burst_steps += 2;
+                            it_prefill_ms += ms_since(st0);
+                            pump_cache_writes(false);
+                            if (!ok_s) finish_and_readmit(i, "error", err_s);
+                            else ++i;
+                            continue;
+                        }
+                    }
                 }
             }
             std::string err;
@@ -3338,6 +3450,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_sched_victim_pauses_total " << m.sched.victim_pauses << "\n"
         << "ink4060_sched_prefill_pair_steps_total " << m.sched.prefill_pair_steps << "\n"
         << "ink4060_sched_prefill_pair_fallbacks_total " << m.sched.prefill_pair_fallbacks << "\n"
+        << "ink4060_sched_prefill_self_pair_steps_total " << m.sched.prefill_self_pair_steps << "\n"
         << "ink4060_sched_async_restores_total " << m.sched.async_restores << "\n"
         << "ink4060_sched_restore_sync_fallbacks_total " << m.sched.restore_sync_fallbacks << "\n"
         << "ink4060_sched_restore_preempts_total " << m.sched.restore_preempts << "\n"

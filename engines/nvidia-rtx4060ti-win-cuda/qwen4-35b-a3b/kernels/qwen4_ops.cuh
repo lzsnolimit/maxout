@@ -38,6 +38,24 @@ void launch_hc_norm_f32_to_f16(
 //   w = sigmoid(t @ up^T)           -> [M, 4, 2048]
 //   mixed = mean_h(w[h] * normed[h]) -> [M, 2048] FP16
 //   post = 2 * sigmoid((normed @ inject^T) / 4) -> [M, 4] FP32 (optional)
+// Optional parallel branch for the inject reduce kernel of an HC mixer (M <= 16 path). The caller owns the
+// stream and the events; inside a stream capture the reduce kernel becomes a branch beside down -> SiLU -> up.
+struct HcInjectFork {
+    cudaStream_t aux = nullptr;
+    cudaEvent_t fork_ev = nullptr;
+    cudaEvent_t join_ev = nullptr;
+};
+
+// L2 prefetch: reads each 16-byte word of up to 4 device regions (no output). Measurement tool: with the weights
+// of a node in the L2 cache, the node time is its compute and launch floor (bench --node-floor). As a graph branch
+// in front of the decode kernels it made decode slower (task Y5), so the runner does not use it.
+// `sink` is a device int that no other kernel uses.
+struct L2Region {
+    const void* ptr = nullptr;
+    size_t bytes = 0;
+};
+void launch_l2_prefetch(const L2Region* regions, int n_regions, uint32_t* sink, cudaStream_t stream);
+
 void launch_hc_mix_f16(
     cublasHandle_t cublas,
     const HyperConnectionWeights& hc,
@@ -50,7 +68,8 @@ void launch_hc_mix_f16(
     half* scratch_inj,         // [M, 4]
     int M,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const HcInjectFork* inj_fork = nullptr
 );
 
 // Fused residual apply + next-site GemmaRMSNorm (eliminates 80 launches & 1/2 streams_f32 traffic!).
@@ -68,7 +87,8 @@ void launch_hc_apply_and_mix_f16(
     half* scratch_inj,
     int M,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const HcInjectFork* inj_fork = nullptr
 );
 
 // Apply sublayer branch output back into 4 FP32 streams:
@@ -209,6 +229,10 @@ void launch_qsa_kv_only_write_k4v4(
 );
 
 // Score BF16 pooled indexer keys for query token t and select top-K blocks (block_topk <= 512).
+// score_kernel: kIndexerScoreAuto = Tensor Core kernel for T >= 16, scalar kernel below; the two other values name
+// the kernel (the reference switch still gives the scalar kernel). A row has the same score bits in each batch of
+// one kernel; the two kernels differ in the last bits.
+enum IndexerScoreKernel : int { kIndexerScoreAuto = 0, kIndexerScoreTc = 1, kIndexerScoreScalar = 2 };
 void launch_qsa_indexer_topk(
     const half* idx_q,           // [T, 4, 128]
     const uint16_t* pk_pool_layer, // [num_pages, 4, 128] BF16
@@ -218,7 +242,21 @@ void launch_qsa_indexer_topk(
     int T,
     int pos_offset,
     int block_topk,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int score_kernel = kIndexerScoreAuto
+);
+
+// Top-K block selection only (no scoring): row t of `scores` has `max_blocks` values, of which the first
+// (pos_offset + t + 1) / 4 are valid. Output row t: `block_topk` block indices in ascending order, -1 for no block.
+void launch_qsa_select_topk_only(
+    const float* scores,
+    int32_t* sel_blocks_out,
+    int T,
+    int pos_offset,
+    int max_blocks,
+    int block_topk,
+    cudaStream_t stream,
+    int variant = 0   // 0 = production (radix histogram), 1 = reference (binary search)
 );
 
 // Decode / verify QSA sparse FlashAttention over paged k4v4 KV pool with output sigmoid gate:
@@ -434,11 +472,15 @@ void launch_moe_top8_prefill_mma(
     const int32_t* top8_ids,     // [T, 8]
     const float* top8_weights,   // [T, 8]
     half* out_f16,               // [T, 2048]
-    void* scratch_meta,          // >= 64 KiB
-    void* scratch_act,           // >= 22 MiB
+    void* scratch_meta,          // >= 192 KiB (T <= 1024) or >= 272 KiB (T <= 2048)
+    void* scratch_act,           // >= 24 MiB (T <= 1024) or >= 32 MiB (T <= 2048)
     int T,
     cudaStream_t stream
 );
+
+// Column groups (of 128 output columns) for each block of the prefill gate/up kernel: 1, 2 or 4 (default 4). The
+// output bits are the same for all values. Any other value gives back the choice to QWEN4_MOE_GU_NG / the default.
+void set_moe_gate_up_groups(int ng);
 
 // Fused Top-8 MoE experts forward for small M (1..8), with optional GPU unique-expert deduplication (M=2..5):
 //   out[m, :] = sum_{k=0..7} w[m, k] * down_e(silu(gate_e(x[m])) * up_e(x[m]))
@@ -486,7 +528,8 @@ void launch_moe_shared_m_fast(
     half* scratch_yh,            // >= M * 2048 halfs
     half* scratch_gate_scalar,   // [M] half
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int phase = 0                // 0: all 5 kernels; 1: the 4 kernels that do not touch moe_out_io; 2: the add into moe_out_io
 );
 
 inline void launch_moe_shared_m1_fast(

@@ -7,6 +7,9 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#define KPROF_BEGIN(var, name, stream) ::qwen4::KProfScope* var = ::qwen4::kprof_enabled() ? new ::qwen4::KProfScope(name, stream) : nullptr
+#define KPROF_END(var) delete var
+
 namespace qwen4 {
 
 // Reference switch (env QWEN4_CUDA_REF=1) + launch counters for HLO verification.
@@ -20,6 +23,37 @@ struct Exl3KernelCounters {
 Exl3KernelCounters& exl3_counters();
 bool exl3_force_reference();
 void exl3_set_force_reference(bool force);
+
+// Diagnostic kernel sub-profiler (env QWEN4_KPROF=1). A scope synchronizes the stream before and after,
+// so the time of the kernels launched inside is isolated. It changes the launch pattern: diagnosis only.
+bool kprof_enabled();
+void kprof_add(const char* name, double ms);
+void kprof_dump();
+void kprof_reset();
+struct KProfScope {
+    const char* name;
+    cudaStream_t stream;
+    bool enabled;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    KProfScope(const char* n, cudaStream_t st) : name(n), stream(st), enabled(kprof_enabled()) {
+        if (enabled) {
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            cudaEventRecord(e0, stream);
+        }
+    }
+    ~KProfScope() {
+        if (enabled) {
+            cudaEventRecord(e1, stream);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            kprof_add(name, static_cast<double>(ms));
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+        }
+    }
+};
 
 // 128-wide orthonormal Walsh-Hadamard transform with pre-scale `suh`:
 //   out[r, i] = WHT128(in[r, ...] * suh[...])[i]

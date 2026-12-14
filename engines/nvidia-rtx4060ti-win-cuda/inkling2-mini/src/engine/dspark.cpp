@@ -417,7 +417,8 @@ bool DSparkDrafter::alloc_kv_and_scratch(int max_total_context_tokens, int max_p
                               : conf_rule_in_force(std::getenv("INK4060_DRAFT_CONF_RULE"), std::getenv("INK4060_REFERENCE_KERNELS"),
                                                    ModelRunner::one_row_class_env());
         conf_needs_class_ = conf_rule_cfg_ < 0;
-        conf_cfg_ = conf_rule_cfg(flags, std::getenv("INK4060_DRAFT_CONF_CAL"), std::getenv("INK4060_DRAFT_CONF_COST"));
+        conf_cfg_ = conf_rule_cfg(flags, std::getenv("INK4060_DRAFT_CONF_CAL"), std::getenv("INK4060_DRAFT_CONF_COST"),
+                                  std::getenv("INK4060_DRAFT_CONF4_COST"));
         g_conf_flags.store(conf_cfg_.flags, std::memory_order_relaxed);
         h_conf_cap_ = 0;
         if (flags != 0 && !h_conf_vals_) {
@@ -1948,10 +1949,10 @@ bool DSparkDrafter::draft_block_multi(DSparkSeqState* const* dseqs,
         reinterpret_cast<int32_t*>(d_step_logits_) + 2 * n_blocks,
         reinterpret_cast<int32_t*>(d_step_logits_) + 3 * n_blocks,
     };
-    // INK4060_DRAFT_CONF_RULE bit 1: draft position (stream s, step) writes its block maxima and block ids to part
+    // INK4060_DRAFT_CONF_RULE bit 1 or bit 2: draft position (stream s, step) writes its block maxima and block ids to part
     // row_offs[s] + step of the two scratch buffers (each holds one value for each vocabulary row), so all
     // positions of the round are still there after the graph. Without the bit: the 4 parts above, one for each stream.
-    const bool conf_parts = (conf_cfg_.flags & 2) != 0 && static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks) <= static_cast<size_t>(V) &&
+    const bool conf_parts = (conf_cfg_.flags & 6) != 0 && static_cast<size_t>(total_ns) * static_cast<size_t>(n_blocks) <= static_cast<size_t>(V) &&
                             total_ns <= kConfMaxParts;
 
     auto enqueue_multi_all = [&](bool use_meta) {
@@ -2365,8 +2366,11 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
     // INK4060_DRAFT_CONF_RULE bit 1, greedy rounds of 2 and 3 streams with the draft counts of the rules above (no
     // fixed count, no lookup source): the verify gets, for each stream, the first drafts that pay for their rows
     // (conf_trim_round). A measurement phase "o" or "r" keeps all drafts; a phase "c" uses the rule.
-    const bool conf_ready = (conf_in_force & 2) != 0 && all_greedy && (num_streams == 2 || num_streams == 3) && !spec_round &&
-                            fixed_ns == 0 && !s_adapt_rows && !s_ngram && !lookup_round;
+    // Bit 2: the same for greedy rounds of 4 streams with the 3 drafts of today (conf_trim_round4: 1 or 3 drafts
+    // for each stream; the round stays inside 16 rows).
+    const bool conf_streams = ((conf_in_force & 2) != 0 && (num_streams == 2 || num_streams == 3)) ||
+                              ((conf_in_force & 4) != 0 && num_streams == 4);
+    const bool conf_ready = conf_streams && all_greedy && !spec_round && fixed_ns == 0 && !s_adapt_rows && !s_ngram && !lookup_round;
     const bool conf_trim = conf_ready && (small_override_ < 0 || small_override_ == 3);
     const bool conf_read = conf_trim || (conf_ready && spec_trace_ != nullptr);
     // The shape of the round is counted one time: here, or after the trim when the confidence rule sets the rows.
@@ -2391,7 +2395,8 @@ bool DSparkDrafter::speculative_step_multi(ModelRunner& runner,
                 keep[s] = ns_arr[s];
                 ctx_sum += 1e-3f * static_cast<float>(pos0s[s]);
             }
-            if (conf_trim) conf_trim_round(conf_cfg_, small_cfg_.cost, num_streams, ns_arr, conf, ctx_sum, keep);
+            if (conf_trim && num_streams == 4) conf_trim_round4(conf_cfg_, num_streams, ns_arr, conf, ctx_sum, keep);
+            else if (conf_trim) conf_trim_round(conf_cfg_, small_cfg_.cost, num_streams, ns_arr, conf, ctx_sum, keep);
             for (int s = 0; s < num_streams; ++s) {
                 keep[s] = std::clamp(keep[s], 1, ns_arr[s]);
                 if (spec_trace_) {

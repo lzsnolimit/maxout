@@ -5,12 +5,15 @@
 #include "engine/cuda_graph.hpp"
 #include "format/exl3_loader.hpp"
 #include "format/ple_nvme_reader.hpp"
+#include "kernels/qwen4_ops.cuh"
 #include "maxout/sampling.hpp"
 #include "maxout/spec_draft.hpp"
 
+#include <algorithm>
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -39,6 +42,7 @@ struct NodeTimingMs {
     double gdn_rec = 0.0;
     double qsa_proj = 0.0;
     double qsa_attn = 0.0;
+    double qsa_idx = 0.0;  // part of qsa_attn (indexer score + top-k select)
     double moe_router = 0.0;
     double moe_routed = 0.0;
     double moe_shared = 0.0;
@@ -94,6 +98,10 @@ public:
     Qwen4CudaRunner& operator=(const Qwen4CudaRunner&) = delete;
 
     // kv_capacity_tokens <= 0 auto-sizes KV pool to stay <= 15.50 GiB VRAM (300K for 1-slot, ~268K for 4-slot).
+    // Call before init(). QWEN4_PREFILL_WIDE=1 in the environment has the same effect.
+    void set_prefill_wide(bool v) { prefill_wide_ = v; }
+    bool prefill_wide() const { return prefill_wide_; }
+    int prefill_chunk_cap() const { return pf_cap_; }
     bool init(
         const std::string& model_dir,
         int kv_capacity_tokens = 300032,
@@ -108,6 +116,12 @@ public:
     void reset_slot(int slot_id);
     bool bind_slot(int slot_id);
     int active_slot() const { return active_slot_; }
+    // Host-side counters of the slot table (read by the server status).
+    struct ServingCounters {
+        uint64_t suffix_sync_copies = 0;          // deep copies of a suffix index (legacy slot sync only)
+        uint64_t single_graph_invalidations = 0;  // single-stream graph sets dropped because the slot changed
+    };
+    const ServingCounters& serving_counters() const { return serving_counters_; }
     int max_slots() const { return max_slots_; }
     int slot_seq_pos(int slot_id) const;
     int slot_mtp_seq_pos(int slot_id) const;
@@ -208,8 +222,24 @@ public:
         std::vector<uint16_t>* out_last_logits_f16 = nullptr,
         bool profile_nodes = false,
         std::string* err = nullptr,
-        bool fill_mtp_kv = false
+        bool fill_mtp_kv = false,
+        int lookahead_tokens = 0
     );
+    // `lookahead_tokens` > 0: `tokens[T .. T + lookahead_tokens)` are the tokens of the next prefill call of this
+    // slot. The PLE rows of these tokens are read from the SSD in the background while this call computes, so the
+    // next call does not wait for the SSD. The next call uses the result only if its tokens, position and PLE
+    // history are the same; if not, it reads its rows as before.
+    uint64_t ple_lookahead_hits() const { return ple_lookahead_hits_; }
+    uint64_t ple_lookahead_misses() const { return ple_lookahead_misses_; }
+
+    // MTP tail fill for prefill. The MTP KV ring of a slot keeps only the last `mtp_ring_tokens()` prompt pairs.
+    // A prefill call with fill_mtp_kv = true skips the MTP KV write of each prompt token whose absolute sequence
+    // position is below `abs_seq_pos`; the MTP position still advances, so the ring content at the end is the same
+    // when the caller keeps the last ring of tokens before each point where decode or a checkpoint can start.
+    // 0 (default) fills every token.
+    void set_mtp_fill_from(int abs_seq_pos) { mtp_fill_from_abs_ = std::max(0, abs_seq_pos); }
+    int mtp_ring_tokens() const { return mtp_ring_stride_; }
+    uint64_t mtp_fill_skipped_tokens() const { return mtp_fill_skipped_tokens_; }
 
     // Native 1207 MTP K-draft linear speculative decoding round (produces 1..K+1 exact greedy tokens).
     // Returns number of emitted tokens in `out_emitted` and updates `accepted_drafts` / `proposed_drafts`.
@@ -250,6 +280,20 @@ public:
     const NodeTimingMs& node_timing() const { return timing_; }
     void reset_node_timing() { timing_ = NodeTimingMs{}; }
     void set_profile_mtp(bool enable) { profile_mtp_ = enable; }
+    // Counters of the early PLE read: draft tokens whose rows were read while the draft ran (early) and behind
+    // layer 0 of the verify pass (late).
+    struct PleEarlyStats {
+        uint64_t rounds = 0;
+        uint64_t early_tokens = 0;
+        uint64_t late_tokens = 0;
+    };
+    const PleEarlyStats& ple_early_stats() const { return ple_early_stats_; }
+    bool ple_early_read() const { return ple_early_read_; }
+    int graph_fork() const { return graph_fork_.load(std::memory_order_relaxed); }
+    // Test and diagnosis: change the mask at run time (all captured graphs are dropped). False: the mask is not in force.
+    bool set_graph_fork(int mask);
+    uint64_t fork_regions() const { return fork_regions_.load(std::memory_order_relaxed); }
+    uint64_t fork_faults() const { return fork_faults_.load(std::memory_order_relaxed); }
     const MtpPhaseTimingMs& mtp_timing() const { return mtp_timing_; }
     void reset_mtp_timing() { mtp_timing_ = MtpPhaseTimingMs{}; }
 
@@ -264,6 +308,15 @@ private:
     void emit_multi_w_layers1_to_end(int W, int T_w, bool save_spec_gdn);
     void emit_multi_w_mtp_draft_chain(int W, int K);
     void emit_multi_w_mtp_draft_chain_sampled(int W, int K);
+    void emit_draft_mirror_copy(const int32_t* d_tokens, int first, int count, int mirror_base);
+    void reset_draft_mirror(int first, int count);
+    bool draft_mirror_ready(int first, int count) const;
+    bool wait_draft_mirror(int first, int count);
+    bool multi_w_draft_tokens_and_ple(
+        const int* slot_ids, const int32_t* current_tokens, int W, int K, bool all_suffix_hit,
+        const bool* suf_hit, const std::vector<int32_t>* suf_drafts, bool use_graph_a,
+        int32_t* batch_tokens, std::vector<uint16_t>& comb_packed, std::vector<uint8_t>& comb_uheads,
+        std::vector<int32_t>& comb_inv, std::string* err);
     struct PleBatch {
         std::vector<uint16_t> packed;
         std::vector<uint8_t> uheads;
@@ -271,7 +324,22 @@ private:
         double io_ms = 0.0;
         std::string err;
         bool ok = false;
+        // Wide prefill chunk (> 1024 tokens): the rows of tokens [1024 * (i + 1), ...) are in more[i].
+        std::vector<PleBatch> more;
     };
+
+    std::future<PleBatch> launch_ple_gather_async(const int32_t* chunk_toks, int chunk_len, int32_t h0, int32_t h1);
+    struct PleLookahead {
+        bool valid = false;
+        int slot = -1;
+        int seq_pos = 0;
+        int32_t h0 = 0, h1 = 0;
+        std::vector<int32_t> toks;
+        std::future<PleBatch> fut;
+    };
+    PleLookahead ple_lookahead_;
+    uint64_t ple_lookahead_hits_ = 0;
+    uint64_t ple_lookahead_misses_ = 0;
 
     bool forward_prefill_chunk(
         const int32_t* tokens,
@@ -299,6 +367,22 @@ private:
     );
     void fill_mtp_kv_token(const int32_t* d_tok_ptr, int mtp_pos, const float* prev_streams_f32);
     void fill_mtp_kv_batch(const int32_t* d_tok_ptr, int mtp_pos_start, const float* prev_streams_f32, int n_tok);
+    // Parallel graph branches (QWEN4_GRAPH_FORK, reference = 0: one chain). Launches that read the same input and
+    // write different outputs go to auxiliary streams between fork_begin and fork_join; inside a stream capture
+    // they become branches of the graph. Kernels and their arithmetic are those of the chain.
+    // Bits of QWEN4_GRAPH_FORK: 1 = GDN/QSA input projections, 2 = shared expert beside the routed experts,
+    // 4 = HC inject reduce beside down/up, 16 = (no branch) the residual apply of a layer goes into the first norm
+    // kernel of the next layer, as the multi-stream path does. Bit 8 is not used.
+    // A branch is opened only inside a stream capture; an eager pass of an emitter stays one chain.
+    bool fork_on(int M, int bit) const { return (graph_fork_ & bit) != 0 && M >= 1 && M <= kMaxSpecT && fork_capturing(); }
+    const HcInjectFork* hc_fork(int M) const { return fork_on(M, 4) ? &hc_inj_fork_ : nullptr; }
+    bool fork_begin(int n_aux);          // false: no branch is open, launch on the main stream
+    bool fork_check(cudaError_t ce);
+    bool fork_capturing() const;
+    void fork_join(int n_aux);
+    void emit_gdn_in_proj(const Qwen4LayerWeights& lw, half* qkv_dst, half* a_dst, half* b_dst, int M);
+    void emit_qsa_in_proj(const Qwen4LayerWeights& lw, int M, bool with_index);
+    void emit_moe(const Qwen4LayerWeights& lw, int M);
     void emit_embed_and_layer0_m1();
     void emit_layers1_to_end_m1(bool use_devpos);
     bool forward_decode_m1_graph(
@@ -369,6 +453,21 @@ private:
     int captured_tree_t_ = 0;
     int captured_single_slot_ = -1;
     bool use_cuda_graph_ = true;
+    static constexpr int kForkAux = 3;
+    static constexpr int kGraphForkDefault = 23;   // all parts on (1 + 2 + 4 + 16)
+    bool ensure_fork_resources();
+    void invalidate_all_graphs();
+
+    std::atomic<int> graph_fork_{0};      // bit mask, 0 = reference (one chain); /api/status reads it
+    bool fork_ready_ = false;
+    std::atomic<uint64_t> fork_faults_{0};
+    HcInjectFork hc_inj_fork_;
+    cudaStream_t fork_stream_[kForkAux] = {};
+    cudaEvent_t fork_ev_ = nullptr;
+    cudaEvent_t join_ev_[kForkAux] = {};
+    half* d_fork_xh_[kForkAux] = {};      // [kMaxSpecT, 4096] FP16 each, in the decode-dead tail of d_pf_union_
+    half* d_fork_yh_[kForkAux] = {};      // 1 MiB each
+    std::atomic<uint64_t> fork_regions_{0};   // fork regions captured (counts emits, not graph launches); /api/status
 
     int max_slots_ = 1;
     int active_slot_ = 0;
@@ -509,12 +608,36 @@ private:
     int32_t* d_sample_out_nacc_ = nullptr;    // [4] aliased in d_pf_streams_ [660 KiB..)
     bool has_mtp_prev_streams_ = false;
     int mtp_seq_pos_ = 0;
+    int mtp_fill_from_abs_ = 0;
+    uint64_t mtp_fill_skipped_tokens_ = 0;
     bool profile_mtp_ = false;
     bool use_suffix_draft_ = true;
-    maxout::SuffixDraftIndex suffix_idx_;
+    static constexpr int kDraftMirrorInts = 64;
+    static constexpr int kDraftMirrorP2Base = 32;  // mirror index of d_mtp_p2_tokens_[0]
+    int32_t* h_draft_mirror_ = nullptr;   // pinned host copy of the draft tokens, written by the draft graphs
+    bool ple_early_read_ = true;
+    PleEarlyStats ple_early_stats_;
+    // Suffix index of the active slot. Default: the entry of the slot table, so a slot switch or a multi-slot
+    // round copies nothing. QWEN4_SLOT_SYNC_LEGACY=1 keeps the separate copy (reference path).
+    maxout::SuffixDraftIndex suffix_idx_legacy_;
+    bool legacy_slot_sync_ = false;
+    maxout::SuffixDraftIndex& active_suffix() {
+        return legacy_slot_sync_ ? suffix_idx_legacy_ : slots_[active_slot_].suffix_idx;
+    }
+    // Single-stream graphs hold the buffers of one slot. Default: a graph is dropped only when a single-stream
+    // round runs on another slot (a prefill chunk of another slot keeps it). QWEN4_GRAPH_SLOT_LAZY=0 drops the
+    // graphs at each slot switch (reference path).
+    bool lazy_graph_slot_ = true;
+    void claim_single_stream_graphs();
+    ServingCounters serving_counters_;
 
     // Compact phase-aliased prefill slab (C=1024 MoE with 512-sliced non-MoE phases; 24 MiB union!)
     static constexpr int kPrefillChunk = 1024;
+    static constexpr int kPrefillChunkWide = 2048;
+    // Wide prefill (default off): one prefill chunk can have 2,048 tokens. All nodes keep their slice sizes, only the
+    // routed MoE node runs on all rows of the chunk (2x rows for each expert weight decode). Costs 44.3 MiB of VRAM.
+    bool prefill_wide_ = false;
+    int pf_cap_ = kPrefillChunk;
     void* prefill_slab_ = nullptr;
     size_t prefill_slab_bytes_ = 0;
     int32_t* d_pf_token_ids_ = nullptr;    // [1024]

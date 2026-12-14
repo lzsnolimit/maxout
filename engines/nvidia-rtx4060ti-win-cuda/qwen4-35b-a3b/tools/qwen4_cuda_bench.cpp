@@ -1,5 +1,6 @@
 #include "engine/qwen4_cuda_runner.hpp"
 #include "exl3_gemv_gemm.cuh"
+#include "kernels/qwen4_ops.cuh"
 #include "tokenizer/qwen4_tokenizer.hpp"
 
 #include <cuda_fp16.h>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -149,6 +151,32 @@ bool run_parity_check(qwen4::Qwen4CudaRunner& runner, const std::string& bin_pat
 
 }  // namespace
 
+// --ple-cold: empty the PLE RAM cache before each timed run. The rows of the generated text are then read from
+// the SSD, as for text that the server has not seen before. Without the flag, the reference run that comes first
+// puts these rows into the cache, and the timed runs do no SSD reads.
+static bool g_ple_cold = false;
+
+static void ple_cold_start(qwen4::Qwen4CudaRunner& runner) {
+    if (g_ple_cold) runner.ple_reader_mut().clear_ram_cache();
+}
+
+// Prints the PLE reader counters since the last call (cache hits, SSD reads, host time in the reader).
+static void ple_report(const qwen4::Qwen4CudaRunner& runner, const char* tag, int rounds) {
+    static qwen4::PleNvmeReader::Stats last{};
+    static qwen4::Qwen4CudaRunner::PleEarlyStats last_e{};
+    const auto st = runner.ple_reader().stats();
+    const auto es = runner.ple_early_stats();
+    const double io_ms = st.total_io_ms - last.total_io_ms;
+    std::printf("    [PLE %s] hits=%llu ssd_reads=%llu reader_ms=%.2f (%.3f ms/round over %d rounds) | draft tokens read early=%llu late=%llu\n", tag,
+                static_cast<unsigned long long>(st.total_cache_hits - last.total_cache_hits),
+                static_cast<unsigned long long>(st.total_nvme_reads - last.total_nvme_reads),
+                io_ms, io_ms / std::max(rounds, 1), rounds,
+                static_cast<unsigned long long>(es.early_tokens - last_e.early_tokens),
+                static_cast<unsigned long long>(es.late_tokens - last_e.late_tokens));
+    last = st;
+    last_e = es;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string model_dir = "C:\\qwen4\\weights\\Qwen4-35B-A3B-exl3-2.65bpw";
@@ -161,8 +189,11 @@ int main(int argc, char** argv) {
     bool debug_layers = false;
     bool run_suite = false;
     bool bench_4way = false;
+    bool fork_sweep = false;
+    bool node_floor = false;
     int bench_long_ctx = 0;
     int prefill_tokens = 0;
+    bool test_prefill_paths = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -174,10 +205,14 @@ int main(int argc, char** argv) {
         else if (a == "--mtp" && i + 1 < argc) mtp_k = std::atoi(argv[++i]);
         else if (a == "--prefill" && i + 1 < argc) prefill_tokens = std::atoi(argv[++i]);
         else if (a == "--no-profile") profile = false;
+        else if (a == "--test-prefill-paths") test_prefill_paths = true;
         else if (a == "--debug-layers") debug_layers = true;
         else if (a == "--suite") run_suite = true;
         else if (a == "--bench-4way") { bench_4way = true; if (max_slots < 4) max_slots = 4; }
+        else if (a == "--fork-sweep") fork_sweep = true;
+        else if (a == "--node-floor") node_floor = true;
         else if (a == "--bench-long-ctx" && i + 1 < argc) bench_long_ctx = std::atoi(argv[++i]);
+        else if (a == "--ple-cold") g_ple_cold = true;
     }
     if (kv_tokens < 0) kv_tokens = 0;  // auto-size: 300,032 (1-slot) or 267,776 (4-slot)
 
@@ -207,6 +242,196 @@ int main(int argc, char** argv) {
                 vram_used_mib,
                 vram_total / (1024.0 * 1024.0),
                 get_process_rss_mib());
+    std::printf("[FORK] graph_fork=%d\n", runner.graph_fork());
+
+    if (node_floor) {
+        // Per-node floor table (M = 1 and M = 5): each node runs on the weights of many layers in one graph, so its
+        // weights come from DRAM ("cold"). The same graph with an L2 prefetch of the weights in front of each node,
+        // minus the graph of the prefetches alone, gives the node time with the weights in the L2 cache ("hot" =
+        // the compute and launch floor of the node). DRAM floor = bytes / the measured read peak.
+        const auto& layers = runner.weights().layers();
+        cudaStream_t st = nullptr;
+        cublasHandle_t cb = nullptr;
+        cudaStreamCreate(&st);
+        cublasCreate(&cb);
+        const int MM = 5;
+        half *dx = nullptr, *dx4 = nullptr, *dy = nullptr, *dxh = nullptr, *dyh = nullptr, *dwr = nullptr, *dmid = nullptr;
+        half *dhn = nullptr, *dhl = nullptr, *dhu = nullptr, *dhi = nullptr, *dgs = nullptr;
+        float *dstr = nullptr, *dpost = nullptr, *dlog = nullptr, *dw8 = nullptr;
+        int32_t *dids = nullptr, *dub = nullptr;
+        uint32_t* dsink = nullptr;
+        cudaMalloc(&dx, MM * 2048 * sizeof(half)); cudaMalloc(&dx4, MM * 4096 * sizeof(half));
+        cudaMalloc(&dy, MM * 8192 * sizeof(half)); cudaMalloc(&dxh, 16 * 8 * 2048 * 2 * sizeof(half));
+        cudaMalloc(&dyh, 8ULL << 20); cudaMalloc(&dwr, 4096ULL * 128 * sizeof(half));
+        cudaMalloc(&dmid, MM * 8 * 2048 * sizeof(half));
+        cudaMalloc(&dhn, MM * 8192 * sizeof(half)); cudaMalloc(&dhl, MM * 256 * sizeof(half));
+        cudaMalloc(&dhu, 16 * 8192 * sizeof(half)); cudaMalloc(&dhi, MM * 16 * sizeof(float));
+        cudaMalloc(&dgs, MM * sizeof(half));
+        cudaMalloc(&dstr, MM * 8192 * sizeof(float)); cudaMalloc(&dpost, MM * 4 * sizeof(float));
+        cudaMalloc(&dlog, 4 * MM * 256 * sizeof(float)); cudaMalloc(&dw8, MM * 8 * sizeof(float));
+        cudaMalloc(&dids, MM * 8 * sizeof(int32_t)); cudaMalloc(&dub, 5 * MM * 8 * sizeof(int32_t));
+        cudaMalloc(&dsink, sizeof(uint32_t));
+        {
+            std::vector<half> hx(MM * 4096);
+            std::vector<float> hs(MM * 8192), hw(MM * 8, 0.125f);
+            std::vector<int32_t> hid(MM * 8);
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half_rn(0.2f * std::sin(static_cast<float>(i) * 0.013f));
+            for (size_t i = 0; i < hs.size(); ++i) hs[i] = 0.25f * std::sin(static_cast<float>(i) * 0.031f);
+            for (int m = 0; m < MM; ++m) for (int j = 0; j < 8; ++j) hid[m * 8 + j] = (m * 37 + j * 29 + 3) % 256;
+            cudaMemcpy(dx, hx.data(), MM * 2048 * sizeof(half), cudaMemcpyHostToDevice);
+            cudaMemcpy(dx4, hx.data(), MM * 4096 * sizeof(half), cudaMemcpyHostToDevice);
+            cudaMemcpy(dstr, hs.data(), hs.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw8, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dids, hid.data(), hid.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        }
+        auto exl3_reg = [](const qwen4::Exl3Matrix& w) {
+            return qwen4::L2Region{w.trellis, static_cast<size_t>(w.in_features >> 4) * static_cast<size_t>(w.out_features >> 4) *
+                                                  static_cast<size_t>(w.tile_words_u16()) * sizeof(uint16_t)};
+        };
+        auto dense_reg = [](const qwen4::DenseF16Weight& w) {
+            return qwen4::L2Region{w.ptr, static_cast<size_t>(w.rows) * static_cast<size_t>(w.cols) * sizeof(uint16_t)};
+        };
+        struct Node {
+            const char* name;
+            std::function<bool(const qwen4::Qwen4LayerWeights&)> has;
+            std::function<std::vector<qwen4::L2Region>(const qwen4::Qwen4LayerWeights&, int)> regions;
+            std::function<void(const qwen4::Qwen4LayerWeights&, int)> launch;
+        };
+        const float eps = runner.config().rms_norm_eps;
+        auto expert_regions = [&](const qwen4::Qwen4LayerWeights& lw, int M) {
+            std::vector<qwen4::L2Region> r;
+            const size_t tb = (2048 / 16) * (512 / 16) * static_cast<size_t>(lw.moe.expert_k_x2) * 8 * sizeof(uint16_t);
+            std::vector<int> seen;
+            for (int m = 0; m < M; ++m) for (int j = 0; j < 8; ++j) {
+                const int e = (m * 37 + j * 29 + 3) % 256;
+                if (std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
+                seen.push_back(e);
+                const auto& ee = lw.moe.experts_host[static_cast<size_t>(e)];
+                r.push_back({ee.gate_trellis, tb}); r.push_back({ee.up_trellis, tb}); r.push_back({ee.down_trellis, tb});
+            }
+            return r;
+        };
+        const std::vector<Node> nodes = {
+            {"gdn in_proj_qkv 2048->8192 K6", [](const qwen4::Qwen4LayerWeights& lw) { return lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.gdn.in_proj_qkv)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.gdn.in_proj_qkv, dx, dy, dxh, dyh, dwr, M, st); }},
+            {"gdn in_proj_z 2048->4096 K6", [](const qwen4::Qwen4LayerWeights& lw) { return lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.gdn.in_proj_z)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.gdn.in_proj_z, dx, dy, dxh, dyh, dwr, M, st); }},
+            {"gdn out_proj 4096->2048 K6", [](const qwen4::Qwen4LayerWeights& lw) { return lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.gdn.out_proj)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.gdn.out_proj, dx4, dy, dxh, dyh, dwr, M, st); }},
+            {"qsa k_proj 2048->512 K6", [](const qwen4::Qwen4LayerWeights& lw) { return !lw.is_linear; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.qsa.k_proj)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_exl3_linear_f16(cb, lw.qsa.k_proj, dx, dy, dxh, dyh, dwr, M, st); }},
+            {"hc mixer (norm,inj,down,silu,up)", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{dense_reg(lw.attn_hc.input_mix_down), dense_reg(lw.attn_hc.input_mix_up)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_hc_mix_f16(cb, lw.attn_hc, dstr, dy, dpost, dhn, dhl, dhu, dhi, M, eps, st); }},
+            {"moe router + top8", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{dense_reg(lw.moe.router_gate)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_moe_router_m_fast(dx, reinterpret_cast<const half*>(lw.moe.router_gate.ptr), dlog, dub, dw8 + 0, M, true, st); }},
+            {"moe shared expert K6", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int) { return std::vector<qwen4::L2Region>{exl3_reg(lw.moe.shared_gate), exl3_reg(lw.moe.shared_up), exl3_reg(lw.moe.shared_down)}; },
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_moe_shared_m_fast(lw.moe, dx, dy, dxh, dyh, dgs, M, st); }},
+            {"moe routed experts K2.5", [](const qwen4::Qwen4LayerWeights&) { return true; },
+             expert_regions,
+             [&](const qwen4::Qwen4LayerWeights& lw, int M) { qwen4::launch_moe_top8_exl3_gemv(lw.moe, dx, dids, dw8, dy, dmid, dxh, dyh, M, st, dub + MM * 8); }},
+        };
+        // The router node writes its ids to dub[0..] and its weights to dw8: restore dw8 behind it is not needed, the
+        // routed node reads dids (fixed) and dw8 (any finite values).
+        auto time_graph = [&](const std::function<void()>& body, int reps) -> double {
+            cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+            cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+            body();
+            if (cudaStreamEndCapture(st, &g) != cudaSuccess || !g) return -1.0;
+            if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) != cudaSuccess) return -1.0;
+            for (int i = 0; i < 3; ++i) cudaGraphLaunch(ge, st);
+            cudaStreamSynchronize(st);
+            double best = 1e30;
+            for (int r = 0; r < 5; ++r) {
+                auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < reps; ++i) cudaGraphLaunch(ge, st);
+                cudaStreamSynchronize(st);
+                best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps);
+            }
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
+            return best;
+        };
+        auto prefetch = [&](const std::vector<qwen4::L2Region>& r) {
+            for (size_t i = 0; i < r.size(); i += 4) {
+                qwen4::launch_l2_prefetch(r.data() + i, static_cast<int>(std::min<size_t>(4, r.size() - i)), dsink, st);
+            }
+        };
+        std::printf("\n=== NODE FLOOR TABLE (us for each node launch; cold = weights from DRAM, hot = weights in L2) ===\n");
+        std::printf("%-34s %2s %3s %9s %8s %8s %8s %9s %9s\n", "node", "M", "L", "bytes", "cold", "hot", "prefetch", "dram@304", "cold/hot");
+        for (int M : {1, MM}) {
+            for (const Node& nd : nodes) {
+                std::vector<const qwen4::Qwen4LayerWeights*> ls;
+                for (const auto& lw : layers) if (nd.has(lw)) ls.push_back(&lw);
+                if (ls.empty()) continue;
+                size_t bytes = 0;
+                for (const auto& r : nd.regions(*ls[0], M)) bytes += r.bytes;
+                const double t_cold = time_graph([&] { for (auto* lw : ls) nd.launch(*lw, M); }, 10);
+                const double t_pf = time_graph([&] { for (auto* lw : ls) prefetch(nd.regions(*lw, M)); }, 10);
+                const double t_both = time_graph([&] { for (auto* lw : ls) { prefetch(nd.regions(*lw, M)); nd.launch(*lw, M); } }, 10);
+                const double L = static_cast<double>(ls.size());
+                const double cold = t_cold / L, pf = t_pf / L, hot = (t_both - t_pf) / L;
+                std::printf("%-34s %2d %3d %9zu %8.2f %8.2f %8.2f %9.2f %9.2f\n", nd.name, M, static_cast<int>(ls.size()), bytes,
+                            cold, hot, pf, bytes / 304e9 * 1e6, cold / std::max(hot, 1e-3));
+            }
+        }
+        std::fflush(stdout);
+        return 0;
+    }
+
+    if (fork_sweep) {
+        // One process, one prompt: plain 1-stream decode time and output hash for each setting of the graph branches.
+        qwen4::Qwen4Tokenizer tk;
+        if (!tk.load(model_dir, &err)) { std::cerr << "[FAIL] tokenizer: " << err << "\n"; return 1; }
+        const std::string prompt = "<|im_start|>user\nWrite a concise thread-safe C++20 SPSC ring buffer using acquire/release "
+                                   "atomics and power-of-two masking.<|im_end|>\n<|im_start|>assistant\n";
+        auto pids = tk.encode(prompt, true);
+        struct Cfg { const char* name; int mask; };
+        const Cfg cfgs[] = {
+            {"reference chain", 0}, {"all parts (default)", 23},
+            {"1: input projections", 1}, {"2: shared expert", 2}, {"4: HC inject reduce", 4},
+            {"16: fused residual apply", 16},
+            {"reference chain (again)", 0}, {"all parts (again)", 23},
+            {"1: input projections (again)", 1}, {"2: shared expert (again)", 2}, {"4: HC inject reduce (again)", 4},
+            {"16: fused residual apply (again)", 16},
+            {"reference chain (3)", 0}, {"all parts (3)", 23},
+        };
+        std::printf("\n=== FORK SWEEP (plain 1W, %d tokens, prompt %zu tokens) ===\n", gen_tokens, pids.size());
+        for (const Cfg& c : cfgs) {
+            if (!runner.set_graph_fork(c.mask)) { std::cerr << "[FAIL] fork mask " << c.mask << " is not in force\n"; return 1; }
+            const uint64_t cap_n0 = ink4060::DecodeCudaGraph::total_captures();
+            const double cap_ms0 = ink4060::DecodeCudaGraph::total_capture_ms();
+            runner.reset_sequence();
+            int32_t nt = 0;
+            runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err);
+            for (int w = 0; w < 3; ++w) runner.forward_tokens(&nt, 1, nt, nullptr, false, &err);
+            runner.reset_sequence();
+            runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err);
+            std::vector<int32_t> out = {nt};
+            double best = 1e30;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < gen_tokens; ++i) {
+                int32_t cur = out.back();
+                auto s0 = std::chrono::steady_clock::now();
+                if (!runner.forward_tokens(&cur, 1, nt, nullptr, false, &err)) { std::cerr << "[FAIL] " << err << "\n"; return 1; }
+                best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+                out.push_back(nt);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / gen_tokens;
+            std::printf("  [SWEEP %-32s mask=%2d] %.3f ms/tok (best step %.3f) tokens=%016llx | %d captures, %.2f ms\n",
+                        c.name, runner.graph_fork(), ms, best,
+                        static_cast<unsigned long long>(qwen4::Qwen4CudaRunner::hash_tokens_fnv1a(out.data(), out.size())),
+                        static_cast<int>(ink4060::DecodeCudaGraph::total_captures() - cap_n0),
+                        ink4060::DecodeCudaGraph::total_capture_ms() - cap_ms0);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
 
     if (debug_layers) {
         int32_t dbg_ids[4] = {248045, 8948, 198, 2610};
@@ -224,6 +449,118 @@ int main(int argc, char** argv) {
         run_parity_check(runner, parity_bin);
     }
 
+    if (test_prefill_paths) {
+        // Self-test of the two prefill serving paths: MTP tail fill and PLE lookahead across calls.
+        // Each path must give the same next token, the same greedy MTP decode and the same accepted-draft counts
+        // as the reference (one call, every MTP position filled).
+        const int ring = runner.mtp_ring_tokens();
+        const int N = ring + 1500;
+        std::vector<int32_t> ids(static_cast<size_t>(N));
+        for (int i = 0; i < N; ++i) ids[static_cast<size_t>(i)] = 2610 + ((i * 131 + (i / 97) * 17) % 3000);
+        struct PathResult { int32_t next = -1; std::vector<int32_t> seq; std::vector<int> acc; std::vector<uint16_t> logits; bool ok = false; };
+        auto decode_some = [&](PathResult& r) {
+            r.seq.push_back(r.next);
+            for (int round = 0; round < 24; ++round) {
+                std::vector<int32_t> em;
+                int acc = 0;
+                if (!runner.decode_mtp_round(r.seq.back(), 4, em, acc, &err)) return false;
+                r.seq.insert(r.seq.end(), em.begin(), em.end());
+                r.acc.push_back(acc);
+            }
+            return true;
+        };
+        auto run_path = [&](int mode) {
+            PathResult r;
+            runner.reset_sequence();
+            runner.set_mtp_fill_from(mode == 1 ? (N - ring - 16) : 0);
+            if (mode <= 1) {
+                r.ok = runner.forward_tokens(ids.data(), N, r.next, &r.logits, false, &err, true);
+            } else {
+                // mode 2: calls of 1024 tokens with the correct lookahead. mode 3: the second call is shorter
+                // than the lookahead (512), so the lookahead result does not match and is not used.
+                // mode 4 (wide prefill only): calls of 2048 tokens with the correct lookahead, as the server
+                // does with --prefill-wide. Modes 2 and 3 use 1024-token chunks also on a wide runner, so
+                // "same" for them compares 1024-token chunks with the wide reference run.
+                const int call_len = (mode == 4) ? runner.prefill_chunk_cap() : 1024;
+                int off = 0;
+                int call = 0;
+                r.ok = true;
+                while (off < N && r.ok) {
+                    int len = std::min(call_len, N - off);
+                    if (mode == 3 && call == 1) len = std::min(512, N - off);
+                    const int next_len = std::min(call_len, N - off - len);
+                    r.ok = runner.forward_tokens(ids.data() + off, len, r.next, (off + len == N) ? &r.logits : nullptr, false, &err, true, next_len);
+                    off += len;
+                    ++call;
+                }
+            }
+            runner.set_mtp_fill_from(0);
+            if (r.ok) r.ok = decode_some(r);
+            return r;
+        };
+        const uint64_t skip0 = runner.mtp_fill_skipped_tokens();
+        const PathResult ref = run_path(0);
+        const PathResult tail = run_path(1);
+        const uint64_t skipped = runner.mtp_fill_skipped_tokens() - skip0;
+        const uint64_t h0 = runner.ple_lookahead_hits(), m0 = runner.ple_lookahead_misses();
+        const PathResult la = run_path(2);
+        const uint64_t h1 = runner.ple_lookahead_hits(), m1 = runner.ple_lookahead_misses();
+        const PathResult mis = run_path(3);
+        const uint64_t h2 = runner.ple_lookahead_hits(), m2 = runner.ple_lookahead_misses();
+        auto same = [&](const PathResult& r) { return r.ok && ref.ok && r.next == ref.next && r.seq == ref.seq && r.acc == ref.acc; };
+        const int n_calls = (N + 1023) / 1024;
+        const bool tail_ok = same(tail) && skipped > 0;
+        const bool la_ok = same(la) && (h1 - h0) == static_cast<uint64_t>(n_calls - 1) && (m1 - m0) == 0;
+        const bool mis_ok = same(mis) && (m2 - m1) >= 1;
+        std::printf("[PREFILL-PATHS] N=%d ring=%d ref_ok=%d next=%d decoded=%zu\n", N, ring, ref.ok ? 1 : 0, ref.next, ref.seq.size());
+        std::printf("[PREFILL-PATHS] mtp_tail_fill: same=%d skipped_tokens=%llu -> %s\n", same(tail) ? 1 : 0,
+                    static_cast<unsigned long long>(skipped), tail_ok ? "OK" : "FAIL");
+        std::printf("[PREFILL-PATHS] ple_lookahead: same=%d hits=%llu (expect %d) misses=%llu -> %s\n", same(la) ? 1 : 0,
+                    static_cast<unsigned long long>(h1 - h0), n_calls - 1, static_cast<unsigned long long>(m1 - m0), la_ok ? "OK" : "FAIL");
+        std::printf("[PREFILL-PATHS] ple_lookahead_mismatch: same=%d hits=%llu misses=%llu -> %s\n", same(mis) ? 1 : 0,
+                    static_cast<unsigned long long>(h2 - h1), static_cast<unsigned long long>(m2 - m1), mis_ok ? "OK" : "FAIL");
+        // Run-to-run variation of one path: the reference path a second time. The routed MoE adds its 8 expert
+        // terms with atomicAdd in an order that is not fixed, so two runs of the same path can differ.
+        auto logit_diff = [&](const PathResult& x, const PathResult& y) {
+            if (x.logits.size() != y.logits.size() || x.logits.empty()) return -1.f;
+            float d = 0.f;
+            for (size_t i = 0; i < x.logits.size(); ++i) {
+                d = std::max(d, std::fabs(fp16_bits_to_f32(x.logits[i]) - fp16_bits_to_f32(y.logits[i])));
+            }
+            return d;
+        };
+        const PathResult ref2 = run_path(0);
+        const float noise = logit_diff(ref, ref2);
+        std::printf("[PREFILL-PATHS] run_to_run (reference path twice): same=%d logits_max_abs=%.4f\n", same(ref2) ? 1 : 0, noise);
+        std::printf("[PREFILL-PATHS] logits_max_abs vs reference: mtp_tail_fill=%.4f ple_lookahead=%.4f mismatch=%.4f\n",
+                    logit_diff(ref, tail), logit_diff(ref, la), logit_diff(ref, mis));
+        bool wide_ok = true;
+        if (runner.prefill_wide()) {
+            // On this runner the reference (one call) uses 2,048-token chunks and modes 2 and 3 use 1,024-token
+            // chunks, so the lines above compare wide chunks with 1,024-token chunks. Mode 4 is the server form of
+            // the wide path (calls of 2,048 tokens with lookahead). Pass: same next token, lookahead hits as
+            // expected, and logits inside 2.0 of the reference (the decoded sequence is printed, not required:
+            // see the run-to-run line).
+            const PathResult wide = run_path(4);
+            const uint64_t h3 = runner.ple_lookahead_hits(), m3 = runner.ple_lookahead_misses();
+            const int w_calls = (N + runner.prefill_chunk_cap() - 1) / runner.prefill_chunk_cap();
+            const float d_wide = logit_diff(ref, wide);
+            const float d_narrow = logit_diff(ref, la);
+            wide_ok = wide.ok && wide.next == ref.next && (h3 - h2) == static_cast<uint64_t>(w_calls - 1) && (m3 - m2) == 0 &&
+                      d_wide >= 0.f && d_wide < 2.0f && d_narrow >= 0.f && d_narrow < 2.0f;
+            std::printf("[PREFILL-PATHS] wide_chunks(%d): next_same=%d decoded_same=%d hits=%llu (expect %d) misses=%llu "
+                        "logits_max_abs: wide_calls_vs_ref=%.4f chunks_1024_vs_ref=%.4f (< 2.0) -> %s\n",
+                        runner.prefill_chunk_cap(), wide.next == ref.next ? 1 : 0, same(wide) ? 1 : 0,
+                        static_cast<unsigned long long>(h3 - h2), w_calls - 1,
+                        static_cast<unsigned long long>(m3 - m2), d_wide, d_narrow, wide_ok ? "OK" : "FAIL");
+        } else {
+            std::printf("[PREFILL-PATHS] wide_chunks: not tested (runner without wide prefill; set QWEN4_PREFILL_WIDE=1)\n");
+        }
+        const bool all_ok = tail_ok && la_ok && mis_ok && wide_ok;
+        std::printf("%s\n", all_ok ? "[PASS] prefill paths" : "[FAIL] prefill paths");
+        return all_ok ? 0 : 1;
+    }
+
     if (prefill_tokens > 0) {
         std::vector<int32_t> pp_ids(static_cast<size_t>(prefill_tokens));
         for (int i = 0; i < prefill_tokens; ++i) pp_ids[static_cast<size_t>(i)] = 2610 + (i % 500);
@@ -239,8 +576,12 @@ int main(int argc, char** argv) {
         }
         runner.reset_sequence();
         int32_t ptok = 0;
+        // Diagnosis: QWEN4_BENCH_FILL_MTP=1 fills the MTP KV as the server does (2 = only the last ring of tokens).
+        int bench_fill_mtp = 0;
+        if (const char* e = std::getenv("QWEN4_BENCH_FILL_MTP")) bench_fill_mtp = std::atoi(e);
+        if (bench_fill_mtp == 2) runner.set_mtp_fill_from(prefill_tokens - runner.mtp_ring_tokens() - 16);
         auto tp0 = std::chrono::steady_clock::now();
-        if (!runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok, nullptr, false, &err)) {
+        if (!runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok, nullptr, false, &err, bench_fill_mtp != 0)) {
             std::cerr << "[FAIL] prefill: " << err << "\n";
             return 1;
         }
@@ -252,12 +593,17 @@ int main(int argc, char** argv) {
                     runner.ple_reader().ram_cache_bytes() / (1024.0 * 1024.0),
                     static_cast<unsigned long long>(ps_ple.total_cache_hits),
                     static_cast<unsigned long long>(ps_ple.total_nvme_reads));
+        if (bench_fill_mtp != 0) {
+            std::printf("[PREFILL-MTP] fill_mode=%d skipped_tokens=%llu mtp_pos=%d\n", bench_fill_mtp,
+                        static_cast<unsigned long long>(runner.mtp_fill_skipped_tokens()), runner.slot_mtp_seq_pos(0));
+        }
 
         if (profile) {
             runner.reset_sequence();
             runner.reset_node_timing();
+            qwen4::kprof_reset();
             int32_t ptok2 = 0;
-            if (runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok2, nullptr, true, &err)) {
+            if (runner.forward_tokens(pp_ids.data(), prefill_tokens, ptok2, nullptr, true, &err, bench_fill_mtp != 0)) {
                 const auto& nt = runner.node_timing();
                 std::printf("\n=== Per-Node Prefill Profile (pp%d) ===\n", prefill_tokens);
                 std::printf("  embed      : %7.2f ms\n", nt.embed);
@@ -268,6 +614,7 @@ int main(int argc, char** argv) {
                 std::printf("  gdn_rec    : %7.2f ms\n", nt.gdn_rec);
                 std::printf("  qsa_proj   : %7.2f ms\n", nt.qsa_proj);
                 std::printf("  qsa_attn   : %7.2f ms\n", nt.qsa_attn);
+                std::printf("    of which qsa_idx : %7.2f ms\n", nt.qsa_idx);
                 std::printf("  moe_router : %7.2f ms\n", nt.moe_router);
                 std::printf("  moe_routed : %7.2f ms\n", nt.moe_routed);
                 std::printf("  moe_shared : %7.2f ms\n", nt.moe_shared);
@@ -276,6 +623,7 @@ int main(int argc, char** argv) {
                             1000.0 * prefill_tokens / std::max(nt.total(), 1e-6));
             }
         }
+        qwen4::kprof_dump();
         const auto& cnt = qwen4::exl3_counters();
         std::printf("[COUNTERS] gemv_fast=%llu gemm_recon_cublas=%llu moe_fused=%llu ref_fallbacks=%llu\n",
                     static_cast<unsigned long long>(cnt.gemv_fast),
@@ -377,6 +725,7 @@ int main(int argc, char** argv) {
             // Timed run
             std::vector<std::vector<int32_t>> out(static_cast<size_t>(W));
             int32_t cur[4] = {}, nxt[4] = {};
+            ple_cold_start(runner);
             for (int w = 0; w < W; ++w) {
                 runner.reset_slot(w);
                 runner.bind_slot(w);
@@ -436,12 +785,14 @@ int main(int argc, char** argv) {
             // Timed run until all W streams reach gen_tokens + 1
             std::vector<std::vector<int32_t>> out(static_cast<size_t>(W));
             int32_t cur[4] = {};
+            ple_cold_start(runner);
             for (int w = 0; w < W; ++w) {
                 runner.reset_slot(w);
                 runner.bind_slot(w);
                 runner.forward_tokens(pids[w].data(), static_cast<int>(pids[w].size()), cur[w], nullptr, false, &err, true);
                 out[w].push_back(cur[w]);
             }
+            ple_report(runner, "skip", 0);
             std::vector<int32_t> em[4];
             int acc[4] = {};
             int tot_emitted = 0, tot_acc = 0, tot_prop = 0, rounds = 0;
@@ -484,6 +835,8 @@ int main(int argc, char** argv) {
                         100.0 * tot_acc / std::max(tot_prop, 1),
                         static_cast<double>(tot_emitted) / std::max(rounds * W, 1),
                         all_eq, all_tot);
+            std::printf("    [ROUND] %.3f ms/round over %d rounds\n", 1000.0 * sec / std::max(rounds, 1), rounds);
+            ple_report(runner, "mtp-dyn", rounds);
         }
 
         // 4. CoW Prefix Checkpoint Export + Restore Exactness & Latency Test
@@ -980,6 +1333,7 @@ int main(int argc, char** argv) {
                 return false;
             }
             runner.seed_slot_suffix(slot_id, long_p.data(), static_cast<int>(long_p.size()));
+            ple_cold_start(runner);
             return true;
         };
 
@@ -1005,6 +1359,8 @@ int main(int argc, char** argv) {
         std::printf("  [PLAIN 1W   ctx=%zu] %d tok in %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
                     long_p.size(), gen_tokens, s_plain, gen_tokens / std::max(s_plain, 1e-6),
                     1000.0 * s_plain / std::max(gen_tokens, 1));
+        std::printf("  [PLAIN-HASH ctx=%zu] tokens=%016llx\n", long_p.size(),
+                    static_cast<unsigned long long>(qwen4::Qwen4CudaRunner::hash_tokens_fnv1a(plain_seq.data(), plain_seq.size())));
 
         // 2. Linear 1207 MTP K=4
         {
@@ -1067,9 +1423,10 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(aseq.size()) - 1;
                 int cmp = std::min(static_cast<int>(plain_seq.size()), static_cast<int>(aseq.size()));
                 int eq = 0; for (int i = 0; i < cmp; ++i) { if (plain_seq[i] == aseq[i]) ++eq; else break; }
-                std::printf("  [ADAPT-TREE ctx=%zu run%d] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d\n",
+                std::printf("  [ADAPT-TREE ctx=%zu run%d] %d tok in %.3f s -> %.2f tok/s | %.2f tok/rd | exact=%d/%d | %.3f ms/round\n",
                             long_p.size(), run + 1, n_new, sa, n_new / std::max(sa, 1e-6),
-                            static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp);
+                            static_cast<double>(n_new) / std::max(rounds, 1), eq, cmp, 1000.0 * sa / std::max(rounds, 1));
+                ple_report(runner, "adapt", rounds);
                 if (eq != cmp && graph_on) {
                     std::cerr << "[FAIL] long-ctx ADAPT-TREE parity mismatch!\n";
                     return 1;
@@ -1134,10 +1491,11 @@ int main(int argc, char** argv) {
                     double sw = std::chrono::duration<double>(tw1 - tw0).count();
                     int cmp = std::min(static_cast<int>(plain_seq.size()), static_cast<int>(seq0.size()));
                     int eq = 0; for (int i = 0; i < cmp; ++i) { if (plain_seq[i] == seq0[i]) ++eq; else break; }
-                    std::printf("  [MTP W=4    ctx=%zu] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s | exact_s0=%d/%d\n",
+                    std::printf("  [MTP W=4    ctx=%zu] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s | exact_s0=%d/%d | %.3f ms/round\n",
                                 long_p.size(), tot_em, sw, tot_em / std::max(sw, 1e-6),
                                 (tot_em / std::max(sw, 1e-6)) / 4.0,
-                                static_cast<double>(tot_em) / std::max(rounds * 4, 1), eq, cmp);
+                                static_cast<double>(tot_em) / std::max(rounds * 4, 1), eq, cmp, 1000.0 * sw / std::max(rounds, 1));
+                    ple_report(runner, "mtp-w4", rounds);
                     if (eq != cmp && graph_on) { std::cerr << "[FAIL] long-ctx MTP W=4 parity mismatch!\n"; return 1; }
                 }
             }
@@ -1164,10 +1522,11 @@ int main(int argc, char** argv) {
                 auto tw1 = std::chrono::steady_clock::now();
                 if (pass == 1) {
                     double sw = std::chrono::duration<double>(tw1 - tw0).count();
-                    std::printf("  [SAMPLED W4 ctx=%zu temp=0.7] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s\n",
+                    std::printf("  [SAMPLED W4 ctx=%zu temp=0.7] %d tok in %.3f s -> %.2f agg tok/s (%.2f/s) | %.2f tok/rd/s | %.3f ms/round\n",
                                 long_p.size(), tot_em, sw, tot_em / std::max(sw, 1e-6),
                                 (tot_em / std::max(sw, 1e-6)) / 4.0,
-                                static_cast<double>(tot_em) / std::max(rounds * 4, 1));
+                                static_cast<double>(tot_em) / std::max(rounds * 4, 1), 1000.0 * sw / std::max(rounds, 1));
+                    ple_report(runner, "sampled-w4", rounds);
                 }
             }
         }
@@ -1224,6 +1583,7 @@ int main(int argc, char** argv) {
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), wt, nullptr, false, &err);
                 for (int w = 0; w < 3; ++w) runner.forward_tokens(&wt, 1, wt, nullptr, false, &err);
             }
+            ple_cold_start(runner);
             runner.reset_sequence();
             int32_t nt = 0;
             runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err);
@@ -1240,6 +1600,22 @@ int main(int argc, char** argv) {
             plain_sum += tps;
             std::printf("  [PLAIN %-10s] %d tok in %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
                         suite[si].first.c_str(), gen_tokens, sec, tps, 1000.0 / tps);
+            // Bit check between builds and switches (outside the timed loop): FNV-1a of the plain tokens, and of the
+            // full FP16 logits of 8 more plain steps.
+            {
+                uint64_t lh = 1469598103934665603ULL;
+                std::vector<uint16_t> lg;
+                int32_t cur = plain_outs[si].back(), nx = 0;
+                for (int i = 0; i < 8; ++i) {
+                    runner.forward_tokens(&cur, 1, nx, &lg, false, &err);
+                    for (uint16_t v : lg) { lh ^= v; lh *= 1099511628211ULL; }
+                    cur = nx;
+                }
+                std::printf("  [PLAIN-HASH %-10s] tokens=%016llx logits8=%016llx\n", suite[si].first.c_str(),
+                            static_cast<unsigned long long>(qwen4::Qwen4CudaRunner::hash_tokens_fnv1a(
+                                plain_outs[si].data(), plain_outs[si].size())),
+                            static_cast<unsigned long long>(lh));
+            }
         }
         std::printf("  [PLAIN AVG       ] %.2f tok/s\n", plain_sum / suite.size());
 
@@ -1255,6 +1631,8 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> we; int wa = 0;
                     runner.decode_mtp_round(wt, k_cfg, we, wa, &err);
                 }
+                ple_cold_start(runner);
+                ple_report(runner, "skip", 0);
                 runner.reset_sequence();
                 int32_t nt = 0;
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
@@ -1272,6 +1650,7 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(mgen.size()) - 1;
                 double tps = n_new / std::max(sec, 1e-6);
                 mtp_sum += tps;
+                ple_report(runner, suite[si].first.c_str(), rounds);
                 int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
                 int eq = 0;
                 for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }
@@ -1310,6 +1689,8 @@ int main(int argc, char** argv) {
             }
             for (size_t si = 0; si < suite.size(); ++si) {
                 auto pids = tok.encode(suite[si].second, true);
+                ple_cold_start(runner);
+                ple_report(runner, "skip", 0);
                 runner.reset_sequence();
                 int32_t nt = 0;
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
@@ -1327,6 +1708,7 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(mgen.size()) - 1;
                 double tps = n_new / std::max(sec, 1e-6);
                 adapt_sum += tps;
+                ple_report(runner, suite[si].first.c_str(), rounds);
                 int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
                 int eq = 0;
                 for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }
@@ -1361,6 +1743,8 @@ int main(int argc, char** argv) {
             }
             for (size_t si = 0; si < suite.size(); ++si) {
                 auto pids = tok.encode(suite[si].second, true);
+                ple_cold_start(runner);
+                ple_report(runner, "skip", 0);
                 runner.reset_sequence();
                 int32_t nt = 0;
                 runner.forward_tokens(pids.data(), static_cast<int>(pids.size()), nt, nullptr, false, &err, true);
@@ -1378,6 +1762,7 @@ int main(int argc, char** argv) {
                 int n_new = static_cast<int>(mgen.size()) - 1;
                 double tps = n_new / std::max(sec, 1e-6);
                 tree_sum += tps;
+                ple_report(runner, suite[si].first.c_str(), rounds);
                 int cmp = std::min(static_cast<int>(plain_outs[si].size()), static_cast<int>(mgen.size()));
                 int eq = 0;
                 for (int i = 0; i < cmp; ++i) { if (plain_outs[si][i] == mgen[i]) ++eq; else break; }

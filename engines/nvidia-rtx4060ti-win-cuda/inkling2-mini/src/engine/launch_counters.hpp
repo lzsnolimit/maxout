@@ -55,6 +55,7 @@ inline std::vector<LaunchCounter> launch_counters() {
         {"solo_local_fast", "launches", solo_local_fast_launches()},
         {"solo_fused", "launches", ModelRunner::solo_fused_launches()},
         {"pf_pair2", "pairs", ModelRunner::prefill_pair2_pairs()},
+        {"pf_self", "pairs", ModelRunner::prefill_self_pairs()},
         {"pf_embed_pre", "chunks", ModelRunner::embed_prestage_hits()},
         {"prefill_ctrl_fused", "launches", ctrl_pf_launches()},
         {"rel_nostack", "launches", rel_nostack_launches()},

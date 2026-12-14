@@ -10,8 +10,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -33,6 +36,71 @@ int main(int argc, char** argv) {
     std::cout << "[OK] Config loaded: layers=" << cfg.num_hidden_layers
               << " (GDN=" << cfg.num_linear_layers() << ", QSA=" << cfg.num_full_layers() << ")\n";
 
+    // Selector micro-benchmark (no model load): `test_exl3_dq_parity <model_dir> --select-bench`.
+    // Times the production top-K selector and the reference selector on scores with the shape of real indexer scores (sum of 4 ReLU
+    // terms), for one small launch (latency, 5 queries) and one full launch (throughput, 1024 queries).
+    if (argc > 2 && std::string(argv[2]) == "--select-bench") {
+        cudaStream_t bs = nullptr;
+        cudaStreamCreate(&bs);
+        const int topk = 512;
+        bool same = true;
+        uint32_t rng = 0x9e3779b9u;
+        auto uni = [&]() { rng = rng * 1664525u + 1013904223u; return static_cast<float>(rng >> 8) * (1.0f / 16777216.0f); };
+        for (const int valid : {2048, 8192, 49152, 75008}) {
+            for (const int T : {5, 1024}) {
+                const int pos_offset = valid * 4 - T;
+                const int max_blocks = (pos_offset + T + 3) >> 2;
+                std::vector<float> h_sc(static_cast<size_t>(T) * max_blocks);
+                for (auto& v : h_sc) {
+                    float acc = 0.0f;
+                    for (int h = 0; h < 4; ++h) {
+                        float g = 0.0f;
+                        for (int k = 0; k < 6; ++k) g += uni();
+                        g = (g - 3.0f) * 1.4f + 0.3f;
+                        acc += (g > 0.0f) ? g : 0.0f;
+                    }
+                    v = acc * 0.0883883f;
+                }
+                float* d_sc = nullptr;
+                int32_t* d_sel[2] = {nullptr, nullptr};
+                cudaMalloc(&d_sc, h_sc.size() * sizeof(float));
+                cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+                double ms[2] = {0.0, 0.0};
+                std::vector<int32_t> h_sel[2];
+                for (int v = 0; v < 2; ++v) {
+                    cudaMalloc(&d_sel[v], static_cast<size_t>(T) * topk * sizeof(int32_t));
+                    qwen4::launch_qsa_select_topk_only(d_sc, d_sel[v], T, pos_offset, max_blocks, topk, bs, v);
+                    cudaStreamSynchronize(bs);
+                    const int reps = (T <= 16) ? 200 : 10;
+                    cudaEvent_t e0, e1;
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, bs);
+                    for (int r = 0; r < reps; ++r) {
+                        qwen4::launch_qsa_select_topk_only(d_sc, d_sel[v], T, pos_offset, max_blocks, topk, bs, v);
+                    }
+                    cudaEventRecord(e1, bs);
+                    cudaEventSynchronize(e1);
+                    float el = 0.0f;
+                    cudaEventElapsedTime(&el, e0, e1);
+                    ms[v] = static_cast<double>(el) / reps;
+                    cudaEventDestroy(e0);
+                    cudaEventDestroy(e1);
+                    h_sel[v].resize(static_cast<size_t>(T) * topk);
+                    cudaMemcpy(h_sel[v].data(), d_sel[v], h_sel[v].size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                }
+                const bool eq = (h_sel[0] == h_sel[1]);
+                same &= eq;
+                std::printf("[SELECT-BENCH] valid_blocks=%6d T=%4d  radix=%8.4f ms  bsearch=%8.4f ms  same=%d\n",
+                            valid, T, ms[0], ms[1], eq ? 1 : 0);
+                cudaFree(d_sc);
+                for (int v = 0; v < 2; ++v) cudaFree(d_sel[v]);
+            }
+        }
+        cudaStreamDestroy(bs);
+        return same ? 0 : 1;
+    }
+
     // 1. Test PleNvmeReader direct NVMe I/O (0 MiB VRAM, 0 MiB RAM cache)
     qwen4::PleNvmeReader ple;
     std::string ngram_path = model_dir + "\\ngram_embedding.safetensors";
@@ -50,6 +118,61 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] PleNvmeReader::gather: " << err << "\n";
         return 1;
     }
+    // 1b. begin_gather / finish_gather: three gathers open at the same time (cold cache, warm cache, and a batch
+    //     with more misses than read slots) must give the rows of gather_unique_rows; cancel must free the ticket.
+    {
+        auto same_rows = [&](const std::vector<int64_t>& r, const std::vector<uint8_t>& h,
+                             const std::vector<uint16_t>& pk, const std::vector<int32_t>& iv) -> bool {
+            std::vector<uint16_t> rp; std::vector<uint8_t> ru; std::vector<int32_t> ri;
+            if (!ple.gather_unique_rows(r, h, rp, ru, ri, 32, &err)) return false;
+            if (iv.size() != r.size() || ri.size() != r.size()) return false;
+            for (size_t i = 0; i < r.size(); ++i) {
+                if (std::memcmp(pk.data() + static_cast<size_t>(iv[i]) * 65, rp.data() + static_cast<size_t>(ri[i]) * 65, 130) != 0) return false;
+            }
+            return true;
+        };
+        std::vector<std::vector<int64_t>> ar(3);
+        std::vector<std::vector<uint8_t>> ah(3);
+        std::vector<int32_t> h1 = {248044, 248044, 11, 22, 33, 44, 55};
+        std::vector<int32_t> h2 = {248044, 248044, 11, 22, 33};
+        std::vector<int32_t> h3(2 + 12, 248044);
+        for (int i = 0; i < 12; ++i) h3[static_cast<size_t>(2 + i)] = 1000 + 37 * i;
+        ple.compute_ngram_ids(h1.data(), static_cast<int>(h1.size()), 5, ar[0], ah[0]);
+        ple.compute_ngram_ids(h2.data(), static_cast<int>(h2.size()), 3, ar[1], ah[1]);   // rows also in gather 0
+        ple.compute_ngram_ids(h3.data(), static_cast<int>(h3.size()), 12, ar[2], ah[2]);  // 192 rows > 64 read slots
+        bool async_ok = true;
+        for (int pass = 0; pass < 2 && async_ok; ++pass) {   // pass 0: cache empty, pass 1: all rows in the cache
+            if (pass == 0) ple.clear_ram_cache();
+            int tk[3];
+            for (int g = 0; g < 3; ++g) tk[g] = ple.begin_gather(ar[g], ah[g], &err);
+            std::vector<uint16_t> pk[3]; std::vector<uint8_t> uh[3]; std::vector<int32_t> iv[3];
+            for (int g = 2; g >= 0; --g) {
+                if (tk[g] < 0 || !ple.finish_gather(tk[g], pk[g], uh[g], iv[g], &err)) async_ok = false;
+            }
+            for (int g = 0; g < 3 && async_ok; ++g) async_ok = same_rows(ar[g], ah[g], pk[g], iv[g]);
+        }
+        // cancel frees the ticket; a second finish of a closed ticket and a bad ticket are errors
+        ple.clear_ram_cache();
+        const int tc = ple.begin_gather(ar[2], ah[2], &err);
+        ple.cancel_gather(tc);
+        ple.cancel_gather(-1);
+        std::vector<uint16_t> dp; std::vector<uint8_t> du; std::vector<int32_t> di;
+        if (tc < 0 || ple.finish_gather(tc, dp, du, di, nullptr) || ple.finish_gather(99, dp, du, di, nullptr)) async_ok = false;
+        // all tickets in use: one more begin is an error; then all close again
+        int many[qwen4::PleNvmeReader::kNumAsyncGathers];
+        for (int g = 0; g < qwen4::PleNvmeReader::kNumAsyncGathers; ++g) many[g] = ple.begin_gather(ar[1], ah[1], &err);
+        if (ple.begin_gather(ar[1], ah[1], nullptr) != -1) async_ok = false;
+        for (int g = 0; g < qwen4::PleNvmeReader::kNumAsyncGathers; ++g) {
+            if (many[g] < 0) async_ok = false;
+            ple.cancel_gather(many[g]);
+        }
+        if (!async_ok) {
+            std::cerr << "[FAIL] PleNvmeReader begin/finish gather: " << err << "\n";
+            return 1;
+        }
+        std::cout << "[OK] PleNvmeReader begin/finish gather: 3 open gathers == gather_unique_rows (cold + warm), cancel, ticket limit\n";
+    }
+
     std::cout << "[OK] PleNvmeReader: total_rows=" << ple.total_rows()
               << " gathered_unique=" << uheads.size()
               << " io_ms=" << ple.stats().total_io_ms << "\n";
@@ -228,6 +351,190 @@ int main(int argc, char** argv) {
     ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 40, true);
     ok &= test_hc("layer0.mlp_hc apply_mix", weights.layers()[0].mlp_hc, 207, true);
 
+    // 5a. Parallel graph branches (QWEN4_GRAPH_FORK): the HC inject reduce on an auxiliary stream, and the shared
+    //     expert in 2 phases with its first phase on an auxiliary stream, give the same bits as the one-chain path.
+    //     Each case runs the chain eagerly and the branch form through a captured graph.
+    {
+        cudaStream_t aux = nullptr;
+        cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+        cudaStreamCreate(&aux);
+        cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming);
+        const qwen4::HcInjectFork inj_fork{aux, ev_fork, ev_join};
+        // Runs `body` in a stream capture, launches the graph one time and reports the nodes that have 2 or more
+        // inputs (a join in front of a later node) and the nodes that have 2 or more dependents (a fork).
+        auto run_captured = [&](const std::function<void()>& body, int* multi_in, int* multi_out = nullptr) -> bool {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+            body();
+            if (cudaStreamEndCapture(stream, &g) != cudaSuccess || !g) return false;
+            size_t n = 0;
+            cudaGraphGetNodes(g, nullptr, &n);
+            std::vector<cudaGraphNode_t> nodes(n);
+            cudaGraphGetNodes(g, nodes.data(), &n);
+            int mi = 0, mo = 0;
+            for (size_t i = 0; i < n; ++i) {
+                size_t din = 0, dout = 0;
+                cudaGraphNodeGetDependencies(nodes[i], nullptr, nullptr, &din);
+                cudaGraphNodeGetDependentNodes(nodes[i], nullptr, nullptr, &dout);
+                if (din > 1) ++mi;
+                if (dout > 1) ++mo;
+            }
+            (void)cudaGetLastError();
+            if (multi_in) *multi_in = mi;
+            if (multi_out) *multi_out = mo;
+            bool good = (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) == cudaSuccess) &&
+                        (cudaGraphLaunch(ge, stream) == cudaSuccess) &&
+                        (cudaStreamSynchronize(stream) == cudaSuccess);
+            if (ge) cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+            return good;
+        };
+
+        auto test_hc_fork = [&](const qwen4::HyperConnectionWeights& hc, int M, bool with_apply) -> bool {
+            std::vector<float> h_str(static_cast<size_t>(M) * 8192), h_pp(static_cast<size_t>(M) * 4);
+            std::vector<half> h_br(static_cast<size_t>(M) * 2048);
+            for (size_t i = 0; i < h_str.size(); ++i) h_str[i] = 0.25f * std::sin(static_cast<float>(i) * 0.031f);
+            for (size_t i = 0; i < h_br.size(); ++i) h_br[i] = __float2half_rn(0.15f * std::cos(static_cast<float>(i) * 0.073f));
+            for (size_t i = 0; i < h_pp.size(); ++i) h_pp[i] = 0.8f + 0.1f * static_cast<float>(i % 4);
+            float *d_str[2] = {}, *d_post[2] = {};
+            half *d_mix[2] = {}, *d_br = nullptr, *d_hn = nullptr, *d_hl = nullptr, *d_hu = nullptr, *d_hi = nullptr;
+            cudaMalloc(&d_br, h_br.size() * sizeof(half));
+            cudaMalloc(&d_hn, static_cast<size_t>(M) * 8192 * sizeof(half));
+            cudaMalloc(&d_hl, static_cast<size_t>(M) * 256 * sizeof(half));
+            cudaMalloc(&d_hu, std::max<size_t>(M, 16) * 8192 * sizeof(half));
+            cudaMalloc(&d_hi, static_cast<size_t>(M) * 16 * sizeof(float));
+            cudaMemcpy(d_br, h_br.data(), h_br.size() * sizeof(half), cudaMemcpyHostToDevice);
+            for (int v = 0; v < 2; ++v) {
+                cudaMalloc(&d_str[v], h_str.size() * sizeof(float));
+                cudaMalloc(&d_post[v], h_pp.size() * sizeof(float));
+                cudaMalloc(&d_mix[v], static_cast<size_t>(M) * 2048 * sizeof(half));
+                cudaMemcpy(d_str[v], h_str.data(), h_str.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_post[v], h_pp.data(), h_pp.size() * sizeof(float), cudaMemcpyHostToDevice);
+            }
+            auto launch = [&](int v, const qwen4::HcInjectFork* f) {
+                if (with_apply) {
+                    qwen4::launch_hc_apply_and_mix_f16(cublas, hc, d_str[v], d_br, d_post[v], d_mix[v], d_post[v],
+                                                       d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream, f);
+                } else {
+                    qwen4::launch_hc_mix_f16(cublas, hc, d_str[v], d_mix[v], d_post[v],
+                                             d_hn, d_hl, d_hu, d_hi, M, cfg.rms_norm_eps, stream, f);
+                }
+            };
+            launch(0, nullptr);
+            cudaStreamSynchronize(stream);
+            int multi_in = 0, multi_out = 0;
+            bool good = run_captured([&] { launch(1, &inj_fork); }, &multi_in, &multi_out);
+            std::vector<float> hs[2], hp[2];
+            std::vector<half> hm[2];
+            for (int v = 0; v < 2; ++v) {
+                hs[v].resize(h_str.size()); hp[v].resize(h_pp.size()); hm[v].resize(static_cast<size_t>(M) * 2048);
+                cudaMemcpy(hs[v].data(), d_str[v], hs[v].size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hp[v].data(), d_post[v], hp[v].size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hm[v].data(), d_mix[v], hm[v].size() * sizeof(half), cudaMemcpyDeviceToHost);
+                cudaFree(d_str[v]); cudaFree(d_post[v]); cudaFree(d_mix[v]);
+            }
+            cudaFree(d_br); cudaFree(d_hn); cudaFree(d_hl); cudaFree(d_hu); cudaFree(d_hi);
+            const bool same = std::memcmp(hs[0].data(), hs[1].data(), hs[0].size() * sizeof(float)) == 0 &&
+                              std::memcmp(hp[0].data(), hp[1].data(), hp[0].size() * sizeof(float)) == 0 &&
+                              std::memcmp(hm[0].data(), hm[1].data(), hm[0].size() * sizeof(half)) == 0;
+            // The branch exists only on the M <= 16 path: the norm kernel then has 2 dependents (reduce, down).
+            // No kernel follows the join here, so no node has 2 inputs.
+            const bool shape = (M <= 16) ? (multi_out == 1) : (multi_out == 0);
+            std::cout << "[HC FORK M=" << M << (with_apply ? " apply_mix" : " mix") << "] bit_equal=" << same
+                      << " fork_nodes=" << multi_out << "\n";
+            return good && same && shape;
+        };
+        for (int M : {1, 5, 16, 40}) {
+            ok &= test_hc_fork(weights.layers()[0].attn_hc, M, false);
+            ok &= test_hc_fork(weights.layers()[0].mlp_hc, M, true);
+        }
+
+        auto test_shared_phases = [&](const qwen4::MoeWeights& moe, int M) -> bool {
+            std::vector<half> hx(static_cast<size_t>(M) * 2048), ho(static_cast<size_t>(M) * 2048);
+            for (size_t i = 0; i < hx.size(); ++i) {
+                hx[i] = __float2half_rn(0.20f * std::sin(static_cast<float>(i) * 0.013f + 0.2f));
+                ho[i] = __float2half_rn(0.10f * std::cos(static_cast<float>(i) * 0.029f));
+            }
+            half *dx = nullptr, *d_out[2] = {}, *d_xh[2] = {}, *d_yh[2] = {}, *d_gs[2] = {};
+            cudaMalloc(&dx, hx.size() * sizeof(half));
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice);
+            for (int v = 0; v < 2; ++v) {
+                cudaMalloc(&d_out[v], ho.size() * sizeof(half));
+                cudaMalloc(&d_xh[v], static_cast<size_t>(M) * 4096 * sizeof(half));
+                cudaMalloc(&d_yh[v], 1ULL << 20);
+                cudaMalloc(&d_gs[v], static_cast<size_t>(M) * sizeof(half));
+                cudaMemcpy(d_out[v], ho.data(), ho.size() * sizeof(half), cudaMemcpyHostToDevice);
+            }
+            qwen4::launch_moe_shared_m_fast(moe, dx, d_out[0], d_xh[0], d_yh[0], d_gs[0], M, stream);
+            cudaStreamSynchronize(stream);
+            int multi_in = 0;
+            bool good = run_captured([&] {
+                cudaEventRecord(ev_fork, stream);
+                cudaStreamWaitEvent(aux, ev_fork, 0);
+                qwen4::launch_moe_shared_m_fast(moe, dx, d_out[1], d_xh[1], d_yh[1], d_gs[1], M, aux, 1);
+                cudaEventRecord(ev_join, aux);
+                cudaStreamWaitEvent(stream, ev_join, 0);
+                qwen4::launch_moe_shared_m_fast(moe, dx, d_out[1], d_xh[1], d_yh[1], d_gs[1], M, stream, 2);
+            }, &multi_in);
+            std::vector<half> h0(ho.size()), h1(ho.size());
+            cudaMemcpy(h0.data(), d_out[0], h0.size() * sizeof(half), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), d_out[1], h1.size() * sizeof(half), cudaMemcpyDeviceToHost);
+            cudaFree(dx);
+            for (int v = 0; v < 2; ++v) { cudaFree(d_out[v]); cudaFree(d_xh[v]); cudaFree(d_yh[v]); cudaFree(d_gs[v]); }
+            const bool same = std::memcmp(h0.data(), h1.data(), h0.size() * sizeof(half)) == 0;
+            const bool changed = std::memcmp(h0.data(), ho.data(), h0.size() * sizeof(half)) != 0;
+            std::cout << "[SHARED PHASES M=" << M << "] bit_equal=" << same << " output_changed=" << changed << "\n";
+            return good && same && changed;
+        };
+        for (int M : {1, 5, 16}) ok &= test_shared_phases(weights.layers()[0].moe, M);
+
+        // L2 prefetch kernel: it reads only. Regions with odd alignment, a null region and a region below 32 bytes
+        // are legal input; the data and the sink keep their values, alone and as a branch of a captured graph.
+        {
+            const size_t n = (3ULL << 20) + 40;
+            std::vector<uint8_t> h(n), h2(n);
+            for (size_t i = 0; i < n; ++i) h[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xffu);
+            uint8_t* d = nullptr;
+            uint32_t* d_sink = nullptr;
+            cudaMalloc(&d, n);
+            cudaMalloc(&d_sink, sizeof(uint32_t));
+            cudaMemcpy(d, h.data(), n, cudaMemcpyHostToDevice);
+            const uint32_t sink0 = 0x12345678u;
+            cudaMemcpy(d_sink, &sink0, sizeof(uint32_t), cudaMemcpyHostToDevice);
+            const qwen4::L2Region regs[5] = {
+                {d + 3, (1ULL << 20) + 5}, {nullptr, 4096}, {d + (1ULL << 20) + 64, 20},
+                {d + (2ULL << 20), 1ULL << 20}, {d + (3ULL << 20), 40}};
+            qwen4::launch_l2_prefetch(regs, 5, d_sink, stream);
+            qwen4::launch_l2_prefetch(regs + 1, 2, d_sink, stream);   // no usable region: no launch
+            cudaStreamSynchronize(stream);
+            int multi_in = 0;
+            bool good = run_captured([&] {
+                cudaEventRecord(ev_fork, stream);
+                cudaStreamWaitEvent(aux, ev_fork, 0);
+                qwen4::launch_l2_prefetch(regs, 5, d_sink, aux);
+                qwen4::launch_l2_prefetch(regs + 3, 1, d_sink, stream);
+                cudaEventRecord(ev_join, aux);
+                cudaStreamWaitEvent(stream, ev_join, 0);
+                qwen4::launch_l2_prefetch(regs + 4, 1, d_sink, stream);
+            }, &multi_in);
+            uint32_t sink1 = 0;
+            cudaMemcpy(h2.data(), d, n, cudaMemcpyDeviceToHost);
+            cudaMemcpy(&sink1, d_sink, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+            const bool same = std::memcmp(h.data(), h2.data(), n) == 0 && sink1 == sink0;
+            good = good && (cudaGetLastError() == cudaSuccess);
+            std::cout << "[L2 PREFETCH] data_unchanged=" << same << " join_nodes=" << multi_in << " ok=" << good << "\n";
+            ok &= (good && same && multi_in == 1);
+            cudaFree(d);
+            cudaFree(d_sink);
+        }
+
+        cudaEventDestroy(ev_fork);
+        cudaEventDestroy(ev_join);
+        cudaStreamDestroy(aux);
+    }
+
     // 5b. Verify Dense QSA Prefill TC Kernel (T=207) vs Exact T=1 Decode Reference!
     {
         const int T = 207;
@@ -349,6 +656,155 @@ int main(int argc, char** argv) {
         cudaFree(dx); cudaFree(dy_pf); cudaFree(dy_grp); cudaFree(dy_m1);
         cudaFree(dids); cudaFree(dw); cudaFree(d_meta); cudaFree(d_act);
         cudaFree(d_mid); cudaFree(d_xh); cudaFree(d_yh); cudaFree(d_ubuf);
+    }
+
+    // 6b. Y6: prefill gate/up kernel with 2 or 4 column groups for each block against the 1-group kernel, for a
+    //     1,024-token chunk, a wide 2,048-token chunk (wide scratch layout, in-place mid kernel) and a 300-token chunk.
+    //     Bit compare of the down input of each (token, top-8 slot) row (a function of the gate and the up output of
+    //     that row) and, in the normal layout, of the up output. The bucket sort gives the rows of one expert in an
+    //     order that is not fixed, so the rows are compared by (token, slot), not by sorted position.
+    {
+        const auto& moe0 = weights.layers()[0].moe;
+        bool gu_ok = true;
+        if (moe0.expert_k_x2 != 5) {
+            // The multi-group kernel exists only for K = 2.5 experts; with another bitrate this section would
+            // compare the old kernel with itself.
+            std::cout << "[MOE GU-NG] expert_k_x2=" << moe0.expert_k_x2 << " (not 5): multi-group kernel not in use -> FAIL\n";
+            gu_ok = false;
+        }
+        for (int T : {1024, 2048, 300}) {
+            const bool wide = (T > 1024);
+            const int mk = T * 8;
+            std::vector<half> hx(static_cast<size_t>(T) * 2048);
+            std::vector<int32_t> hids(static_cast<size_t>(T) * 8);
+            std::vector<float> hw(static_cast<size_t>(T) * 8);
+            uint32_t rng = 12345u + static_cast<uint32_t>(T);
+            for (int t = 0; t < T; ++t) {
+                for (int d = 0; d < 2048; ++d) hx[static_cast<size_t>(t) * 2048 + d] = __float2half_rn(0.12f * std::sin(static_cast<float>(d + t * 29) * 0.05f));
+                rng = rng * 1664525u + 1013904223u;
+                // Skewed routing (as real prompts have): half of the tokens use a group of 32 experts, so some
+                // experts get more than 64 rows (2 tiles) and others only a few rows.
+                const int base = (t & 1) ? static_cast<int>((rng >> 24) & 31) : static_cast<int>(rng >> 24);
+                for (int k = 0; k < 8; ++k) { hids[static_cast<size_t>(t) * 8 + k] = (base + k * 31) & 255; hw[static_cast<size_t>(t) * 8 + k] = 0.05f + 0.02f * k; }
+            }
+            half *dx = nullptr, *dy = nullptr;
+            int32_t* dids = nullptr;
+            float* dw = nullptr;
+            void *d_meta = nullptr, *d_act = nullptr;
+            cudaMalloc(&dx, hx.size() * sizeof(half));
+            cudaMalloc(&dy, hx.size() * sizeof(half));
+            cudaMalloc(&dids, hids.size() * sizeof(int32_t));
+            cudaMalloc(&dw, hw.size() * sizeof(float));
+            cudaMalloc(&d_meta, 272ULL << 10);
+            cudaMalloc(&d_act, 32ULL << 20);
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half), cudaMemcpyHostToDevice);
+            cudaMemcpy(dids, hids.data(), hids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice);
+            // Stable after the launch: normal layout yh_u at 8 MiB and xh_d at 16 MiB; wide layout xh_d at 16 MiB.
+            // Metadata: sorted_tok at 8 KiB, sorted_k at 8 KiB + 3 * (32 or 64 KiB).
+            const size_t row_bytes = 512 * sizeof(half);
+            const size_t sorted_bytes = wide ? 65536ULL : 32768ULL;
+            const int n_reg = wide ? 1 : 2;
+            std::vector<uint8_t> raw(static_cast<size_t>(mk) * row_bytes);
+            std::vector<int32_t> s_tok(static_cast<size_t>(mk)), s_k(static_cast<size_t>(mk));
+            std::vector<uint8_t> ref(static_cast<size_t>(n_reg) * mk * row_bytes), got(ref.size());
+            std::vector<half> out_ref(hx.size()), out_got(hx.size());
+            auto capture = [&](std::vector<uint8_t>& dst) {
+                bool keys_ok = true;
+                cudaMemcpy(s_tok.data(), static_cast<uint8_t*>(d_meta) + 8192, static_cast<size_t>(mk) * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(s_k.data(), static_cast<uint8_t*>(d_meta) + 8192 + 3 * sorted_bytes, static_cast<size_t>(mk) * 4, cudaMemcpyDeviceToHost);
+                std::vector<uint8_t> seen(static_cast<size_t>(mk), 0);
+                for (int reg = 0; reg < n_reg; ++reg) {
+                    const size_t off = wide ? (16ULL << 20) : ((reg == 0) ? (8ULL << 20) : (16ULL << 20));
+                    cudaMemcpy(raw.data(), static_cast<uint8_t*>(d_act) + off, raw.size(), cudaMemcpyDeviceToHost);
+                    for (int r = 0; r < mk; ++r) {
+                        const int key = s_tok[static_cast<size_t>(r)] * 8 + s_k[static_cast<size_t>(r)];
+                        if (key < 0 || key >= mk) { keys_ok = false; continue; }
+                        if (reg == 0) { if (seen[static_cast<size_t>(key)]) keys_ok = false; seen[static_cast<size_t>(key)] = 1; }
+                        std::memcpy(dst.data() + (static_cast<size_t>(reg) * mk + key) * row_bytes, raw.data() + static_cast<size_t>(r) * row_bytes, row_bytes);
+                    }
+                }
+                return keys_ok;
+            };
+            auto time_cfg = [&]() {
+                double best = 1e30;
+                for (int rep = 0; rep < 5; ++rep) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < 4; ++it) qwen4::launch_moe_top8_prefill_mma(moe0, dx, dids, dw, dy, d_meta, d_act, T, stream);
+                    cudaStreamSynchronize(stream);
+                    best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4.0);
+                }
+                return best;
+            };
+            // Gate/up column groups. The first entry is the reference; the second repeats it.
+            const int cfgs[] = {1, 1, 2, 4};
+            for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+                const int gu = cfgs[ci];
+                qwen4::set_moe_gate_up_groups(gu);
+                cudaMemset(d_act, 0, 32ULL << 20);
+                qwen4::launch_moe_top8_prefill_mma(moe0, dx, dids, dw, dy, d_meta, d_act, T, stream);
+                cudaStreamSynchronize(stream);
+                const bool keys_ok = capture((ci == 0) ? ref : got);
+                cudaMemcpy((ci == 0) ? out_ref.data() : out_got.data(), dy, hx.size() * sizeof(half), cudaMemcpyDeviceToHost);
+                bool rows_same = keys_ok;
+                size_t n_diff = 0;
+                float max_abs = 0.f;
+                if (ci != 0) {
+                    rows_same = keys_ok && (std::memcmp(ref.data(), got.data(), ref.size()) == 0);
+                    for (size_t i = 0; i < out_ref.size(); ++i) {
+                        const float d = std::fabs(__half2float(out_ref[i]) - __half2float(out_got[i]));
+                        if (d != 0.f) { ++n_diff; max_abs = std::max(max_abs, d); }
+                    }
+                }
+                // The rows must be bit-identical. The final output has the atomicAdd of the down kernel (T > 256):
+                // the order of the 8 additions of one element is not fixed, so the bound is a small difference.
+                if (!rows_same) gu_ok = false;
+                if (max_abs > 2e-3f) gu_ok = false;
+                const double ms = time_cfg();
+                std::cout << "[MOE GU-NG] T=" << T << " gu=" << gu << " rows_bits_same=" << (rows_same ? 1 : 0)
+                          << " out_diff_elems=" << n_diff << "/" << out_ref.size() << " out_max_abs=" << max_abs
+                          << " time=" << ms << " ms (" << (ms * 1000.0 / T) << " us/token)\n";
+            }
+            if (wide) {
+                // Independent reference for the wide layout and the in-place mid kernel: the down input of one
+                // (token, slot) row does not depend on the other rows, so the rows of the 2,048-token launch must be
+                // bit-identical to the rows of two 1,024-token launches (normal layout, 1-group kernel).
+                qwen4::set_moe_gate_up_groups(1);
+                std::vector<uint8_t> ref2(ref.size(), 0xff);
+                std::vector<half> out2(hx.size());
+                bool keys2_ok = true;
+                for (int hf = 0; hf < 2; ++hf) {
+                    const int T1 = 1024, mk1 = T1 * 8;
+                    cudaMemset(d_act, 0, 32ULL << 20);
+                    qwen4::launch_moe_top8_prefill_mma(moe0, dx + static_cast<size_t>(hf) * T1 * 2048, dids + static_cast<size_t>(hf) * T1 * 8,
+                                                       dw + static_cast<size_t>(hf) * T1 * 8, dy, d_meta, d_act, T1, stream);
+                    cudaStreamSynchronize(stream);
+                    cudaMemcpy(s_tok.data(), static_cast<uint8_t*>(d_meta) + 8192, static_cast<size_t>(mk1) * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(s_k.data(), static_cast<uint8_t*>(d_meta) + 8192 + 3 * 32768ULL, static_cast<size_t>(mk1) * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(raw.data(), static_cast<uint8_t*>(d_act) + (16ULL << 20), static_cast<size_t>(mk1) * row_bytes, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(out2.data() + static_cast<size_t>(hf) * T1 * 2048, dy, static_cast<size_t>(T1) * 2048 * sizeof(half), cudaMemcpyDeviceToHost);
+                    for (int r = 0; r < mk1; ++r) {
+                        const int key = (s_tok[static_cast<size_t>(r)] + hf * T1) * 8 + s_k[static_cast<size_t>(r)];
+                        if (key < 0 || key >= mk) { keys2_ok = false; continue; }
+                        std::memcpy(ref2.data() + static_cast<size_t>(key) * row_bytes, raw.data() + static_cast<size_t>(r) * row_bytes, row_bytes);
+                    }
+                }
+                const bool wide_rows_same = keys2_ok && (std::memcmp(ref.data(), ref2.data(), ref.size()) == 0);
+                size_t n_diff2 = 0;
+                float max_abs2 = 0.f;
+                for (size_t i = 0; i < out_ref.size(); ++i) {
+                    const float d = std::fabs(__half2float(out_ref[i]) - __half2float(out2[i]));
+                    if (d != 0.f) { ++n_diff2; max_abs2 = std::max(max_abs2, d); }
+                }
+                if (!wide_rows_same || max_abs2 > 2e-3f) gu_ok = false;
+                std::cout << "[MOE GU-NG] T=2048 wide layout vs 2 x 1024 (normal layout): rows_bits_same=" << (wide_rows_same ? 1 : 0)
+                          << " out_diff_elems=" << n_diff2 << "/" << out_ref.size() << " out_max_abs=" << max_abs2 << "\n";
+            }
+            qwen4::set_moe_gate_up_groups(-1);
+            cudaFree(dx); cudaFree(dy); cudaFree(dids); cudaFree(dw); cudaFree(d_meta); cudaFree(d_act);
+        }
+        std::cout << "[MOE GU-NG] multi-group gate/up kernel vs 1-group (T=1024, 2048, 300): " << (gu_ok ? "PASS" : "FAIL") << "\n";
+        ok &= gu_ok;
     }
 
     // 7. Wave S4: Deterministic Zero-atomicAdd Top-512 QSA Indexer Parity & Repeatability (with ties!)
@@ -723,9 +1179,10 @@ int main(int argc, char** argv) {
         cudaFree(d_dtok); cudaFree(d_btok); cudaFree(d_em); cudaFree(d_na); cudaFree(d_sm);
     }
 
-    // 10. Wave S5 Parity: Batched sm_89 TC QSA Indexer Scoring (IdxQ @ PK^T) vs scalar reference
+    // 10. Wave S5 Parity: Batched sm_89 TC QSA Indexer Scoring (IdxQ @ PK^T) vs scalar reference.
+    //     T = 32 and T = 40 have a 64-row tile whose second half is all or part padding (idle-warp skip).
+    for (const int T : {128, 32, 40})
     {
-        const int T = 128;
         const int pos_offset = 4096;
         const int max_blocks = (pos_offset + T + 3) >> 2;  // 1056 blocks
         const int num_pages = (max_blocks + 3) >> 2;       // 264 pages
@@ -795,6 +1252,111 @@ int main(int argc, char** argv) {
 
         cudaFree(d_q); cudaFree(d_pk); cudaFree(d_bt);
         cudaFree(d_sc_tc); cudaFree(d_sc_ref); cudaFree(d_sel_tc); cudaFree(d_sel_ref);
+    }
+
+    // 10b. Indexer score kernels: the bits of a row do not depend on the batch split of its kernel. The prefill path
+    //      uses this: it makes larger Tensor Core batches than the first engine version and names the kernel of each
+    //      row (kIndexerScoreTc / kIndexerScoreScalar), so a row keeps the kernel and the bits of the old split.
+    {
+        const int T = 128;
+        const int pos_offset = 4096;
+        const int full_blocks = (pos_offset + T + 3) >> 2;
+        const int num_pages = (full_blocks + 3) >> 2;
+        const int block_topk = 512;
+        std::vector<half> h_q(static_cast<size_t>(T) * 4 * 128);
+        std::vector<uint16_t> h_pk(static_cast<size_t>(num_pages) * 4 * 128);
+        std::vector<int32_t> h_bt(static_cast<size_t>(num_pages));
+        for (int p = 0; p < num_pages; ++p) h_bt[p] = (p * 37 + 11) % num_pages;
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = __float2half_rn(0.25f * std::sin(static_cast<float>(i) * 0.011f + 0.7f));
+        }
+        for (size_t i = 0; i < h_pk.size(); ++i) {
+            float v = 0.25f * std::cos(static_cast<float>(i) * 0.019f - 0.4f);
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            h_pk[i] = static_cast<uint16_t>(u >> 16);
+        }
+        half* d_q = nullptr;
+        uint16_t* d_pk = nullptr;
+        int32_t* d_bt = nullptr;
+        float* d_sc = nullptr;
+        int32_t* d_sel = nullptr;
+        cudaMalloc(&d_q, h_q.size() * sizeof(half));
+        cudaMalloc(&d_pk, h_pk.size() * sizeof(uint16_t));
+        cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t));
+        cudaMalloc(&d_sc, static_cast<size_t>(T) * full_blocks * sizeof(float));
+        cudaMalloc(&d_sel, static_cast<size_t>(T) * block_topk * sizeof(int32_t));
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pk, h_pk.data(), h_pk.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        // Runs the rows [0, T) in the batches of `split` with the kernel `kern` of each batch. Returns for each row
+        // the scores of its valid blocks and its selected blocks.
+        bool cuda_ok = true;
+        auto run_split = [&](const std::vector<int>& split, const std::vector<int>& kern,
+                             std::vector<std::vector<float>>& sc_rows, std::vector<int32_t>& sel_rows) {
+            sc_rows.assign(static_cast<size_t>(T), {});
+            sel_rows.assign(static_cast<size_t>(T) * block_topk, -2);
+            int t0 = 0;
+            for (size_t bi = 0; bi < split.size(); ++bi) {
+                const int tb = split[bi];
+                const int mb = (pos_offset + t0 + tb + 3) >> 2;
+                qwen4::launch_qsa_indexer_topk(d_q + static_cast<size_t>(t0) * 512, d_pk, d_bt, d_sc, d_sel, tb,
+                                               pos_offset + t0, block_topk, stream, kern[bi]);
+                cuda_ok &= (cudaStreamSynchronize(stream) == cudaSuccess);
+                std::vector<float> h_sc(static_cast<size_t>(tb) * mb);
+                cudaMemcpy(h_sc.data(), d_sc, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(sel_rows.data() + static_cast<size_t>(t0) * block_topk, d_sel,
+                           static_cast<size_t>(tb) * block_topk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                for (int r = 0; r < tb; ++r) {
+                    const int valid = (pos_offset + t0 + r + 1) >> 2;
+                    sc_rows[static_cast<size_t>(t0 + r)].assign(h_sc.begin() + static_cast<size_t>(r) * mb,
+                                                                h_sc.begin() + static_cast<size_t>(r) * mb + valid);
+                }
+                t0 += tb;
+            }
+        };
+        auto same_bits = [&](const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b,
+                             int row0, int row1) {
+            int diff = 0;
+            for (int r = row0; r < row1; ++r) {
+                const auto& x = a[static_cast<size_t>(r)];
+                const auto& y = b[static_cast<size_t>(r)];
+                if (x.size() != y.size() || std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) != 0) ++diff;
+            }
+            return diff;
+        };
+        const int TC = qwen4::kIndexerScoreTc, SC = qwen4::kIndexerScoreScalar, AUTO = qwen4::kIndexerScoreAuto;
+        std::vector<std::vector<float>> tc_one, sc_one, got;
+        std::vector<int32_t> sel_tc_one, sel_sc_one, sel_got;
+        qwen4::exl3_set_force_reference(false);
+        run_split({T}, {AUTO}, tc_one, sel_tc_one);      // one Tensor Core launch (T >= 16)
+        run_split({T}, {SC}, sc_one, sel_sc_one);        // one scalar launch
+        int bad = 0;
+        // Tensor Core kernel: whole tiles, part tiles, a batch below 16 rows.
+        for (const std::vector<int>& split : {std::vector<int>{64, 64}, {50, 50, 28}, {32, 32, 32, 32}, {100, 6, 22}}) {
+            run_split(split, std::vector<int>(split.size(), TC), got, sel_got);
+            bad += same_bits(got, tc_one, 0, T) + ((sel_got == sel_tc_one) ? 0 : 1);
+        }
+        // Scalar kernel: batches of 1, 15 and more than 16 rows.
+        run_split({1, 15, 40, 72}, {SC, SC, SC, SC}, got, sel_got);
+        bad += same_bits(got, sc_one, 0, T) + ((sel_got == sel_sc_one) ? 0 : 1);
+        // The automatic choice: 16 rows and more = Tensor Core, below = scalar.
+        run_split({16, 100, 12}, {AUTO, AUTO, AUTO}, got, sel_got);
+        bad += same_bits(got, tc_one, 0, 116) + same_bits(got, sc_one, 116, T);
+        // A mixed split as the prefill path makes it: Tensor Core rows first, then the scalar rows of the old tail.
+        run_split({64, 54, 10}, {TC, TC, SC}, got, sel_got);
+        bad += same_bits(got, tc_one, 0, 118) + same_bits(got, sc_one, 118, T);
+        // The reference switch gives the scalar kernel also when the caller names the Tensor Core kernel.
+        qwen4::exl3_set_force_reference(true);
+        run_split({T}, {TC}, got, sel_got);
+        qwen4::exl3_set_force_reference(false);
+        bad += same_bits(got, sc_one, 0, T);
+        const int tc_vs_scalar_rows = same_bits(tc_one, sc_one, 0, T);
+        std::printf("[IDX-SPLIT BITS] T=%d splits_bad=%d rows_where_tc_and_scalar_differ=%d cuda_ok=%d\n",
+                    T, bad, tc_vs_scalar_rows, cuda_ok ? 1 : 0);
+        ok &= (cuda_ok && bad == 0);
+        cudaFree(d_q); cudaFree(d_pk); cudaFree(d_bt); cudaFree(d_sc); cudaFree(d_sel);
     }
 
     // 11. Wave S5 Parity: 128-Thread BN=32 Sparse QSA FlashAttention-2 v2 vs scalar reference
@@ -886,6 +1448,107 @@ int main(int argc, char** argv) {
 
         cudaFree(d_q); cudaFree(d_g); cudaFree(d_out_v2); cudaFree(d_out_ref);
         cudaFree(d_kp); cudaFree(d_vp); cudaFree(d_bt); cudaFree(d_sel);
+    }
+
+    // 12. Top-K block selector (production radix selector and reference binary search): exact match with a CPU sort (highest scores, ties to the lowest index,
+    //     ascending output), for few / many blocks, ties at the threshold, masked and negative scores.
+    {
+        struct SelCase { const char* name; int valid; int topk; int mode; };
+        const SelCase cases[] = {
+            {"few_le_topk", 300, 512, 0},      // valid <= topk: identity + -1 fill
+            {"eq_topk", 512, 512, 0},
+            {"topk_plus1", 513, 512, 0},
+            {"random_4k", 4096, 512, 0},
+            {"random_75k", 75008, 512, 0},
+            {"ties_64", 4099, 512, 1},         // 64 distinct values: many ties at the threshold
+            {"all_equal", 3001, 512, 2},       // every score equal: lowest indices win
+            {"neg_and_masked", 20000, 512, 3}, // negative scores and -1e30 masks, fewer real values than topk
+            {"two_values", 70001, 512, 4},     // threshold value has thousands of copies
+            {"small_topk", 1000, 7, 0},
+            {"full_range", 9000, 512, 5},      // values over the whole float range, both signs
+            {"real_shape_49k", 49152, 512, 6}, // sum of ReLU terms, as the indexer makes
+        };
+        bool sel_ok = true;
+        uint32_t rng = 0x1234567u;
+        auto next_u = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+        for (const SelCase& c : cases) {
+            const int T = 3;
+            const int pos_offset = c.valid * 4 - 1 - (T - 1);   // row t has ((pos_offset + t + 1) >> 2) valid blocks
+            const int max_blocks = (pos_offset + T + 3) >> 2;
+            std::vector<float> h_sc(static_cast<size_t>(T) * max_blocks);
+            for (int t = 0; t < T; ++t) {
+                for (int b = 0; b < max_blocks; ++b) {
+                    float v = 0.0f;
+                    const uint32_t r = next_u();
+                    switch (c.mode) {
+                        case 0: v = static_cast<float>(r >> 8) * (1.0f / 16777216.0f) * 37.0f; break;
+                        case 1: v = static_cast<float>((r >> 9) % 64u) * 0.125f; break;
+                        case 2: v = 1.5f; break;
+                        case 3: v = ((r >> 7) % 50u == 0u) ? (static_cast<float>((r >> 12) % 1000u) * 0.01f - 5.0f) : -1e30f; break;
+                        case 4: v = ((r >> 11) & 1u) ? 2.0f : -0.0f; break;
+                        case 5: {
+                            uint32_t bits = r;
+                            if ((bits & 0x7f800000u) == 0x7f800000u) bits &= 0xff7fffffu;   // no inf / nan
+                            std::memcpy(&v, &bits, sizeof(v));
+                            break;
+                        }
+                        default: {
+                            const float a = static_cast<float>((r >> 8) & 0xfffu) * (1.0f / 4096.0f) - 0.4f;
+                            const float b2 = static_cast<float>((r >> 20) & 0xfffu) * (1.0f / 4096.0f) - 0.6f;
+                            v = ((a > 0.0f) ? a : 0.0f) + ((b2 > 0.0f) ? b2 : 0.0f);
+                            break;
+                        }
+                    }
+                    h_sc[static_cast<size_t>(t) * max_blocks + b] = v;
+                }
+            }
+            float* d_sc = nullptr;
+            int32_t* d_sel = nullptr;
+            cudaMalloc(&d_sc, h_sc.size() * sizeof(float));
+            cudaMalloc(&d_sel, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
+            cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemset(d_sel, 0x7f, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
+            int bad_rows = 0;
+            cudaError_t ce = cudaSuccess;
+            for (int variant = 0; variant < 2; ++variant) {
+            cudaMemset(d_sel, 0x7f, static_cast<size_t>(T) * c.topk * sizeof(int32_t));
+            qwen4::launch_qsa_select_topk_only(d_sc, d_sel, T, pos_offset, max_blocks, c.topk, stream, variant);
+            const cudaError_t ce_v = cudaStreamSynchronize(stream);
+            if (ce_v != cudaSuccess) ce = ce_v;
+            std::vector<int32_t> h_sel(static_cast<size_t>(T) * c.topk);
+            cudaMemcpy(h_sel.data(), d_sel, h_sel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            for (int t = 0; t < T; ++t) {
+                const int valid = (pos_offset + t + 1) >> 2;
+                const float* row = h_sc.data() + static_cast<size_t>(t) * max_blocks;
+                std::vector<int32_t> expect(static_cast<size_t>(c.topk), -1);
+                if (valid <= c.topk) {
+                    for (int b = 0; b < valid; ++b) expect[static_cast<size_t>(b)] = b;
+                } else {
+                    std::vector<int32_t> idx(static_cast<size_t>(valid));
+                    for (int b = 0; b < valid; ++b) idx[static_cast<size_t>(b)] = b;
+                    // The kernel orders scores by their ordered-uint32 bit pattern: -0.0f < +0.0f.
+                    auto key = [&](int b) {
+                        uint32_t u = 0;
+                        std::memcpy(&u, &row[b], sizeof(u));
+                        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+                    };
+                    std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+                        const uint32_t ka = key(a), kb = key(b);
+                        if (ka != kb) return ka > kb;
+                        return a < b;
+                    });
+                    std::copy(idx.begin(), idx.begin() + c.topk, expect.begin());
+                    std::sort(expect.begin(), expect.end());
+                }
+                if (!std::equal(expect.begin(), expect.end(), h_sel.begin() + static_cast<size_t>(t) * c.topk)) ++bad_rows;
+            }
+            }
+            std::printf("[QSA TOP-K SELECT x2] case=%s valid=%d topk=%d bad_rows=%d cuda_ok=%d\n",
+                        c.name, c.valid, c.topk, bad_rows, (ce == cudaSuccess) ? 1 : 0);
+            sel_ok &= (bad_rows == 0 && ce == cudaSuccess);
+            cudaFree(d_sc); cudaFree(d_sel);
+        }
+        ok &= sel_ok;
     }
 
     cublasDestroy(cublas);

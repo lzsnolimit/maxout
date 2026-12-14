@@ -270,14 +270,15 @@ int test_shape_counter(const Rig& rig, Run& run) {
     return 0;
 }
 
-// INK4060_DRAFT_CONF_RULE 0, 1, 2, 3 with 1..4 streams: the tokens of plain greedy decode, and the counters of the rule.
+// INK4060_DRAFT_CONF_RULE 0, 1, 2, 3, 4, 7 with 1..4 streams: the tokens of plain greedy decode, and the counters of the rule.
 int test_rules(const Rig& rig, Run& run) {
     size_t tokens = 0;
     uint64_t accepted = 0, drafted = 0, full_rounds = 0;
-    // cases 0..3: the drafter that knows the greedy text with rule 0..3; case 4: the random drafter with rule 3
-    for (int kase = 0; kase <= 4; ++kase) {
-        const int rule = kase < 4 ? kase : 3;
-        const bool known = kase < 4;
+    // cases 0..5: the drafter that knows the greedy text with rule 0, 1, 2, 3, 4, 7; case 6: the random drafter with rule 7
+    static constexpr int kRules[7] = {0, 1, 2, 3, 4, 7, 7};
+    for (int kase = 0; kase <= 6; ++kase) {
+        const int rule = kRules[kase];
+        const bool known = kase < 6;
         Box box;
         if (make_box(rig, box, [rule](DSparkDrafter& d) {
                 d.set_conf_rule(rule);
@@ -296,9 +297,10 @@ int test_rules(const Rig& rig, Run& run) {
             if (same_as_plain(r, run, n, what) != 0) return 1;
             const DSparkSpecCounters c1 = dspark_spec_counters();
             CHECK(c1.conf_flags == rule && c1.small_mode == 0);
-            // bit 0: each 1-stream step uses the rule; bit 1: each stream of a round of 2 or 3 streams.
+            // bit 0: each 1-stream step uses the rule; bit 1: each stream of a round of 2 or 3 streams; bit 2: each
+            // stream of a round of 4 streams.
             const uint64_t steps = (n == 1 && (rule & 1)) ? kRounds : 0;
-            const uint64_t fused = ((n == 2 || n == 3) && (rule & 2)) ? static_cast<uint64_t>(kRounds) * n : 0;
+            const uint64_t fused = (((n == 2 || n == 3) && (rule & 2)) || (n == 4 && (rule & 4))) ? static_cast<uint64_t>(kRounds) * n : 0;
             CHECK(c1.conf_steps == c0.conf_steps + steps && c1.conf_fused_streams == c0.conf_fused_streams + fused);
             if (steps == 0) CHECK(c1.conf_cut == c0.conf_cut);
             if (fused == 0) CHECK(c1.conf_fused_cut == c0.conf_fused_cut);
@@ -322,7 +324,7 @@ int test_rules(const Rig& rig, Run& run) {
         box.d.shutdown();
         CHECK(!box.d.is_ready());
     }
-    std::printf("[PASS] confidence rule 0, 1, 2, 3 with 1..4 streams: %zu tokens equal to plain greedy decode; known-text drafter: "
+    std::printf("[PASS] confidence rule 0, 1, 2, 3, 4, 7 with 1..4 streams: %zu tokens equal to plain greedy decode; known-text drafter: "
                 "%llu of %llu drafts accepted, %llu stream-rounds with all drafts accepted\n", tokens,
                 static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(drafted),
                 static_cast<unsigned long long>(full_rounds));
