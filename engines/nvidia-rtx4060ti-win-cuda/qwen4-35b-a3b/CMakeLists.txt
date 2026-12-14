@@ -122,3 +122,25 @@ add_dependencies(test_tiny_server qwen4_cuda_server)
 add_test(NAME tiny_server COMMAND test_tiny_server $<TARGET_FILE:qwen4_cuda_server>)
 set_tests_properties(tiny_server PROPERTIES LABELS "gpu" TIMEOUT 600)
 # ---- end of the tiny-model GPU tests ----
+
+# ---- Tiny-model GPU tests, part 2: bench self-tests, reference switches and error paths of the runner ----
+# Each test writes the tiny model to the temp directory and removes it. About 0.65 GiB of VRAM for each process.
+# The bench as a child process: one test for each mode (tests/test_tiny_bench.cpp has the checks of each mode).
+add_executable(test_tiny_bench tests/test_tiny_bench.cpp)
+target_compile_options(test_tiny_bench PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /wd4819>)
+add_dependencies(test_tiny_bench qwen4_cuda_bench)
+foreach(mode default fill_mtp prefill_paths prefill_paths_wide suite four_way fork_sweep long_ctx errors)
+    add_test(NAME tiny_bench_${mode} COMMAND test_tiny_bench $<TARGET_FILE:qwen4_cuda_bench> ${mode})
+    set_tests_properties(tiny_bench_${mode} PROPERTIES LABELS "gpu" TIMEOUT 600 RUN_SERIAL TRUE)
+endforeach()
+# The runner with each reference switch against the default path; error paths; indexer variants (one process each).
+add_executable(test_tiny_switches tests/test_tiny_switches.cpp)
+target_link_libraries(test_tiny_switches PRIVATE qwen4_cuda_runtime)
+target_compile_options(test_tiny_switches PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /wd4819>)
+add_test(NAME tiny_switches COMMAND test_tiny_switches switches)
+add_test(NAME tiny_runner_errors COMMAND test_tiny_switches errors)
+add_test(NAME tiny_switches_idx COMMAND test_tiny_switches idx)
+add_test(NAME tiny_runner_auto_kv COMMAND test_tiny_switches auto_kv)
+set_tests_properties(tiny_switches tiny_runner_errors tiny_switches_idx tiny_runner_auto_kv
+    PROPERTIES LABELS "gpu" TIMEOUT 600 RUN_SERIAL TRUE)
+# ---- end of the tiny-model GPU tests, part 2 ----
