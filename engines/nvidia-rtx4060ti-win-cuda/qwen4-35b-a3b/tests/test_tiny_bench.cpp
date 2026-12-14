@@ -234,6 +234,12 @@ void mode_prefill_paths(bool wide) {
         check_prefill_paths(r, wide);
         std::printf("[prefill_paths] attempt %d of %d: %d checks failed\n", attempt, max_attempts, g_fail - fail0);
         if (g_fail == fail0) break;
+        // Only the noisy verdict gets a second run: the bench ended in the normal way, with its own FAIL verdict from
+        // a `same=0` comparison of two runs. A crash, a missing line or a failed check of the wide mode (which does not
+        // use the verdict) is final.
+        const bool noisy_verdict = !wide && r.started && r.exit_code == 1 && has(r, "[FAIL] prefill paths") &&
+                                   has(r, "same=0") && has(r, "[PREFILL-PATHS] N=");
+        if (!noisy_verdict) break;
         if (attempt < max_attempts) g_fail = fail0;   // noisy reference: the next bench run decides
     }
 }
