@@ -427,7 +427,6 @@ bool PleNvmeReader::open(const std::string& ngram_safetensors_path, int64_t eos_
         async_file_handles_[a] = hf;
         async_iocp_handles_[a] = iocp;
     }
-    async_ = std::make_unique<AsyncGather[]>(kNumAsyncGathers);
 #else
     posix_fd_ = ::open(ngram_safetensors_path.c_str(), O_RDONLY);
     if (posix_fd_ < 0) {
@@ -436,6 +435,7 @@ bool PleNvmeReader::open(const std::string& ngram_safetensors_path, int64_t eos_
         return false;
     }
 #endif
+    async_ = std::make_unique<AsyncGather[]>(kNumAsyncGathers);
 
     opened_ = true;
     return true;
