@@ -15,9 +15,9 @@
 
 </div>
 
-| **`2.2x - 3.6x` Faster Prefill** | **`1.6x - 4.6x` Faster Decode** | **`3.0x - 5.0x` Concurrent Throughput** | **`94% - 97%` Silicon Ceiling** |
+| **`2.2x - 3.6x` Faster Prefill** | **`1.6x - 4.6x` Faster Decode** | **`3.0x - 5.0x` Concurrent Throughput** | **`94% - 96%` Kernel Compute Peak** |
 | :---: | :---: | :---: | :---: |
-| `950 -> 905 tok/s` (`2K->64K`) vs `250-450` on generic M4 Pro engines (`2.3x` vs same-machine `oMLX`) | `95 - 157 tok/s` real coding/JSON (`222` @ `66K`, lossless `1207` MTP) vs `40 - 60 tok/s` generic (`+23%` plain) | `197 - 241 tok/s` W=4 on M4 Pro & `191.00 - 198.33 tok/s` 4 streams on 16 GB RTX 4060 Ti (HTTP, end to end; `3x` KV capacity) | `7.52/8.00 TFLOPS` (`94%`), `7.25/7.57 TF` Metal 4 (`96%`), `96.8%` DRAM peak, zero quality loss |
+| `950 -> 905 tok/s` (`2K->64K`) vs `250-450` on generic M4 Pro engines | `95 - 157 tok/s` real coding/JSON (`222` @ `66K`, lossless `1207` MTP) vs `40 - 60 tok/s` generic | `197 - 241 tok/s` W=4 on M4 Pro & `191.00 - 198.33 tok/s` 4 streams on 16 GB RTX 4060 Ti (HTTP, end to end; `3x` KV capacity) | `7.52/8.00 TFLOPS` (`94%`), `7.25/7.57 TF` Metal 4 (`96%`), M4 Pro plain decode at `53% - 68%` of the DRAM floor rate, zero quality loss |
 
 ---
 
@@ -27,29 +27,45 @@ General-purpose engines (`oMLX`, `mlx-lm`, `llama.cpp`, `Ollama`, `Strata`) trad
 
 ### 1.1 Apple M4 Pro 48 GiB (`Qwen4-35B-A3B-oQ4e-mtp`) -- Same-Machine & Community Comparison
 
-Direct same-machine, same-weights comparison against installed **`oMLX` (Apple MLX)** plus community M4 Pro 48 GiB reference ranges for **`mlx-lm`**, **`llama.cpp` Metal**, and **`Ollama` / `LM Studio`** (details: [`engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md`](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md)):
+Engine numbers against community reference ranges on M4 Pro 48 GiB for **`mlx-lm`**, **`llama.cpp` Metal**, and **`Ollama` / `LM Studio`**. The same-machine comparison against **`oMLX` 0.8.6rc1** is in the second table (details: [`engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md`](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md), section 2.4):
 
 | Workload / Metric | Generic Engines on M4 Pro 48 GiB | **`maxout` (`apple-m4pro-macos-metal/qwen4-35b-a3b`)** | Speedup vs Generic |
 | :--- | :---: | :---: | :---: |
-| **`pp512` Short Prefill** | `627 tok/s` (`oMLX` same-machine) / `250 - 450` (`mlx-lm`, `llama.cpp`, `Ollama`) | **`801.7 tok/s`** | **`1.28x`** vs `oMLX` / **`1.8x - 3.2x`** vs generic |
-| **Long-Context Prefill (`2K -> 64K`)** | `407.4 tok/s` (`oMLX` @ `2.5K` same-machine) | **`949.7 -> 905.3 tok/s`** (`796.6` @ `300K`) | **`2.2x - 2.3x`** vs `oMLX` (flat `-4.7%` to `64K`) |
-| **1-Way Plain Decode (No Spec)** | `48.0 tok/s` (`oMLX` same-machine) / `40 - 58` (`llama.cpp`, `Ollama`) | **`59.23 tok/s`** (`57.29` @ `64K`, `-3.3%`) | **`1.23x`** vs `oMLX` (`+23.3%`) |
-| **1-Way Lossless Speculative (`1207` MTP, `K=3`)** | `48.0` plain `oMLX` (`~55 - 77` community MTP) | **`76.7`** (prose) / **`95.4`** (code) / **`156 - 157`** (JSON/C++ edit) / **`222.4`** (`66K`) | **`1.6x - 4.6x`** vs plain `oMLX` (**`2.0x - 3.0x`** vs MTP) |
-| **Multi-Way Serving (`W=4` / HTTP SSE)** | Single-stream focused (`~48 - 60 tok/s`) | **`197.1 - 241.1 tok/s`** CLI / **`138.7 - 148.2`** HTTP SSE | **`2.9x - 5.0x`** aggregate throughput |
+| **`pp512` Short Prefill** | `250 - 450 tok/s` (`mlx-lm`, `llama.cpp`, `Ollama`) | **`801.7 tok/s`** | **`1.8x - 3.2x`** |
+| **Long-Context Prefill (`2K -> 64K`)** | No community range | **`949.7 -> 905.3 tok/s`** (`796.6` @ `300K`) | Flat: `-4.7%` to `64K` |
+| **1-Way Plain Decode (No Spec)** | `40 - 58 tok/s` (`llama.cpp`, `Ollama`) | **`59.23 tok/s`** (`57.29` @ `64K`, `-3.3%`) | `1.0x - 1.5x` |
+| **1-Way Lossless Speculative (`1207` MTP, `K=3`)** | `~55 - 77 tok/s` (community MTP) | **`76.7`** (prose) / **`95.4`** (code) / **`156 - 157`** (JSON/C++ edit) / **`222.4`** (`66K`) | `1.0x - 1.4x` (prose) / `1.2x - 2.9x` (code and edit) |
+| **Multi-Way Serving (`W=4` / HTTP SSE)** | No community range (`oMLX`: second table) | **`197.1 - 241.1 tok/s`** CLI / **`138.7 - 148.2`** HTTP SSE | Not compared in this row |
 | **Warm `10.7K` Multi-Turn TTFT** | Cold re-prefill (`~12.6 s` - `26 s`) | **`154.1 ms`** (`99.7%` CoW Hybrid Prefix Trie hit) | **`82.1x`** faster TTFT |
 | **Quality Parity (Multi-Domain PPL)** | `7.7996` (`oMLX` same-machine) | **`7.6005`** (`Top-1 95.7%`, Needle `PASS`, bit-exact greedy spec) | **Zero quality loss** |
 
+Same machine against **`oMLX` 0.8.6rc1** (2026-12-12): same `Qwen4-35B-A3B-oQ4e-mtp` weights, HTTP, greedy decoding, each engine alone on the GPU, speculative decoding on in the two engines. Each range is 3 runs; a new server process starts for each run. The engine is the production build with `--chunk 512`.
+
+| Cell | `oMLX` 0.8.6rc1 | **Engine** | Engine vs `oMLX` |
+| :--- | :---: | :---: | :---: |
+| 1-way decode | `67.6 - 68.6 tok/s` | **`84.8 - 89.9 tok/s`** | **`1.24x - 1.33x`** |
+| 1-way TTFT | `221 - 230 ms` | **`160 - 163 ms`** | `1.36x - 1.44x` faster |
+| 2-way aggregate | `93.3 - 97.3 tok/s` | `95.3 - 98.9 tok/s` | Ranges overlap: no proven difference |
+| 4-way aggregate | `126.7 - 131.9 tok/s` | `129.8 - 134.6 tok/s` | Ranges overlap: no proven difference |
+| 4 cold prompts at the same time (30K tokens in total), prefill rate | **`769 - 807 tok/s`** | `719 - 723 tok/s` | `0.89x - 0.94x` (slower) |
+| Same cell, wall time for all replies | **`41.1 - 43.2 s`** | `44.1 - 44.3 s` | `0.93x - 0.98x` (slower) |
+| Same cell, mean TTFT | `34.1 - 35.7 s` | **`25.8 - 25.9 s`** | `1.31x - 1.39x` faster |
+| Same 4 prompts warm (30.7K tokens cached), mean TTFT | `1,560 - 1,613 ms` | **`575 - 868 ms`** | `1.80x - 2.81x` faster |
+| One cold prompt, 7.6K tokens (see the note) | `845 tok/s` (1 run) | `849 - 868 tok/s` (`--chunk 512`) / `913 - 930 tok/s` (`--chunk 1024`) | No proven difference at `--chunk 512` |
+| One cold prompt, 30K tokens (see the note) | `819 tok/s` (1 run) | `855 tok/s` (`--chunk 512`, 1 run) | One run each: no proven difference |
+
+Notes: the prefill rate of the 4-prompt cell is the sum of the prompt tokens divided by the largest TTFT. In that cell `oMLX` gives a higher rate and a shorter wall time, and the engine gives the first token of the average prompt earlier. The two rows for one cold prompt are from a later development build of the engine (not this commit), and `oMLX` has one run in each row.
+
 ### 1.1.1 Apple M4 Pro 48 GiB (`Inkling-2-Mini`) -- Same-Machine Comparison vs `oMLX`
 
-Same machine, run one after the other, same prompts, greedy decoding (details and caveats: [`engines/apple-m4pro-macos-metal/inkling2-mini/README.md`](engines/apple-m4pro-macos-metal/inkling2-mini/README.md), section 4). The weights are not the same quantization (`12g-tight-dq6-pi` vs `oQ4e-a6h6-pi-mtp`).
+Same machine, each engine alone on the GPU, same prompts, greedy decoding, 3 runs for each column (details and limits: [`engines/apple-m4pro-macos-metal/inkling2-mini/README.md`](engines/apple-m4pro-macos-metal/inkling2-mini/README.md), section 4). The weights are not the same quantization (`12g-tight-dq6-pi` vs `oQ4e-a6h6-pi-mtp`). The engine column is a development build with the drafter confidence gate and the draft candidate table. These two changes are not in this commit; this commit gives `52 - 55 tok/s` in the 1-way cell. "Tuned" is `oMLX` 0.8.4 with local tuning changes and settings.
 
-| Workload / Metric | `oMLX` | **`maxout`** | Speedup |
-| :--- | :---: | :---: | :---: |
-| 1-way decode | `59.95 tok/s` | `52.38 tok/s` | `0.87x` (slower) |
-| 4-way aggregate | `86.73 tok/s` | **`89.45 tok/s`** | `1.03x` |
-| 6-way aggregate (TTFT) | `78.95 tok/s` (`4867 ms`) | **`99.82 tok/s`** (`1039 ms`) | **`1.26x`** (`4.68x` faster TTFT) |
-| 8-way aggregate (TTFT) | `86.80 tok/s` (`7072 ms`) | **`114.14 tok/s`** (`1211 ms`) | **`1.31x`** (`5.84x` faster TTFT) |
-| 4-way pi-agent turn 1 TTFT | `10,690 ms` | **`3,141 ms`** | **`3.40x`** |
+| Workload / Metric | `oMLX` 0.8.6rc1 (default) | `oMLX` (tuned) | **Engine** | Engine vs tuned `oMLX` |
+| :--- | :---: | :---: | :---: | :---: |
+| 1-way decode | `56.4 - 57.8 tok/s` | `59.3 - 59.6 tok/s` | `58.9 - 59.9 tok/s` | Equal (mean `59.5` vs `59.5`) |
+| 4-way aggregate | `75.1 - 80.2 tok/s` (rounds `67 - 86`) | `84.1 - 84.5 tok/s` | **`87.8 - 88.5 tok/s`** | **`1.04x - 1.05x`** |
+| 4-way pi-agent aggregate | `45.3 - 48.2 tok/s` | `46.6 - 47.8 tok/s` | **`51.1 - 53.8 tok/s`** | **`1.07x - 1.15x`** |
+| 4-way pi-agent turn 1 TTFT | `10,020 - 10,179 ms` | `10,431 - 10,784 ms` | **`3,127 - 3,313 ms`** | **`3.1x - 3.4x`** faster |
 
 ### 1.2 NVIDIA RTX 4060 Ti 16 GB (`Inkling-2-Mini-Unbound 26.4B`) -- Same-Card Comparison
 
@@ -92,7 +108,7 @@ Every engine lives under `engines/<hardware>/<model>/`, targets **one exact `(Ha
 | Engine (`<hardware>/<model>`) | Target Hardware & OS | Quant / KV Pool | Prefill (`2K -> 64K`) | Plain 1-Way (`tg128`) | Lossless Speculative 1-Way | Multi-Way / HTTP SSE | Quality & Quant Fidelity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | [**`apple-m4pro-macos-metal/qwen4-35b-a3b`**](engines/apple-m4pro-macos-metal/qwen4-35b-a3b/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `oQ4e-1207 + Q8 KV (500K)` | **`950 -> 905 tok/s`** (`797` @ `300K`) | **`59.2 -> 57.3 tok/s`** (`-3.3%` over `128x` ctx) | **`76.7 - 157.3 tok/s`** (`222.4` @ `66K`) | **`138.7 - 148.2`** HTTP / **`197 - 241`** W=4 (`154 ms` 10K warm) | **PASS** (`Top-1 95.7%`, Needle `PASS`, ASan clean) |
-| [**`apple-m4pro-macos-metal/inkling2-mini`**](engines/apple-m4pro-macos-metal/inkling2-mini/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `12g-tight-dq6 + k8v4 (484K)` | **`566 -> 412 tok/s`** (`555` @ `4K`) | **`46.7 -> 31.7 tok/s`** (`96.8%` DRAM peak) | **`53.4 - 77.3 tok/s`** (`40.1` @ `64K`) | **`91.3 - 101.1`** HTTP (`337 ms` 28.8K warm `178x`) | **PASS** (`KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%`) |
+| [**`apple-m4pro-macos-metal/inkling2-mini`**](engines/apple-m4pro-macos-metal/inkling2-mini/README.md) | [Apple M4 Pro 48GB (`macOS Metal`)](engines/apple-m4pro-macos-metal/README.md) | `12g-tight-dq6 + k8v4 (484K)` | **`566 -> 412 tok/s`** (`555` @ `4K`) | **`46.7 -> 31.7 tok/s`** (`53%` of the DRAM floor rate at `pp512`) | **`53.4 - 77.3 tok/s`** (`40.1` @ `64K`) | **`91.3 - 101.1`** HTTP (`337 ms` 28.8K warm `178x`) | **PASS** (`KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%`) |
 | [**`nvidia-rtx4060ti-win-cuda/inkling2-mini`**](engines/nvidia-rtx4060ti-win-cuda/inkling2-mini/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `12g-tight-dq6-pi + k4v4-g3 (~304K-308K)` | `2,604 -> 2,106 tok/s` (prefill, 3.3K -> 100K cold, 1 stream, HTTP) | `64.74 tok/s` (1 stream, `"draft": false`, hit, 256 out, end to end, HTTP) | `72.31` (cold, 128 out) / `96.37 tok/s` (hit, 256 out); 1 stream, end to end, HTTP (exact: speculative tokens = plain greedy tokens in 4 of 4 cases) | 4 streams, end to end, HTTP: cold `133.81 - 191.00`, hit `149.26 - 198.33 tok/s` (128 / 256 out); pi `sub` `266.33 / 266.45 s`, `sub-long` `432.76 / 433.16 s` wall | Gate **PASS (partial)**: L0 `27/27` unit tests, L1 `dNLL -0.0014` on 1,024 tokens (`+0.0016` on 11,861, measured on the build of 2026-12-09) against the reference kernels, L2 exact `4/4`, L3 pass (partial); weights against the unquantised reference: `KLD 0.0322`, `Top-1 95.65%`, `Top-5 99.95%` |
 | [**`nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b`**](engines/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b/README.md) | [RTX 4060 Ti 16GB (`Windows CUDA`)](engines/nvidia-rtx4060ti-win-cuda/README.md) | `EXL3 2.65bpw + H32-k4v4 (300K 1W / 268K 4W + 200G SSD)` | **`3,513` cold / `4,553` Hot-PLE (`pp2048`), `3,527` (`pp16384`)** | **`86.36 tok/s`** (`+10.9%` vs ExL3 `77.80`) | **`192.62 tok/s`** (`229.2` JSON, `ADAPT-TREE`, `+54.8%` vs ExL3 `124.5`, `exact=129/129`) | **`357.6`** CLI `W=4` (`296.8` `W=2`, `exact=516/516`) / **`309.4`** HTTP SSE `C=4` (`33.1 ms` RAM / `483 ms` SSD restart `99.9%` hit) | **PASS** (unit `[PASS]`, `cos_sim=0.9827`, `KL=0.0374`, `greedy32=32/32`, SSD CRC32 `[PASS]`, `0/0` spills) |
 

@@ -18,6 +18,8 @@ Profile: `ink4060-12g-tight-dq6-pi.ik4060`, `--kv-mib 6144 --chunk 2048`, `KV=bf
 | **`pp32768`** (`d = 32K`) | **`462.9`** | `70.79 s` | **`37.13 tok/s`** | `26.93 ms/tok` | -- | -- |
 | **`pp65536`** (`d = 64K`) | **`411.7`** | `159.19 s` | **`31.69 tok/s`** | `31.55 ms/tok` | **`40.13 tok/s`** (`+26.6%`) | `24.92 ms/tok` |
 
+> **DRAM floor of plain decode**: one token reads `3.02 GB` of weights. The floor is `3.02 GB / 265.4 GB/s = 11.4 ms` (`87.9 tok/s`). The measured `21.39 ms` at `pp512` is `53%` of the floor rate; about one third of each step is in kernels that read no weights.
+
 ### 2. Real-Workload DSpark & Adaptive 1-4 Way Joint Speculative Batching (`--test-dspark`)
 
 | Workload | Plain 1-Way | Fused DSpark Output | Per-Stream Speed | Tokens / Round |
@@ -39,25 +41,32 @@ Profile: `ink4060-12g-tight-dq6-pi.ik4060`, `--kv-mib 6144 --chunk 2048`, `KV=bf
 | **`C=1` Cold -> Warm `12.2K` Multi-Turn** | `12,198` | **`12,160` (`99.7%`)** | `23,434 ->` **`301.5 ms` (`77.7x`)** | `20.49 ms/tok` | `48.82 tok/s` | -- |
 | **`C=1` Cold -> Warm `28.8K` Multi-Turn** | `28,838` | **`28,800` (`99.9%`)** | `60,205 ->` **`337.1 ms` (`178.6x`)** | `23.93 ms/tok` | `41.79 tok/s` | -- |
 
-### 4. Head-to-Head vs `oMLX` (Same Machine, 2026-12-11)
+### 4. Head-to-Head vs `oMLX` (Same Machine, 2026-12-12)
 
-Same M4 Pro 48 GiB, run one after the other (each engine alone on the GPU), same prompts, greedy decoding, `256` output tokens per stream. Script: `tests/metal/bench_vs_omlx.py`. The engine runs `12g-tight-dq6-pi` + `k8v4` (`--kv-mib 6144 --chunk 2048`, DSpark on). `oMLX` runs `Inkling-2-Mini-oQ4e-a6h6-pi-mtp` (its own MLX quantization with MTP) with its production settings. The weights are not the same quantization. One run of each cell; the concurrent cells are the mean of 2 rounds, the 1-way cell the mean of 4 prompts.
+Same M4 Pro 48 GiB, each engine alone on the GPU, same prompts, greedy decoding, `256` output tokens for each stream. Script: `tests/metal/bench_vs_omlx.py` without the 6-way and 8-way cells. Each range is 3 runs; a new server process starts for each run. The concurrent cells are the mean of 2 rounds, the 1-way cell is the mean of 4 prompts.
 
-| Metric | `oMLX` | **Engine** | Engine vs `oMLX` |
-| :--- | :---: | :---: | :---: |
-| 1-way decode | `59.95 tok/s` | `52.38 tok/s` | `0.87x` (slower) |
-| 1-way TTFT | `421.6 ms` | **`290.1 ms`** | `1.45x` faster |
-| 2-way aggregate | `63.87 tok/s` | `64.76 tok/s` | `1.01x` |
-| 4-way aggregate (TTFT) | `86.73 tok/s` (`1181 ms`) | **`89.45 tok/s`** (`908 ms`) | `1.03x` (`1.30x` faster TTFT) |
-| 6-way aggregate (TTFT) | `78.95 tok/s` (`4867 ms`) | **`99.82 tok/s`** (`1039 ms`) | **`1.26x`** (`4.68x` faster TTFT) |
-| 8-way aggregate (TTFT) | `86.80 tok/s` (`7072 ms`) | **`114.14 tok/s`** (`1211 ms`) | **`1.31x`** (`5.84x` faster TTFT) |
-| 4 x 8K long cold prefill | `491.8 tok/s` | **`531.0 tok/s`** | `1.08x` |
-| 4 x 8K long warm decode (TTFT) | `58.98 tok/s` (`1907 ms`) | `63.36 tok/s` (`1932 ms`) | `1.07x` (TTFT equal) |
-| 4-way pi-agent aggregate | `47.13 tok/s` | **`51.12 tok/s`** | `1.08x` |
-| 4-way pi-agent turn 1 TTFT | `10,690 ms` | **`3,141 ms`** | **`3.40x`** faster |
-| 4-way pi-agent turn 2-3 TTFT | `1,178 ms` | **`877 ms`** | `1.34x` faster |
+- **Engine**: `12g-tight-dq6-pi` + `k8v4` (`--kv-mib 6144 --chunk 2048`, DSpark on). The build is a development build with the drafter confidence gate and the draft candidate table. These two changes are not in this commit. This commit gives `52 - 55 tok/s` in the 1-way cell.
+- **`oMLX` tuned**: `oMLX` 0.8.4 with local tuning changes and settings, model `Inkling-2-Mini-oQ4e-a6h6-pi-mtp` (MLX quantization with MTP).
+- **`oMLX` default**: `oMLX` 0.8.6rc1 with default settings, same model.
 
-Reading: the engine is slower than `oMLX` for one stream (`MTP` on `oMLX` is strong at `M = 1`). It is equal at 2 to 4 streams, and ahead at 6 to 8 streams (`1.26x - 1.31x` throughput) and on time to first token everywhere except the warm long-context cell.
+The weights are not the same quantization. The engine runs and the `oMLX` runs of the table are from two sessions on the same day.
+
+| Metric | `oMLX` 0.8.6rc1 (default) | `oMLX` (tuned) | **Engine** | Engine vs tuned `oMLX` |
+| :--- | :---: | :---: | :---: | :---: |
+| 1-way decode | `56.4 - 57.8 tok/s` | `59.3 - 59.6 tok/s` | `58.9 - 59.9 tok/s` | Equal (mean `59.5` vs `59.5`) |
+| 1-way TTFT | `443 - 476 ms` | `421 - 435 ms` | **`270 - 279 ms`** | `1.5x - 1.6x` faster |
+| 2-way aggregate | `52.8 - 62.2 tok/s` | `61.8 - 63.9 tok/s` | `63.8 - 65.0 tok/s` | Ranges overlap: no proven difference |
+| 4-way aggregate | `75.1 - 80.2 tok/s` (rounds `67 - 86`) | `84.1 - 84.5 tok/s` | **`87.8 - 88.5 tok/s`** | **`1.04x - 1.05x`** |
+| 4-way TTFT | `1,187 - 1,237 ms` | `1,169 - 1,250 ms` | **`950 - 1,036 ms`** | `1.13x - 1.32x` faster |
+| 4 cold prompts at the same time (30K tokens in total), prefill rate | `511 - 518 tok/s` | `485 - 486 tok/s` | **`518 - 527 tok/s`** | `1.06x - 1.09x` (equal to the default `oMLX`) |
+| Same 4 prompts warm, mean TTFT | `1,907 - 2,111 ms` | `1,899 - 1,962 ms` | **`1,662 - 1,766 ms`** | `1.08x - 1.18x` faster |
+| 4-way pi-agent aggregate | `45.3 - 48.2 tok/s` | `46.6 - 47.8 tok/s` | **`51.1 - 53.8 tok/s`** | **`1.07x - 1.15x`** |
+| 4-way pi-agent turn 1 TTFT | `10,020 - 10,179 ms` | `10,431 - 10,784 ms` | **`3,127 - 3,313 ms`** | **`3.1x - 3.4x`** faster |
+| 4-way pi-agent turn 2-3 TTFT | `839 - 1,091 ms` | `939 - 1,274 ms` | `705 - 1,106 ms` | Ranges overlap: no proven difference |
+
+In the session of the engine runs, the tuned `oMLX` gave `53.3 - 59.1 tok/s` (1-way), `85.5 - 86.7 tok/s` (4-way) and `46.9 - 49.3 tok/s` (pi-agent) in 3 runs. Against those runs the 4-way lead is `1.01x - 1.03x`.
+
+Reading: the engine is equal to the tuned `oMLX` for one stream and for 2 streams. It is ahead at 4 streams, in the pi-agent session and on the time to first token of a cold turn. The `oMLX` numbers of 2026-12-11 that were in this section before are removed: they came from a stale `oMLX` process and are not valid. The 6-way and 8-way cells have no valid `oMLX` numbers.
 
 ## Build & Run
 
