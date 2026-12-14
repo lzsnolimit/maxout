@@ -104,3 +104,21 @@ set_tests_properties(ops_synthetic_moe_groups_other PROPERTIES ENVIRONMENT "QWEN
 # The GPU tests share one device: no two of them at the same time.
 set_tests_properties(ops_synthetic ops_synthetic_kprof ops_synthetic_moe_groups_1 ops_synthetic_moe_groups_2
     ops_synthetic_moe_groups_other PROPERTIES RUN_SERIAL TRUE)
+
+# ---- Tiny-model GPU tests: synthetic tiny model (tests/tiny_model.hpp), runner and server smoke tests ----
+# Needs a CUDA device and about 0.6 GiB of VRAM; no model files (the test writes them to the temp directory).
+add_executable(test_tiny_runner tests/test_tiny_runner.cpp)
+target_link_libraries(test_tiny_runner PRIVATE qwen4_cuda_runtime)
+target_compile_options(test_tiny_runner PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /wd4819>)
+add_test(NAME tiny_runner COMMAND test_tiny_runner)
+set_tests_properties(tiny_runner PROPERTIES LABELS "gpu" TIMEOUT 600)
+# The server as a child process on the tiny model: start, status, chat requests, 4 requests at a time, clean stop.
+add_executable(test_tiny_server tests/test_tiny_server.cpp)
+target_compile_options(test_tiny_server PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /wd4819>)
+if (WIN32)
+    target_link_libraries(test_tiny_server PRIVATE ws2_32)
+endif()
+add_dependencies(test_tiny_server qwen4_cuda_server)
+add_test(NAME tiny_server COMMAND test_tiny_server $<TARGET_FILE:qwen4_cuda_server>)
+set_tests_properties(tiny_server PROPERTIES LABELS "gpu" TIMEOUT 600)
+# ---- end of the tiny-model GPU tests ----

@@ -893,14 +893,15 @@ void launch_gdn_conv_and_ssm_multi_w_f32(
     const half* in_b,               // [W * T_w, 32]
     const uint16_t* A_log_bf16,
     const uint16_t* dt_bias_bf16,
-    half* gdn_conv_pool_io,         // [max_slots, 30, 8192, 3]
-    float* gdn_ssm_pool_io,         // [max_slots, 30, 32, 128, 128]
+    half* gdn_conv_pool_io,         // [max_slots, num_gdn_layers, 8192, 3]
+    float* gdn_ssm_pool_io,         // [max_slots, num_gdn_layers, 32, 128, 128]
     half* conv_qkv_out,             // [W * T_w, 8192]
     half* y_out,                    // [W * T_w, 4096]
     int gdn_layer_idx,
     const MultiSlotBatchMeta* d_meta,
     int W,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int num_gdn_layers = 30         // GDN layers of the model = layers of one slot in the two pools
 );
 
 void launch_gdn_commit_all30_multi_w_f32(
