@@ -14,7 +14,7 @@ integ9 deploy of 2026-12-10).
 | Commit / build | `c9485b7380f1726da26ff8ed0b9f64500432c1ac` / `nl-integ9-h2` |
 | Server exe SHA-256 | `737E4EB38CBDDECE77FA3CD79193602685E8EAE5F3018DAC5C271BDB7D74F0DB` |
 | CLI exe SHA-256 | `F7C9E3B93B793D40C6CF9079A746855F61C3F875C4064D237452C14BC0DB0A09` |
-| Start command SHA-256 (`D:\ink4060\run-18080.cmd`) | `1D3C3C1779F435BEDDCD7C9D885BA652C3737821A4C0F51DBC856A16419B43B8` |
+| Start command SHA-256 (`<install dir>\run-18080.cmd`) | `1D3C3C1779F435BEDDCD7C9D885BA652C3737821A4C0F51DBC856A16419B43B8` |
 | Rollback target | server exe `48CF926FBEF750B3B09E277B51E5A2D1F6B1DD9FAD8A93106B4D76AF2EA38D46`, CLI `A734ACFFF7E690D44382C80C15A4882BAB716EA68513ED9149E529D426D94638`, start command `1EE3E7FEA3491F1565366F67E8EC5202B06B05AC0AFF1127C0B763444CD3ADF4` (build `nl-integ8` of `0721365`) |
 
 Start command: the command of 2026-12-09 (`1EE3E7FE...ADF4`) with two more `set` lines after `set INK4060_ROWCLASS16=1`
@@ -25,8 +25,8 @@ rem INTEG9 2026-12-10: draft counts of 1-stream steps and of rounds of 2 and 3 s
 set INK4060_SPEC_SMALL=1
 set INK4060_DRAFT_CONF_RULE=3
 ...
-(echo [ENV] INK4060_SPEC_SMALL=%INK4060_SPEC_SMALL%)>> D:\ink4060\logs\server-18080.log
-(echo [ENV] INK4060_DRAFT_CONF_RULE=%INK4060_DRAFT_CONF_RULE%)>> D:\ink4060\logs\server-18080.log
+(echo [ENV] INK4060_SPEC_SMALL=%INK4060_SPEC_SMALL%)>> <install dir>\logs\server-18080.log
+(echo [ENV] INK4060_DRAFT_CONF_RULE=%INK4060_DRAFT_CONF_RULE%)>> <install dir>\logs\server-18080.log
 ```
 
 Environment of the start command:
@@ -53,7 +53,7 @@ ink4060_server.exe --model <model> --kv-quant k4v4-g3 --chunk 1024 --dspark-kv-w
   `432.76` / `433.16 s` (`-3.4 %`); capacity cell `4 x 72K` cold + `4 x 1,024` output tokens on B: 4 of 4 complete,
   KV pool `303,616` tokens, lowest free VRAM `491 MiB`.
 
-## Today (`D:\ink4060\run-18080.cmd`)
+## Today (`<install dir>\run-18080.cmd`)
 
 ```
 set INK4060_MULTI_FUSE=31

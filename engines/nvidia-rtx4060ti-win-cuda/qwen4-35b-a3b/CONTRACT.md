@@ -6,7 +6,7 @@ Hardware:   NVIDIA GeForce RTX 4060 Ti 16 GB (sm_89, 34 SMs, 16,380 MiB physical
             Host RAM: 15.9 GB [M] (hard physical reason zero host-RAM weight offload is mandatory);
             Storage: C:\ GALAX BA1M0250F NVMe SSD (233 GB, 161.9 GB free [M]); D:\ Samsung 870 EVO SATA SSD (466 GB, 54.7 GB free [M]);
             PCIe link: x8 (pinned host read 6.6 GB/s [M*]); OS: Windows 11 x64 WDDM;
-            Remote access: ssh west -> session1-admin (100.98.114.39); GPU lock: west:/home/jolu/.ink4060-gpu.lock.
+            Remote access: ssh through a relay host; GPU lock: a lock directory on the relay host.
 Model:      Qwen4-35B-A3B (56.823B total: 32.212B Routed MoE [40 layers x 256 experts Top-8, H=2048, I=512], 2.317B Dense [30 GDN linear + 10 QSA sparse + 4-stream HC + shared expert], 0.509B embed_tokens, 0.509B lm_head [V=248,320], 0.859B 1207 MTP head, 0.447B Vision, 20.480B PLE N-gram table [128 shards, Layer 2 lookup only]).
 Engine:     maxout engines/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b (new standalone C++20/CUDA engine reusing Qwen4 topology from apple-m4pro-macos-metal/qwen4-35b-a3b and WDDM CUDA/Graph/L2/NF3/k4v4 infrastructure from nvidia-rtx4060ti-win-cuda/inkling2-mini).
 May be changed: offline quantizer & container format (quant/), CUDA sm_89 kernels, C++20 runtime, WDDM CUDA Graphs, KV pool format, Windows NVMe OVERLAPPED direct-I/O PLE reader.
@@ -71,10 +71,10 @@ Operational rule:
   * Total resident VRAM: ~14,075 MiB [C] (13.75 GiB) -> +1,325 MiB headroom below 15,400 MiB [C] safe budget!
   * Host RAM weight offload: 0 MiB (PLE NG8 via Windows FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED on C:\ GALAX NVMe).
 - Execution Path: First measure ExLlamaV3 on RTX 4060 Ti as the [M] baseline & logit reference, then build native C++20/CUDA engine engines/nvidia-rtx4060ti-win-cuda/qwen4-35b-a3b/ and optimize toward hardware floor.
-- Live GPU Window Authorized (2026-12-08): Downloads and builds run with 0 downtime to :18080; GPU validation / kernel microbench / A/B runs may acquire west:/home/jolu/.ink4060-gpu.lock and briefly pause ink4060_server (:18080), always restoring :18080 on completion or timeout.
+- Live GPU Window Authorized (2026-12-08): Downloads and builds run with 0 downtime to :18080; GPU validation / kernel microbench / A/B runs may acquire the GPU lock on the relay host and briefly pause ink4060_server (:18080), always restoring :18080 on completion or timeout.
 
 ## Authority & Live Service Protection
-- Live ink4060_server (:18080) is currently running production Inkling-2-Mini on 100.98.114.39.
+- Live ink4060_server (:18080) is currently running production Inkling-2-Mini on the target host.
 - May do without asking: read-only probes, CPU/NVMe probes, local quantization quality experiments, code & CMake builds on Windows (CPU-only builds without stopping :18080).
-- Needs GPU lock (west:/home/jolu/.ink4060-gpu.lock) AND owner approval for live :18080 downtime: any GPU microbench, kernel bring-up, or E2E run on RTX 4060 Ti that pauses ink4060_server (:18080); always restore :18080 on exit/timeout.
+- Needs the GPU lock (on the relay host) AND owner approval for live :18080 downtime: any GPU microbench, kernel bring-up, or E2E run on RTX 4060 Ti that pauses ink4060_server (:18080); always restore :18080 on exit/timeout.
 - Merge gate: complete end-to-end A/B (quality + speed) + owner approval before merging to main.
