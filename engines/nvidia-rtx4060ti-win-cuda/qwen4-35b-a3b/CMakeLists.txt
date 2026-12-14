@@ -87,3 +87,20 @@ add_test(NAME prefill_split COMMAND test_prefill_split)
 add_executable(test_ple_reader tests/test_ple_reader.cpp)
 target_link_libraries(test_ple_reader PRIVATE qwen4_cuda_core)
 add_test(NAME ple_reader COMMAND test_ple_reader)
+
+# Model-free GPU unit tests of the kernel launchers (synthetic weights, small VRAM). The environment switches
+# QWEN4_KPROF and QWEN4_MOE_GU_NG are read one time for each process, so each value has its own test process.
+add_executable(test_ops_synthetic tests/test_ops_synthetic.cu)
+target_link_libraries(test_ops_synthetic PRIVATE qwen4_cuda_runtime)
+add_test(NAME ops_synthetic COMMAND test_ops_synthetic)
+add_test(NAME ops_synthetic_kprof COMMAND test_ops_synthetic)
+add_test(NAME ops_synthetic_moe_groups_1 COMMAND test_ops_synthetic moe)
+add_test(NAME ops_synthetic_moe_groups_2 COMMAND test_ops_synthetic moe)
+add_test(NAME ops_synthetic_moe_groups_other COMMAND test_ops_synthetic moe)
+set_tests_properties(ops_synthetic_kprof PROPERTIES ENVIRONMENT "QWEN4_KPROF=1")
+set_tests_properties(ops_synthetic_moe_groups_1 PROPERTIES ENVIRONMENT "QWEN4_MOE_GU_NG=1")
+set_tests_properties(ops_synthetic_moe_groups_2 PROPERTIES ENVIRONMENT "QWEN4_MOE_GU_NG=2")
+set_tests_properties(ops_synthetic_moe_groups_other PROPERTIES ENVIRONMENT "QWEN4_MOE_GU_NG=3")
+# The GPU tests share one device: no two of them at the same time.
+set_tests_properties(ops_synthetic ops_synthetic_kprof ops_synthetic_moe_groups_1 ops_synthetic_moe_groups_2
+    ops_synthetic_moe_groups_other PROPERTIES RUN_SERIAL TRUE)
