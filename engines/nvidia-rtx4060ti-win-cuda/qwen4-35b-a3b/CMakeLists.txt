@@ -82,3 +82,8 @@ add_executable(test_prefill_split tests/test_prefill_split.cpp)
 enable_testing()
 add_test(NAME serving_policy COMMAND test_serving_policy)
 add_test(NAME prefill_split COMMAND test_prefill_split)
+
+# CPU-only unit test of the NG8 PLE row reader (src/format/ple_nvme_reader.cpp) on a small synthetic file.
+add_executable(test_ple_reader tests/test_ple_reader.cpp)
+target_link_libraries(test_ple_reader PRIVATE qwen4_cuda_core)
+add_test(NAME ple_reader COMMAND test_ple_reader)
