@@ -7,7 +7,7 @@
 [![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20Metal%203.1%20%2B%204.0-2563eb?style=flat-square)](#6-build--quick-start)
 [![Device](https://img.shields.io/badge/M4%20Pro%2020--Core%2048GB-Verified-1f883d?style=flat-square)](#2-standard-benchmark-results-apple-m4-pro-48-gib)
 [![Context Pool](https://img.shields.io/badge/Paged%20Q8%20KV-500K%20Tokens-0969da?style=flat-square)](#4-architecture--key-optimizations)
-[![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-6b7280?style=flat-square)](../../../LICENSE)
 
 [Benchmark Methodology](#1-standard-benchmark-methodologies) | [Benchmarks](#2-standard-benchmark-results-apple-m4-pro-48-gib) | [M4 Pro Hardware](#3-apple-m4-pro-apple9-hardware-characteristics--why-prefill-leads) | [Architecture](#4-architecture--key-optimizations) | [Quality Parity](#5-zero-loss-quality-verification) | [Quick Start](#6-build--quick-start)
 
@@ -296,6 +296,6 @@ python3 tests/test_qwen4_server.py
 
 <div align="center">
 
-[Apache License 2.0](LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](../../../LICENSE)
 
 </div>
