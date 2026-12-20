@@ -9,7 +9,7 @@
 [![Main](https://img.shields.io/badge/Branch-Single%20main%20Monorepo-0969da?style=flat-square)](#3-monorepo-structure)
 [![Apple M4 Pro](https://img.shields.io/badge/Apple%20M4%20Pro%2048GB-Metal%203.1%20%2B%204.0-1f883d?style=flat-square)](engines/apple-m4pro-macos-metal/README.md)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-Windows%20CUDA-1f883d?style=flat-square)](engines/nvidia-rtx4060ti-win-cuda/README.md)
-[![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-6b7280?style=flat-square)](LICENSE)
 
 [Speedup vs Generic Engines](#1-how-much-faster-than-generic-engines) | [Engines Leaderboard](#2-verified-engines-leaderboard) | [Monorepo Structure](#3-monorepo-structure) | [Hardware Playbooks](#4-hardware-optimization-playbooks) | [Standardized Eval](#5-standardized-speed-quality--quantization) | [Quick Start](#6-quick-start)
 
@@ -201,6 +201,6 @@ Historical single-target branches from the legacy `ink4060ti` layout are preserv
 
 <div align="center">
 
-[Apache License 2.0](LICENSE) | [Philosophy](docs/PHILOSOPHY.md) | [Benchmark Standard](docs/BENCHMARK_STANDARD.md)
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) | [Philosophy](docs/PHILOSOPHY.md) | [Benchmark Standard](docs/BENCHMARK_STANDARD.md)
 
 </div>

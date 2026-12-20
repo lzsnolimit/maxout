@@ -9,7 +9,7 @@
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-已实测通过-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-仅理论支持%20未实测-d97706?style=flat-square&logo=nvidia)](#1-支持设备)
 [![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#8-编译快速上手与-cli-参考)
-[![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-6b7280?style=flat-square)](../../../LICENSE)
 
 [English](README.md) · [简体中文](README_ZH.md) | [支持设备](#1-支持设备) · [性能实测](#2-性能表现rtx-4060-ti-16-gb) · [已知问题](#3-已知问题) · [架构概览](#4-架构概览) · [分支说明](#5-分支布局) · [量化损失](#6-量化精度与原版损失对比) · [安全防投毒](#7-安全与供应链防投毒) · [编译与 CLI](#8-编译快速上手与-cli-参考)
 
@@ -641,6 +641,6 @@ HTTP 客户端在另一台机器上，经 ssh 隧道：每个请求约有 `0.45 
 
 <div align="center">
 
-[Apache License 2.0](LICENSE) · 衍生自 [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)
+[MIT + NO CLAUDE License (MITNC-1.0)](../../../LICENSE) · 衍生自 [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)
 
 </div>

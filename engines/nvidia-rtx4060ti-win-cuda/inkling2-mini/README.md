@@ -9,7 +9,7 @@
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-Verified-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-Untested%20%2F%20Theoretical-d97706?style=flat-square&logo=nvidia)](#1-supported-devices)
 [![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#8-build-quick-start--cli-reference)
-[![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-6b7280?style=flat-square)](../../../LICENSE)
 
 [English](README.md) · [简体中文](README_ZH.md) | [Devices](#1-supported-devices) · [Performance](#2-performance-rtx-4060-ti-16-gb) · [Known Issues](#3-known-issues) · [Architecture](#4-architecture-overview) · [Branches](#5-branch-layout) · [Quantization](#6-quantization-precision--loss-vs-original) · [Security](#7-security--supply-chain-integrity) · [Build & CLI](#8-build-quick-start--cli-reference)
 
@@ -656,6 +656,6 @@ Earlier CLI numbers of the switch (full model, fixed schedule, `4 x 72K`, 4 stre
 
 <div align="center">
 
-[Apache License 2.0](LICENSE) · Derived from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)
+[MIT + NO CLAUDE License (MITNC-1.0)](../../../LICENSE) · Derived from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)
 
 </div>
